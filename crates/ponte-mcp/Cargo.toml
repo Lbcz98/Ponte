@@ -1,0 +1,19 @@
+[package]
+name = "ponte-mcp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ponte-core.workspace = true
+ponte-fig.workspace = true
+ponte-code.workspace = true
+ponte-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+axum.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,500 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use ponte_code::{
+    load_chroma, load_code_connect, load_generic_repo, load_storybook, match_color, match_dimension,
+    parse_color, parse_dimension_px, DesignSystemWorkspace,
+};
+use ponte_core::{Color, Guid, Result, TokenCategory};
+use ponte_fig::{
+    diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
+};
+use ponte_mcp::{call_tool, serve_http, serve_stdio, McpState};
+use ponte_render::{render_node_to_png, ImageCache};
+use serde_json::json;
+
+#[derive(Parser)]
+#[command(name = "ponte", version, about = "Ponte headless .fig inspector, DS bridge, and MCP server")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect, measure, render, diff, and export offline .fig files
+    Fig {
+        #[command(subcommand)]
+        action: FigCommands,
+    },
+    /// Inspect design-system workspaces and resolve nearest tokens
+    Ds {
+        #[command(subcommand)]
+        action: DsCommands,
+    },
+    /// Start the unlimited local MCP server (stdio by default, or --http)
+    Mcp {
+        #[arg(long)]
+        fig: PathBuf,
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        #[command(flatten)]
+        ds: DsArgs,
+        #[arg(long)]
+        http: Option<String>,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+struct DsArgs {
+    #[arg(long)]
+    chroma: Option<PathBuf>,
+    #[arg(long)]
+    storybook: Option<PathBuf>,
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    #[arg(long = "code-connect")]
+    code_connect: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum FigCommands {
+    /// Print structural, library, media, and timing summary for a .fig file
+    Summary {
+        file: PathBuf,
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a bounded node outline
+    Outline {
+        file: PathBuf,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, default_value_t = 60)]
+        limit: usize,
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+    },
+    /// Inspect a single node GUID with token matching, drift warnings, and code snippets
+    Inspect {
+        file: PathBuf,
+        guid: String,
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        #[command(flatten)]
+        ds: DsArgs,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render any node GUID to PNG via Skia
+    Render {
+        file: PathBuf,
+        guid: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        #[arg(long, default_value = "#141414")]
+        bg: String,
+    },
+    /// Measure edge-to-edge redline distance between two node GUIDs
+    Measure {
+        file: PathBuf,
+        guid_a: String,
+        guid_b: String,
+    },
+    /// Export clean standalone SVG geometry for a vector/icon node
+    ExportSvg {
+        file: PathBuf,
+        guid: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Export full offline .fig observations into Chroma Evidence v1 JSON
+    ExportEvidence {
+        file: PathBuf,
+        #[arg(long, default_value = "figma")]
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Diff two revisions of a .fig file
+    Diff {
+        old_file: PathBuf,
+        new_file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DsCommands {
+    /// Inspect connected Chroma, Storybook, and generic repo adapters
+    Inspect {
+        #[command(flatten)]
+        ds: DsArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find nearest semantic token for one or more raw color/dimension values
+    Nearest {
+        values: Vec<String>,
+        #[command(flatten)]
+        ds: DsArgs,
+    },
+}
+
+fn load_ds(args: &DsArgs) -> Result<DesignSystemWorkspace> {
+    let mut ws = DesignSystemWorkspace::new();
+    if let Some(ref c) = args.chroma {
+        load_chroma(c, &mut ws)?;
+    }
+    if let Some(ref r) = args.repo {
+        load_generic_repo(r, &mut ws)?;
+    }
+    if let Some(ref s) = args.storybook {
+        load_storybook(s, &mut ws)?;
+    }
+    if let Some(ref cc) = args.code_connect {
+        load_code_connect(cc, &mut ws)?;
+    }
+    Ok(ws)
+}
+
+fn load_libs(paths: &[PathBuf]) -> Result<LibraryIndex> {
+    let mut index = LibraryIndex::new();
+    for p in paths {
+        let doc = FigDocument::open(p)?;
+        index.add_library(&doc);
+    }
+    Ok(index)
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1_000_000.0
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error [{}]: {}", err.code(), err);
+            if let Some(hint) = err.hint() {
+                eprintln!("hint: {hint}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Fig { action } => match action {
+            FigCommands::Summary { file, libs, json } => {
+                let doc = FigDocument::open(&file)?;
+                let lib_idx = load_libs(&libs)?;
+                let (by_key, by_pid, by_pg, other) = lib_idx.summarize_matches(&doc);
+                if json {
+                    let out = json!({
+                        "file": doc.meta.file_name,
+                        "kiwi_version": doc.version,
+                        "bytes_consumed": doc.bytes_consumed,
+                        "total_msg_bytes": doc.total_msg_bytes,
+                        "nodes": doc.nodes.len(),
+                        "pages": doc.visible_pages().iter().map(|p| &p.name).collect::<Vec<_>>(),
+                        "symbols": doc.symbols_count,
+                        "state_groups": doc.state_groups_count,
+                        "styles": doc.styles_count,
+                        "variable_sets": doc.variables.sets.len(),
+                        "variables": doc.variables.by_guid.len(),
+                        "instances_total": doc.instances_count,
+                        "instances_resolved_locally": doc.instances_resolved_locally,
+                        "instances_via_internal_canvas": doc.instances_via_internal_canvas,
+                        "lib_matches_component_key": by_key,
+                        "lib_matches_publish_id": by_pid + by_pg,
+                        "lib_matches_other": other,
+                        "media": doc.media_stats,
+                        "timings_ms": doc.load_timings,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    let name = doc.meta.file_name.as_deref().unwrap_or(&doc.path);
+                    println!("{name} (fig-kiwi v{})", doc.version);
+                    println!(
+                        "  Open time: {} ms (zip {} ms | decompress {} ms | decode {} ms | index {} ms)",
+                        doc.load_timings.total_ms,
+                        doc.load_timings.zip_ms,
+                        doc.load_timings.decompress_ms,
+                        doc.load_timings.decode_ms,
+                        doc.load_timings.index_ms
+                    );
+                    println!(
+                        "  Decoded:   {} / {} bytes ({:.1}%)",
+                        doc.bytes_consumed,
+                        doc.total_msg_bytes,
+                        if doc.total_msg_bytes > 0 {
+                            (doc.bytes_consumed as f64 / doc.total_msg_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        }
+                    );
+                    println!(
+                        "  Graph:     {} nodes · {} pages · {} symbols · {} component sets · {} styles · {} var sets ({} vars)",
+                        doc.nodes.len(),
+                        doc.pages.len(),
+                        doc.symbols_count,
+                        doc.state_groups_count,
+                        doc.styles_count,
+                        doc.variables.sets.len(),
+                        doc.variables.by_guid.len()
+                    );
+                    println!(
+                        "  Instances: {}/{} resolved locally ({} via Internal Only Canvas)",
+                        doc.instances_resolved_locally,
+                        doc.instances_count,
+                        doc.instances_via_internal_canvas
+                    );
+                    if !libs.is_empty() {
+                        println!(
+                            "  Libraries: {} attached ({} symbols) -> matched {} by componentKey, {} by publishID, {} other",
+                            lib_idx.libraries.len(),
+                            lib_idx.symbol_count(),
+                            by_key,
+                            by_pid + by_pg,
+                            other
+                        );
+                    }
+                    let m = &doc.media_stats;
+                    println!(
+                        "  Media:     images {}/{} referenced ({:.1} / {:.1} MB) · videos {}/{} referenced ({:.1} / {:.1} MB)",
+                        m.images_referenced,
+                        m.images_total,
+                        mb(m.images_referenced_bytes),
+                        mb(m.images_total_bytes),
+                        m.videos_referenced,
+                        m.videos_total,
+                        mb(m.videos_referenced_bytes),
+                        mb(m.videos_total_bytes)
+                    );
+                }
+            }
+            FigCommands::Outline {
+                file,
+                page,
+                node,
+                depth,
+                limit,
+                libs,
+            } => {
+                let doc = FigDocument::open(&file)?;
+                let lib_idx = load_libs(&libs)?;
+                let state = McpState::new(doc, None, lib_idx, DesignSystemWorkspace::new());
+                let out = call_tool(
+                    &state,
+                    "ponte_get_outline",
+                    &json!({
+                        "page": page,
+                        "node_id": node,
+                        "depth": depth,
+                        "limit": limit,
+                    }),
+                )?;
+                println!("{out}");
+            }
+            FigCommands::Inspect {
+                file,
+                guid,
+                libs,
+                ds,
+                mode,
+                json: _json,
+            } => {
+                let doc = FigDocument::open(&file)?;
+                let lib_idx = load_libs(&libs)?;
+                let ws = load_ds(&ds)?;
+                let state = McpState::new(doc, None, lib_idx, ws);
+                let out = call_tool(
+                    &state,
+                    "ponte_get_node_spec",
+                    &json!({
+                        "node_id": guid,
+                        "include_children_depth": 1,
+                        "mode": mode,
+                    }),
+                )?;
+                println!("{out}");
+            }
+            FigCommands::Render {
+                file,
+                guid,
+                out,
+                scale,
+                bg,
+            } => {
+                let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
+                let g: Guid = guid.parse()?;
+                let background = parse_color(&bg).unwrap_or_else(|| Color::new(0.08, 0.08, 0.08, 1.0));
+                let mut cache = ImageCache::new();
+                let (png, stats) =
+                    render_node_to_png(&doc, Some(&mut archive), &mut cache, g, scale, background)?;
+                fs::write(&out, &png)?;
+                println!(
+                    "Rendered {}x{} PNG ({} bytes) in {} ms ({} nodes, {} images) -> {}",
+                    stats.width,
+                    stats.height,
+                    png.len(),
+                    stats.draw_ms,
+                    stats.nodes_drawn,
+                    stats.images_decoded,
+                    out.display()
+                );
+            }
+            FigCommands::Measure {
+                file,
+                guid_a,
+                guid_b,
+            } => {
+                let doc = FigDocument::open(&file)?;
+                let a: Guid = guid_a.parse()?;
+                let b: Guid = guid_b.parse()?;
+                println!("{}", serde_json::to_string_pretty(&doc.measure(a, b)?)?);
+            }
+            FigCommands::ExportSvg { file, guid, out } => {
+                let doc = FigDocument::open(&file)?;
+                let g: Guid = guid.parse()?;
+                let svg = export_node_svg(&doc, &g)?;
+                if let Some(path) = out {
+                    fs::write(&path, &svg)?;
+                    println!("Saved SVG ({} bytes) to {}", svg.len(), path.display());
+                } else {
+                    print!("{svg}");
+                }
+            }
+            FigCommands::ExportEvidence { file, id, out } => {
+                let doc = FigDocument::open(&file)?;
+                let ev = export_chroma_evidence(&doc, &id);
+                let text = serde_json::to_string_pretty(&ev)?;
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Exported {} observations ({} text styles, {} fonts) to {}",
+                        ev.stats.observations,
+                        ev.text_styles.len(),
+                        ev.fonts.len(),
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            FigCommands::Diff {
+                old_file,
+                new_file,
+                json: _json,
+            } => {
+                let a = FigDocument::open(&old_file)?;
+                let b = FigDocument::open(&new_file)?;
+                let diff = diff_documents(&a, &b, 60);
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            }
+        },
+        Commands::Ds { action } => match action {
+            DsCommands::Inspect { ds, json } => {
+                let ws = load_ds(&ds)?;
+                let stats = ws.stats();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "sources": ws.sources,
+                            "platform": ws.platform,
+                            "stats": stats,
+                            "storybook_files_scanned": ws.storybook_files_scanned,
+                        }))?
+                    );
+                } else {
+                    println!("Design System Workspace");
+                    println!("  Sources:     {}", ws.sources.join(", "));
+                    println!(
+                        "  Platform:    cssBaseline={:?} · rootFontSize={}px · unit={} · modes={:?}",
+                        ws.platform.css_baseline,
+                        ws.platform.root_font_size,
+                        ws.platform.dimension_unit,
+                        ws.platform.modes
+                    );
+                    println!(
+                        "  Tokens:      {} total ({} core / {} semantic / {} component)",
+                        stats.tokens_total,
+                        stats.tokens_core,
+                        stats.tokens_semantic,
+                        stats.tokens_component
+                    );
+                    println!(
+                        "  Components:  {} · {} stories ({} files scanned) · {} Figma links · {} patterns",
+                        stats.components_total,
+                        stats.stories_total,
+                        ws.storybook_files_scanned,
+                        stats.figma_links_total,
+                        stats.patterns_total
+                    );
+                }
+            }
+            DsCommands::Nearest { values, ds } => {
+                let ws = load_ds(&ds)?;
+                let mut rows = Vec::new();
+                for v in values {
+                    if let Some(c) = parse_color(&v) {
+                        rows.push(serde_json::to_value(match_color(&ws, c))?);
+                    } else if let Some(px) = parse_dimension_px(&v, ws.platform.root_font_size) {
+                        rows.push(serde_json::to_value(match_dimension(
+                            &ws,
+                            TokenCategory::Spacing,
+                            px,
+                        ))?);
+                    } else {
+                        rows.push(json!({ "observed": v, "verdict": "unparsed" }));
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+        },
+        Commands::Mcp {
+            fig,
+            libs,
+            ds,
+            http,
+        } => {
+            let (doc, archive) = FigDocument::open_with_archive(&fig)?;
+            let lib_idx = load_libs(&libs)?;
+            let ws = load_ds(&ds)?;
+            eprintln!(
+                "ponte-mcp ready: {} ({} nodes, opened in {} ms), {} lib symbols, {} DS tokens, {} DS components",
+                doc.meta.file_name.as_deref().unwrap_or(&doc.path),
+                doc.nodes.len(),
+                doc.load_timings.total_ms,
+                lib_idx.symbol_count(),
+                ws.tokens.len(),
+                ws.components.len()
+            );
+            let state = McpState::new(doc, Some(archive), lib_idx, ws);
+            if let Some(addr) = http {
+                serve_http(state, &addr).await?;
+            } else {
+                serve_stdio(state)?;
+            }
+        }
+    }
+    Ok(())
+}

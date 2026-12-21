@@ -1,0 +1,22 @@
+[package]
+name = "ponte-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ponte"
+path = "src/main.rs"
+
+[dependencies]
+ponte-core.workspace = true
+ponte-fig.workspace = true
+ponte-code.workspace = true
+ponte-render.workspace = true
+ponte-mcp.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,716 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use ponte_code::{
+    generate_node_snippets, match_color, match_dimension, parse_color, parse_dimension_px,
+    resolve_component,
+};
+use ponte_core::{Guid, Paint, PonteError, Result, TokenCategory};
+use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
+use serde_json::{json, Value};
+
+use crate::state::McpState;
+
+const OUTLINE_CHAR_BUDGET: usize = 2_400;
+const NODE_SPEC_CHAR_BUDGET: usize = 10_000;
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "ponte_workspace_overview",
+            "description": "Summary of the open .fig design file, attached libraries, media sizes, and connected design-system workspace rules.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "ponte_get_outline",
+            "description": "Token-budgeted hierarchy outline of pages or a subtree GUID (<600 tokens default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "depth": { "type": "integer", "default": 2 },
+                    "limit": { "type": "integer", "default": 60 }
+                }
+            }
+        },
+        {
+            "name": "ponte_find_nodes",
+            "description": "Search visible nodes by name/text substring, node type, or page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "node_type": { "type": "string" },
+                    "component": { "type": "string" },
+                    "page": { "type": "string" },
+                    "limit": { "type": "integer", "default": 25 }
+                }
+            }
+        },
+        {
+            "name": "ponte_get_node_spec",
+            "description": "Inspect geometry, fills/strokes/effects, bound variables, resolved library component, DS token matches, drift warnings, and baseline-safe CSS/Tailwind/JSX snippets.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "include_children_depth": { "type": "integer", "default": 1 },
+                    "mode": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ponte_measure",
+            "description": "Compute edge-to-edge redline gaps and center deltas between two node GUIDs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["from_id", "to_id"],
+                "properties": {
+                    "from_id": { "type": "string" },
+                    "to_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ponte_get_tokens",
+            "description": "List/filter Figma variables and DS tokens, or find the nearest semantic token for a raw color or dimension.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "enum": ["all", "figma", "ds"], "default": "all" },
+                    "category": { "type": "string" },
+                    "query": { "type": "string" },
+                    "nearest_value": { "type": "string" },
+                    "limit": { "type": "integer", "default": 40 }
+                }
+            }
+        },
+        {
+            "name": "ponte_resolve_components",
+            "description": "Summarize component instances on a page or subtree mapped to attached .fig libraries and codebase components/stories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "limit": { "type": "integer", "default": 40 }
+                }
+            }
+        },
+        {
+            "name": "ponte_export_asset",
+            "description": "Export clean SVG geometry for a vector/icon node, or lazily extract an embedded image/video asset by hash.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["svg", "image"], "default": "svg" },
+                    "out_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ponte_get_design_diff",
+            "description": "Diff two .fig files or two node subtrees inside the open document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_file": { "type": "string" },
+                    "to_file": { "type": "string" },
+                    "from_node_id": { "type": "string" },
+                    "to_node_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ponte_render_image",
+            "description": "Render any node GUID to a PNG image via Skia (supporting gradients, blurs, shadows, masks, glyph outlines, and lazy embedded images). Can return base64 MCP image blocks or save to disk.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "scale": { "type": "number", "default": 1.0 },
+                    "background": { "type": "string", "default": "#141414" },
+                    "out_path": { "type": "string" },
+                    "return_base64": { "type": "boolean", "default": false }
+                }
+            }
+        }
+    ])
+}
+
+fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text;
+    }
+    let mut cut = max_chars.saturating_sub(64);
+    while !text.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    text.truncate(cut);
+    text.push_str("\n... [truncated to token budget; narrow page/node/depth]");
+    text
+}
+
+pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
+    if name == "ponte_render_image" {
+        let guid: Guid = args
+            .get("node_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PonteError::McpProtocol("Missing 'node_id'".into()))?
+            .parse()?;
+        let scale = args
+            .get("scale")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.25, 2.0) as f32;
+        let bg_hex = args
+            .get("background")
+            .and_then(Value::as_str)
+            .unwrap_or("#141414");
+        let bg = parse_color(bg_hex).unwrap_or(ponte_core::Color::new(0.08, 0.08, 0.08, 1.0));
+        let out_path = args.get("out_path").and_then(Value::as_str);
+        let return_base64 = args
+            .get("return_base64")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut cache = state
+            .image_cache
+            .lock()
+            .map_err(|_| PonteError::McpProtocol("Image cache lock poisoned".into()))?;
+        let (png, stats) = if let Some(ref arch_mtx) = state.archive {
+            let mut arch = arch_mtx
+                .lock()
+                .map_err(|_| PonteError::McpProtocol("Archive lock poisoned".into()))?;
+            ponte_render::render_node_to_png(&state.doc, Some(&mut *arch), &mut cache, guid, scale, bg)?
+        } else {
+            ponte_render::render_node_to_png(&state.doc, None, &mut cache, guid, scale, bg)?
+        };
+        drop(cache);
+
+        if return_base64 {
+            let b64 = encode_base64(&png);
+            let meta = json!({
+                "width": stats.width,
+                "height": stats.height,
+                "bytes": png.len(),
+                "draw_ms": stats.draw_ms,
+                "nodes_drawn": stats.nodes_drawn,
+                "images_decoded": stats.images_decoded
+            });
+            return Ok(json!([
+                { "type": "image", "data": b64, "mimeType": "image/png" },
+                { "type": "text", "text": meta.to_string() }
+            ]));
+        }
+
+        let target = out_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("ponte-render-{}.png", guid.local_id)));
+        fs::write(&target, &png)?;
+        let meta = json!({
+            "path": target.display().to_string(),
+            "width": stats.width,
+            "height": stats.height,
+            "bytes": png.len(),
+            "draw_ms": stats.draw_ms,
+            "nodes_drawn": stats.nodes_drawn,
+            "images_decoded": stats.images_decoded
+        });
+        return Ok(json!([{ "type": "text", "text": meta.to_string() }]));
+    }
+
+    let text = call_tool(state, name, args)?;
+    Ok(json!([{ "type": "text", "text": text }]))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
+    match name {
+        "ponte_workspace_overview" => {
+            let (by_key, by_pid, by_pg, other) = state.libs.summarize_matches(&state.doc);
+            let ds_stats = state.ds.stats();
+            let pages: Vec<&str> = state
+                .doc
+                .visible_pages()
+                .into_iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            let payload = json!({
+                "file": state.doc.meta.file_name.as_deref().unwrap_or(&state.doc.path),
+                "kiwi_version": state.doc.version,
+                "nodes": state.doc.nodes.len(),
+                "pages": pages,
+                "symbols": state.doc.symbols_count,
+                "state_groups": state.doc.state_groups_count,
+                "styles": state.doc.styles_count,
+                "variable_sets": state.doc.variables.sets.len(),
+                "variables": state.doc.variables.by_guid.len(),
+                "instances": {
+                    "total": state.doc.instances_count,
+                    "resolved_locally": state.doc.instances_resolved_locally,
+                    "via_internal_canvas": state.doc.instances_via_internal_canvas,
+                    "matched_libraries": {
+                        "libraries": state.libs.libraries,
+                        "by_component_key": by_key,
+                        "by_publish_id": by_pid + by_pg,
+                        "other": other
+                    }
+                },
+                "media": state.doc.media_stats,
+                "load_timings_ms": state.doc.load_timings,
+                "design_system": {
+                    "sources": state.ds.sources,
+                    "platform": state.ds.platform,
+                    "stats": ds_stats
+                }
+            });
+            Ok(serde_json::to_string_pretty(&payload)?)
+        }
+        "ponte_get_outline" => {
+            let page = args.get("page").and_then(Value::as_str);
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(|s| s.parse::<Guid>())
+                .transpose()?;
+            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60) as usize;
+            let items = state.doc.outline(node_id, page, depth, limit)?;
+            let mut out = String::new();
+            for item in &items {
+                format_outline_item(item, 0, &mut out);
+            }
+            Ok(truncate_to_budget(out, OUTLINE_CHAR_BUDGET))
+        }
+        "ponte_find_nodes" => {
+            let query = args.get("query").and_then(Value::as_str);
+            let node_type = args.get("node_type").and_then(Value::as_str);
+            let comp_filter = args
+                .get("component")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase());
+            let page = args.get("page").and_then(Value::as_str);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+
+            let mut hits = Vec::new();
+            let raw_hits = state.doc.find_nodes(
+                query,
+                node_type.or(comp_filter.as_ref().map(|_| "INSTANCE")),
+                page,
+                limit * 4,
+            );
+            for n in raw_hits {
+                let comp = if n.node_type == "INSTANCE" {
+                    state.libs.resolve_instance(&state.doc, &n.guid)
+                } else {
+                    None
+                };
+                if let Some(ref cf) = comp_filter {
+                    let cs = comp
+                        .as_ref()
+                        .and_then(|c| c.component_set_name.as_deref())
+                        .unwrap_or("");
+                    let sn = comp
+                        .as_ref()
+                        .and_then(|c| c.symbol_name.as_deref())
+                        .unwrap_or("");
+                    if !cs.to_ascii_lowercase().contains(cf)
+                        && !sn.to_ascii_lowercase().contains(cf)
+                        && !n.name.to_ascii_lowercase().contains(cf)
+                    {
+                        continue;
+                    }
+                }
+                hits.push(json!({
+                    "guid": n.guid.to_string(),
+                    "type": n.node_type,
+                    "name": n.name,
+                    "page": state.doc.page_of(&n.guid),
+                    "size": format!("{:.0}x{:.0}", n.width, n.height),
+                    "component": comp.and_then(|c| c.component_set_name.or(c.symbol_name)),
+                }));
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            Ok(serde_json::to_string_pretty(&hits)?)
+        }
+        "ponte_get_node_spec" => {
+            let gid_str = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PonteError::McpProtocol("Missing 'node_id'".into()))?;
+            let guid: Guid = gid_str.parse()?;
+            let child_depth = args
+                .get("include_children_depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as usize;
+            let mode = args.get("mode").and_then(Value::as_str);
+
+            let node = state
+                .doc
+                .get_node(&guid)
+                .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+
+            let resolved_inst = if node.node_type == "INSTANCE" {
+                state.libs.resolve_instance(&state.doc, &guid)
+            } else {
+                None
+            };
+
+            let mut candidate_names: Vec<&str> = Vec::new();
+            if let Some(ref ri) = resolved_inst {
+                if let Some(ref cs) = ri.component_set_name {
+                    candidate_names.push(cs.as_str());
+                }
+                if let Some(ref sn) = ri.symbol_name {
+                    candidate_names.push(sn.as_str());
+                }
+            }
+            candidate_names.push(node.name.as_str());
+            let vprops = resolved_inst
+                .as_ref()
+                .map(|r| r.variant_props.clone())
+                .unwrap_or_default();
+            let comp_match = resolve_component(guid, &candidate_names, &vprops, &state.ds);
+            let snippets = generate_node_snippets(node, comp_match.as_ref(), &state.ds);
+
+            let mut bound_vars = BTreeMap::new();
+            for (field, vg) in &node.bound_variables {
+                let vname = state
+                    .doc
+                    .variables
+                    .name_of(vg)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let resolved_val = state.doc.variables.resolve(vg, mode);
+                bound_vars.insert(
+                    field.clone(),
+                    json!({ "name": vname, "value": resolved_val }),
+                );
+            }
+
+            let children = state
+                .doc
+                .outline(Some(guid), None, child_depth, 20)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|o| o.children)
+                .unwrap_or_default();
+
+            let payload = json!({
+                "guid": node.guid.to_string(),
+                "name": node.name,
+                "type": node.node_type,
+                "page": state.doc.page_of(&guid),
+                "bounds": node.abs_bounds,
+                "size": { "width": node.width, "height": node.height },
+                "opacity": node.opacity,
+                "clips_content": node.clips_content,
+                "corner_radii": node.corner_radii,
+                "auto_layout": node.auto_layout,
+                "fills": node.fills,
+                "effects": node.effects,
+                "text": node.text,
+                "text_style": node.text_style,
+                "bound_variables": bound_vars,
+                "library_instance": resolved_inst,
+                "code_component": comp_match,
+                "snippets": snippets,
+                "children": children,
+            });
+            Ok(truncate_to_budget(
+                serde_json::to_string_pretty(&payload)?,
+                NODE_SPEC_CHAR_BUDGET,
+            ))
+        }
+        "ponte_measure" => {
+            let from: Guid = args
+                .get("from_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PonteError::McpProtocol("Missing 'from_id'".into()))?
+                .parse()?;
+            let to: Guid = args
+                .get("to_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PonteError::McpProtocol("Missing 'to_id'".into()))?
+                .parse()?;
+            Ok(serde_json::to_string_pretty(&state.doc.measure(from, to)?)?)
+        }
+        "ponte_get_tokens" => {
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("all");
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase());
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+
+            if let Some(nearest) = args.get("nearest_value").and_then(Value::as_str) {
+                let res = if let Some(c) = parse_color(nearest) {
+                    json!(match_color(&state.ds, c))
+                } else if let Some(px) =
+                    parse_dimension_px(nearest, state.ds.platform.root_font_size)
+                {
+                    let cat = match args.get("category").and_then(Value::as_str) {
+                        Some("radius") => TokenCategory::Radius,
+                        Some("fontSize") => TokenCategory::FontSize,
+                        Some("borderWidth") => TokenCategory::BorderWidth,
+                        Some("size") => TokenCategory::Size,
+                        _ => TokenCategory::Spacing,
+                    };
+                    json!(match_dimension(&state.ds, cat, px))
+                } else {
+                    return Err(PonteError::InvalidColor(nearest.to_string()));
+                };
+                return Ok(serde_json::to_string_pretty(&res)?);
+            }
+
+            let mut out = json!({});
+            if source == "all" || source == "figma" {
+                let fig_vars: Vec<Value> = state
+                    .doc
+                    .variables
+                    .by_guid
+                    .values()
+                    .filter(|v| {
+                        query
+                            .as_ref()
+                            .is_none_or(|q| v.name.to_ascii_lowercase().contains(q))
+                    })
+                    .take(limit)
+                    .map(|v| {
+                        json!({
+                            "name": v.name,
+                            "collection": v.collection,
+                            "type": v.resolved_type,
+                            "modes": v.values_by_mode.keys().collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                out["figma_variables"] = Value::Array(fig_vars);
+            }
+            if source == "all" || source == "ds" {
+                let ds_toks: Vec<Value> = state
+                    .ds
+                    .tokens
+                    .iter()
+                    .filter(|t| {
+                        query.as_ref().is_none_or(|q| {
+                            t.path.to_ascii_lowercase().contains(q)
+                                || t.value.to_ascii_lowercase().contains(q)
+                        })
+                    })
+                    .take(limit)
+                    .map(|t| {
+                        json!({
+                            "path": t.path,
+                            "css_var": t.css_var,
+                            "tailwind": t.tailwind_class,
+                            "value": t.value,
+                            "tier": t.tier,
+                        })
+                    })
+                    .collect();
+                out["ds_tokens"] = Value::Array(ds_toks);
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        "ponte_resolve_components" => {
+            let page = args.get("page").and_then(Value::as_str);
+            let root = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(|s| s.parse::<Guid>())
+                .transpose()?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+
+            let mut summary: BTreeMap<String, (usize, Option<String>, Option<String>)> =
+                BTreeMap::new();
+            for n in &state.doc.nodes {
+                if n.node_type != "INSTANCE" {
+                    continue;
+                }
+                if let Some(p) = page
+                    && !state
+                        .doc
+                        .page_of(&n.guid)
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&p.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                if let Some(rg) = root
+                    && n.parent != Some(rg)
+                    && n.guid != rg
+                {
+                    continue;
+                }
+                if let Some(ri) = state.libs.resolve_instance(&state.doc, &n.guid) {
+                    let key = ri
+                        .component_set_name
+                        .clone()
+                        .or(ri.symbol_name.clone())
+                        .unwrap_or_else(|| ri.instance_name.clone());
+                    let entry = summary.entry(key.clone()).or_insert_with(|| {
+                        let cands = [key.as_str(), ri.instance_name.as_str()];
+                        let m = resolve_component(n.guid, &cands, &ri.variant_props, &state.ds);
+                        (
+                            0,
+                            ri.library_name.clone(),
+                            m.map(|cm| format!("{} ({:.2})", cm.component_name, cm.confidence)),
+                        )
+                    });
+                    entry.0 += 1;
+                }
+            }
+            let mut rows: Vec<_> = summary
+                .into_iter()
+                .map(|(name, (count, lib, code))| {
+                    json!({ "figma_component": name, "count": count, "library": lib, "code_match": code })
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                b["count"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["count"].as_u64().unwrap_or(0))
+            });
+            rows.truncate(limit);
+            Ok(serde_json::to_string_pretty(&rows)?)
+        }
+        "ponte_export_asset" => {
+            let guid: Guid = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PonteError::McpProtocol("Missing 'node_id'".into()))?
+                .parse()?;
+            let fmt = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("svg");
+            let out_path = args.get("out_path").and_then(Value::as_str);
+
+            if fmt == "svg" {
+                let svg = export_node_svg(&state.doc, &guid)?;
+                if let Some(p) = out_path {
+                    fs::write(p, &svg)?;
+                    Ok(json!({ "saved": p, "bytes": svg.len(), "format": "svg" }).to_string())
+                } else {
+                    Ok(svg)
+                }
+            } else {
+                let node = state
+                    .doc
+                    .get_node(&guid)
+                    .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+                let hash = node
+                    .fills
+                    .iter()
+                    .find_map(|p| match p {
+                        Paint::Image { hash: Some(h), .. } => Some(h.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        PonteError::AssetNotFound(format!("Node {guid} has no image fill"))
+                    })?;
+                let archive_mtx = state.archive.as_ref().ok_or_else(|| {
+                    PonteError::AssetNotFound("No archive handle attached for media export".into())
+                })?;
+                let (entry_path, bytes) = archive_mtx
+                    .lock()
+                    .map_err(|_| PonteError::McpProtocol("Archive lock poisoned".into()))?
+                    .extract_media(&hash)?;
+                let target = out_path
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join(format!("ponte-{hash}.bin")));
+                fs::write(&target, &bytes)?;
+                Ok(json!({
+                    "entry": entry_path,
+                    "saved": target.display().to_string(),
+                    "bytes": bytes.len()
+                })
+                .to_string())
+            }
+        }
+        "ponte_get_design_diff" => {
+            if let (Some(fa), Some(fb)) = (
+                args.get("from_file").and_then(Value::as_str),
+                args.get("to_file").and_then(Value::as_str),
+            ) {
+                let da = FigDocument::open(fa)?;
+                let db = FigDocument::open(fb)?;
+                Ok(serde_json::to_string_pretty(&diff_documents(&da, &db, 60))?)
+            } else if let (Some(na), Some(nb)) = (
+                args.get("from_node_id").and_then(Value::as_str),
+                args.get("to_node_id").and_then(Value::as_str),
+            ) {
+                let ga: Guid = na.parse()?;
+                let gb: Guid = nb.parse()?;
+                Ok(serde_json::to_string_pretty(&diff_subtrees(
+                    &state.doc, ga, gb,
+                ))?)
+            } else {
+                Err(PonteError::McpProtocol(
+                    "Provide either (from_file, to_file) or (from_node_id, to_node_id)".into(),
+                ))
+            }
+        }
+        other => Err(PonteError::McpProtocol(format!("Unknown tool '{other}'"))),
+    }
+}
+
+fn format_outline_item(item: &ponte_fig::OutlineItem, indent: usize, out: &mut String) {
+    use std::fmt::Write;
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+    let comp = item
+        .component_label
+        .as_deref()
+        .map(|c| format!(" <{c}>"))
+        .unwrap_or_default();
+    let txt = item
+        .text_preview
+        .as_deref()
+        .map(|t| format!(" \"{t}\""))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "{} [{}] {} ({:.0}x{:.0}, {} children){comp}{txt}",
+        item.guid, item.node_type, item.name, item.width, item.height, item.child_count
+    );
+    for child in &item.children {
+        format_outline_item(child, indent + 1, out);
+    }
+}

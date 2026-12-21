@@ -1,0 +1,102 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use ponte_core::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::workspace::DesignSystemWorkspace;
+
+/// Explicit mapping rule from a Figma component/set name to a codebase component.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeConnectRule {
+    pub figma_component: String,
+    pub code_component: String,
+    #[serde(default)]
+    pub prop_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_props: BTreeMap<String, String>,
+}
+
+/// Configurable Open Code Connect file (`.ponte/code-connect.json` or `--code-connect <path>`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeConnectConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rules: Vec<CodeConnectRule>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+/// Load a `.ponte/code-connect.json` file into `workspace`.
+pub fn load_code_connect(
+    path: impl AsRef<Path>,
+    workspace: &mut DesignSystemWorkspace,
+) -> Result<()> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    let cfg: CodeConnectConfig = serde_json::from_str(&text)?;
+    workspace.sources.push(format!("code-connect:{}", path.display()));
+    workspace.code_connect.merge(cfg);
+    Ok(())
+}
+
+/// Auto-load `<root>/.ponte/code-connect.json` if present without erroring when absent.
+pub fn try_load_default_code_connect(
+    root: impl AsRef<Path>,
+    workspace: &mut DesignSystemWorkspace,
+) -> Result<()> {
+    let candidate = root.as_ref().join(".ponte/code-connect.json");
+    if candidate.is_file() {
+        load_code_connect(candidate, workspace)?;
+    }
+    Ok(())
+}
+
+impl CodeConnectConfig {
+    pub fn merge(&mut self, other: Self) {
+        for (k, v) in other.aliases {
+            self.aliases.insert(k, v);
+        }
+        for rule in other.rules {
+            if let Some(existing) = self
+                .rules
+                .iter_mut()
+                .find(|r| r.figma_component.eq_ignore_ascii_case(&rule.figma_component))
+            {
+                *existing = rule;
+            } else {
+                self.rules.push(rule);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty() && self.rules.is_empty()
+    }
+}
+
+/// Normalize a component name by stripping diacritics (common Latin accents) and non-alphanumerics.
+pub fn normalize_component_key(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            other => other,
+        })
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}

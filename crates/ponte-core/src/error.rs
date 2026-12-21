@@ -1,0 +1,69 @@
+use thiserror::Error;
+
+/// Unified error type for Ponte crates with stable machine-readable codes.
+#[derive(Debug, Error)]
+pub enum PonteError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("Invalid GUID '{0}'")]
+    InvalidGuid(String),
+
+    #[error("Invalid color '{0}'")]
+    InvalidColor(String),
+
+    #[error("Invalid .fig archive: {0}")]
+    FigArchive(String),
+
+    #[error("Kiwi decode error: {0}")]
+    KiwiDecode(String),
+
+    #[error("Node not found: {0}")]
+    NodeNotFound(String),
+
+    #[error("Asset not found: {0}")]
+    AssetNotFound(String),
+
+    #[error("Design system load error: {0}")]
+    DesignSystem(String),
+
+    #[error("MCP protocol error: {0}")]
+    McpProtocol(String),
+
+    #[error("Unsupported operation: {0}")]
+    Unsupported(String),
+}
+
+impl PonteError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "PONTE_IO",
+            Self::Json(_) => "PONTE_JSON",
+            Self::InvalidGuid(_) => "PONTE_INVALID_GUID",
+            Self::InvalidColor(_) => "PONTE_INVALID_COLOR",
+            Self::FigArchive(_) => "PONTE_FIG_ARCHIVE",
+            Self::KiwiDecode(_) => "PONTE_KIWI_DECODE",
+            Self::NodeNotFound(_) => "PONTE_NODE_NOT_FOUND",
+            Self::AssetNotFound(_) => "PONTE_ASSET_NOT_FOUND",
+            Self::DesignSystem(_) => "PONTE_DESIGN_SYSTEM",
+            Self::McpProtocol(_) => "PONTE_MCP_PROTOCOL",
+            Self::Unsupported(_) => "PONTE_UNSUPPORTED",
+        }
+    }
+
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidGuid(_) => Some("Pass a GUID like '123:456' or Figma URL node-id '123-456'."),
+            Self::FigArchive(_) => Some("Ensure the file is a valid local .fig export saved from Figma."),
+            Self::KiwiDecode(_) => Some("Verify the file uses supported fig-kiwi or fig-jam. framing."),
+            Self::NodeNotFound(_) => Some("Call ponte_get_outline or ponte_find_nodes to list valid GUIDs."),
+            Self::AssetNotFound(_) => Some("Verify the node has vector geometry or a referenced embedded media hash."),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, PonteError>;

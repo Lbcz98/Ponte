@@ -1,0 +1,21 @@
+[package]
+name = "ponte-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ponte-app"
+path = "src/main.rs"
+
+[dependencies]
+ponte-core.workspace = true
+ponte-fig.workspace = true
+ponte-code.workspace = true
+ponte-render.workspace = true
+clap.workspace = true
+eframe.workspace = true
+egui.workspace = true
+
+[lints]
+workspace = true

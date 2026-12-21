@@ -1,0 +1,125 @@
+# Ponte Architecture
+
+Ponte is a native desktop design-to-code application built in Rust (macOS first, Metal + CoreText). It connects design files, design systems, and developer AI coding tools into one fast, local-first workflow.
+
+## Product Pillars
+
+1. **Zero-Paywall Design Inspection + Agentic Handoff MCP** — Developers open `.fig` files offline with no subscription or API cap, inspect exact measurements/tokens/code snippets/assets/diffs, and hand designs straight to coding agents (Claude Code, Cursor, Codex, etc.) over a local MCP server.
+2. **Figma-Familiar, Zero-Token Direct Editing** — Designers get standard shortcuts, on-canvas handles, and instant in-place edits so small adjustments take <1s and spend zero AI tokens.
+3. **Fast Project-Context Design Generation** — Agents read a compact, prompt-cached manifest of the team's design system tokens, components, stories, and platform rules so generated UI matches the real codebase on the first pass.
+
+## Workspace Layout & Crate Dependency DAG
+
+```text
+ponte-cli  (binary: `ponte`)
+  ├── ponte-mcp     (MCP JSON-RPC 2.0 server: stdio + loopback HTTP)
+  │     ├── ponte-render (skia-safe Metal/raster renderer, glyph outlines, vector networks, instance overrides)
+  │     │     ├── ponte-fig
+  │     │     └── ponte-core
+  │     ├── ponte-fig    (streaming .fig ZIP, Kiwi decoder, overrides, vector networks, library linker, SVG, evidence, diff)
+  │     │     └── ponte-core
+  │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
+  │           └── ponte-core
+  ├── ponte-render
+  ├── ponte-fig
+  ├── ponte-code
+  └── ponte-core    (zero workspace dependencies: IR types, errors, GUIDs, colors, evidence schema)
+
+ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-token Edit Mode)
+  ├── ponte-render
+  ├── ponte-fig
+  ├── ponte-code
+  └── ponte-core
+```
+
+Planned Milestone 2+ crates:
+
+- `ponte-layout` — dual-mode layout engine (`Figma-Exact` for faithful `.fig` inspection vs `CSS-Native` flex/grid authoring)
+- `ponte-lint` — pre-apply schema linter + post-layout geometry linter (collapse, overflow, clipping, contrast, overlap)
+- `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
+- `ponte-agent` — prompt-cached design-system agent host (ACP + BYOK)
+
+Dependency boundaries are enforced automatically by `crates/ponte-cli/tests/architecture_gates.rs`.
+
+## Streaming `.fig` Binary Architecture (`ponte-fig`)
+
+Real-world `.fig` archives can reach multiple gigabytes because they bundle embedded videos and high-resolution images (often with many orphaned entries), while `canvas.fig` is typically under 10 MB.
+
+- **O(1) Streaming Archive Open:** `FigArchive` opens `.fig` via `File` + ZIP central directory without buffering the archive into RAM. Only `meta.json` and `canvas.fig` are read on open; `images/*` and `videos/*` are indexed lazily and extracted strictly on demand.
+- **Schema-Driven Kiwi Decoder (v106–v110+):**
+  - Chunk 0 (schema) and Chunk 1 (message) auto-detect Zstd (`28 B5 2F FD`), raw DEFLATE, or zlib.
+  - Implements exact Kiwi primitives including 1-byte zero / 4-byte rotated `varfloat` and **9-byte `varuint64` / `varint64`** (the 9th byte at bit shift 56 carries 8 full bits without a continuation flag).
+  - Forward-tolerant enum decoding maps unrecognized tags to `UNKNOWN_<id>` rather than aborting.
+  - Decodes rendering metadata (`Paint::Image.transform`, `mask`, `overrideKey`, `vectorData`, `derivedTextData.glyphs`, `symbolData.symbolOverrides`, `derivedSymbolData`, and Component Properties `componentPropRefs`/`componentPropAssignments`/`componentPropDefs` including modern `varValue` `VariableData`) while consuming 100% of message bytes.
+- **Offline Instance Expansion & Override Resolution:**
+  - Resolves `INSTANCE -> SYMBOL` offline within the file (including cached `Internal Only Canvas` definitions).
+  - `InstanceOverrideMap` merges `derivedSymbolData` and explicit `symbolOverrides` keyed by `guidPath` using `overrideKey` (falling back to `guid`), scoping nested instance overrides cleanly so non-instance containers never pollute override paths; `layer_component_props` evaluates Component Properties (visibility, text, and instance swaps) in Figma precedence order (component-set/symbol defaults -> enclosing instance props -> instance assignments -> outer overrides).
+  - Supports attaching multiple `.fig` library files via `LibraryIndex`, enriching instances with parent ComponentSet names and variant properties via `componentKey` and `publishID`.
+- **Variables, Modes & Vector Export:**
+  - Resolves `VARIABLE_SET` modes and `VARIABLE` alias chains with cycle detection.
+  - Decodes both binary `commandsBlob` paths and `vectorNetworkBlob` vertex/segment/region/loop graphs into clean standalone SVG paths and Skia paths.
+- **Evidence Export:**
+  - `ponte fig export-evidence` emits deterministic `schemaVersion: 1` `Evidence` JSON so structured design-system drift pipelines can consume full `.fig` files offline instead of manual samples.
+
+## Native Rendering Pipeline (`ponte-render`)
+
+`ponte-render` uses `skia-safe` (`0.159`, with the `metal` feature enabled on macOS and headless software rasterization for CLI/MCP/CI rendering):
+
+- **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Falls back to system fonts (`textlayout`) after zero-token live text edits clear `derived_glyphs`.
+- **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.
+- **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, broadcast placeholders for embedded video paints, drop/inner shadows, layer blur, and backdrop blur.
+- **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
+
+## Native Desktop Application (`ponte-app`)
+
+`ponte-app` wraps `ponte-fig`, `ponte-code`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
+
+- **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), DS `cssBaseline` pill, and live render timing badge.
+- **Layers Sidebar:** Searchable collapsible hierarchy tree with click-to-select and double-click zoom-to-fit.
+- **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag-to-move in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
+- **Right Inspector / Editor Panel:**
+  - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
+  - *Edit mode:* Reversible zero-token `UndoStack` edits for `X/Y`, `Opacity`, uniform `CornerRadius`, `Text` (clearing/restoring `derived_glyphs`), and primary `Solid` fill hex.
+
+## Pluggable Design System Providers (`ponte-code`)
+
+Ponte stays general-purpose by composing up to three optional Design System adapters plus optional Open Code Connect mappings into a single `DesignSystemWorkspace`:
+
+1. **Generic Adapter (Default):** Static `oxc_parser` traversal of Tailwind v2/v3 configs (`tailwind.config.{cjs,js,ts}`), CSS custom properties (`--*`), and exported React components/props.
+2. **Storybook Adapter:** Parses `*.stories.{ts,tsx,js,jsx}` via `oxc_parser` to discover component titles, imported component paths, stories, args, and `@storybook/addon-designs` Figma URLs (`node-id=X-Y` -> exact `Guid` link).
+3. **Structured DS Studio Adapter (Chroma-compatible):** Reads `brand/chroma.config.json`, `packages/tokens/dist/{tokens,manifest,registry}.json`, and `DESIGN.md` to import semantic/core/component token tiers, `PlatformRules` (`cssBaseline: legacy | modern`, `rootFontSize`, `rootScale`, `modes`, `pictureBackdrop`), component contracts, and `antiPatterns`.
+4. **Open Code Connect (`.ponte/code-connect.json` / `--code-connect`):** Explicit JSON rules mapping Figma component names/aliases (case- and diacritic-folded) and variant props onto real codebase components, import paths, and stories. Priority order: Storybook Figma URL -> Code Connect rules/aliases -> normalized name match.
+
+### Perceptual Token Matching & Baseline-Safe Codegen
+
+- sRGB -> CIE Lab -> **CIEDE2000** (`delta_e_2000`) classifies observed colors into `ExactSemantic`, `CoreOnly`, `NearDrift` (`ΔE <= 3.0`), or `Untracked`, alongside dimension/opacity drift thresholds (`<= 2px`, `<= 0.05`).
+- Code snippet generation enforces `PlatformRules.css_baseline`: when set to `legacy`, emitted CSS and Tailwind avoid `gap`, `row-gap`, `column-gap`, `inset`, `@layer`, `color-mix()`, and `:has()`, falling back to sibling margins / `space-x-*` / `space-y-*`, and reports clean trailing-zero-stripped `rem` values (e.g. `5.5rem`) with computed px at each `rootScale` viewport breakpoint.
+
+## Local MCP Server Contract (`ponte-mcp`)
+
+`ponte mcp` speaks MCP JSON-RPC 2.0 (`protocolVersion: "2025-03-26"`) over:
+- **stdio** (newline-delimited frames on `stdout`; logs strictly on `stderr`), and
+- **Streamable HTTP** (`POST /mcp`, loopback `Host`/`Origin` DNS-rebinding guard, 4 MB body limit).
+
+### Progressive Tools & Token Budgets
+
+| Tool | Purpose | Default Budget |
+| --- | --- | --- |
+| `ponte_workspace_overview` | Open file stats, attached libraries, media waste, DS rules & counts | compact summary |
+| `ponte_get_outline` | Bounded page/subtree hierarchy with GUIDs, sizes, and component tags | < 2,400 chars (~600 tokens) |
+| `ponte_find_nodes` | Search nodes by text/name, type, component, or page | bounded limit |
+| `ponte_get_node_spec` | Full geometry, styles, bound vars, token matches, drift warnings, snippets | < 10,000 chars (~2,500 tokens) |
+| `ponte_measure` | Edge-to-edge redline distances and center deltas between two nodes | compact |
+| `ponte_get_tokens` | List/filter Figma variables & DS tokens or resolve nearest token | compact |
+| `ponte_resolve_components` | Summarize mapped `.fig` instances -> code components, variants & stories | compact |
+| `ponte_export_asset` | Export clean SVG geometry or extract lazy embedded raster media | on-demand |
+| `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
+| `ponte_render_image` | Render any node GUID to PNG via Skia (`out_path` file and/or base64 MCP image block) | on-demand |
+
+## Roadmap
+
+- **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
+- **Milestone 1 (Complete):** `ponte-render` (`skia-safe`, Metal on macOS, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
+- **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
+- **Milestone 3:** Live code portals, live real-code variations, AST sync-back to React/CSS.
+- **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

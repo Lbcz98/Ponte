@@ -1,0 +1,19 @@
+[package]
+name = "ponte-render"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ponte-core.workspace = true
+ponte-fig.workspace = true
+skia-safe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+skia-safe = { version = "0.159", features = ["metal", "textlayout"] }
+
+[lints]
+workspace = true
