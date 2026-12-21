@@ -58,13 +58,32 @@ pub fn decode_vector_network_blob(blob: &[u8]) -> Result<VectorNetwork> {
             .get(*p..end)
             .ok_or_else(|| PonteError::KiwiDecode("Truncated vectorNetworkBlob f32".into()))?;
         *p = end;
-        Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        if !v.is_finite() {
+            return Err(PonteError::KiwiDecode(
+                "Non-finite vectorNetworkBlob float".into(),
+            ));
+        }
+        Ok(v)
+    };
+
+    let ensure_bytes = |data: &[u8], p: usize, count: usize, stride: usize, what: &str| -> Result<()> {
+        let needed = count.checked_mul(stride).ok_or_else(|| {
+            PonteError::KiwiDecode(format!("vectorNetworkBlob {what} count overflow"))
+        })?;
+        if needed > data.len().saturating_sub(p) {
+            return Err(PonteError::KiwiDecode(format!(
+                "vectorNetworkBlob {what} count {count} exceeds remaining bytes"
+            )));
+        }
+        Ok(())
     };
 
     let num_vertices = read_u32(blob, &mut pos)? as usize;
     let num_segments = read_u32(blob, &mut pos)? as usize;
     let num_regions = read_u32(blob, &mut pos)? as usize;
 
+    ensure_bytes(blob, pos, num_vertices, 12, "vertices")?;
     let mut vertices = Vec::with_capacity(num_vertices);
     for _ in 0..num_vertices {
         let _style_id = read_u32(blob, &mut pos)?;
@@ -73,6 +92,7 @@ pub fn decode_vector_network_blob(blob: &[u8]) -> Result<VectorNetwork> {
         vertices.push(VnVertex { x, y });
     }
 
+    ensure_bytes(blob, pos, num_segments, 28, "segments")?;
     let mut segments = Vec::with_capacity(num_segments);
     for _ in 0..num_segments {
         let _style_id = read_u32(blob, &mut pos)?;
@@ -92,14 +112,17 @@ pub fn decode_vector_network_blob(blob: &[u8]) -> Result<VectorNetwork> {
         });
     }
 
+    ensure_bytes(blob, pos, num_regions, 8, "regions")?;
     let mut regions = Vec::with_capacity(num_regions);
     for _ in 0..num_regions {
         let winding_and_style = read_u32(blob, &mut pos)?;
         let even_odd = (winding_and_style & 1) == 1;
         let num_loops = read_u32(blob, &mut pos)? as usize;
+        ensure_bytes(blob, pos, num_loops, 4, "loops")?;
         let mut loops = Vec::with_capacity(num_loops);
         for _ in 0..num_loops {
             let num_segs = read_u32(blob, &mut pos)? as usize;
+            ensure_bytes(blob, pos, num_segs, 4, "loop segments")?;
             let mut seg_ids = Vec::with_capacity(num_segs);
             for _ in 0..num_segs {
                 seg_ids.push(read_u32(blob, &mut pos)? as usize);
@@ -282,5 +305,23 @@ mod tests {
         assert!(svg_paths[0].0.contains("M 0.000 0.000"));
         assert!(svg_paths[0].0.contains("L 20.000 10.000"));
         assert!(svg_paths[0].0.ends_with(" Z"));
+    }
+
+    #[test]
+    fn rejects_oom_vector_network_header_and_nan_coords() {
+        let mut oom = Vec::new();
+        oom.extend_from_slice(&u32::MAX.to_le_bytes());
+        oom.extend_from_slice(&0u32.to_le_bytes());
+        oom.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_vector_network_blob(&oom).is_err());
+
+        let mut nan = Vec::new();
+        nan.extend_from_slice(&1u32.to_le_bytes());
+        nan.extend_from_slice(&0u32.to_le_bytes());
+        nan.extend_from_slice(&0u32.to_le_bytes());
+        nan.extend_from_slice(&0u32.to_le_bytes());
+        nan.extend_from_slice(&f32::NAN.to_le_bytes());
+        nan.extend_from_slice(&0.0f32.to_le_bytes());
+        assert!(decode_vector_network_blob(&nan).is_err());
     }
 }

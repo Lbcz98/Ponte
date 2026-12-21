@@ -1,23 +1,48 @@
 use std::time::Instant;
 
-use ponte_core::{Color, DesignNode, Effect, Guid, Matrix2D, PonteError, Rect, Result};
+use ponte_core::{Color, DesignNode, Effect, Guid, Matrix2D, Paint as PontePaint, PonteError, Rect, Result};
 use ponte_fig::{
-    apply_overrides_with_props, child_override_id, layer_component_props, ComponentPropMap,
-    FigArchive, FigDocument, InstanceOverrideMap, MAX_INSTANCE_DEPTH,
+    apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap,
+    FigArchive, FigDocument, InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
 };
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     surfaces, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, ImageInfo, Paint,
-    PaintStyle, Rect as SkRect,
+    PaintStyle, PathBuilder, PathFillType, QuickReject, Rect as SkRect,
 };
 
 use crate::image_cache::ImageCache;
 use crate::paint::{
-    backdrop_blur_filter, build_sk_paint, drop_shadow_filter, layer_blur_filter, to_sk_blend_mode,
-    to_sk_color, to_sk_matrix,
+    backdrop_blur_filter, build_sk_paint, node_effects_filter, to_sk_blend_mode, to_sk_color,
+    to_sk_matrix,
 };
-use crate::path::{node_fill_paths, node_rrect};
+use crate::path::{commands_blob_to_path, node_fill_paths, node_rrect};
 use crate::text::{draw_text_node, GlyphPathCache};
+
+const MAX_TREE_DEPTH: usize = 64;
+
+#[inline]
+fn is_matrix_finite(m: Matrix2D) -> bool {
+    m.m00.is_finite()
+        && m.m01.is_finite()
+        && m.m02.is_finite()
+        && m.m10.is_finite()
+        && m.m11.is_finite()
+        && m.m12.is_finite()
+}
+
+#[inline]
+fn is_paint_visible(p: &PontePaint) -> bool {
+    match p {
+        PontePaint::Solid { visible, .. }
+        | PontePaint::GradientLinear { visible, .. }
+        | PontePaint::GradientRadial { visible, .. }
+        | PontePaint::GradientAngular { visible, .. }
+        | PontePaint::Image { visible, .. }
+        | PontePaint::Video { visible, .. } => *visible,
+        PontePaint::Other { .. } => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Camera2D {
@@ -65,6 +90,11 @@ pub struct RenderStats {
     pub draw_ms: u64,
     pub nodes_drawn: usize,
     pub images_decoded: usize,
+    pub nodes_skipped_depth: usize,
+    pub missing_symbols: usize,
+    pub paint_failures: usize,
+    pub glyph_failures: usize,
+    pub dropped_vectors: usize,
 }
 
 struct DrawCtx<'a> {
@@ -72,7 +102,13 @@ struct DrawCtx<'a> {
     archive: Option<&'a mut FigArchive>,
     image_cache: &'a mut ImageCache,
     glyph_cache: &'a mut GlyphPathCache,
+    expanding_symbols: Vec<Guid>,
     nodes_drawn: usize,
+    nodes_skipped_depth: usize,
+    missing_symbols: usize,
+    paint_failures: usize,
+    glyph_failures: usize,
+    dropped_vectors: usize,
 }
 
 fn draw_inner_shadows(
@@ -86,33 +122,57 @@ fn draw_inner_shadows(
             offset_x,
             offset_y,
             radius,
+            spread,
             visible: true,
-            ..
         } = eff
         {
             let col = color
                 .map(|c| to_sk_color(c, 1.0))
                 .unwrap_or_else(|| SkColor::from_argb(64, 0, 0, 0));
-            for p in paths {
-                canvas.save();
-                canvas.clip_path(p, ClipOp::Intersect, true);
+            let mf = if *radius > 0.5 {
+                skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, radius * 0.5, false)
+            } else {
+                None
+            };
+            let mut fill_paint = Paint::default();
+            fill_paint.set_anti_alias(true);
+            fill_paint.set_style(PaintStyle::Fill);
+            fill_paint.set_color(col);
+            if let Some(ref f) = mf {
+                fill_paint.set_mask_filter(f.clone());
+            }
+
+            let mut spread_paint = if *spread > 0.1 {
                 let mut sp = Paint::default();
                 sp.set_anti_alias(true);
                 sp.set_style(PaintStyle::Stroke);
-                sp.set_stroke_width((*radius).max(1.0));
+                sp.set_stroke_width(*spread * 2.0);
                 sp.set_color(col);
-                if *radius > 0.5 {
-                    let sigma = radius * 0.5;
-                    if let Some(mf) = skia_safe::MaskFilter::blur(
-                        skia_safe::BlurStyle::Normal,
-                        sigma,
-                        false,
-                    ) {
-                        sp.set_mask_filter(mf);
-                    }
+                if let Some(ref f) = mf {
+                    sp.set_mask_filter(f.clone());
                 }
+                Some(sp)
+            } else {
+                None
+            };
+
+            for p in paths {
+                let mut inv = p.clone();
+                let inv_ft = match p.fill_type() {
+                    PathFillType::EvenOdd | PathFillType::InverseEvenOdd => {
+                        PathFillType::InverseEvenOdd
+                    }
+                    _ => PathFillType::InverseWinding,
+                };
+                inv.set_fill_type(inv_ft);
+
+                canvas.save();
+                canvas.clip_path(p, ClipOp::Intersect, true);
                 canvas.translate((*offset_x, *offset_y));
-                canvas.draw_path(p, &sp);
+                canvas.draw_path(&inv, &fill_paint);
+                if let Some(ref mut sp) = spread_paint {
+                    canvas.draw_path(p, sp);
+                }
                 canvas.restore();
             }
         }
@@ -126,18 +186,23 @@ fn draw_node_recursive(
     node: &DesignNode,
     ov_path: &[Guid],
     parent_ov_path: &[Guid],
-    overrides: &InstanceOverrideMap,
+    overrides: &OverrideChain<'_>,
     active_props: &ComponentPropMap,
     in_instance: bool,
     is_root: bool,
-    depth: usize,
+    tree_depth: usize,
+    instance_depth: usize,
 ) {
-    if depth > MAX_INSTANCE_DEPTH + 40 {
+    if tree_depth > MAX_TREE_DEPTH {
+        ctx.nodes_skipped_depth += 1;
         return;
     }
 
-    let eff = apply_overrides_with_props(node, ov_path, overrides, active_props);
+    let eff = apply_override_chain_with_props(node, ov_path, overrides, active_props);
     if !eff.visible || eff.opacity <= 0.001 {
+        return;
+    }
+    if !eff.width.is_finite() || !eff.height.is_finite() || !is_matrix_finite(eff.transform) {
         return;
     }
 
@@ -147,6 +212,26 @@ fn draw_node_recursive(
     canvas.save();
     if !is_root {
         canvas.concat(&to_sk_matrix(eff.transform));
+    }
+
+    // Backdrop blur must execute BEFORE opening the node's own save_layer,
+    // otherwise Skia blurs an empty transparent layer instead of the canvas behind it.
+    if let Some(bd_filter) = backdrop_blur_filter(&node.effects) {
+        let rr = node_rrect(node, w, h);
+        canvas.save();
+        canvas.clip_rrect(rr, ClipOp::Intersect, true);
+        let mut bd_paint = Paint::default();
+        if eff.opacity < 0.999 {
+            bd_paint.set_alpha_f(eff.opacity.clamp(0.0, 1.0));
+        }
+        let rec = if eff.opacity < 0.999 {
+            SaveLayerRec::default().paint(&bd_paint).backdrop(&bd_filter)
+        } else {
+            SaveLayerRec::default().backdrop(&bd_filter)
+        };
+        canvas.save_layer(&rec);
+        canvas.restore();
+        canvas.restore();
     }
 
     // Node-level opacity, blend mode, or layer blur/drop shadow save layer.
@@ -160,23 +245,12 @@ fn draw_node_recursive(
         layer_paint.set_blend_mode(to_sk_blend_mode(node.blend_mode.as_deref()));
         need_layer = true;
     }
-    if let Some(filter) = layer_blur_filter(&node.effects).or_else(|| drop_shadow_filter(&node.effects)) {
+    if let Some(filter) = node_effects_filter(&node.effects) {
         layer_paint.set_image_filter(filter);
         need_layer = true;
     }
     if need_layer {
         canvas.save_layer(&SaveLayerRec::default().paint(&layer_paint));
-    }
-
-    // Backdrop blur clipped to node shape.
-    if let Some(bd_filter) = backdrop_blur_filter(&node.effects) {
-        let rr = node_rrect(node, w, h);
-        canvas.save();
-        canvas.clip_rrect(rr, ClipOp::Intersect, true);
-        let rec = SaveLayerRec::default().backdrop(&bd_filter);
-        canvas.save_layer(&rec);
-        canvas.restore();
-        canvas.restore();
     }
 
     ctx.nodes_drawn += 1;
@@ -186,8 +260,9 @@ fn draw_node_recursive(
         "CANVAS" | "SECTION" | "FRAME" | "GROUP" | "SYMBOL" | "INSTANCE"
     );
 
+    let cached_fill_paths: Vec<skia_safe::Path>;
     if node.node_type == "TEXT" {
-        draw_text_node(
+        let (pf, gf) = draw_text_node(
             canvas,
             ctx.doc,
             node,
@@ -200,8 +275,17 @@ fn draw_node_recursive(
             ctx.image_cache,
             &mut ctx.archive,
         );
+        ctx.paint_failures += pf;
+        ctx.glyph_failures += gf;
+        cached_fill_paths = Vec::new();
     } else if !node.is_mask {
-        let paths = node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry);
+        cached_fill_paths = node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry);
+        if cached_fill_paths.is_empty()
+            && !is_container
+            && (!eff.fill_geometry.is_empty() || node.vector_network.is_some())
+        {
+            ctx.dropped_vectors += 1;
+        }
         // Draw fills.
         for fill in eff.fills {
             if let Some(sk_paint) = build_sk_paint(
@@ -213,66 +297,96 @@ fn draw_node_recursive(
                 false,
                 0.0,
             ) {
-                for p in &paths {
+                for p in &cached_fill_paths {
                     canvas.draw_path(p, &sk_paint);
                 }
+            } else if is_paint_visible(fill) {
+                ctx.paint_failures += 1;
             }
         }
-        draw_inner_shadows(canvas, &paths, &node.effects);
+        draw_inner_shadows(canvas, &cached_fill_paths, &node.effects);
 
         // Draw strokes when not a container (containers draw strokes after children).
         if !is_container && node.stroke_weight > 0.0 {
-            draw_strokes(canvas, ctx, node, w, h, &paths, eff.strokes, eff.stroke_geometry);
+            draw_strokes(
+                canvas,
+                ctx,
+                node,
+                w,
+                h,
+                &cached_fill_paths,
+                eff.strokes,
+                eff.stroke_geometry,
+            );
         }
+    } else {
+        cached_fill_paths = Vec::new();
     }
 
     // Clip children if frame clips content.
-    let did_clip = is_container && node.clips_content && node.node_type != "CANVAS" && node.node_type != "GROUP" && node.node_type != "SECTION";
+    let did_clip = is_container
+        && node.clips_content
+        && node.node_type != "CANVAS"
+        && node.node_type != "GROUP"
+        && node.node_type != "SECTION";
+    let mut culled_children = false;
     if did_clip {
         canvas.save();
         let rr = node_rrect(node, w, h);
         canvas.clip_rrect(rr, ClipOp::Intersect, true);
+        if w > 0.0 && h > 0.0 {
+            culled_children = canvas.quick_reject(&SkRect::from_xywh(0.0, 0.0, w, h));
+        }
     }
 
     // Recurse into children: for INSTANCE, expand its target symbol with nested overrides!
     // In Figma `.fig` archives, `guidPath` only records INSTANCE boundaries (never FRAME/GROUP).
-    if node.node_type == "INSTANCE" {
+    if !culled_children && node.node_type == "INSTANCE" {
         let target_sym_id = eff.overridden_symbol_id.or(node.symbol_id);
-        if let Some(sid) = target_sym_id
-            && let Some(sym) = ctx.doc.get_node(&sid)
-            && depth < MAX_INSTANCE_DEPTH + 30
-        {
-            let (next_ov_path, next_overrides) = if !in_instance {
-                (Vec::new(), InstanceOverrideMap::from_instance(node))
+        if let Some(sid) = target_sym_id {
+            if ctx.expanding_symbols.contains(&sid) || instance_depth >= MAX_INSTANCE_DEPTH {
+                ctx.nodes_skipped_depth += 1;
+            } else if let Some(sym) = ctx.doc.get_node(&sid) {
+                ctx.expanding_symbols.push(sid);
+                let (next_ov_path, next_overrides) = if !in_instance {
+                    (
+                        Vec::new(),
+                        OverrideChain::root(InstanceOverrideMap::from_instance(node)),
+                    )
+                } else {
+                    (
+                        ov_path.to_vec(),
+                        overrides.push_nested(node, ov_path.len()),
+                    )
+                };
+                let state_group = sym
+                    .parent
+                    .and_then(|pg| ctx.doc.get_node(&pg))
+                    .filter(|p| p.is_state_group);
+                let next_props = layer_component_props(
+                    active_props,
+                    node,
+                    Some(sym),
+                    state_group,
+                    eff.component_prop_assignments.as_ref(),
+                );
+                draw_children_with_masks(
+                    canvas,
+                    ctx,
+                    &sym.children,
+                    &next_ov_path,
+                    &next_overrides,
+                    &next_props,
+                    true,
+                    tree_depth + 1,
+                    instance_depth + 1,
+                );
+                ctx.expanding_symbols.pop();
             } else {
-                (
-                    ov_path.to_vec(),
-                    overrides.with_nested_instance(node, ov_path),
-                )
-            };
-            let state_group = sym
-                .parent
-                .and_then(|pg| ctx.doc.get_node(&pg))
-                .filter(|p| p.is_state_group);
-            let next_props = layer_component_props(
-                active_props,
-                node,
-                Some(sym),
-                state_group,
-                eff.component_prop_assignments,
-            );
-            draw_children_with_masks(
-                canvas,
-                ctx,
-                &sym.children,
-                &next_ov_path,
-                &next_overrides,
-                &next_props,
-                true,
-                depth + 1,
-            );
+                ctx.missing_symbols += 1;
+            }
         }
-    } else if !node.children.is_empty() {
+    } else if !culled_children && !node.children.is_empty() {
         draw_children_with_masks(
             canvas,
             ctx,
@@ -281,7 +395,8 @@ fn draw_node_recursive(
             overrides,
             active_props,
             in_instance,
-            depth + 1,
+            tree_depth + 1,
+            instance_depth,
         );
     }
 
@@ -289,10 +404,18 @@ fn draw_node_recursive(
         canvas.restore();
     }
 
-    // Container strokes sit above clipped children.
+    // Container strokes sit above clipped children, reusing the already-decoded fill paths.
     if is_container && !node.is_mask && node.stroke_weight > 0.0 && !eff.strokes.is_empty() {
-        let paths = node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry);
-        draw_strokes(canvas, ctx, node, w, h, &paths, eff.strokes, eff.stroke_geometry);
+        draw_strokes(
+            canvas,
+            ctx,
+            node,
+            w,
+            h,
+            &cached_fill_paths,
+            eff.strokes,
+            eff.stroke_geometry,
+        );
     }
 
     if need_layer {
@@ -309,10 +432,19 @@ fn draw_strokes(
     w: f32,
     h: f32,
     fill_paths: &[skia_safe::Path],
-    strokes: &[ponte_core::Paint],
+    strokes: &[PontePaint],
     stroke_geo: &[ponte_core::GeometryRef],
 ) {
     if !stroke_geo.is_empty() {
+        let decoded_paths: Vec<skia_safe::Path> = stroke_geo
+            .iter()
+            .filter_map(|g| {
+                ctx.doc
+                    .blobs
+                    .get(g.blob_index as usize)
+                    .and_then(|blob| commands_blob_to_path(blob))
+            })
+            .collect();
         for stroke in strokes {
             if let Some(sp) = build_sk_paint(
                 stroke,
@@ -323,13 +455,11 @@ fn draw_strokes(
                 false,
                 0.0,
             ) {
-                for g in stroke_geo {
-                    if let Some(blob) = ctx.doc.blobs.get(g.blob_index as usize)
-                        && let Some(p) = crate::path::commands_blob_to_path(blob)
-                    {
-                        canvas.draw_path(&p, &sp);
-                    }
+                for p in &decoded_paths {
+                    canvas.draw_path(p, &sp);
                 }
+            } else if is_paint_visible(stroke) {
+                ctx.paint_failures += 1;
             }
         }
         return;
@@ -348,6 +478,8 @@ fn draw_strokes(
             for p in fill_paths {
                 canvas.draw_path(p, &sp);
             }
+        } else if is_paint_visible(stroke) {
+            ctx.paint_failures += 1;
         }
     }
 }
@@ -358,10 +490,11 @@ fn draw_children_with_masks(
     ctx: &mut DrawCtx<'_>,
     children: &[Guid],
     parent_ov_path: &[Guid],
-    overrides: &InstanceOverrideMap,
+    overrides: &OverrideChain<'_>,
     active_props: &ComponentPropMap,
     in_instance: bool,
-    depth: usize,
+    tree_depth: usize,
+    instance_depth: usize,
 ) {
     let mut active_mask_saves = 0usize;
     for cg in children {
@@ -378,12 +511,17 @@ fn draw_children_with_masks(
         };
 
         if child.is_mask {
-            let eff = apply_overrides_with_props(child, &child_path, overrides, active_props);
-            if eff.visible {
+            let eff = apply_override_chain_with_props(child, &child_path, overrides, active_props);
+            if eff.visible && is_matrix_finite(eff.transform) {
                 let paths = node_fill_paths(ctx.doc, child, eff.width, eff.height, eff.fill_geometry);
-                if let Some(mp) = paths.into_iter().next() {
+                if !paths.is_empty() {
+                    let mut pb = PathBuilder::new();
+                    for mp in &paths {
+                        pb.add_path(mp, None);
+                    }
+                    let combined = pb.detach();
                     let skm = to_sk_matrix(eff.transform);
-                    let transformed = mp.make_transform(&skm);
+                    let transformed = combined.make_transform(&skm);
                     canvas.save();
                     canvas.clip_path(&transformed, ClipOp::Intersect, true);
                     active_mask_saves += 1;
@@ -402,7 +540,8 @@ fn draw_children_with_masks(
             active_props,
             in_instance,
             false,
-            depth,
+            tree_depth,
+            instance_depth,
         );
     }
     for _ in 0..active_mask_saves {
@@ -411,10 +550,13 @@ fn draw_children_with_masks(
 }
 
 /// Render a single node (e.g. a 1280×720 screen frame) to PNG bytes.
+/// Large frames are uniformly scaled down to fit within 8192×8192 instead of cropping.
+#[allow(clippy::too_many_arguments)]
 pub fn render_node_to_png(
     doc: &FigDocument,
     mut archive: Option<&mut FigArchive>,
     image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
     guid: Guid,
     scale: f32,
     background: Color,
@@ -423,27 +565,47 @@ pub fn render_node_to_png(
     let node = doc
         .get_node(&guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
-    let s = scale.clamp(0.1, 4.0);
-    let w = (node.width.max(1.0) * s).round().clamp(1.0, 8192.0) as i32;
-    let h = (node.height.max(1.0) * s).round().clamp(1.0, 8192.0) as i32;
+    let nw = if node.width.is_finite() {
+        node.width.max(1.0)
+    } else {
+        1.0
+    };
+    let nh = if node.height.is_finite() {
+        node.height.max(1.0)
+    } else {
+        1.0
+    };
+    let req_s = if scale.is_finite() {
+        scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    let s = req_s.min(8192.0 / nw).min(8192.0 / nh);
+    let w = (nw * s).round().clamp(1.0, 8192.0) as i32;
+    let h = (nh * s).round().clamp(1.0, 8192.0) as i32;
 
     let mut surface = surfaces::raster_n32_premul((w, h))
-        .ok_or_else(|| PonteError::Unsupported("Failed to allocate Skia raster surface".into()))?;
+        .ok_or_else(|| PonteError::Render("Failed to allocate Skia raster surface".into()))?;
     let canvas = surface.canvas();
     canvas.clear(to_sk_color(background, 1.0));
-    canvas.scale((s, s));
+    canvas.scale((w as f32 / nw, h as f32 / nh));
 
-    let mut glyph_cache = GlyphPathCache::default();
     let before_imgs = image_cache.decoded_count;
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
         image_cache,
-        glyph_cache: &mut glyph_cache,
+        glyph_cache,
+        expanding_symbols: Vec::new(),
         nodes_drawn: 0,
+        nodes_skipped_depth: 0,
+        missing_symbols: 0,
+        paint_failures: 0,
+        glyph_failures: 0,
+        dropped_vectors: 0,
     };
 
-    let empty_ov = InstanceOverrideMap::default();
+    let empty_ov = OverrideChain::default();
     let empty_props = ComponentPropMap::new();
     draw_node_recursive(
         canvas,
@@ -456,62 +618,88 @@ pub fn render_node_to_png(
         false,
         true,
         0,
+        0,
     );
 
     let img = surface.image_snapshot();
     let data = img
         .encode(None, EncodedImageFormat::PNG, 100)
-        .ok_or_else(|| PonteError::Unsupported("PNG encode failed".into()))?;
+        .ok_or_else(|| PonteError::Render("PNG encode failed".into()))?;
     let stats = RenderStats {
         width: w as u32,
         height: h as u32,
         draw_ms: t0.elapsed().as_millis() as u64,
         nodes_drawn: ctx.nodes_drawn,
         images_decoded: ctx.image_cache.decoded_count.saturating_sub(before_imgs),
+        nodes_skipped_depth: ctx.nodes_skipped_depth,
+        missing_symbols: ctx.missing_symbols,
+        paint_failures: ctx.paint_failures,
+        glyph_failures: ctx.glyph_failures,
+        dropped_vectors: ctx.dropped_vectors,
     };
     Ok((data.as_bytes().to_vec(), stats))
 }
 
 /// Render a page viewport into straight RGBA8888 bytes suitable for `egui::ColorImage`.
+/// `width`/`height` are logical points; `dpr` scales uniformly up to 4096×4096 physical pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn render_viewport_rgba(
     doc: &FigDocument,
     mut archive: Option<&mut FigArchive>,
     image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
     page_guid: Guid,
     camera: Camera2D,
     width: u32,
     height: u32,
+    dpr: f32,
     background: Color,
 ) -> Result<(Vec<u8>, RenderStats)> {
     let t0 = Instant::now();
-    let w = width.clamp(1, 4096) as i32;
-    let h = height.clamp(1, 4096) as i32;
+    let logical_w = width.max(1) as f32;
+    let logical_h = height.max(1) as f32;
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let eff_dpr = dpr
+        .min(4096.0 / logical_w)
+        .min(4096.0 / logical_h)
+        .max(1.0 / 4096.0);
+    let w = (logical_w * eff_dpr).round().clamp(1.0, 4096.0) as i32;
+    let h = (logical_h * eff_dpr).round().clamp(1.0, 4096.0) as i32;
     let page = doc
         .get_node(&page_guid)
         .ok_or_else(|| PonteError::NodeNotFound(page_guid.to_string()))?;
 
     let mut surface = surfaces::raster_n32_premul((w, h))
-        .ok_or_else(|| PonteError::Unsupported("Failed to allocate viewport surface".into()))?;
+        .ok_or_else(|| PonteError::Render("Failed to allocate viewport surface".into()))?;
     let canvas = surface.canvas();
     canvas.clear(to_sk_color(background, 1.0));
+    canvas.scale((w as f32 / logical_w, h as f32 / logical_h));
     canvas.translate((camera.pan_x, camera.pan_y));
     canvas.scale((camera.zoom, camera.zoom));
 
     let (vx0, vy0) = camera.screen_to_world(0.0, 0.0);
-    let (vx1, vy1) = camera.screen_to_world(w as f32, h as f32);
+    let (vx1, vy1) = camera.screen_to_world(logical_w, logical_h);
     let view_rect = SkRect::from_ltrb(vx0, vy0, vx1, vy1);
 
-    let mut glyph_cache = GlyphPathCache::default();
     let before_imgs = image_cache.decoded_count;
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
         image_cache,
-        glyph_cache: &mut glyph_cache,
+        glyph_cache,
+        expanding_symbols: Vec::new(),
         nodes_drawn: 0,
+        nodes_skipped_depth: 0,
+        missing_symbols: 0,
+        paint_failures: 0,
+        glyph_failures: 0,
+        dropped_vectors: 0,
     };
-    let empty_ov = InstanceOverrideMap::default();
+    let empty_ov = OverrideChain::default();
     let empty_props = ComponentPropMap::new();
     for cg in &page.children {
         if let Some(child) = doc.get_node(cg) {
@@ -531,6 +719,7 @@ pub fn render_viewport_rgba(
                 false,
                 false,
                 0,
+                0,
             );
         }
     }
@@ -543,7 +732,9 @@ pub fn render_viewport_rgba(
     );
     let row_bytes = (w as usize) * 4;
     let mut pixels = vec![0u8; row_bytes * (h as usize)];
-    let _ = surface.read_pixels(&info, &mut pixels, row_bytes, (0, 0));
+    if !surface.read_pixels(&info, &mut pixels, row_bytes, (0, 0)) {
+        return Err(PonteError::Render("Failed to read pixels from viewport surface".into()));
+    }
 
     Ok((
         pixels,
@@ -553,6 +744,11 @@ pub fn render_viewport_rgba(
             draw_ms: t0.elapsed().as_millis() as u64,
             nodes_drawn: ctx.nodes_drawn,
             images_decoded: ctx.image_cache.decoded_count.saturating_sub(before_imgs),
+            nodes_skipped_depth: ctx.nodes_skipped_depth,
+            missing_symbols: ctx.missing_symbols,
+            paint_failures: ctx.paint_failures,
+            glyph_failures: ctx.glyph_failures,
+            dropped_vectors: ctx.dropped_vectors,
         },
     ))
 }
@@ -565,19 +761,36 @@ pub fn hit_test(
     world_y: f32,
     deep: bool,
 ) -> Option<Guid> {
+    hit_test_with_slop(doc, page_guid, world_x, world_y, deep, 0.0)
+}
+
+/// Hit test with world-space padding (`slop_world`) for thin/zero-height divider lines.
+pub fn hit_test_with_slop(
+    doc: &FigDocument,
+    page_guid: Guid,
+    world_x: f32,
+    world_y: f32,
+    deep: bool,
+    slop_world: f32,
+) -> Option<Guid> {
+    let slop = if slop_world.is_finite() && slop_world > 0.0 {
+        slop_world
+    } else {
+        0.0
+    };
     let page = doc.get_node(&page_guid)?;
     if !deep {
         for cg in page.children.iter().rev() {
             if let Some(child) = doc.get_node(cg)
                 && child.visible
-                && point_in_rect(world_x, world_y, child.abs_bounds)
+                && point_in_rect_slop(world_x, world_y, child.abs_bounds, slop)
             {
                 return Some(child.guid);
             }
         }
         return None;
     }
-    hit_test_deep(doc, page, world_x, world_y, Matrix2D::identity())
+    hit_test_deep(doc, page, world_x, world_y, slop, Matrix2D::identity())
 }
 
 fn hit_test_deep(
@@ -585,6 +798,7 @@ fn hit_test_deep(
     node: &DesignNode,
     wx: f32,
     wy: f32,
+    slop: f32,
     _parent_xf: Matrix2D,
 ) -> Option<Guid> {
     for cg in node.children.iter().rev() {
@@ -594,8 +808,8 @@ fn hit_test_deep(
         if !child.visible {
             continue;
         }
-        if point_in_rect(wx, wy, child.abs_bounds) {
-            if let Some(inner) = hit_test_deep(doc, child, wx, wy, child.transform) {
+        if point_in_rect_slop(wx, wy, child.abs_bounds, slop) {
+            if let Some(inner) = hit_test_deep(doc, child, wx, wy, slop, child.transform) {
                 return Some(inner);
             }
             return Some(child.guid);
@@ -604,8 +818,13 @@ fn hit_test_deep(
     None
 }
 
-fn point_in_rect(x: f32, y: f32, r: Rect) -> bool {
-    x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
+fn point_in_rect_slop(x: f32, y: f32, r: Rect, slop: f32) -> bool {
+    let pad_x = if r.width < slop * 2.0 { slop } else { 0.0 };
+    let pad_y = if r.height < slop * 2.0 { slop } else { 0.0 };
+    x >= r.x - pad_x
+        && x <= r.right() + pad_x
+        && y >= r.y - pad_y
+        && y <= r.bottom() + pad_y
 }
 
 #[cfg(test)]
@@ -709,10 +928,12 @@ mod tests {
         let _ = LibraryIndex::new();
 
         let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
         let (png, stats) = render_node_to_png(
             &doc,
             None,
             &mut cache,
+            &mut glyphs,
             Guid::new(1, 2),
             1.0,
             Color::new(0.08, 0.08, 0.08, 1.0),
@@ -815,14 +1036,17 @@ mod tests {
         };
 
         let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
         let (rgba, _stats) = render_viewport_rgba(
             &doc,
             None,
             &mut cache,
+            &mut glyphs,
             page_id,
             Camera2D::default(),
             100,
             100,
+            1.0,
             Color::new(0.0, 0.0, 0.0, 1.0),
         )
         .unwrap();
@@ -923,14 +1147,17 @@ mod tests {
         };
 
         let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
         let (rgba, _stats) = render_viewport_rgba(
             &doc,
             None,
             &mut cache,
+            &mut glyphs,
             page_id,
             Camera2D::default(),
             80,
             80,
+            1.0,
             Color::new(0.0, 0.0, 0.0, 1.0),
         )
         .unwrap();
@@ -1018,14 +1245,17 @@ mod tests {
         };
 
         let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
         let (rgba, _stats) = render_viewport_rgba(
             &doc,
             None,
             &mut cache,
+            &mut glyphs,
             page_id,
             Camera2D::default(),
             80,
             80,
+            1.0,
             Color::new(0.0, 0.0, 0.0, 1.0),
         )
         .unwrap();
@@ -1034,6 +1264,448 @@ mod tests {
             rgba[idx] < 10,
             "expected hidden red badge to not draw, got R={}",
             rgba[idx]
+        );
+    }
+
+    fn make_doc(nodes: Vec<DesignNode>, page_idx: usize) -> FigDocument {
+        let guid_to_idx: HashMap<Guid, usize> =
+            nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect();
+        FigDocument {
+            path: "synthetic.fig".into(),
+            meta: FigMeta {
+                file_name: Some("Wave2Test".into()),
+                exported_at: None,
+            },
+            version: 110,
+            origin_file_key: None,
+            nodes,
+            guid_to_idx,
+            blobs: Vec::new(),
+            pages: vec![page_idx],
+            internal_canvas: None,
+            variables: VariableTable::default(),
+            media_stats: MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 0,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        }
+    }
+
+    #[test]
+    fn self_referential_symbol_terminates_and_counts_skip() {
+        let page_id = Guid::new(0, 1);
+        let sym_id = Guid::new(2, 1);
+        let inst_a = Guid::new(1, 1);
+        let inst_b = Guid::new(1, 2);
+        let inst_root = Guid::new(1, 3);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![inst_root];
+
+        let mut root = DesignNode::empty(inst_root, "INSTANCE");
+        root.parent = Some(page_id);
+        root.width = 40.0;
+        root.height = 40.0;
+        root.abs_bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+        root.symbol_id = Some(sym_id);
+
+        let mut sym = DesignNode::empty(sym_id, "SYMBOL");
+        sym.width = 40.0;
+        sym.height = 40.0;
+        sym.children = vec![inst_a, inst_b];
+
+        let mut a = DesignNode::empty(inst_a, "INSTANCE");
+        a.parent = Some(sym_id);
+        a.width = 20.0;
+        a.height = 20.0;
+        a.symbol_id = Some(sym_id);
+
+        let mut b = DesignNode::empty(inst_b, "INSTANCE");
+        b.parent = Some(sym_id);
+        b.width = 20.0;
+        b.height = 20.0;
+        b.symbol_id = Some(sym_id);
+
+        let doc = make_doc(vec![page, root, sym, a, b], 0);
+        let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
+        let (_rgba, stats) = render_viewport_rgba(
+            &doc,
+            None,
+            &mut cache,
+            &mut glyphs,
+            page_id,
+            Camera2D::default(),
+            40,
+            40,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        assert_eq!(stats.nodes_skipped_depth, 2);
+    }
+
+    #[test]
+    fn png_export_scales_down_large_frame_instead_of_cropping() {
+        let page_id = Guid::new(0, 1);
+        let frame_id = Guid::new(1, 1);
+        let child_id = Guid::new(1, 2);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![frame_id];
+
+        let mut frame = DesignNode::empty(frame_id, "FRAME");
+        frame.parent = Some(page_id);
+        frame.width = 5000.0;
+        frame.height = 3000.0;
+        frame.abs_bounds = Rect::new(0.0, 0.0, 5000.0, 3000.0);
+        frame.children = vec![child_id];
+
+        // Green marker near the far right edge (x = 4900..5000) that cropping at 8192@2x would lose.
+        let mut marker = DesignNode::empty(child_id, "RECTANGLE");
+        marker.parent = Some(frame_id);
+        marker.width = 100.0;
+        marker.height = 3000.0;
+        marker.transform.m02 = 4900.0;
+        marker.fills.push(PontePaint::Solid {
+            color: Color::new(0.0, 1.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let doc = make_doc(vec![page, frame, marker], 0);
+        let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
+        let (png, stats) = render_node_to_png(
+            &doc,
+            None,
+            &mut cache,
+            &mut glyphs,
+            frame_id,
+            2.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        assert_eq!(stats.width, 8192);
+        assert_eq!(stats.height, 4915);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn backdrop_blur_with_opacity_blurs_underlying_content() {
+        let page_id = Guid::new(0, 1);
+        let left_id = Guid::new(1, 1);
+        let right_id = Guid::new(1, 2);
+        let glass_id = Guid::new(1, 3);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![left_id, right_id, glass_id];
+
+        let mut left = DesignNode::empty(left_id, "RECTANGLE");
+        left.parent = Some(page_id);
+        left.width = 50.0;
+        left.height = 100.0;
+        left.abs_bounds = Rect::new(0.0, 0.0, 50.0, 100.0);
+        left.fills.push(PontePaint::Solid {
+            color: Color::new(1.0, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let mut right = DesignNode::empty(right_id, "RECTANGLE");
+        right.parent = Some(page_id);
+        right.width = 50.0;
+        right.height = 100.0;
+        right.transform.m02 = 50.0;
+        right.abs_bounds = Rect::new(50.0, 0.0, 50.0, 100.0);
+        right.fills.push(PontePaint::Solid {
+            color: Color::new(0.0, 0.0, 1.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let mut glass = DesignNode::empty(glass_id, "RECTANGLE");
+        glass.parent = Some(page_id);
+        glass.width = 100.0;
+        glass.height = 100.0;
+        glass.abs_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        glass.opacity = 0.8;
+        glass.effects.push(Effect::BackgroundBlur {
+            radius: 16.0,
+            visible: true,
+        });
+
+        let doc = make_doc(vec![page, left, right, glass], 0);
+        let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
+        let (rgba, _stats) = render_viewport_rgba(
+            &doc,
+            None,
+            &mut cache,
+            &mut glyphs,
+            page_id,
+            Camera2D::default(),
+            100,
+            100,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        // Right across the red/blue seam at x=50, blur must blend both red and blue channels.
+        let seam = (50 * 100 + 50) * 4;
+        assert!(rgba[seam] > 40, "expected blurred red > 40, got {}", rgba[seam]);
+        assert!(rgba[seam + 2] > 40, "expected blurred blue > 40, got {}", rgba[seam + 2]);
+    }
+
+    #[test]
+    fn corrupt_vector_hidden_text_multiple_shadows_and_dpr() {
+        let page_id = Guid::new(0, 1);
+        let vec_id = Guid::new(1, 1);
+        let txt_id = Guid::new(1, 2);
+        let card_id = Guid::new(1, 3);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![vec_id, txt_id, card_id];
+
+        let mut broken_vec = DesignNode::empty(vec_id, "VECTOR");
+        broken_vec.parent = Some(page_id);
+        broken_vec.width = 40.0;
+        broken_vec.height = 40.0;
+        broken_vec.abs_bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+        broken_vec.fill_geometry.push(ponte_core::GeometryRef {
+            blob_index: 0,
+            winding_nonzero: true,
+        });
+        broken_vec.fills.push(PontePaint::Solid {
+            color: Color::new(1.0, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let mut hidden_fill_text = DesignNode::empty(txt_id, "TEXT");
+        hidden_fill_text.parent = Some(page_id);
+        hidden_fill_text.width = 40.0;
+        hidden_fill_text.height = 20.0;
+        hidden_fill_text.transform.m02 = 40.0;
+        hidden_fill_text.abs_bounds = Rect::new(40.0, 0.0, 40.0, 20.0);
+        hidden_fill_text.text = Some("Ghost".into());
+        // No visible fills: must NOT fall back to opaque white.
+
+        let mut shadow_card = DesignNode::empty(card_id, "RECTANGLE");
+        shadow_card.parent = Some(page_id);
+        shadow_card.width = 20.0;
+        shadow_card.height = 20.0;
+        shadow_card.transform.m02 = 10.0;
+        shadow_card.transform.m12 = 50.0;
+        shadow_card.abs_bounds = Rect::new(10.0, 50.0, 20.0, 20.0);
+        shadow_card.fills.push(PontePaint::Solid {
+            color: Color::new(1.0, 1.0, 1.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+        shadow_card.effects.push(Effect::DropShadow {
+            color: Some(Color::new(0.0, 1.0, 0.0, 1.0)),
+            offset_x: 10.0,
+            offset_y: 0.0,
+            radius: 2.0,
+            spread: 0.0,
+            visible: true,
+        });
+        shadow_card.effects.push(Effect::DropShadow {
+            color: Some(Color::new(0.0, 0.0, 1.0, 1.0)),
+            offset_x: 0.0,
+            offset_y: 10.0,
+            radius: 2.0,
+            spread: 0.0,
+            visible: true,
+        });
+        shadow_card.effects.push(Effect::LayerBlur {
+            radius: 1.0,
+            visible: true,
+        });
+
+        let mut doc = make_doc(vec![page, broken_vec, hidden_fill_text, shadow_card], 0);
+        doc.blobs.push(vec![0xff]); // invalid opcode
+        let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
+        let (rgba, stats) = render_viewport_rgba(
+            &doc,
+            None,
+            &mut cache,
+            &mut glyphs,
+            page_id,
+            Camera2D::default(),
+            80,
+            80,
+            2.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+
+        assert_eq!(stats.width, 160);
+        assert_eq!(stats.height, 160);
+        assert_eq!(stats.dropped_vectors, 1);
+
+        // Broken vector must NOT draw a solid red rectangle at (20, 20) logical -> (40, 40) physical.
+        let v_idx = (40 * 160 + 40) * 4;
+        assert!(rgba[v_idx] < 10, "expected no red block for corrupt vector, got R={}", rgba[v_idx]);
+
+        // Text with no visible fill must NOT draw white around (50, 10) logical -> (100, 20) physical.
+        let t_idx = (20 * 160 + 100) * 4;
+        assert_eq!(rgba[t_idx], 0);
+        assert_eq!(rgba[t_idx + 1], 0);
+        assert_eq!(rgba[t_idx + 2], 0);
+
+        // Second (blue) drop shadow below card at logical (20, 75) -> physical (40, 150) must be visible.
+        let s_idx = (150 * 160 + 40) * 4;
+        assert!(rgba[s_idx + 2] > 20, "expected second drop shadow blue > 20, got {}", rgba[s_idx + 2]);
+    }
+
+    #[test]
+    fn inner_shadow_fills_top_band_and_multipath_mask_keeps_all_paths() {
+        let page_id = Guid::new(0, 1);
+        let box_id = Guid::new(1, 1);
+        let mask_id = Guid::new(1, 2);
+        let masked_fill_id = Guid::new(1, 3);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![box_id, mask_id, masked_fill_id];
+
+        let mut shadowed = DesignNode::empty(box_id, "RECTANGLE");
+        shadowed.parent = Some(page_id);
+        shadowed.width = 40.0;
+        shadowed.height = 40.0;
+        shadowed.abs_bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+        shadowed.fills.push(PontePaint::Solid {
+            color: Color::new(1.0, 1.0, 1.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+        shadowed.effects.push(Effect::InnerShadow {
+            color: Some(Color::new(1.0, 0.0, 0.0, 1.0)),
+            offset_x: 0.0,
+            offset_y: 10.0,
+            radius: 0.0,
+            spread: 0.0,
+            visible: true,
+        });
+
+        // Multi-path mask with two rects: (50..60, 0..20) and (70..80, 0..20).
+        let rect_blob = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<u8> {
+            let mut b = Vec::new();
+            let push_pt = |out: &mut Vec<u8>, op: u8, x: f32, y: f32| {
+                out.push(op);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            };
+            push_pt(&mut b, 1, x0, y0);
+            push_pt(&mut b, 2, x1, y0);
+            push_pt(&mut b, 2, x1, y1);
+            push_pt(&mut b, 2, x0, y1);
+            b.push(0);
+            b
+        };
+
+        let mut mask = DesignNode::empty(mask_id, "VECTOR");
+        mask.parent = Some(page_id);
+        mask.is_mask = true;
+        mask.width = 40.0;
+        mask.height = 40.0;
+        mask.transform.m02 = 50.0;
+        mask.abs_bounds = Rect::new(50.0, 0.0, 40.0, 40.0);
+        mask.fill_geometry = vec![
+            ponte_core::GeometryRef {
+                blob_index: 0,
+                winding_nonzero: true,
+            },
+            ponte_core::GeometryRef {
+                blob_index: 1,
+                winding_nonzero: true,
+            },
+        ];
+
+        let mut masked_fill = DesignNode::empty(masked_fill_id, "RECTANGLE");
+        masked_fill.parent = Some(page_id);
+        masked_fill.width = 40.0;
+        masked_fill.height = 40.0;
+        masked_fill.transform.m02 = 50.0;
+        masked_fill.abs_bounds = Rect::new(50.0, 0.0, 40.0, 40.0);
+        masked_fill.fills.push(PontePaint::Solid {
+            color: Color::new(0.0, 1.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let mut doc = make_doc(vec![page, shadowed, mask, masked_fill], 0);
+        doc.blobs.push(rect_blob(0.0, 0.0, 10.0, 20.0));
+        doc.blobs.push(rect_blob(20.0, 0.0, 30.0, 20.0));
+
+        let mut cache = ImageCache::new();
+        let mut glyphs = GlyphPathCache::default();
+        let (rgba, _stats) = render_viewport_rgba(
+            &doc,
+            None,
+            &mut cache,
+            &mut glyphs,
+            page_id,
+            Camera2D::default(),
+            100,
+            50,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+
+        // Inner shadow top band: y=3 must be solid red, y=15 must remain white.
+        let top_idx = (3 * 100 + 20) * 4;
+        assert!(rgba[top_idx] > 240 && rgba[top_idx + 1] < 10 && rgba[top_idx + 2] < 10);
+        let mid_idx = (15 * 100 + 20) * 4;
+        assert!(rgba[mid_idx] > 240 && rgba[mid_idx + 1] > 240 && rgba[mid_idx + 2] > 240);
+
+        // Second mask path at x=75, y=10 must let green through.
+        let m2_idx = (10 * 100 + 75) * 4;
+        assert!(rgba[m2_idx + 1] > 240, "expected second mask path green > 240, got {}", rgba[m2_idx + 1]);
+    }
+
+    #[test]
+    fn hit_test_with_slop_hits_zero_height_divider() {
+        let page_id = Guid::new(0, 1);
+        let line_id = Guid::new(1, 1);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![line_id];
+
+        let mut divider = DesignNode::empty(line_id, "LINE");
+        divider.parent = Some(page_id);
+        divider.width = 100.0;
+        divider.height = 0.0;
+        divider.abs_bounds = Rect::new(0.0, 50.0, 100.0, 0.0);
+
+        let doc = make_doc(vec![page, divider], 0);
+        assert_eq!(hit_test(&doc, page_id, 50.0, 52.0, true), None);
+        assert_eq!(
+            hit_test_with_slop(&doc, page_id, 50.0, 52.0, true, 3.0),
+            Some(line_id)
         );
     }
 }

@@ -34,6 +34,13 @@ impl FromStr for Guid {
             .split_once(':')
             .or_else(|| trimmed.split_once('-'))
             .ok_or_else(|| PonteError::InvalidGuid(trimmed.to_string()))?;
+        if a.is_empty()
+            || b.is_empty()
+            || !a.bytes().all(|c| c.is_ascii_digit())
+            || !b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err(PonteError::InvalidGuid(trimmed.to_string()));
+        }
         let session_id = a
             .parse::<u32>()
             .map_err(|_| PonteError::InvalidGuid(trimmed.to_string()))?;
@@ -60,6 +67,9 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Result<Self> {
         let s = hex.trim().trim_start_matches('#');
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PonteError::InvalidColor(hex.to_string()));
+        }
         let parse_u8 = |slice: &str| -> Result<f32> {
             let v = u8::from_str_radix(slice, 16)
                 .map_err(|_| PonteError::InvalidColor(hex.to_string()))?;
@@ -97,7 +107,8 @@ impl Color {
     }
 
     pub fn to_hex_rgba(self) -> String {
-        let clamp = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        let finite = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp = |v: f32| -> u8 { (finite(v) * 255.0).round() as u8 };
         let r = clamp(self.r);
         let g = clamp(self.g);
         let b = clamp(self.b);
@@ -110,11 +121,12 @@ impl Color {
     }
 
     pub fn to_css_rgba(self) -> String {
-        let clamp = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        let finite = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp = |v: f32| -> u8 { (finite(v) * 255.0).round() as u8 };
         let r = clamp(self.r);
         let g = clamp(self.g);
         let b = clamp(self.b);
-        let a = self.a.clamp(0.0, 1.0);
+        let a = finite(self.a);
         if (a - 1.0).abs() < 0.002 {
             format!("#{r:02x}{g:02x}{b:02x}")
         } else {
@@ -206,6 +218,17 @@ impl Matrix2D {
     }
 
     pub fn transform_rect(self, width: f32, height: f32) -> Rect {
+        if !self.m00.is_finite()
+            || !self.m01.is_finite()
+            || !self.m02.is_finite()
+            || !self.m10.is_finite()
+            || !self.m11.is_finite()
+            || !self.m12.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+        {
+            return Rect::default();
+        }
         let p0 = self.transform_point(0.0, 0.0);
         let p1 = self.transform_point(width, 0.0);
         let p2 = self.transform_point(0.0, height);
@@ -334,6 +357,44 @@ pub struct TextStyle {
     pub align_horizontal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_vertical: Option<String>,
+}
+
+impl TextStyle {
+    /// Resolve `line_height_px` into pixel units taking `line_height_unit` into account.
+    pub fn resolved_line_height_px(&self) -> Option<f32> {
+        let v = self.line_height_px?;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        match self.line_height_unit.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
+            None | Some("PIXELS" | "PX") => Some(v),
+            Some("PERCENT" | "FONT_SIZE_%") => self
+                .font_size
+                .filter(|fs| fs.is_finite() && *fs > 0.0)
+                .map(|fs| fs * v / 100.0),
+            Some("RAW") => self
+                .font_size
+                .filter(|fs| fs.is_finite() && *fs > 0.0)
+                .map(|fs| fs * v),
+            Some("AUTO" | "INTRINSIC_%") => None,
+            Some(_) => Some(v),
+        }
+    }
+
+    /// Resolve `letter_spacing` into pixel units taking `letter_spacing_unit` into account.
+    pub fn resolved_letter_spacing_px(&self) -> Option<f32> {
+        let v = self.letter_spacing?;
+        if !v.is_finite() {
+            return None;
+        }
+        match self.letter_spacing_unit.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
+            Some("PERCENT") => self
+                .font_size
+                .filter(|fs| fs.is_finite() && *fs > 0.0)
+                .map(|fs| fs * v / 100.0),
+            _ => Some(v),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +790,8 @@ pub struct StoryRef {
     pub file: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub figma_node_ids: Vec<Guid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figma_file_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -936,5 +999,67 @@ mod tests {
         };
         let r = m.transform_rect(50.0, 40.0);
         assert_eq!(r, Rect::new(10.0, 20.0, 100.0, 120.0));
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_plus_prefixed_hex_and_guids() {
+        assert!(Color::from_hex("#café1").is_err());
+        assert!(Color::from_hex("#éa").is_err());
+        assert!(Color::from_hex("aéé1").is_err());
+        assert!(Color::from_hex("#+f+f+f").is_err());
+        assert!("+1:+2".parse::<Guid>().is_err());
+        assert!("1:+2".parse::<Guid>().is_err());
+        assert!("1:²".parse::<Guid>().is_err());
+    }
+
+    #[test]
+    fn nan_color_and_matrix_are_sanitized() {
+        let c = Color::new(f32::NAN, 0.5, f32::INFINITY, 1.0);
+        assert_eq!(c.to_hex_rgba(), "#008000");
+
+        let mut m = Matrix2D::identity();
+        m.m02 = f32::NAN;
+        assert_eq!(m.transform_rect(10.0, 10.0), Rect::default());
+    }
+
+    #[test]
+    fn text_style_resolves_units() {
+        let px = TextStyle {
+            font_size: Some(16.0),
+            line_height_px: Some(24.0),
+            line_height_unit: Some("PIXELS".into()),
+            letter_spacing: Some(-0.5),
+            letter_spacing_unit: Some("PIXELS".into()),
+            ..Default::default()
+        };
+        assert_eq!(px.resolved_line_height_px(), Some(24.0));
+        assert_eq!(px.resolved_letter_spacing_px(), Some(-0.5));
+
+        let pct = TextStyle {
+            font_size: Some(20.0),
+            line_height_px: Some(120.0),
+            line_height_unit: Some("PERCENT".into()),
+            letter_spacing: Some(5.0),
+            letter_spacing_unit: Some("PERCENT".into()),
+            ..Default::default()
+        };
+        assert_eq!(pct.resolved_line_height_px(), Some(24.0));
+        assert_eq!(pct.resolved_letter_spacing_px(), Some(1.0));
+
+        let fs_pct = TextStyle {
+            font_size: Some(16.0),
+            line_height_px: Some(150.0),
+            line_height_unit: Some("FONT_SIZE_%".into()),
+            ..Default::default()
+        };
+        assert_eq!(fs_pct.resolved_line_height_px(), Some(24.0));
+
+        let auto = TextStyle {
+            font_size: Some(16.0),
+            line_height_px: Some(100.0),
+            line_height_unit: Some("AUTO".into()),
+            ..Default::default()
+        };
+        assert_eq!(auto.resolved_line_height_px(), None);
     }
 }

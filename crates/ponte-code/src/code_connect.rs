@@ -9,7 +9,7 @@ use crate::workspace::DesignSystemWorkspace;
 
 /// Explicit mapping rule from a Figma component/set name to a codebase component.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeConnectRule {
     pub figma_component: String,
     pub code_component: String,
@@ -21,7 +21,7 @@ pub struct CodeConnectRule {
 
 /// Configurable Open Code Connect file (`.ponte/code-connect.json` or `--code-connect <path>`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeConnectConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -43,6 +43,13 @@ pub fn load_code_connect(
     let path = path.as_ref();
     let text = fs::read_to_string(path)?;
     let cfg: CodeConnectConfig = serde_json::from_str(&text)?;
+    if cfg.schema_version != 1 {
+        return Err(ponte_core::PonteError::DesignSystem(format!(
+            "Unsupported code-connect schemaVersion {} in {}",
+            cfg.schema_version,
+            path.display()
+        )));
+    }
     workspace.sources.push(format!("code-connect:{}", path.display()));
     workspace.code_connect.merge(cfg);
     Ok(())
@@ -63,13 +70,17 @@ pub fn try_load_default_code_connect(
 impl CodeConnectConfig {
     pub fn merge(&mut self, other: Self) {
         for (k, v) in other.aliases {
+            let nk = normalize_component_key(&k);
+            self.aliases
+                .retain(|existing_k, _| normalize_component_key(existing_k) != nk);
             self.aliases.insert(k, v);
         }
         for rule in other.rules {
+            let rk = normalize_component_key(&rule.figma_component);
             if let Some(existing) = self
                 .rules
                 .iter_mut()
-                .find(|r| r.figma_component.eq_ignore_ascii_case(&rule.figma_component))
+                .find(|r| normalize_component_key(&r.figma_component) == rk)
             {
                 *existing = rule;
             } else {
@@ -96,7 +107,7 @@ pub fn normalize_component_key(s: &str) -> String {
             'ñ' | 'Ñ' => 'n',
             other => other,
         })
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }

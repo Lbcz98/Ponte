@@ -35,6 +35,18 @@ pub enum PonteError {
 
     #[error("Unsupported operation: {0}")]
     Unsupported(String),
+
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("Limit exceeded: {0}")]
+    LimitExceeded(String),
+
+    #[error("Render error: {0}")]
+    Render(String),
+
+    #[error("Internal error: {0}")]
+    Internal(String),
 }
 
 impl PonteError {
@@ -51,6 +63,10 @@ impl PonteError {
             Self::DesignSystem(_) => "PONTE_DESIGN_SYSTEM",
             Self::McpProtocol(_) => "PONTE_MCP_PROTOCOL",
             Self::Unsupported(_) => "PONTE_UNSUPPORTED",
+            Self::InvalidArgument(_) => "PONTE_INVALID_ARGUMENT",
+            Self::LimitExceeded(_) => "PONTE_LIMIT_EXCEEDED",
+            Self::Render(_) => "PONTE_RENDER",
+            Self::Internal(_) => "PONTE_INTERNAL",
         }
     }
 
@@ -61,6 +77,8 @@ impl PonteError {
             Self::KiwiDecode(_) => Some("Verify the file uses supported fig-kiwi or fig-jam. framing."),
             Self::NodeNotFound(_) => Some("Call ponte_get_outline or ponte_find_nodes to list valid GUIDs."),
             Self::AssetNotFound(_) => Some("Verify the node has vector geometry or a referenced embedded media hash."),
+            Self::InvalidArgument(_) => Some("Check tool argument names, types, and allowed values."),
+            Self::LimitExceeded(_) => Some("Reduce input size, depth, or limit and retry."),
             _ => None,
         }
     }

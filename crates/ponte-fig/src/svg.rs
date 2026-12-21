@@ -15,7 +15,13 @@ pub fn decode_commands_blob(blob: &[u8]) -> Result<String> {
             .get(*pos..end)
             .ok_or_else(|| PonteError::KiwiDecode("Truncated commandsBlob coordinate".into()))?;
         *pos = end;
-        Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if !v.is_finite() {
+            return Err(PonteError::KiwiDecode(
+                "Non-finite commandsBlob coordinate".into(),
+            ));
+        }
+        Ok(v)
     };
 
     while i < blob.len() {
@@ -84,10 +90,13 @@ fn render_node_svg(
     origin_x: f32,
     origin_y: f32,
     out: &mut String,
+    visiting: &mut Vec<Guid>,
+    depth: usize,
 ) {
-    if !node.visible {
+    if !node.visible || depth > 256 || visiting.contains(&node.guid) {
         return;
     }
+    visiting.push(node.guid);
     let ox = node.abs_bounds.x - origin_x;
     let oy = node.abs_bounds.y - origin_y;
     let fill = first_visible_solid(&node.fills).unwrap_or_else(|| "none".to_string());
@@ -181,9 +190,10 @@ fn render_node_svg(
 
     for cg in &node.children {
         if let Some(child) = doc.get_node(cg) {
-            render_node_svg(doc, child, origin_x, origin_y, out);
+            render_node_svg(doc, child, origin_x, origin_y, out, visiting, depth + 1);
         }
     }
+    visiting.pop();
 }
 
 pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
@@ -195,7 +205,16 @@ pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.2} {h:.2}\">\n"
     );
-    render_node_svg(doc, node, node.abs_bounds.x, node.abs_bounds.y, &mut svg);
+    let mut visiting = Vec::new();
+    render_node_svg(
+        doc,
+        node,
+        node.abs_bounds.x,
+        node.abs_bounds.y,
+        &mut svg,
+        &mut visiting,
+        0,
+    );
     svg.push_str("</svg>\n");
     Ok(svg)
 }
@@ -217,5 +236,48 @@ mod tests {
 
         let d = decode_commands_blob(&blob).unwrap();
         assert_eq!(d, "M 0.000 0.000 L 10.000 5.000 Z");
+    }
+
+    #[test]
+    fn rejects_nan_commands_blob_and_handles_cyclic_svg_export() {
+        let mut blob = Vec::new();
+        blob.push(1);
+        blob.extend_from_slice(&f32::NAN.to_le_bytes());
+        blob.extend_from_slice(&0.0f32.to_le_bytes());
+        assert!(decode_commands_blob(&blob).is_err());
+
+        let g = Guid::new(1, 1);
+        let mut node = DesignNode::empty(g, "FRAME");
+        node.parent = Some(g);
+        node.children = vec![g];
+        node.width = 40.0;
+        node.height = 40.0;
+        let doc = FigDocument {
+            path: "cycle.fig".into(),
+            meta: crate::FigMeta {
+                file_name: None,
+                exported_at: None,
+            },
+            version: 110,
+            origin_file_key: None,
+            nodes: vec![node],
+            guid_to_idx: std::collections::HashMap::from([(g, 0)]),
+            blobs: Vec::new(),
+            pages: Vec::new(),
+            internal_canvas: None,
+            variables: crate::VariableTable::default(),
+            media_stats: crate::MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: crate::LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 0,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        };
+        let svg = export_node_svg(&doc, &g).unwrap();
+        assert!(svg.starts_with("<svg"));
     }
 }

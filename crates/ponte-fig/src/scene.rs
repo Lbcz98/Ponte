@@ -89,6 +89,9 @@ impl FigDocument {
 
         let t_index = Instant::now();
         let mut nodes = raw.nodes;
+        for n in &mut nodes {
+            sanitize_node(n);
+        }
         let mut guid_to_idx = HashMap::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             guid_to_idx.insert(n.guid, i);
@@ -100,13 +103,23 @@ impl FigDocument {
             if let Some(pg) = n.parent
                 && let Some(&pidx) = guid_to_idx.get(&pg)
             {
+                if i == pidx {
+                    continue;
+                }
                 let pos = n.sort_position.clone().unwrap_or_default();
                 children_map.entry(pidx).or_default().push((pos, i));
             }
         }
         for (pidx, mut kids) in children_map {
             kids.sort_by(|a, b| a.0.cmp(&b.0));
-            let guids = kids.into_iter().map(|(_, ci)| nodes[ci].guid).collect();
+            let mut seen = std::collections::HashSet::with_capacity(kids.len());
+            let mut guids = Vec::with_capacity(kids.len());
+            for (_, ci) in kids {
+                let g = nodes[ci].guid;
+                if g != nodes[pidx].guid && seen.insert(g) {
+                    guids.push(g);
+                }
+            }
             nodes[pidx].children = guids;
         }
 
@@ -135,8 +148,16 @@ impl FigDocument {
             })
             .map(|(i, _)| i)
             .collect();
+        let mut on_stack = vec![false; nodes.len()];
         for root_idx in roots {
-            compute_abs_bounds(&mut nodes, &guid_to_idx, root_idx, Matrix2D::identity(), 0);
+            compute_abs_bounds(
+                &mut nodes,
+                &guid_to_idx,
+                root_idx,
+                Matrix2D::identity(),
+                0,
+                &mut on_stack,
+            );
         }
 
         // Count styles, symbols, state groups, and offline instance resolution.
@@ -248,11 +269,15 @@ impl FigDocument {
 
     pub fn page_of(&self, guid: &Guid) -> Option<&str> {
         let mut cur = self.get_node(guid)?;
-        for _ in 0..64 {
+        for _ in 0..256 {
             if cur.node_type == "CANVAS" {
                 return Some(cur.name.as_str());
             }
-            cur = self.get_node(&cur.parent?)?;
+            let pg = cur.parent?;
+            if pg == cur.guid {
+                return None;
+            }
+            cur = self.get_node(&pg)?;
         }
         None
     }
@@ -450,16 +475,84 @@ impl FigDocument {
     }
 }
 
+fn sanitize_color(c: &mut ponte_core::Color) {
+    let f = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    c.r = f(c.r);
+    c.g = f(c.g);
+    c.b = f(c.b);
+    c.a = f(c.a);
+}
+
+fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
+    let f_op = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+    for p in paints {
+        match p {
+            ponte_core::Paint::Solid { color, opacity, .. } => {
+                sanitize_color(color);
+                *opacity = f_op(*opacity);
+            }
+            ponte_core::Paint::GradientLinear { stops, opacity, .. }
+            | ponte_core::Paint::GradientRadial { stops, opacity, .. }
+            | ponte_core::Paint::GradientAngular { stops, opacity, .. } => {
+                *opacity = f_op(*opacity);
+                for s in stops {
+                    sanitize_color(&mut s.color);
+                    s.position = if s.position.is_finite() {
+                        s.position.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            ponte_core::Paint::Image { opacity, .. }
+            | ponte_core::Paint::Video { opacity, .. } => {
+                *opacity = f_op(*opacity);
+            }
+            ponte_core::Paint::Other { .. } => {}
+        }
+    }
+}
+
+fn sanitize_node(node: &mut DesignNode) {
+    let nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    node.opacity = if node.opacity.is_finite() {
+        node.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    node.width = nonneg(node.width);
+    node.height = nonneg(node.height);
+    node.stroke_weight = nonneg(node.stroke_weight);
+    node.corner_radii.top_left = nonneg(node.corner_radii.top_left);
+    node.corner_radii.top_right = nonneg(node.corner_radii.top_right);
+    node.corner_radii.bottom_right = nonneg(node.corner_radii.bottom_right);
+    node.corner_radii.bottom_left = nonneg(node.corner_radii.bottom_left);
+    let m = node.transform;
+    if !m.m00.is_finite()
+        || !m.m01.is_finite()
+        || !m.m02.is_finite()
+        || !m.m10.is_finite()
+        || !m.m11.is_finite()
+        || !m.m12.is_finite()
+    {
+        node.transform = Matrix2D::identity();
+    }
+    sanitize_paints(&mut node.fills);
+    sanitize_paints(&mut node.strokes);
+}
+
 fn compute_abs_bounds(
     nodes: &mut [DesignNode],
     guid_to_idx: &HashMap<Guid, usize>,
     idx: usize,
     parent_xf: Matrix2D,
     depth: usize,
+    on_stack: &mut [bool],
 ) {
-    if depth > 64 {
+    if depth > 256 || on_stack[idx] {
         return;
     }
+    on_stack[idx] = true;
     let world_xf = if nodes[idx].node_type == "CANVAS" || nodes[idx].node_type == "DOCUMENT" {
         Matrix2D::identity()
     } else {
@@ -469,7 +562,8 @@ fn compute_abs_bounds(
     let children = nodes[idx].children.clone();
     for cg in children {
         if let Some(&cidx) = guid_to_idx.get(&cg) {
-            compute_abs_bounds(nodes, guid_to_idx, cidx, world_xf, depth + 1);
+            compute_abs_bounds(nodes, guid_to_idx, cidx, world_xf, depth + 1, on_stack);
         }
     }
+    on_stack[idx] = false;
 }

@@ -1,5 +1,9 @@
+use std::collections::VecDeque;
+
 use ponte_core::{CornerRadii, GlyphRun, Guid, Paint};
 use ponte_fig::FigDocument;
+
+pub const MAX_UNDO_STEPS: usize = 500;
 
 /// Reversible zero-token direct canvas edit commands.
 #[derive(Debug, Clone)]
@@ -34,9 +38,21 @@ pub enum EditCommand {
     },
 }
 
+impl EditCommand {
+    pub fn guid(&self) -> Guid {
+        match self {
+            EditCommand::MoveNode { guid, .. }
+            | EditCommand::SetText { guid, .. }
+            | EditCommand::SetOpacity { guid, .. }
+            | EditCommand::SetCornerRadius { guid, .. }
+            | EditCommand::SetSolidFill { guid, .. } => *guid,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    undo: Vec<EditCommand>,
+    undo: VecDeque<EditCommand>,
     redo: Vec<EditCommand>,
 }
 
@@ -53,28 +69,105 @@ impl UndoStack {
         !self.redo.is_empty()
     }
 
-    pub fn push_and_apply(&mut self, doc: &mut FigDocument, cmd: EditCommand) {
-        apply_command(doc, &cmd, false);
-        self.undo.push(cmd);
-        self.redo.clear();
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.undo.len()
     }
 
+    pub fn push_and_apply(&mut self, doc: &mut FigDocument, cmd: EditCommand) {
+        self.push_or_merge(doc, cmd, false);
+    }
+
+    /// Apply `cmd` and either merge it into the top undo entry (same node + property)
+    /// during a continuous drag/slider gesture, or push a new capped undo step.
+    pub fn push_or_merge(&mut self, doc: &mut FigDocument, cmd: EditCommand, merge: bool) {
+        apply_command(doc, &cmd, false);
+        self.redo.clear();
+        if merge
+            && let Some(prev) = self.undo.back_mut()
+            && try_merge_command(prev, &cmd)
+        {
+            return;
+        }
+        self.undo.push_back(cmd);
+        while self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.pop_front();
+        }
+    }
+
+    #[cfg(test)]
     pub fn undo(&mut self, doc: &mut FigDocument) -> bool {
-        let Some(cmd) = self.undo.pop() else {
-            return false;
-        };
+        self.undo_guid(doc).is_some()
+    }
+
+    pub fn undo_guid(&mut self, doc: &mut FigDocument) -> Option<Guid> {
+        let cmd = self.undo.pop_back()?;
+        let guid = cmd.guid();
         apply_command(doc, &cmd, true);
         self.redo.push(cmd);
-        true
+        Some(guid)
     }
 
+    #[cfg(test)]
     pub fn redo(&mut self, doc: &mut FigDocument) -> bool {
-        let Some(cmd) = self.redo.pop() else {
-            return false;
-        };
+        self.redo_guid(doc).is_some()
+    }
+
+    pub fn redo_guid(&mut self, doc: &mut FigDocument) -> Option<Guid> {
+        let cmd = self.redo.pop()?;
+        let guid = cmd.guid();
         apply_command(doc, &cmd, false);
-        self.undo.push(cmd);
-        true
+        self.undo.push_back(cmd);
+        while self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.pop_front();
+        }
+        Some(guid)
+    }
+}
+
+fn try_merge_command(prev: &mut EditCommand, next: &EditCommand) -> bool {
+    match (prev, next) {
+        (
+            EditCommand::MoveNode {
+                guid: g1,
+                new_x,
+                new_y,
+                ..
+            },
+            EditCommand::MoveNode {
+                guid: g2,
+                new_x: nx,
+                new_y: ny,
+                ..
+            },
+        ) if g1 == g2 => {
+            *new_x = *nx;
+            *new_y = *ny;
+            true
+        }
+        (
+            EditCommand::SetOpacity {
+                guid: g1, new, ..
+            },
+            EditCommand::SetOpacity {
+                guid: g2, new: nv, ..
+            },
+        ) if g1 == g2 => {
+            *new = *nv;
+            true
+        }
+        (
+            EditCommand::SetCornerRadius {
+                guid: g1, new, ..
+            },
+            EditCommand::SetCornerRadius {
+                guid: g2, new: nv, ..
+            },
+        ) if g1 == g2 => {
+            *new = *nv;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -320,5 +413,58 @@ mod tests {
         assert!(matches!(doc.nodes[1].fills[0], Paint::Solid { color, .. } if color.r == 1.0 && color.g == 0.0));
         assert!(stack.undo(&mut doc));
         assert_eq!(doc.nodes[1].fills, old_fills);
+    }
+
+    #[test]
+    fn coalesces_repeated_gesture_edits_and_caps_stack() {
+        let mut doc = sample_doc();
+        let mut stack = UndoStack::new();
+        let g = Guid::new(1, 2);
+
+        stack.push_or_merge(
+            &mut doc,
+            EditCommand::SetOpacity {
+                guid: g,
+                old: 1.0,
+                new: 0.8,
+            },
+            false,
+        );
+        stack.push_or_merge(
+            &mut doc,
+            EditCommand::SetOpacity {
+                guid: g,
+                old: 0.8,
+                new: 0.5,
+            },
+            true,
+        );
+        stack.push_or_merge(
+            &mut doc,
+            EditCommand::SetOpacity {
+                guid: g,
+                old: 0.5,
+                new: 0.25,
+            },
+            true,
+        );
+        assert_eq!(stack.len(), 1);
+        assert!((doc.nodes[1].opacity - 0.25).abs() < 1e-4);
+        assert!(stack.undo(&mut doc));
+        assert!((doc.nodes[1].opacity - 1.0).abs() < 1e-4);
+
+        for i in 0..(MAX_UNDO_STEPS + 25) {
+            stack.push_and_apply(
+                &mut doc,
+                EditCommand::MoveNode {
+                    guid: Guid::new(1, 1),
+                    old_x: i as f32,
+                    old_y: 0.0,
+                    new_x: (i + 1) as f32,
+                    new_y: 0.0,
+                },
+            );
+        }
+        assert_eq!(stack.len(), MAX_UNDO_STEPS);
     }
 }

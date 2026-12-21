@@ -40,11 +40,97 @@ fn fmt_dim(px: f32, ws: &DesignSystemWorkspace) -> String {
     }
 }
 
+fn normalize_css_var(var: &str) -> String {
+    let v = var.trim();
+    if v.starts_with("--") {
+        v.to_string()
+    } else {
+        format!("--{v}")
+    }
+}
+
+fn escape_jsx_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '{' => out.push_str("{'{'}"),
+            '}' => out.push_str("{'}'}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_valid_jsx_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_valid_jsx_prop_name(s: &str) -> bool {
+    if is_valid_jsx_ident(s) {
+        return true;
+    }
+    // Allow standard hyphenated attributes such as data-* and aria-*.
+    if (s.starts_with("data-") || s.starts_with("aria-"))
+        && s.len() > 5
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
+    false
+}
+
+fn sanitize_jsx_component_name(name: &str) -> String {
+    if name.split('.').all(is_valid_jsx_ident) {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for part in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            if out.is_empty() && first.is_ascii_digit() {
+                out.push('C');
+            }
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() || !is_valid_jsx_ident(&out) {
+        "Component".to_string()
+    } else {
+        out
+    }
+}
+
+fn format_jsx_prop_value(k: &str, v: &str) -> String {
+    if v == "true" {
+        k.to_string()
+    } else if v == "false" {
+        format!("{k}={{false}}")
+    } else if v.contains('"') || v.contains('\n') || v.contains('\r') || v.contains('\\') {
+        let escaped = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        format!("{k}={{{escaped}}}")
+    } else {
+        format!("{k}=\"{v}\"")
+    }
+}
+
 fn css_dim_or_var(px: f32, m: &TokenMatch, ws: &DesignSystemWorkspace) -> String {
     if m.verdict == TokenMatchVerdict::ExactSemantic
         && let Some(ref var) = m.css_var
     {
-        return format!("var({var})");
+        return format!("var({})", normalize_css_var(var));
     }
     fmt_dim(px, ws)
 }
@@ -72,7 +158,10 @@ fn push_drift(warnings: &mut Vec<String>, label: &str, m: &TokenMatch) {
 }
 
 fn scale_note_for(label: &str, px: f32, ws: &DesignSystemWorkspace) -> Option<String> {
-    if ws.platform.root_scale.is_empty() || ws.platform.dimension_unit != "rem" {
+    if ws.platform.root_scale.is_empty()
+        || ws.platform.dimension_unit != "rem"
+        || ws.platform.root_font_size <= 0.0
+    {
         return None;
     }
     let rem = px / ws.platform.root_font_size;
@@ -88,8 +177,18 @@ fn nearest_tw_space_step(px: f32) -> String {
     let step = px / 4.0;
     if (step - step.round()).abs() < 0.01 {
         format!("{}", step.round() as i32)
+    } else if matches!(
+        (step * 2.0).round() as i32,
+        1 | 3 | 5 | 7
+    ) && ((step * 2.0) - (step * 2.0).round()).abs() < 0.01
+    {
+        format!("{step:.1}")
+    } else if (px - px.round()).abs() < 0.01 {
+        format!("[{}px]", px.round() as i32)
     } else {
-        format!("[{px:.0}px]")
+        let s = format!("{px:.2}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("[{trimmed}px]")
     }
 }
 
@@ -116,34 +215,45 @@ pub fn generate_node_snippets(
         let _ = writeln!(css, "height: {};", fmt_dim(node.height, workspace));
     }
 
-    // Background / text solid paint.
+    // Top-most visible solid paint (matching ponte-render paint order).
     if let Some(Paint::Solid {
         color,
         opacity,
         visible: true,
         ..
-    }) = node.fills.iter().find(|p| matches!(p, Paint::Solid { visible: true, .. }))
+    }) = node
+        .fills
+        .iter()
+        .rfind(|p| matches!(p, Paint::Solid { visible: true, .. }))
     {
         let resolved = color.with_opacity(*opacity);
         let m = match_color(workspace, resolved);
         let css_val = if m.verdict == TokenMatchVerdict::ExactSemantic {
             m.css_var
                 .as_deref()
-                .map(|v| format!("var({v})"))
+                .map(|v| format!("var({})", normalize_css_var(v)))
                 .unwrap_or_else(|| resolved.to_css_rgba())
         } else {
             resolved.to_css_rgba()
         };
         if node.node_type == "TEXT" {
             let _ = writeln!(css, "color: {css_val};");
-            if let Some(ref tw) = m.tailwind_class {
+            if m.verdict == TokenMatchVerdict::ExactSemantic
+                && let Some(ref tw) = m.tailwind_class
+            {
                 tw_classes.push(tw.replacen("bg-", "text-", 1));
+            } else {
+                tw_classes.push(format!("text-[{}]", resolved.to_hex_rgba()));
             }
             push_drift(&mut drift_warnings, "color", &m);
         } else {
             let _ = writeln!(css, "background-color: {css_val};");
-            if let Some(ref tw) = m.tailwind_class {
+            if m.verdict == TokenMatchVerdict::ExactSemantic
+                && let Some(ref tw) = m.tailwind_class
+            {
                 tw_classes.push(tw.clone());
+            } else {
+                tw_classes.push(format!("bg-[{}]", resolved.to_hex_rgba()));
             }
             push_drift(&mut drift_warnings, "background", &m);
         }
@@ -156,8 +266,12 @@ pub fn generate_node_snippets(
     {
         let m = match_dimension(workspace, TokenCategory::Radius, r);
         let _ = writeln!(css, "border-radius: {};", css_dim_or_var(r, &m, workspace));
-        if let Some(ref tw) = m.tailwind_class {
+        if m.verdict == TokenMatchVerdict::ExactSemantic
+            && let Some(ref tw) = m.tailwind_class
+        {
             tw_classes.push(tw.clone());
+        } else {
+            tw_classes.push(format!("rounded-[{}]", fmt_dim(r, workspace)));
         }
         push_drift(&mut drift_warnings, "radius", &m);
         token_matches.push(m);
@@ -237,39 +351,30 @@ pub fn generate_node_snippets(
         }
     }
 
-    if node.opacity > 0.0 && node.opacity < 0.999 {
+    if node.opacity >= 0.0 && node.opacity < 0.999 {
         let _ = writeln!(css, "opacity: {:.2};", node.opacity);
     }
 
     let react_jsx = comp_match.map(|cm| {
+        let comp_name = sanitize_jsx_component_name(&cm.component_name);
         let props_str = cm
             .suggested_props
             .iter()
-            .map(|(k, v)| {
-                if v == "true" {
-                    k.clone()
-                } else if v == "false" {
-                    format!("{k}={{false}}")
-                } else {
-                    format!("{k}=\"{v}\"")
-                }
-            })
+            .filter(|(k, _)| is_valid_jsx_prop_name(k))
+            .map(|(k, v)| format_jsx_prop_value(k, v))
             .collect::<Vec<_>>()
             .join(" ");
-        let child = node.text.as_deref().unwrap_or("");
+        let child = escape_jsx_text(node.text.as_deref().unwrap_or(""));
         if child.is_empty() {
             if props_str.is_empty() {
-                format!("<{} />", cm.component_name)
+                format!("<{comp_name} />")
             } else {
-                format!("<{} {props_str} />", cm.component_name)
+                format!("<{comp_name} {props_str} />")
             }
         } else if props_str.is_empty() {
-            format!("<{}>{child}</{}>", cm.component_name, cm.component_name)
+            format!("<{comp_name}>{child}</{comp_name}>")
         } else {
-            format!(
-                "<{} {props_str}>{child}</{}>",
-                cm.component_name, cm.component_name
-            )
+            format!("<{comp_name} {props_str}>{child}</{comp_name}>")
         }
     });
 
@@ -333,5 +438,73 @@ mod tests {
         assert_eq!(fmt_dim(88.0, &ws), "5.5rem");
         assert_eq!(fmt_dim(224.0, &ws), "14rem");
         assert_eq!(fmt_dim(6.0, &ws), "0.375rem");
+        assert_eq!(nearest_tw_space_step(6.0), "1.5");
+        assert_eq!(nearest_tw_space_step(10.5), "[10.5px]");
+    }
+
+    #[test]
+    fn escapes_jsx_normalizes_css_var_and_gates_tailwind_on_exact_match() {
+        let mut ws = DesignSystemWorkspace::new();
+        ws.platform.dimension_unit = "rem".into();
+        ws.platform.root_font_size = 0.0;
+        ws.platform.root_scale = vec![(1920, 24.0)];
+        ws.tokens.push(ponte_core::DesignToken {
+            path: "color.primary".into(),
+            css_var: Some("color-primary".into()),
+            tailwind_class: Some("bg-primary".into()),
+            tier: ponte_core::TokenTier::Semantic,
+            category: TokenCategory::Color,
+            value: "#0055ff".into(),
+            description: None,
+            usage: None,
+            source: "test".into(),
+        });
+
+        let mut node = DesignNode::empty(Guid::new(1, 1), "TEXT");
+        node.width = 100.0;
+        node.opacity = 0.0;
+        node.text = Some("Total: {x} </Button>".into());
+        node.fills.push(ponte_core::Paint::Solid {
+            color: ponte_core::Color::new(1.0, 1.0, 1.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+        node.fills.push(ponte_core::Paint::Solid {
+            color: ponte_core::Color::new(1.0, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+        let cm = ComponentMatch {
+            component_name: "Text Field".into(),
+            file: None,
+            confidence: 0.9,
+            match_reason: "test".into(),
+            suggested_props: std::collections::BTreeMap::from([
+                ("label".into(), "Say \"hi\"".into()),
+                ("Show Icon".into(), "true".into()),
+            ]),
+            stories: Vec::new(),
+            anti_patterns: Vec::new(),
+        };
+        let sn = generate_node_snippets(&node, Some(&cm), &ws);
+        // Top-most fill (#ff0000), not bottom fill (#ffffff).
+        assert!(sn.css.contains("color: #ff0000;"), "css={}", sn.css);
+        // Unmatched color must NOT emit `text-primary`.
+        assert!(!sn.tailwind.contains("primary"), "tw={}", sn.tailwind);
+        assert!(sn.tailwind.contains("text-[#ff0000]"), "tw={}", sn.tailwind);
+        // Opacity 0 must be emitted.
+        assert!(sn.css.contains("opacity: 0.00;"), "css={}", sn.css);
+        // root_font_size == 0 must not produce infrem/NaN.
+        assert!(sn.scale_notes.is_empty());
+        // JSX must be sanitized and escaped.
+        let jsx = sn.react_jsx.unwrap();
+        assert!(jsx.starts_with("<TextField "), "jsx={jsx}");
+        assert!(!jsx.contains("Show Icon"), "jsx={jsx}");
+        assert!(jsx.contains("label={\"Say \\\"hi\\\"\"}"), "jsx={jsx}");
+        assert!(jsx.contains("{'{'}x{'}'} &lt;/Button&gt;"), "jsx={jsx}");
     }
 }

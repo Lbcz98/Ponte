@@ -1,6 +1,6 @@
 # Ponte Architecture
 
-Ponte is a native desktop design-to-code application built in Rust (macOS first, Metal + CoreText). It connects design files, design systems, and developer AI coding tools into one fast, local-first workflow.
+Ponte is a native desktop design-to-code application built in Rust (macOS first; Skia software rasterization in Milestone 1, with `metal` feature wired on macOS for Milestone 2 GPU acceleration). It connects design files, design systems, and developer AI coding tools into one fast, local-first workflow.
 
 ## Product Pillars
 
@@ -39,7 +39,7 @@ Planned Milestone 2+ crates:
 - `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
 - `ponte-agent` — prompt-cached design-system agent host (ACP + BYOK)
 
-Dependency boundaries are enforced automatically by `crates/ponte-cli/tests/architecture_gates.rs`.
+Dependency boundaries are enforced automatically by `crates/ponte-core/tests/architecture_gates.rs`.
 
 ## Streaming `.fig` Binary Architecture (`ponte-fig`)
 
@@ -63,7 +63,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 ## Native Rendering Pipeline (`ponte-render`)
 
-`ponte-render` uses `skia-safe` (`0.159`, with the `metal` feature enabled on macOS and headless software rasterization for CLI/MCP/CI rendering):
+`ponte-render` uses `skia-safe` (`0.159`, headless software rasterization in Milestone 1, with the `metal` feature wired on macOS for Milestone 2 GPU acceleration):
 
 - **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Falls back to system fonts (`textlayout`) after zero-token live text edits clear `derived_glyphs`.
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.

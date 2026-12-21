@@ -35,6 +35,8 @@ pub struct VariableDef {
     pub name: String,
     pub collection: Option<String>,
     pub resolved_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
     pub values_by_mode: BTreeMap<String, VariableValue>,
 }
 
@@ -47,11 +49,15 @@ pub struct VariableTable {
 impl VariableTable {
     pub fn from_raw(raw_sets: Vec<RawVariableSetDef>, raw_vars: Vec<RawVariableDef>) -> Self {
         let mut set_names = HashMap::new();
+        let mut set_default_modes = HashMap::new();
         let mut mode_names = HashMap::new();
         let mut sets = Vec::with_capacity(raw_sets.len());
 
         for rs in raw_sets {
             set_names.insert(rs.guid, rs.name.clone());
+            if let Some(first) = rs.modes.first() {
+                set_default_modes.insert(rs.guid, first.name.clone());
+            }
             let mut modes = Vec::with_capacity(rs.modes.len());
             for m in rs.modes {
                 mode_names.insert(m.id, m.name.clone());
@@ -70,6 +76,7 @@ impl VariableTable {
         let mut by_guid = HashMap::with_capacity(raw_vars.len());
         for rv in raw_vars {
             let collection = rv.set_id.and_then(|sid| set_names.get(&sid).cloned());
+            let default_mode = rv.set_id.and_then(|sid| set_default_modes.get(&sid).cloned());
             let mut values_by_mode = BTreeMap::new();
             for (mid, val) in rv.values_by_mode {
                 let mname = mode_names
@@ -93,6 +100,7 @@ impl VariableTable {
                     name: rv.name,
                     collection,
                     resolved_type: rv.resolved_type,
+                    default_mode,
                     values_by_mode,
                 },
             );
@@ -109,14 +117,22 @@ impl VariableTable {
     pub fn resolve(&self, guid: &Guid, mode: Option<&str>) -> Option<VariableValue> {
         let mut current = *guid;
         let mut visited = HashSet::new();
-        for _ in 0..16 {
+        for hop in 0..16 {
             if !visited.insert(current) {
                 return None;
             }
             let def = self.by_guid.get(&current)?;
-            let val = mode
-                .and_then(|m| def.values_by_mode.get(m))
-                .or_else(|| def.values_by_mode.values().next())?;
+            let val = if hop == 0 && mode.is_some() {
+                def.values_by_mode.get(mode?)?
+            } else {
+                mode.and_then(|m| def.values_by_mode.get(m))
+                    .or_else(|| {
+                        def.default_mode
+                            .as_deref()
+                            .and_then(|dm| def.values_by_mode.get(dm))
+                    })
+                    .or_else(|| def.values_by_mode.values().next())?
+            };
             match val {
                 VariableValue::Alias { target } => current = *target,
                 other => return Some(other.clone()),
@@ -145,6 +161,7 @@ mod tests {
                 name: "semantic/bg".into(),
                 collection: Some("Semantic".into()),
                 resolved_type: Some("COLOR".into()),
+                default_mode: Some("Dark".into()),
                 values_by_mode: BTreeMap::from([(
                     "Dark".into(),
                     VariableValue::Alias { target: b },
@@ -158,6 +175,7 @@ mod tests {
                 name: "core/black".into(),
                 collection: Some("Core".into()),
                 resolved_type: Some("COLOR".into()),
+                default_mode: Some("Dark".into()),
                 values_by_mode: BTreeMap::from([(
                     "Dark".into(),
                     VariableValue::Color {
@@ -173,6 +191,7 @@ mod tests {
                 name: "cycle/1".into(),
                 collection: None,
                 resolved_type: None,
+                default_mode: None,
                 values_by_mode: BTreeMap::from([(
                     "Default".into(),
                     VariableValue::Alias { target: d },
@@ -186,6 +205,7 @@ mod tests {
                 name: "cycle/2".into(),
                 collection: None,
                 resolved_type: None,
+                default_mode: None,
                 values_by_mode: BTreeMap::from([(
                     "Default".into(),
                     VariableValue::Alias { target: c },
@@ -202,5 +222,79 @@ mod tests {
             Some(VariableValue::Color { .. })
         ));
         assert!(table.resolve(&c, Some("Default")).is_none());
+    }
+
+    #[test]
+    fn resolves_default_mode_and_rejects_unknown_explicit_mode() {
+        let v = Guid::new(2, 1);
+        let target = Guid::new(2, 2);
+        let set_id = Guid::new(2, 10);
+        let core_set_id = Guid::new(2, 20);
+
+        let raw_sets = vec![
+            RawVariableSetDef {
+                guid: set_id,
+                name: "Theme".into(),
+                modes: vec![
+                    crate::kiwi::RawVariableMode {
+                        id: Guid::new(1, 1),
+                        name: "Light".into(),
+                    },
+                    crate::kiwi::RawVariableMode {
+                        id: Guid::new(1, 2),
+                        name: "Dark".into(),
+                    },
+                ],
+            },
+            RawVariableSetDef {
+                guid: core_set_id,
+                name: "Core".into(),
+                modes: vec![crate::kiwi::RawVariableMode {
+                    id: Guid::new(1, 3),
+                    name: "Default".into(),
+                }],
+            },
+        ];
+        let raw_vars = vec![
+            RawVariableDef {
+                guid: v,
+                name: "bg".into(),
+                set_id: Some(set_id),
+                resolved_type: Some("COLOR".into()),
+                values_by_mode: BTreeMap::from([
+                    (
+                        Guid::new(1, 1),
+                        RawVarValue::Alias(target),
+                    ),
+                    (
+                        Guid::new(1, 2),
+                        RawVarValue::Color(Color::new(0.0, 0.0, 0.0, 1.0)),
+                    ),
+                ]),
+            },
+            RawVariableDef {
+                guid: target,
+                name: "white".into(),
+                set_id: Some(core_set_id),
+                resolved_type: Some("COLOR".into()),
+                values_by_mode: BTreeMap::from([(
+                    Guid::new(1, 3),
+                    RawVarValue::Color(Color::new(1.0, 1.0, 1.0, 1.0)),
+                )]),
+            },
+        ];
+        let table = VariableTable::from_raw(raw_sets, raw_vars);
+        // None picks default mode "Light" (white via alias), NOT alphabetical "Dark" (black).
+        match table.resolve(&v, None) {
+            Some(VariableValue::Color { value }) => assert_eq!(value.r, 1.0),
+            other => panic!("expected white from Light default mode, got {other:?}"),
+        }
+        // Explicit unknown mode returns None instead of falling back to Dark.
+        assert!(table.resolve(&v, Some("Night")).is_none());
+        // Explicit Light mode crosses collection alias into Core's default mode.
+        match table.resolve(&v, Some("Light")) {
+            Some(VariableValue::Color { value }) => assert_eq!(value.r, 1.0),
+            other => panic!("expected white from cross-collection alias, got {other:?}"),
+        }
     }
 }

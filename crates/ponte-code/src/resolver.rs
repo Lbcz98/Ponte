@@ -36,9 +36,17 @@ fn apply_rule_props(
     default_props: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut out = default_props.clone();
-    let base = map_variant_props(variant_props);
-    for (k, v) in base {
-        out.entry(k).or_insert(v);
+    let mapped_keys: Vec<String> = prop_map
+        .keys()
+        .map(|k| normalize_component_key(k))
+        .collect();
+    let unmapped: BTreeMap<String, String> = variant_props
+        .iter()
+        .filter(|(k, _)| !mapped_keys.contains(&normalize_component_key(k)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, v) in map_variant_props(&unmapped) {
+        out.insert(k, v);
     }
     for (figma_key, code_prop) in prop_map {
         if let Some((_, val)) = variant_props
@@ -75,20 +83,51 @@ pub fn resolve_component(
     variant_props: &BTreeMap<String, String>,
     workspace: &DesignSystemWorkspace,
 ) -> Option<ComponentMatch> {
-    // 1. Exact Storybook Figma URL link (`node-id=X-Y`).
+    resolve_component_for_file(node_guid, None, candidate_names, variant_props, workspace)
+}
+
+/// Resolve a Figma node/instance, verifying Storybook link `file_key` compatibility when both sides provide one.
+pub fn resolve_component_for_file(
+    node_guid: Guid,
+    file_key: Option<&str>,
+    candidate_names: &[&str],
+    variant_props: &BTreeMap<String, String>,
+    workspace: &DesignSystemWorkspace,
+) -> Option<ComponentMatch> {
+    // 1. Exact Storybook Figma URL link (`node-id=X-Y`), checking file_key when known on both sides.
     if let Some((comp_name, story)) = workspace.figma_node_links.get(&node_guid) {
-        let comp = workspace.components.get(comp_name);
-        return Some(ComponentMatch {
-            component_name: comp_name.clone(),
-            file: comp.and_then(|c| c.file.clone()),
-            confidence: 1.0,
-            match_reason: format!("storybook-figma-link ({})", story.file),
-            suggested_props: map_variant_props(variant_props),
-            stories: comp
-                .map(|c| c.stories.iter().map(|s| s.name.clone()).collect())
-                .unwrap_or_else(|| vec![story.name.clone()]),
-            anti_patterns: comp.map(|c| c.anti_patterns.clone()).unwrap_or_default(),
-        });
+        let key_ok = match (file_key, story.figma_file_key.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if key_ok {
+            let comp = workspace.components.get(comp_name);
+            let comp_norm = normalize_component_key(comp_name);
+            let matched_rule = workspace.code_connect.rules.iter().find(|r| {
+                let target_norm = normalize_component_key(&r.code_component);
+                let fig_norm = normalize_component_key(&r.figma_component);
+                target_norm == comp_norm
+                    || candidate_names
+                        .iter()
+                        .any(|c| normalize_component_key(c) == fig_norm)
+            });
+            let suggested_props = if let Some(rule) = matched_rule {
+                apply_rule_props(variant_props, &rule.prop_map, &rule.default_props)
+            } else {
+                map_variant_props(variant_props)
+            };
+            return Some(ComponentMatch {
+                component_name: comp_name.clone(),
+                file: comp.and_then(|c| c.file.clone()),
+                confidence: 1.0,
+                match_reason: format!("storybook-figma-link ({})", story.file),
+                suggested_props,
+                stories: comp
+                    .map(|c| c.stories.iter().map(|s| s.name.clone()).collect())
+                    .unwrap_or_else(|| vec![story.name.clone()]),
+                anti_patterns: comp.map(|c| c.anti_patterns.clone()).unwrap_or_default(),
+            });
+        }
     }
 
     // 2. Explicit Open Code Connect rules and aliases (case/diacritic-normalized).
@@ -148,34 +187,35 @@ pub fn resolve_component(
         }
     }
 
-    // 3. Normalized name match (exact first, then Component suffix stripping, then generic alias match).
-    let aliases = [
-        ("buttoncomponent", "button"),
-        ("cta", "button"),
-        ("card", "cardposter"),
-        ("tag", "badge"),
-        ("loader", "spinner"),
-    ];
+    // 3. Normalized name match: exact pass first, then `Component` suffix-stripped pass.
     for raw in candidate_names {
         let n = normalize_component_key(raw);
         if n.is_empty() {
             continue;
         }
-        let target = aliases
-            .iter()
-            .find(|(from, _)| *from == n)
-            .map(|(_, to)| *to)
-            .unwrap_or(n.as_str());
-
         for (cname, comp) in &workspace.components {
-            let cn = normalize_component_key(cname);
-            let cn_trimmed = cn.strip_suffix("component").unwrap_or(&cn);
-            if cn == target || cn_trimmed == target || cn == n {
+            if normalize_component_key(cname) == n {
                 return Some(ComponentMatch {
                     component_name: cname.clone(),
                     file: comp.file.clone(),
-                    confidence: if cn == n { 0.92 } else { 0.80 },
+                    confidence: 0.92,
                     match_reason: format!("name-match ('{raw}' -> '{cname}')"),
+                    suggested_props: map_variant_props(variant_props),
+                    stories: comp.stories.iter().map(|s| s.name.clone()).collect(),
+                    anti_patterns: comp.anti_patterns.clone(),
+                });
+            }
+        }
+        let n_trimmed = n.strip_suffix("component").unwrap_or(&n);
+        for (cname, comp) in &workspace.components {
+            let cn = normalize_component_key(cname);
+            let cn_trimmed = cn.strip_suffix("component").unwrap_or(&cn);
+            if cn_trimmed == n_trimmed {
+                return Some(ComponentMatch {
+                    component_name: cname.clone(),
+                    file: comp.file.clone(),
+                    confidence: 0.85,
+                    match_reason: format!("name-match-suffix ('{raw}' -> '{cname}')"),
                     suggested_props: map_variant_props(variant_props),
                     stories: comp.stories.iter().map(|s| s.name.clone()).collect(),
                     anti_patterns: comp.anti_patterns.clone(),
@@ -228,5 +268,93 @@ mod tests {
         assert!((m.confidence - 0.98).abs() < 1e-4);
         assert_eq!(m.suggested_props.get("focused").map(String::as_str), Some("false"));
         assert_eq!(m.suggested_props.get("variant").map(String::as_str), Some("round"));
+    }
+
+    #[test]
+    fn exact_match_beats_aliases_defaults_and_checks_file_key() {
+        let mut ws = DesignSystemWorkspace::new();
+        for name in ["Badge", "Tag", "Button"] {
+            ws.components.insert(
+                name.into(),
+                CodeComponent {
+                    name: name.into(),
+                    file: None,
+                    styles: None,
+                    summary: None,
+                    when_to_use: Vec::new(),
+                    when_not_to_use: Vec::new(),
+                    props: Vec::new(),
+                    states: Vec::new(),
+                    stories: Vec::new(),
+                    anti_patterns: Vec::new(),
+                    source: "test".into(),
+                },
+            );
+        }
+        // Tag must resolve to Tag, not Badge.
+        let m = resolve_component(Guid::new(9, 9), &["Tag"], &BTreeMap::new(), &ws).unwrap();
+        assert_eq!(m.component_name, "Tag");
+
+        // Non-Latin alias works.
+        ws.code_connect.aliases.insert("ボタン".into(), "Button".into());
+        let ja = resolve_component(Guid::new(9, 10), &["ボタン"], &BTreeMap::new(), &ws).unwrap();
+        assert_eq!(ja.component_name, "Button");
+
+        // propMap suppresses built-in `focused` and variant overrides defaultProps.
+        ws.code_connect.rules.push(CodeConnectRule {
+            figma_component: "CustomBtn".into(),
+            code_component: "Button".into(),
+            prop_map: BTreeMap::from([("Focus".into(), "hasFocus".into())]),
+            default_props: BTreeMap::from([("size".into(), "md".into())]),
+        });
+        let vp = BTreeMap::from([
+            ("Focus".into(), "On".into()),
+            ("Size".into(), "Large".into()),
+        ]);
+        let r = resolve_component(Guid::new(9, 11), &["CustomBtn"], &vp, &ws).unwrap();
+        assert_eq!(r.suggested_props.get("hasFocus").map(String::as_str), Some("true"));
+        assert!(!r.suggested_props.contains_key("focused"));
+        assert_eq!(r.suggested_props.get("size").map(String::as_str), Some("large"));
+
+        // Storybook link rejects mismatched file_key.
+        ws.figma_node_links.insert(
+            Guid::new(1, 2),
+            (
+                "Badge".into(),
+                ponte_core::StoryRef {
+                    name: "Default".into(),
+                    title: "Badge".into(),
+                    file: "Badge.stories.tsx".into(),
+                    figma_node_ids: vec![Guid::new(1, 2)],
+                    figma_file_key: Some("fileA".into()),
+                },
+            ),
+        );
+        assert!(resolve_component_for_file(Guid::new(1, 2), Some("fileB"), &[], &BTreeMap::new(), &ws).is_none());
+        assert_eq!(
+            resolve_component_for_file(Guid::new(1, 2), Some("fileA"), &[], &BTreeMap::new(), &ws)
+                .unwrap()
+                .component_name,
+            "Badge"
+        );
+
+        // Storybook link + matching Code Connect rule preserves prop_map and default_props.
+        ws.code_connect.rules.push(CodeConnectRule {
+            figma_component: "Badge".into(),
+            code_component: "Badge".into(),
+            prop_map: BTreeMap::from([("Focus".into(), "hasFocus".into())]),
+            default_props: BTreeMap::from([("tone".into(), "neutral".into())]),
+        });
+        let sb_rule = resolve_component_for_file(
+            Guid::new(1, 2),
+            Some("fileA"),
+            &["Badge"],
+            &BTreeMap::from([("Focus".into(), "on".into())]),
+            &ws,
+        )
+        .unwrap();
+        assert_eq!(sb_rule.component_name, "Badge");
+        assert_eq!(sb_rule.suggested_props.get("hasFocus").map(String::as_str), Some("true"));
+        assert_eq!(sb_rule.suggested_props.get("tone").map(String::as_str), Some("neutral"));
     }
 }

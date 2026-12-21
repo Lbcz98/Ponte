@@ -12,7 +12,7 @@ use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
 use ponte_mcp::{call_tool, serve_http, serve_stdio, McpState};
-use ponte_render::{render_node_to_png, ImageCache};
+use ponte_render::{render_node_to_png, GlyphPathCache, ImageCache};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -44,6 +44,8 @@ enum Commands {
         ds: DsArgs,
         #[arg(long)]
         http: Option<String>,
+        #[arg(long = "export-dir")]
+        export_dir: Option<PathBuf>,
     },
 }
 
@@ -332,6 +334,7 @@ async fn run() -> Result<()> {
                         "node_id": guid,
                         "include_children_depth": 1,
                         "mode": mode,
+                        "_unbounded": true,
                     }),
                 )?;
                 println!("{out}");
@@ -347,8 +350,16 @@ async fn run() -> Result<()> {
                 let g: Guid = guid.parse()?;
                 let background = parse_color(&bg).unwrap_or_else(|| Color::new(0.08, 0.08, 0.08, 1.0));
                 let mut cache = ImageCache::new();
-                let (png, stats) =
-                    render_node_to_png(&doc, Some(&mut archive), &mut cache, g, scale, background)?;
+                let mut glyph_cache = GlyphPathCache::default();
+                let (png, stats) = render_node_to_png(
+                    &doc,
+                    Some(&mut archive),
+                    &mut cache,
+                    &mut glyph_cache,
+                    g,
+                    scale,
+                    background,
+                )?;
                 fs::write(&out, &png)?;
                 println!(
                     "Rendered {}x{} PNG ({} bytes) in {} ms ({} nodes, {} images) -> {}",
@@ -475,6 +486,7 @@ async fn run() -> Result<()> {
             libs,
             ds,
             http,
+            export_dir,
         } => {
             let (doc, archive) = FigDocument::open_with_archive(&fig)?;
             let lib_idx = load_libs(&libs)?;
@@ -488,7 +500,7 @@ async fn run() -> Result<()> {
                 ws.tokens.len(),
                 ws.components.len()
             );
-            let state = McpState::new(doc, Some(archive), lib_idx, ws);
+            let state = McpState::with_dirs(doc, Some(archive), lib_idx, ws, export_dir, Vec::new());
             if let Some(addr) = http {
                 serve_http(state, &addr).await?;
             } else {

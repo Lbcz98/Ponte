@@ -5,17 +5,76 @@ use crate::tools::{call_tool_content, tool_definitions};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Dispatch a single MCP JSON-RPC 2.0 request. Returns `None` for notifications.
-pub fn handle_jsonrpc(state: &McpState, req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").unwrap_or(&Value::Null);
+const KNOWN_TOOLS: &[&str] = &[
+    "ponte_workspace_overview",
+    "ponte_get_outline",
+    "ponte_find_nodes",
+    "ponte_get_node_spec",
+    "ponte_measure",
+    "ponte_get_tokens",
+    "ponte_resolve_components",
+    "ponte_export_asset",
+    "ponte_get_design_diff",
+    "ponte_render_image",
+];
 
-    // Notifications carry no `id` and expect no response frame.
-    if id.is_none() || method.starts_with("notifications/") {
-        return None;
+fn invalid_request(id: Value, msg: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32600, "message": msg }
+    })
+}
+
+/// Dispatch an MCP JSON-RPC 2.0 request or batch array. Returns `None` for notifications only.
+pub fn handle_jsonrpc(state: &McpState, req: &Value) -> Option<Value> {
+    if let Value::Array(items) = req {
+        if items.is_empty() {
+            return Some(invalid_request(Value::Null, "Invalid Request: empty batch"));
+        }
+        let resps: Vec<Value> = items
+            .iter()
+            .filter_map(|item| handle_single(state, item))
+            .collect();
+        return if resps.is_empty() {
+            None
+        } else {
+            Some(Value::Array(resps))
+        };
     }
-    let id = id.unwrap_or(Value::Null);
+    handle_single(state, req)
+}
+
+fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
+    if !req.is_object() {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: expected JSON object",
+        ));
+    }
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: jsonrpc must be '2.0'",
+        ));
+    }
+    let id_opt = req.get("id");
+    if let Some(id_val) = id_opt
+        && !(id_val.is_string() || id_val.is_number() || id_val.is_null())
+    {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: id must be string, number, or null",
+        ));
+    }
+    // Notifications carry no `id` and expect no response frame.
+    let Some(id) = id_opt.cloned() else {
+        return None;
+    };
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return Some(invalid_request(id, "Invalid Request: missing method"));
+    };
+    let params = req.get("params").unwrap_or(&Value::Null);
 
     let result = match method {
         "initialize" => Ok(json!({
@@ -34,19 +93,30 @@ pub fn handle_jsonrpc(state: &McpState, req: &Value) -> Option<Value> {
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let args = params.get("arguments").unwrap_or(&Value::Null);
-            match call_tool_content(state, name, args) {
-                Ok(content) => Ok(json!({
-                    "content": content,
-                    "isError": false
-                })),
-                Err(err) => Ok(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("error [{}]: {}", err.code(), err)
-                    }],
-                    "isError": true
-                })),
+            if !KNOWN_TOOLS.contains(&name) {
+                Err((-32602, format!("Invalid params: unknown tool '{name}'")))
+            } else {
+                let args = params.get("arguments").unwrap_or(&Value::Null);
+                match call_tool_content(state, name, args) {
+                    Ok(content) => Ok(json!({
+                        "content": content,
+                        "isError": false
+                    })),
+                    Err(err) => {
+                        let text = if let Some(hint) = err.hint() {
+                            format!("error [{}]: {}\nhint: {hint}", err.code(), err)
+                        } else {
+                            format!("error [{}]: {}", err.code(), err)
+                        };
+                        Ok(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": text
+                            }],
+                            "isError": true
+                        }))
+                    }
+                }
             }
         }
         other => Err((-32601, format!("Method not found: {other}"))),
@@ -163,5 +233,103 @@ mod tests {
         assert_eq!(render["result"]["isError"], false);
         assert_eq!(render["result"]["content"][0]["type"], "image");
         assert_eq!(render["result"]["content"][0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn batch_and_invalid_request_handling() {
+        let state = sample_state();
+
+        let batch = handle_jsonrpc(
+            &state,
+            &json!([
+                { "jsonrpc": "2.0", "id": 10, "method": "ping" },
+                { "jsonrpc": "2.0", "method": "notifications/initialized" }
+            ]),
+        )
+        .unwrap();
+        let arr = batch.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], 10);
+        assert_eq!(arr[0]["result"], json!({}));
+
+        let empty = handle_jsonrpc(&state, &json!([])).unwrap();
+        assert_eq!(empty["error"]["code"], -32600);
+
+        let scalar = handle_jsonrpc(&state, &json!(42)).unwrap();
+        assert_eq!(scalar["error"]["code"], -32600);
+
+        let unknown_tool = handle_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "nonexistent", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(unknown_tool["error"]["code"], -32602);
+        assert!(unknown_tool.get("result").is_none());
+    }
+
+    #[test]
+    fn tool_errors_forward_hints_and_validate_args() {
+        let state = sample_state();
+
+        let missing_spec = handle_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "ponte_get_node_spec",
+                    "arguments": { "node_id": "999:999" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(missing_spec["result"]["isError"], true);
+        let msg = missing_spec["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("PONTE_NODE_NOT_FOUND"));
+        assert!(msg.contains("hint:"));
+
+        let missing_diff = handle_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "ponte_get_design_diff",
+                    "arguments": { "from_node_id": "999:999", "to_node_id": "1:2" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(missing_diff["result"]["isError"], true);
+        assert!(missing_diff["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PONTE_NODE_NOT_FOUND"));
+
+        let bad_fmt = handle_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "ponte_export_asset",
+                    "arguments": { "node_id": "1:2", "format": "png" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_fmt["result"]["isError"], true);
+        assert!(bad_fmt["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PONTE_INVALID_ARGUMENT"));
     }
 }

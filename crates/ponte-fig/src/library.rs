@@ -42,8 +42,32 @@ pub struct ResolvedInstance {
 pub struct LibraryIndex {
     pub libraries: Vec<String>,
     by_component_key: HashMap<String, LibrarySymbolEntry>,
-    by_publish_id: HashMap<Guid, LibrarySymbolEntry>,
-    by_guid: HashMap<Guid, LibrarySymbolEntry>,
+    by_publish_id: HashMap<Guid, Vec<LibrarySymbolEntry>>,
+    by_guid: HashMap<Guid, Vec<LibrarySymbolEntry>>,
+    total_symbols: usize,
+}
+
+fn pick_entry<'a>(
+    entries: &'a [LibrarySymbolEntry],
+    symbol_name: &str,
+    component_set_name: Option<&str>,
+) -> Option<&'a LibrarySymbolEntry> {
+    if entries.len() == 1 {
+        return Some(&entries[0]);
+    }
+    let matches: Vec<&LibrarySymbolEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.symbol_name == symbol_name
+                || (component_set_name.is_some()
+                    && e.component_set_name.as_deref() == component_set_name)
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
 }
 
 impl LibraryIndex {
@@ -83,14 +107,18 @@ impl LibraryIndex {
                 self.by_component_key.insert(ck.clone(), entry.clone());
             }
             if let Some(pid) = node.publish_id {
-                self.by_publish_id.insert(pid, entry.clone());
+                self.by_publish_id
+                    .entry(pid)
+                    .or_default()
+                    .push(entry.clone());
             }
-            self.by_guid.insert(node.guid, entry);
+            self.by_guid.entry(node.guid).or_default().push(entry);
+            self.total_symbols += 1;
         }
     }
 
     pub fn symbol_count(&self) -> usize {
-        self.by_guid.len()
+        self.total_symbols
     }
 
     pub fn resolve_instance(&self, doc: &FigDocument, inst_guid: &Guid) -> Option<ResolvedInstance> {
@@ -117,17 +145,22 @@ impl LibraryIndex {
         };
 
         if let Some(sym) = local_sym {
+            let cs_name = out.component_set_name.as_deref();
             let matched = sym
                 .component_key
                 .as_deref()
                 .and_then(|ck| self.by_component_key.get(ck).map(|e| (e, "componentKey")))
                 .or_else(|| {
                     sym.publish_id
-                        .and_then(|pid| self.by_publish_id.get(&pid).map(|e| (e, "publishID")))
+                        .and_then(|pid| self.by_publish_id.get(&pid))
+                        .and_then(|entries| pick_entry(entries, &sym.name, cs_name))
+                        .map(|e| (e, "publishID"))
                 })
                 .or_else(|| {
                     sym.publish_id
-                        .and_then(|pid| self.by_guid.get(&pid).map(|e| (e, "publishID->guid")))
+                        .and_then(|pid| self.by_guid.get(&pid))
+                        .and_then(|entries| pick_entry(entries, &sym.name, cs_name))
+                        .map(|e| (e, "publishID->guid"))
                 });
             if let Some((entry, method)) = matched {
                 out.library_name = Some(entry.library_name.clone());
@@ -165,5 +198,72 @@ impl LibraryIndex {
             }
         }
         (by_key, by_pid, by_pid_guid, other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FigMeta, LoadTimings, MediaStats, VariableTable};
+    use ponte_core::DesignNode;
+
+    fn make_doc(name: &str, nodes: Vec<DesignNode>) -> FigDocument {
+        let guid_to_idx: HashMap<Guid, usize> =
+            nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect();
+        FigDocument {
+            path: format!("{name}.fig"),
+            meta: FigMeta {
+                file_name: Some(name.into()),
+                exported_at: None,
+            },
+            version: 110,
+            origin_file_key: None,
+            nodes,
+            guid_to_idx,
+            blobs: Vec::new(),
+            pages: Vec::new(),
+            internal_canvas: None,
+            variables: VariableTable::default(),
+            media_stats: MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 1,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        }
+    }
+
+    #[test]
+    fn disambiguates_colliding_symbol_guids_across_libraries() {
+        let shared_guid = Guid::new(1, 23);
+
+        let mut sym_a = DesignNode::empty(shared_guid, "SYMBOL");
+        sym_a.name = "Button".into();
+        let lib_a = make_doc("LibA", vec![sym_a]);
+
+        let mut sym_b = DesignNode::empty(shared_guid, "SYMBOL");
+        sym_b.name = "Avatar".into();
+        let lib_b = make_doc("LibB", vec![sym_b]);
+
+        let mut idx = LibraryIndex::new();
+        idx.add_library(&lib_a);
+        idx.add_library(&lib_b);
+        assert_eq!(idx.symbol_count(), 2);
+
+        let mut local_sym = DesignNode::empty(Guid::new(5, 1), "SYMBOL");
+        local_sym.name = "Button".into();
+        local_sym.publish_id = Some(shared_guid);
+
+        let mut inst = DesignNode::empty(Guid::new(5, 2), "INSTANCE");
+        inst.symbol_id = Some(Guid::new(5, 1));
+        let app_doc = make_doc("App", vec![local_sym, inst]);
+
+        let resolved = idx.resolve_instance(&app_doc, &Guid::new(5, 2)).unwrap();
+        assert_eq!(resolved.library_name.as_deref(), Some("LibA"));
+        assert_eq!(resolved.match_method.as_deref(), Some("publishID->guid"));
     }
 }
