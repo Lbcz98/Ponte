@@ -253,6 +253,7 @@ mod tests {
             },
         );
         ws.code_connect = CodeConnectConfig {
+            schema_url: None,
             schema_version: 1,
             aliases: BTreeMap::new(),
             rules: vec![CodeConnectRule {

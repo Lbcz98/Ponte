@@ -19,6 +19,8 @@ pub struct DesignDiff {
     pub added_count: usize,
     pub removed_count: usize,
     pub changed_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub added_sample: Vec<String>,
     pub removed_sample: Vec<String>,
     pub changes: Vec<NodeFieldDiff>,
@@ -50,10 +52,12 @@ fn primary_stroke_color(node: &DesignNode) -> Option<Color> {
 
 #[inline]
 fn f32_differs(a: f32, b: f32, eps: f32) -> bool {
-    if a.is_nan() || b.is_nan() {
-        a.is_nan() != b.is_nan()
-    } else {
-        (a - b).abs() > eps
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => (a - b).abs() > eps,
+        (false, false) => {
+            (a.is_nan() != b.is_nan()) || (a.is_infinite() && a.signum() != b.signum())
+        }
+        _ => true,
     }
 }
 
@@ -250,6 +254,235 @@ fn diff_pair(old: &DesignNode, new: &DesignNode, out: &mut Vec<NodeFieldDiff>) {
             after: "reordered".into(),
         });
     }
+    if old.text_style != new.text_style {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "text_style".into(),
+            before: format_text_style_summary(old.text_style.as_ref()),
+            after: format_text_style_summary(new.text_style.as_ref()),
+        });
+    }
+    if old.blend_mode != new.blend_mode {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "blend_mode".into(),
+            before: old.blend_mode.clone().unwrap_or_default(),
+            after: new.blend_mode.clone().unwrap_or_default(),
+        });
+    }
+    if f32_differs(old.transform.m00, new.transform.m00, 0.001)
+        || f32_differs(old.transform.m01, new.transform.m01, 0.001)
+        || f32_differs(old.transform.m10, new.transform.m10, 0.001)
+        || f32_differs(old.transform.m11, new.transform.m11, 0.001)
+    {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "transform_basis".into(),
+            before: format!(
+                "{:.3},{:.3},{:.3},{:.3}",
+                old.transform.m00, old.transform.m01, old.transform.m10, old.transform.m11
+            ),
+            after: format!(
+                "{:.3},{:.3},{:.3},{:.3}",
+                new.transform.m00, new.transform.m01, new.transform.m10, new.transform.m11
+            ),
+        });
+    }
+    if old.bound_variables != new.bound_variables {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "bound_variables".into(),
+            before: format!("{} bindings", old.bound_variables.len()),
+            after: format!("{} bindings", new.bound_variables.len()),
+        });
+    }
+    // Catch non-solid paint changes (gradients, image/video hashes, blend modes, multi-layer fills/strokes).
+    if !color_differs(oc, nc) && paints_structurally_differ(&old.fills, &new.fills) {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "fills".into(),
+            before: format!("{} fills", old.fills.len()),
+            after: format!("{} fills", new.fills.len()),
+        });
+    }
+    if !color_differs(os, ns) && paints_structurally_differ(&old.strokes, &new.strokes) {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "strokes".into(),
+            before: format!("{} strokes", old.strokes.len()),
+            after: format!("{} strokes", new.strokes.len()),
+        });
+    }
+}
+
+fn format_text_style_summary(ts: Option<&ponte_core::TextStyle>) -> String {
+    let Some(t) = ts else {
+        return String::new();
+    };
+    let weight = t
+        .font_weight
+        .map(|w| w.to_string())
+        .unwrap_or_default();
+    let size = t
+        .font_size
+        .map(|s| format!("{s:.1}px"))
+        .unwrap_or_default();
+    format!(
+        "{} {} {}",
+        t.font_family.as_deref().unwrap_or(""),
+        weight,
+        size
+    )
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+fn matrix_differs(a: Option<ponte_core::Matrix2D>, b: Option<ponte_core::Matrix2D>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(ma), Some(mb)) => {
+            f32_differs(ma.m00, mb.m00, 0.001)
+                || f32_differs(ma.m01, mb.m01, 0.001)
+                || f32_differs(ma.m02, mb.m02, 0.1)
+                || f32_differs(ma.m10, mb.m10, 0.001)
+                || f32_differs(ma.m11, mb.m11, 0.001)
+                || f32_differs(ma.m12, mb.m12, 0.1)
+        }
+        _ => true,
+    }
+}
+
+fn stops_differ(a: &[ponte_core::ColorStop], b: &[ponte_core::ColorStop]) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(sa, sb)| {
+            f32_differs(sa.position, sb.position, 0.001)
+                || color_differs(Some(sa.color), Some(sb.color))
+        })
+}
+
+fn paint_differs(a: &Paint, b: &Paint) -> bool {
+    match (a, b) {
+        (
+            Paint::Solid {
+                color: ca,
+                opacity: oa,
+                visible: va,
+                blend_mode: bma,
+                variable_ref: vra,
+            },
+            Paint::Solid {
+                color: cb,
+                opacity: ob,
+                visible: vb,
+                blend_mode: bmb,
+                variable_ref: vrb,
+            },
+        ) => {
+            va != vb
+                || bma != bmb
+                || vra != vrb
+                || f32_differs(*oa, *ob, 0.004)
+                || color_differs(Some(*ca), Some(*cb))
+        }
+        (
+            Paint::GradientLinear {
+                stops: sa,
+                opacity: oa,
+                visible: va,
+                transform: ta,
+            },
+            Paint::GradientLinear {
+                stops: sb,
+                opacity: ob,
+                visible: vb,
+                transform: tb,
+            },
+        )
+        | (
+            Paint::GradientRadial {
+                stops: sa,
+                opacity: oa,
+                visible: va,
+                transform: ta,
+            },
+            Paint::GradientRadial {
+                stops: sb,
+                opacity: ob,
+                visible: vb,
+                transform: tb,
+            },
+        )
+        | (
+            Paint::GradientAngular {
+                stops: sa,
+                opacity: oa,
+                visible: va,
+                transform: ta,
+            },
+            Paint::GradientAngular {
+                stops: sb,
+                opacity: ob,
+                visible: vb,
+                transform: tb,
+            },
+        ) => va != vb || f32_differs(*oa, *ob, 0.004) || stops_differ(sa, sb) || matrix_differs(*ta, *tb),
+        (
+            Paint::Image {
+                hash: ha,
+                opacity: oa,
+                visible: va,
+                scale_mode: sma,
+                transform: ta,
+            },
+            Paint::Image {
+                hash: hb,
+                opacity: ob,
+                visible: vb,
+                scale_mode: smb,
+                transform: tb,
+            },
+        ) => {
+            va != vb
+                || ha != hb
+                || sma != smb
+                || f32_differs(*oa, *ob, 0.004)
+                || matrix_differs(*ta, *tb)
+        }
+        (
+            Paint::Video {
+                hash: ha,
+                opacity: oa,
+                visible: va,
+            },
+            Paint::Video {
+                hash: hb,
+                opacity: ob,
+                visible: vb,
+            },
+        ) => va != vb || ha != hb || f32_differs(*oa, *ob, 0.004),
+        (
+            Paint::Other {
+                paint_type: ta,
+                visible: va,
+            },
+            Paint::Other {
+                paint_type: tb,
+                visible: vb,
+            },
+        ) => va != vb || ta != tb,
+        _ => true,
+    }
+}
+
+fn paints_structurally_differ(a: &[Paint], b: &[Paint]) -> bool {
+    a.len() != b.len() || a.iter().zip(b).any(|(pa, pb)| paint_differs(pa, pb))
 }
 
 pub fn diff_documents(old_doc: &FigDocument, new_doc: &FigDocument, max_items: usize) -> DesignDiff {
@@ -280,14 +513,16 @@ pub fn diff_documents(old_doc: &FigDocument, new_doc: &FigDocument, max_items: u
 
     let mut changes = Vec::new();
     let mut changed_count = 0usize;
+    let mut truncated = false;
     for g in old_guids.intersection(&new_guids) {
         if let (Some(a), Some(b)) = (old_doc.get_node(g), new_doc.get_node(g)) {
             let before_len = changes.len();
             diff_pair(a, b, &mut changes);
             if changes.len() > before_len {
                 changed_count += 1;
-                if changes.len() >= max_items {
+                if changes.len() > max_items {
                     changes.truncate(max_items);
+                    truncated = true;
                 }
             }
         }
@@ -297,6 +532,7 @@ pub fn diff_documents(old_doc: &FigDocument, new_doc: &FigDocument, max_items: u
         added_count,
         removed_count,
         changed_count,
+        truncated,
         added_sample,
         removed_sample,
         changes,
@@ -361,6 +597,7 @@ pub fn diff_subtrees(doc: &FigDocument, guid_a: Guid, guid_b: Guid) -> Result<De
         added_count: 0,
         removed_count: 0,
         changed_count: 0,
+        truncated: false,
         added_sample: Vec::new(),
         removed_sample: Vec::new(),
         changes: Vec::new(),
@@ -481,5 +718,32 @@ mod tests {
         let sub = diff_subtrees(&doc, Guid::new(10, 1), Guid::new(20, 1)).unwrap();
         assert!(sub.changed_count >= 1);
         assert!(sub.changes.iter().any(|c| c.field == "text"));
+    }
+
+    #[test]
+    fn diff_detects_text_style_nan_vs_inf_and_sets_truncated_flag() {
+        let mut t1 = DesignNode::empty(Guid::new(5, 1), "TEXT");
+        t1.text_style = Some(ponte_core::TextStyle {
+            font_family: Some("Inter".into()),
+            font_weight: Some(400),
+            font_size: Some(16.0),
+            ..Default::default()
+        });
+        let mut t2 = t1.clone();
+        t2.text_style.as_mut().unwrap().font_size = Some(20.0);
+        t2.blend_mode = Some("MULTIPLY".into());
+        t2.width = f32::INFINITY;
+        t1.width = f32::NAN;
+
+        let d = diff_documents(&make_doc(vec![t1.clone()]), &make_doc(vec![t2.clone()]), 10);
+        assert!(!d.truncated);
+        let fields: Vec<&str> = d.changes.iter().map(|c| c.field.as_str()).collect();
+        assert!(fields.contains(&"text_style"), "fields={fields:?}");
+        assert!(fields.contains(&"blend_mode"), "fields={fields:?}");
+        assert!(fields.contains(&"size"), "fields={fields:?}");
+
+        let d_trunc = diff_documents(&make_doc(vec![t1]), &make_doc(vec![t2]), 1);
+        assert!(d_trunc.truncated);
+        assert_eq!(d_trunc.changes.len(), 1);
     }
 }

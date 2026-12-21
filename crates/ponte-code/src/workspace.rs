@@ -79,6 +79,21 @@ impl DesignSystemWorkspace {
             if existing.props.is_empty() {
                 existing.props = incoming.props;
             }
+            for w in incoming.when_to_use {
+                if !existing.when_to_use.contains(&w) {
+                    existing.when_to_use.push(w);
+                }
+            }
+            for w in incoming.when_not_to_use {
+                if !existing.when_not_to_use.contains(&w) {
+                    existing.when_not_to_use.push(w);
+                }
+            }
+            for st in incoming.states {
+                if !existing.states.contains(&st) {
+                    existing.states.push(st);
+                }
+            }
             for st in incoming.stories {
                 if !existing
                     .stories

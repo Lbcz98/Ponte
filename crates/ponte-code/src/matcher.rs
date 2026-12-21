@@ -85,17 +85,21 @@ pub fn parse_color(input: &str) -> Option<Color> {
 
 fn parse_rgb_channel(s: &str) -> Option<f32> {
     if let Some(p) = s.strip_suffix('%') {
-        Some((p.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+        let v = p.trim().parse::<f32>().ok()?;
+        v.is_finite().then(|| (v / 100.0).clamp(0.0, 1.0))
     } else {
-        Some((s.trim().parse::<f32>().ok()? / 255.0).clamp(0.0, 1.0))
+        let v = s.trim().parse::<f32>().ok()?;
+        v.is_finite().then(|| (v / 255.0).clamp(0.0, 1.0))
     }
 }
 
 fn parse_alpha(s: &str) -> Option<f32> {
     if let Some(p) = s.strip_suffix('%') {
-        Some((p.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+        let v = p.trim().parse::<f32>().ok()?;
+        v.is_finite().then(|| (v / 100.0).clamp(0.0, 1.0))
     } else {
-        Some(s.trim().parse::<f32>().ok()?.clamp(0.0, 1.0))
+        let v = s.trim().parse::<f32>().ok()?;
+        v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 }
 
@@ -123,13 +127,14 @@ fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
 /// Parse `16px` or `1rem` into pixels using `root_font_size`.
 pub fn parse_dimension_px(input: &str, root_font_size: f32) -> Option<f32> {
     let s = input.trim().to_ascii_lowercase();
-    if let Some(v) = s.strip_suffix("px") {
-        v.trim().parse::<f32>().ok()
+    let val = if let Some(v) = s.strip_suffix("px") {
+        v.trim().parse::<f32>().ok()?
     } else if let Some(v) = s.strip_suffix("rem") {
-        v.trim().parse::<f32>().ok().map(|r| r * root_font_size)
+        v.trim().parse::<f32>().ok()? * root_font_size
     } else {
-        s.parse::<f32>().ok()
-    }
+        s.parse::<f32>().ok()?
+    };
+    val.is_finite().then_some(val)
 }
 
 fn srgb_to_linear(c: f64) -> f64 {
@@ -483,5 +488,13 @@ mod tests {
         assert_eq!(m.css_var.as_deref(), Some("--blue-500"));
         assert_eq!(m.tailwind_class.as_deref(), Some("bg-blue-500"));
         assert!(m.distance.unwrap() < 0.01);
+    }
+
+    #[test]
+    fn rejects_non_finite_dimensions_and_colors() {
+        assert!(parse_dimension_px("nanpx", 16.0).is_none());
+        assert!(parse_dimension_px("infrem", 16.0).is_none());
+        assert!(parse_color("rgb(nan,0,0)").is_none());
+        assert!(parse_color("rgba(10, 20, 30, nan)").is_none());
     }
 }

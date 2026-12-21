@@ -1153,7 +1153,7 @@ impl PonteApp {
                 match export_node_svg(&self.doc, &node.guid) {
                     Ok(svg) => {
                         let out = export_path(node.guid, "svg");
-                        match fs::write(&out, svg) {
+                        match safe_write_export(&out, svg.as_bytes()) {
                             Ok(()) => {
                                 self.status_msg = Some(format!("Saved {}", out.display()));
                             }
@@ -1173,11 +1173,28 @@ impl PonteApp {
                     2.0,
                     Color::new(0.0, 0.0, 0.0, 0.0),
                 ) {
-                    Ok((png, _stats)) => {
+                    Ok((png, stats)) => {
                         let out = export_path(node.guid, "png");
-                        match fs::write(&out, png) {
+                        match safe_write_export(&out, &png) {
                             Ok(()) => {
-                                self.status_msg = Some(format!("Saved {}", out.display()));
+                                let warn_total = stats.nodes_skipped_depth
+                                    + stats.missing_symbols
+                                    + stats.paint_failures
+                                    + stats.glyph_failures
+                                    + stats.dropped_vectors;
+                                if warn_total > 0 {
+                                    self.status_msg = Some(format!(
+                                        "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={})",
+                                        out.display(),
+                                        stats.nodes_skipped_depth,
+                                        stats.missing_symbols,
+                                        stats.paint_failures,
+                                        stats.glyph_failures,
+                                        stats.dropped_vectors
+                                    ));
+                                } else {
+                                    self.status_msg = Some(format!("Saved {}", out.display()));
+                                }
                             }
                             Err(e) => self.status_msg = Some(format!("Save failed: {e}")),
                         }
@@ -1297,10 +1314,16 @@ impl PonteApp {
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.edit_fill_buf);
             if ui.button("Apply Fill").clicked() {
-                if let Some(c) = parse_color(&self.edit_fill_buf) {
+                if let Some(c) = parse_color(&self.edit_fill_buf)
+                    .filter(|c| c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite())
+                {
                     self.edit_gesture_open = None;
                     let mut new_fills = node.fills.clone();
-                    if let Some(existing) = new_fills.iter_mut().find(|p| matches!(p, Paint::Solid { .. })) {
+                    if let Some(existing) = new_fills
+                        .iter_mut()
+                        .rev()
+                        .find(|p| matches!(p, Paint::Solid { visible: true, .. }))
+                    {
                         if let Paint::Solid { color, .. } = existing {
                             *color = c;
                         }
@@ -1401,17 +1424,19 @@ fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32,
 }
 
 fn shift_node_bounds_preview(doc: &mut FigDocument, guid: Guid, dx: f32, dy: f32) {
-    let Some(&idx) = doc.guid_to_idx.get(&guid) else {
-        return;
-    };
-    let children = {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![guid];
+    while let Some(g) = stack.pop() {
+        if !visited.insert(g) {
+            continue;
+        }
+        let Some(&idx) = doc.guid_to_idx.get(&g) else {
+            continue;
+        };
         let node = &mut doc.nodes[idx];
         node.abs_bounds.x += dx;
         node.abs_bounds.y += dy;
-        node.children.clone()
-    };
-    for cg in children {
-        shift_node_bounds_preview(doc, cg, dx, dy);
+        stack.extend(node.children.iter().copied());
     }
 }
 
@@ -1430,8 +1455,20 @@ fn trim_rem(rem: f32) -> String {
 }
 
 fn export_path(guid: Guid, ext: &str) -> PathBuf {
-    let safe = format!("{}-{}", guid.session_id, guid.local_id);
+    let safe = format!("{}-{}-{}", std::process::id(), guid.session_id, guid.local_id);
     std::env::temp_dir().join(format!("ponte-export-{safe}.{ext}"))
+}
+
+fn safe_write_export(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write through symlink",
+        ));
+    }
+    fs::write(path, bytes)
 }
 
 fn short_type_tag(node_type: &str) -> &'static str {

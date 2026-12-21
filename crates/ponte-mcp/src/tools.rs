@@ -180,11 +180,40 @@ fn fit_node_spec_json(payload: &mut Value, max_bytes: usize) -> Result<String> {
     if rendered.len() <= max_bytes {
         return Ok(rendered);
     }
-    // Last resort: drop large arrays while remaining valid JSON.
+    // Last resort: drop large arrays and truncate huge strings while remaining valid JSON.
     for key in ["children", "fills", "effects"] {
         if let Some(arr) = payload.get_mut(key).and_then(Value::as_array_mut) {
             arr.clear();
         }
+    }
+    rendered = serde_json::to_string_pretty(payload)?;
+    if rendered.len() <= max_bytes {
+        return Ok(rendered);
+    }
+    for key in ["text", "name"] {
+        let truncated = payload.get(key).and_then(Value::as_str).and_then(|s| {
+            if s.len() > 256 {
+                let mut end = 256;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Some(format!("{}…", &s[..end]))
+            } else {
+                None
+            }
+        });
+        if let Some(t) = truncated {
+            payload[key] = json!(t);
+            payload[format!("{key}_truncated")] = json!(true);
+        }
+    }
+    rendered = serde_json::to_string_pretty(payload)?;
+    if rendered.len() <= max_bytes {
+        return Ok(rendered);
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("snippets");
+        obj.remove("bound_variables");
     }
     Ok(serde_json::to_string_pretty(payload)?)
 }
@@ -338,16 +367,29 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
             .and_then(Value::as_str)
             .ok_or_else(|| PonteError::InvalidArgument("Missing 'node_id'".into()))?
             .parse()?;
-        let scale = args
-            .get("scale")
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0)
-            .clamp(0.25, 2.0) as f32;
-        let bg_hex = args
-            .get("background")
-            .and_then(Value::as_str)
-            .unwrap_or("#141414");
-        let bg = parse_color(bg_hex).unwrap_or(ponte_core::Color::new(0.08, 0.08, 0.08, 1.0));
+        let scale = match args.get("scale") {
+            None | Some(Value::Null) => 1.0f32,
+            Some(v) => {
+                let s = v.as_f64().ok_or_else(|| {
+                    PonteError::InvalidArgument("'scale' must be a number".into())
+                })?;
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(PonteError::InvalidArgument(
+                        "'scale' must be a finite positive number".into(),
+                    ));
+                }
+                s.clamp(0.25, 2.0) as f32
+            }
+        };
+        let bg = match args.get("background") {
+            None | Some(Value::Null) => ponte_core::Color::new(0.08, 0.08, 0.08, 1.0),
+            Some(v) => {
+                let bg_hex = v.as_str().ok_or_else(|| {
+                    PonteError::InvalidArgument("'background' must be a color string".into())
+                })?;
+                parse_color(bg_hex).ok_or_else(|| PonteError::InvalidColor(bg_hex.to_string()))?
+            }
+        };
         let out_path = args.get("out_path").and_then(Value::as_str);
         let return_base64 = args
             .get("return_base64")
@@ -468,6 +510,21 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
+    call_tool_inner(state, name, args, false)
+}
+
+/// Internal entry point for CLI commands that need full, untruncated JSON specs.
+/// Never reachable from MCP JSON-RPC client arguments.
+pub fn call_tool_unbounded(state: &McpState, name: &str, args: &Value) -> Result<String> {
+    call_tool_inner(state, name, args, true)
+}
+
+fn call_tool_inner(
+    state: &McpState,
+    name: &str,
+    args: &Value,
+    allow_unbounded: bool,
+) -> Result<String> {
     match name {
         "ponte_workspace_overview" => {
             let (by_key, by_pid, by_pg, other) = state.libs.summarize_matches(&state.doc);
@@ -643,9 +700,9 @@ pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
 
             let children = state
                 .doc
-                .outline(Some(guid), None, child_depth, 20)
-                .ok()
-                .and_then(|v| v.into_iter().next())
+                .outline(Some(guid), None, child_depth, 20)?
+                .into_iter()
+                .next()
                 .map(|o| o.children)
                 .unwrap_or_default();
 
@@ -670,11 +727,7 @@ pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
                 "snippets": snippets,
                 "children": children,
             });
-            let unbounded = args
-                .get("_unbounded")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if unbounded {
+            if allow_unbounded {
                 Ok(serde_json::to_string_pretty(&payload)?)
             } else {
                 fit_node_spec_json(&mut payload, NODE_SPEC_CHAR_BUDGET)
@@ -694,7 +747,20 @@ pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
             Ok(serde_json::to_string_pretty(&state.doc.measure(from, to)?)?)
         }
         "ponte_get_tokens" => {
-            let source = args.get("source").and_then(Value::as_str).unwrap_or("all");
+            let source = match args.get("source") {
+                None | Some(Value::Null) => "all",
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        PonteError::InvalidArgument("'source' must be a string".into())
+                    })?;
+                    if !matches!(s, "all" | "figma" | "ds") {
+                        return Err(PonteError::InvalidArgument(format!(
+                            "Invalid 'source' '{s}': expected 'all', 'figma', or 'ds'"
+                        )));
+                    }
+                    s
+                }
+            };
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
@@ -707,12 +773,20 @@ pub fn call_tool(state: &McpState, name: &str, args: &Value) -> Result<String> {
                 } else if let Some(px) =
                     parse_dimension_px(nearest, state.ds.platform.root_font_size)
                 {
-                    let cat = match args.get("category").and_then(Value::as_str) {
-                        Some("radius") => TokenCategory::Radius,
-                        Some("fontSize") => TokenCategory::FontSize,
-                        Some("borderWidth") => TokenCategory::BorderWidth,
-                        Some("size") => TokenCategory::Size,
-                        _ => TokenCategory::Spacing,
+                    let cat = match args.get("category") {
+                        None | Some(Value::Null) => TokenCategory::Spacing,
+                        Some(v) => match v.as_str() {
+                            Some("spacing") => TokenCategory::Spacing,
+                            Some("radius") => TokenCategory::Radius,
+                            Some("fontSize") => TokenCategory::FontSize,
+                            Some("borderWidth") => TokenCategory::BorderWidth,
+                            Some("size") => TokenCategory::Size,
+                            other => {
+                                return Err(PonteError::InvalidArgument(format!(
+                                    "Invalid 'category' {other:?}: expected spacing, radius, fontSize, borderWidth, or size"
+                                )));
+                            }
+                        },
                     };
                     json!(match_dimension(&state.ds, cat, px))
                 } else {
@@ -1019,5 +1093,26 @@ mod tests {
         let out = fit_node_spec_json(&mut payload, 400).unwrap();
         let parsed: Value = serde_json::from_str(&out).expect("truncated output must be valid JSON");
         assert_eq!(parsed["truncated"], true);
+    }
+
+    #[test]
+    fn fit_node_spec_json_truncates_huge_name_and_text_fields() {
+        let mut payload = json!({
+            "guid": "1:2",
+            "name": "A".repeat(30_000),
+            "text": "B".repeat(30_000),
+            "children": [],
+            "fills": [],
+            "effects": [],
+        });
+        let out = fit_node_spec_json(&mut payload, NODE_SPEC_CHAR_BUDGET).unwrap();
+        assert!(
+            out.len() <= NODE_SPEC_CHAR_BUDGET,
+            "expected <= {NODE_SPEC_CHAR_BUDGET}, got {}",
+            out.len()
+        );
+        let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["name_truncated"], true);
     }
 }

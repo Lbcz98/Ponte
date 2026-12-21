@@ -414,9 +414,9 @@ pub fn apply_override_chain_with_props<'a>(
         0 => Cow::Borrowed(&[]),
         1 => Cow::Borrowed(assign_slices[0]),
         _ => {
-            // assign_slices is innermost-first; iterate in reverse so outer overwrites inner.
+            // assign_slices is innermost-first; iterate forward so outer overwrites inner.
             let mut merged: Vec<ComponentPropAssignment> = Vec::new();
-            for slice in assign_slices.into_iter().rev() {
+            for slice in assign_slices {
                 for assign in slice {
                     if let Some(existing) = merged.iter_mut().find(|a| a.def_id == assign.def_id) {
                         existing.value = assign.value.clone();
@@ -622,5 +622,50 @@ mod tests {
         assert_eq!(eff.text, Some("Outer"));
         assert!(eff.derived_glyphs.is_empty());
         assert!(matches!(eff.fills.first(), Some(Paint::Solid { color, .. }) if color.r == 1.0));
+    }
+
+    #[test]
+    fn nested_component_prop_assignment_prefers_outer_over_inner() {
+        let def_id = Guid::new(9, 1);
+        let inner_inst_ok = Guid::new(10, 1);
+
+        let mut outer = DesignNode::empty(Guid::new(1, 1), "INSTANCE");
+        outer.symbol_overrides.push(SymbolOverride {
+            guid_path: vec![inner_inst_ok],
+            component_prop_assignments: vec![ComponentPropAssignment {
+                def_id,
+                value: ComponentPropVal::Text("outer".into()),
+            }],
+            ..Default::default()
+        });
+
+        let mut inner = DesignNode::empty(Guid::new(2, 1), "INSTANCE");
+        inner.override_key = Some(inner_inst_ok);
+        let mut inner_self = DesignNode::empty(Guid::new(2, 2), "INSTANCE");
+        inner_self.override_key = Some(inner_inst_ok);
+        inner.symbol_overrides.push(SymbolOverride {
+            guid_path: vec![inner_inst_ok],
+            component_prop_assignments: vec![ComponentPropAssignment {
+                def_id,
+                value: ComponentPropVal::Text("inner".into()),
+            }],
+            ..Default::default()
+        });
+
+        let root_chain = OverrideChain::root(InstanceOverrideMap::from_instance(&outer));
+        let nested_chain = root_chain.push_nested(&inner, 0);
+        let empty_props = ComponentPropMap::new();
+        let eff = apply_override_chain_with_props(
+            &inner_self,
+            &[inner_inst_ok],
+            &nested_chain,
+            &empty_props,
+        );
+        let val = eff
+            .component_prop_assignments
+            .iter()
+            .find(|a| a.def_id == def_id)
+            .map(|a| &a.value);
+        assert_eq!(val, Some(&ComponentPropVal::Text("outer".into())));
     }
 }
