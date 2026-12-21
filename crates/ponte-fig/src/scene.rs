@@ -97,6 +97,45 @@ impl FigDocument {
             guid_to_idx.insert(n.guid, i);
         }
 
+        // Break any parent-pointer cycle (including multi-node cycles like A <-> B)
+        // before building children lists so tree traversals are always acyclic.
+        let mut parent_state = vec![0u8; nodes.len()];
+        for start in 0..nodes.len() {
+            if parent_state[start] != 0 {
+                continue;
+            }
+            let mut chain: Vec<usize> = Vec::new();
+            let mut cur = start;
+            loop {
+                if parent_state[cur] == 2 {
+                    break;
+                }
+                if parent_state[cur] == 1 {
+                    // cur closes a cycle; break the edge from the previous node in the chain.
+                    if let Some(&prev) = chain.last() {
+                        nodes[prev].parent = None;
+                    }
+                    break;
+                }
+                parent_state[cur] = 1;
+                chain.push(cur);
+                if let Some(pg) = nodes[cur].parent
+                    && let Some(&pidx) = guid_to_idx.get(&pg)
+                {
+                    if pidx == cur {
+                        nodes[cur].parent = None;
+                        break;
+                    }
+                    cur = pidx;
+                } else {
+                    break;
+                }
+            }
+            for idx in chain {
+                parent_state[idx] = 2;
+            }
+        }
+
         // Build ordered children lists sorted by Figma's fractional sort_position string.
         let mut children_map: HashMap<usize, Vec<(String, usize)>> = HashMap::new();
         for (i, n) in nodes.iter().enumerate() {

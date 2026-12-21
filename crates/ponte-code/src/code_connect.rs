@@ -20,15 +20,28 @@ pub struct CodeConnectRule {
 }
 
 /// Configurable Open Code Connect file (`.ponte/code-connect.json` or `--code-connect <path>`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeConnectConfig {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema_url: Option<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub rules: Vec<CodeConnectRule>,
+}
+
+impl Default for CodeConnectConfig {
+    fn default() -> Self {
+        Self {
+            schema_url: None,
+            schema_version: 1,
+            aliases: BTreeMap::new(),
+            rules: Vec::new(),
+        }
+    }
 }
 
 fn default_schema_version() -> u32 {
@@ -41,8 +54,19 @@ pub fn load_code_connect(
     workspace: &mut DesignSystemWorkspace,
 ) -> Result<()> {
     let path = path.as_ref();
-    let text = fs::read_to_string(path)?;
-    let cfg: CodeConnectConfig = serde_json::from_str(&text)?;
+    let raw = fs::read_to_string(path).map_err(|e| {
+        ponte_core::PonteError::DesignSystem(format!(
+            "Failed to read code-connect config {}: {e}",
+            path.display()
+        ))
+    })?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let cfg: CodeConnectConfig = serde_json::from_str(text).map_err(|e| {
+        ponte_core::PonteError::DesignSystem(format!(
+            "Invalid JSON in code-connect config {}: {e}",
+            path.display()
+        ))
+    })?;
     if cfg.schema_version != 1 {
         return Err(ponte_core::PonteError::DesignSystem(format!(
             "Unsupported code-connect schemaVersion {} in {}",
@@ -56,11 +80,36 @@ pub fn load_code_connect(
 }
 
 /// Auto-load `<root>/.ponte/code-connect.json` if present without erroring when absent.
+/// Rejects symlinks that resolve outside `<root>`.
 pub fn try_load_default_code_connect(
     root: impl AsRef<Path>,
     workspace: &mut DesignSystemWorkspace,
 ) -> Result<()> {
-    let candidate = root.as_ref().join(".ponte/code-connect.json");
+    let root = root.as_ref();
+    let candidate = root.join(".ponte/code-connect.json");
+    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        let root_canon = fs::canonicalize(root).map_err(|e| {
+            ponte_core::PonteError::DesignSystem(format!(
+                "Failed to resolve root {}: {e}",
+                root.display()
+            ))
+        })?;
+        let cand_canon = fs::canonicalize(&candidate).map_err(|e| {
+            ponte_core::PonteError::DesignSystem(format!(
+                "Broken code-connect symlink {}: {e}",
+                candidate.display()
+            ))
+        })?;
+        if !cand_canon.starts_with(&root_canon) {
+            return Err(ponte_core::PonteError::DesignSystem(format!(
+                "Refusing code-connect symlink escaping repo root: {}",
+                candidate.display()
+            )));
+        }
+    }
     if candidate.is_file() {
         load_code_connect(candidate, workspace)?;
     }

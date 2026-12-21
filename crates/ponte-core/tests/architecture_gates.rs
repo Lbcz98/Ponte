@@ -56,17 +56,29 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         .filter_map(Value::as_str)
         .collect();
 
+    let mut actual_ws_crates = BTreeSet::new();
     for pkg in packages {
         let pkg_id = pkg["id"].as_str().unwrap_or("");
         if !workspace_member_ids.contains(pkg_id) {
             continue;
         }
         let name = pkg["name"].as_str().expect("package missing name");
+        actual_ws_crates.insert(name);
         let allowed = allowed_workspace_deps.get(name).unwrap_or_else(|| {
             panic!(
                 "Workspace crate '{name}' is not registered in architecture_gates.rs allowed_workspace_deps"
             )
         });
+
+        // Verify workspace lint inheritance (`unsafe_code = "forbid"`).
+        let manifest_path = Path::new(pkg["manifest_path"].as_str().expect("missing manifest_path"));
+        let manifest_text =
+            std::fs::read_to_string(manifest_path).expect("failed to read crate Cargo.toml");
+        assert!(
+            manifest_text.contains("[lints]") && manifest_text.contains("workspace = true"),
+            "crate '{name}' must inherit workspace lints ([lints] workspace = true) in {}",
+            manifest_path.display()
+        );
 
         let deps = pkg["dependencies"]
             .as_array()
@@ -80,13 +92,13 @@ fn crate_dependency_dag_and_third_party_boundaries() {
             }
 
             // Third-party ownership boundaries.
-            if dep_name == "skia-safe" {
+            if matches!(dep_name, "skia-safe" | "skia-bindings") {
                 assert_eq!(
                     name, "ponte-render",
-                    "skia-safe is only allowed in ponte-render, found in {name}"
+                    "{dep_name} is only allowed in ponte-render, found in {name}"
                 );
             }
-            if matches!(dep_name, "eframe" | "egui") {
+            if matches!(dep_name, "eframe" | "egui" | "egui_extras" | "wgpu") {
                 assert_eq!(
                     name, "ponte-app",
                     "{dep_name} is only allowed in ponte-app, found in {name}"
@@ -116,6 +128,10 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                     "zip is only allowed in ponte-fig, found in {name}"
                 );
             }
+            assert!(
+                !matches!(dep_name, "reqwest" | "ureq" | "hyper-util"),
+                "outbound HTTP client '{dep_name}' is not allowed in offline crate '{name}'"
+            );
         }
 
         let expected_ws_deps: BTreeSet<&str> = allowed.iter().copied().collect();
@@ -124,4 +140,10 @@ fn crate_dependency_dag_and_third_party_boundaries() {
             "workspace dependencies mismatch for crate '{name}'"
         );
     }
+
+    let expected_ws_crates: BTreeSet<&str> = allowed_workspace_deps.keys().copied().collect();
+    assert_eq!(
+        actual_ws_crates, expected_ws_crates,
+        "workspace crate set must match the exact 7 registered crates"
+    );
 }

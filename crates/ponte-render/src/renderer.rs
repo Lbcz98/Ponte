@@ -20,6 +20,7 @@ use crate::path::{commands_blob_to_path, node_fill_paths, node_rrect};
 use crate::text::{draw_text_node, GlyphPathCache};
 
 const MAX_TREE_DEPTH: usize = 64;
+const MAX_TOTAL_NODES: usize = 250_000;
 
 #[inline]
 fn is_matrix_finite(m: Matrix2D) -> bool {
@@ -103,6 +104,7 @@ struct DrawCtx<'a> {
     image_cache: &'a mut ImageCache,
     glyph_cache: &'a mut GlyphPathCache,
     expanding_symbols: Vec<Guid>,
+    nodes_visited: usize,
     nodes_drawn: usize,
     nodes_skipped_depth: usize,
     missing_symbols: usize,
@@ -193,7 +195,8 @@ fn draw_node_recursive(
     tree_depth: usize,
     instance_depth: usize,
 ) {
-    if tree_depth > MAX_TREE_DEPTH {
+    ctx.nodes_visited += 1;
+    if tree_depth > MAX_TREE_DEPTH || ctx.nodes_visited > MAX_TOTAL_NODES {
         ctx.nodes_skipped_depth += 1;
         return;
     }
@@ -203,6 +206,7 @@ fn draw_node_recursive(
         return;
     }
     if !eff.width.is_finite() || !eff.height.is_finite() || !is_matrix_finite(eff.transform) {
+        ctx.dropped_vectors += 1;
         return;
     }
 
@@ -436,15 +440,19 @@ fn draw_strokes(
     stroke_geo: &[ponte_core::GeometryRef],
 ) {
     if !stroke_geo.is_empty() {
-        let decoded_paths: Vec<skia_safe::Path> = stroke_geo
-            .iter()
-            .filter_map(|g| {
-                ctx.doc
-                    .blobs
-                    .get(g.blob_index as usize)
-                    .and_then(|blob| commands_blob_to_path(blob))
-            })
-            .collect();
+        let mut decoded_paths = Vec::with_capacity(stroke_geo.len());
+        for g in stroke_geo {
+            if let Some(p) = ctx
+                .doc
+                .blobs
+                .get(g.blob_index as usize)
+                .and_then(|blob| commands_blob_to_path(blob))
+            {
+                decoded_paths.push(p);
+            } else {
+                ctx.dropped_vectors += 1;
+            }
+        }
         for stroke in strokes {
             if let Some(sp) = build_sk_paint(
                 stroke,
@@ -512,7 +520,11 @@ fn draw_children_with_masks(
 
         if child.is_mask {
             let eff = apply_override_chain_with_props(child, &child_path, overrides, active_props);
-            if eff.visible && is_matrix_finite(eff.transform) {
+            if eff.visible
+                && is_matrix_finite(eff.transform)
+                && eff.width.is_finite()
+                && eff.height.is_finite()
+            {
                 let paths = node_fill_paths(ctx.doc, child, eff.width, eff.height, eff.fill_geometry);
                 if !paths.is_empty() {
                     let mut pb = PathBuilder::new();
@@ -565,16 +577,14 @@ pub fn render_node_to_png(
     let node = doc
         .get_node(&guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
-    let nw = if node.width.is_finite() {
-        node.width.max(1.0)
-    } else {
-        1.0
-    };
-    let nh = if node.height.is_finite() {
-        node.height.max(1.0)
-    } else {
-        1.0
-    };
+    if !node.width.is_finite() || !node.height.is_finite() {
+        return Err(PonteError::Render(format!(
+            "Node {guid} has non-finite dimensions ({}, {})",
+            node.width, node.height
+        )));
+    }
+    let nw = node.width.max(1.0);
+    let nh = node.height.max(1.0);
     let req_s = if scale.is_finite() {
         scale.clamp(0.1, 4.0)
     } else {
@@ -597,6 +607,7 @@ pub fn render_node_to_png(
         image_cache,
         glyph_cache,
         expanding_symbols: Vec::new(),
+        nodes_visited: 0,
         nodes_drawn: 0,
         nodes_skipped_depth: 0,
         missing_symbols: 0,
@@ -692,6 +703,7 @@ pub fn render_viewport_rgba(
         image_cache,
         glyph_cache,
         expanding_symbols: Vec::new(),
+        nodes_visited: 0,
         nodes_drawn: 0,
         nodes_skipped_depth: 0,
         missing_symbols: 0,
@@ -790,9 +802,22 @@ pub fn hit_test_with_slop(
         }
         return None;
     }
-    hit_test_deep(doc, page, world_x, world_y, slop, Matrix2D::identity())
+    let mut ancestors = Vec::with_capacity(16);
+    ancestors.push(page.guid);
+    let mut budget = MAX_TOTAL_NODES;
+    hit_test_deep(
+        doc,
+        page,
+        world_x,
+        world_y,
+        slop,
+        Matrix2D::identity(),
+        &mut ancestors,
+        &mut budget,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit_test_deep(
     doc: &FigDocument,
     node: &DesignNode,
@@ -800,8 +825,20 @@ fn hit_test_deep(
     wy: f32,
     slop: f32,
     _parent_xf: Matrix2D,
+    ancestors: &mut Vec<Guid>,
+    budget: &mut usize,
 ) -> Option<Guid> {
+    if ancestors.len() > MAX_TREE_DEPTH || *budget == 0 {
+        return None;
+    }
     for cg in node.children.iter().rev() {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if ancestors.contains(cg) {
+            continue;
+        }
         let Some(child) = doc.get_node(cg) else {
             continue;
         };
@@ -809,8 +846,11 @@ fn hit_test_deep(
             continue;
         }
         if point_in_rect_slop(wx, wy, child.abs_bounds, slop) {
-            if let Some(inner) = hit_test_deep(doc, child, wx, wy, slop, child.transform) {
-                return Some(inner);
+            ancestors.push(child.guid);
+            let inner = hit_test_deep(doc, child, wx, wy, slop, child.transform, ancestors, budget);
+            ancestors.pop();
+            if inner.is_some() {
+                return inner;
             }
             return Some(child.guid);
         }
@@ -1707,5 +1747,56 @@ mod tests {
             hit_test_with_slop(&doc, page_id, 50.0, 52.0, true, 3.0),
             Some(line_id)
         );
+    }
+
+    #[test]
+    fn hostile_cyclic_and_branching_trees_terminate_in_hit_test_and_render() {
+        let page_id = Guid::new(0, 1);
+        let f_id = Guid::new(1, 1);
+        let c1_id = Guid::new(1, 2);
+        let c2_id = Guid::new(1, 3);
+
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.width = 100.0;
+        page.height = 100.0;
+        page.abs_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        page.children = vec![f_id];
+
+        let mut f = DesignNode::empty(f_id, "FRAME");
+        f.parent = Some(page_id);
+        f.width = 100.0;
+        f.height = 100.0;
+        f.abs_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        f.children = vec![c1_id, c2_id];
+
+        let mut c1 = DesignNode::empty(c1_id, "FRAME");
+        c1.parent = Some(f_id);
+        c1.width = 100.0;
+        c1.height = 100.0;
+        c1.abs_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        c1.children = vec![f_id]; // branching back-edge
+
+        let mut c2 = c1.clone();
+        c2.guid = c2_id;
+        c2.children = vec![f_id]; // second branching back-edge
+
+        let doc = make_doc(vec![page, f, c1, c2], 0);
+        // Must terminate without stack overflow or hang.
+        let _ = hit_test(&doc, page_id, 50.0, 50.0, true);
+
+        let mut img_cache = ImageCache::new();
+        let mut glyph_cache = GlyphPathCache::default();
+        let (png, stats) = render_node_to_png(
+            &doc,
+            None,
+            &mut img_cache,
+            &mut glyph_cache,
+            f_id,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .expect("branching cyclic render must terminate cleanly");
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(stats.nodes_skipped_depth > 0);
     }
 }

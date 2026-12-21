@@ -43,6 +43,13 @@ pub struct FigArchive {
     pub videos: BTreeMap<String, MediaEntry>,
 }
 
+fn is_unsafe_entry_path(rel: &str) -> bool {
+    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return true;
+    }
+    rel.split(['/', '\\']).any(|seg| seg == ".." || seg == ".")
+}
+
 impl FigArchive {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
@@ -61,7 +68,7 @@ impl FigArchive {
                 .map_err(|e| PonteError::FigArchive(format!("ZIP entry name error: {e}")))?
                 .into_owned();
             if let Some(hash) = name.strip_prefix("images/") {
-                if !hash.is_empty() {
+                if !hash.is_empty() && !is_unsafe_entry_path(hash) {
                     let hash_owned = hash.to_string();
                     images.insert(
                         hash_owned.clone(),
@@ -75,6 +82,7 @@ impl FigArchive {
                 }
             } else if let Some(hash) = name.strip_prefix("videos/")
                 && !hash.is_empty()
+                && !is_unsafe_entry_path(hash)
             {
                 let hash_owned = hash.to_string();
                 videos.insert(
@@ -98,19 +106,31 @@ impl FigArchive {
     }
 
     pub fn read_meta(&mut self) -> Result<FigMeta> {
+        const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_META_PREALLOC: usize = 256 * 1024;
         match self.archive.by_name("meta.json") {
-            Ok(mut entry) => {
-                let mut text = String::new();
-                entry.read_to_string(&mut text)?;
+            Ok(entry) => {
+                let cap = (entry.size() as usize).min(MAX_META_PREALLOC);
+                let mut buf = Vec::with_capacity(cap);
+                entry.take(MAX_META_BYTES + 1).read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_META_BYTES {
+                    return Err(PonteError::LimitExceeded(format!(
+                        "meta.json exceeds {MAX_META_BYTES} byte limit"
+                    )));
+                }
+                let text = String::from_utf8(buf).map_err(|e| {
+                    PonteError::FigArchive(format!("meta.json is not valid UTF-8: {e}"))
+                })?;
                 Ok(serde_json::from_str(&text)?)
             }
-            Err(_) => Ok(FigMeta {
+            Err(zip::result::ZipError::FileNotFound) => Ok(FigMeta {
                 file_name: self
                     .path
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned()),
                 exported_at: None,
             }),
+            Err(e) => Err(PonteError::FigArchive(format!("Failed reading meta.json: {e}"))),
         }
     }
 
@@ -200,5 +220,20 @@ impl FigArchive {
                 .map(|(_, e)| e.size_bytes)
                 .sum(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_media_entry_names() {
+        assert!(is_unsafe_entry_path("../../etc/passwd"));
+        assert!(is_unsafe_entry_path("/etc/passwd"));
+        assert!(is_unsafe_entry_path("a/../b"));
+        assert!(is_unsafe_entry_path("a/./b"));
+        assert!(is_unsafe_entry_path("abc\0def"));
+        assert!(!is_unsafe_entry_path("0123456789abcdef"));
     }
 }

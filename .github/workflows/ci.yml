@@ -6,11 +6,25 @@ on:
   pull_request:
 
 jobs:
-  test-core:
+  test-workspace:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux build dependencies (Skia / wgpu / X11 / Wayland)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run core, fig, and code tests (includes architecture gate)
-        run: cargo test -p ponte-core -p ponte-fig -p ponte-code
+      - name: Run full workspace tests (locked)
+        run: cargo test --workspace --locked

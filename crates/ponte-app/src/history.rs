@@ -80,8 +80,11 @@ impl UndoStack {
 
     /// Apply `cmd` and either merge it into the top undo entry (same node + property)
     /// during a continuous drag/slider gesture, or push a new capped undo step.
+    /// Leaves history and redo untouched if the target node does not exist.
     pub fn push_or_merge(&mut self, doc: &mut FigDocument, cmd: EditCommand, merge: bool) {
-        apply_command(doc, &cmd, false);
+        if !apply_command(doc, &cmd, false) {
+            return;
+        }
         self.redo.clear();
         if merge
             && let Some(prev) = self.undo.back_mut()
@@ -172,21 +175,45 @@ fn try_merge_command(prev: &mut EditCommand, next: &EditCommand) -> bool {
 }
 
 fn shift_bounds_recursive(doc: &mut FigDocument, guid: Guid, dx: f32, dy: f32) {
-    let Some(&idx) = doc.guid_to_idx.get(&guid) else {
-        return;
-    };
-    let children = {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![guid];
+    while let Some(g) = stack.pop() {
+        if !visited.insert(g) {
+            continue;
+        }
+        let Some(&idx) = doc.guid_to_idx.get(&g) else {
+            continue;
+        };
         let node = &mut doc.nodes[idx];
         node.abs_bounds.x += dx;
         node.abs_bounds.y += dy;
-        node.children.clone()
-    };
-    for cg in children {
-        shift_bounds_recursive(doc, cg, dx, dy);
+        stack.extend(node.children.iter().copied());
     }
 }
 
-fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) {
+fn local_delta_to_world(doc: &FigDocument, node_guid: Guid, dx: f32, dy: f32) -> (f32, f32) {
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = doc.get_node(&node_guid).and_then(|n| n.parent);
+    // Accumulate ancestor linear basis from parent up to root (world = root * ... * parent * local).
+    let (mut wd_x, mut wd_y) = (dx, dy);
+    while let Some(pg) = cur {
+        if !visited.insert(pg) {
+            break;
+        }
+        let Some(p) = doc.get_node(&pg) else {
+            break;
+        };
+        let t = p.transform;
+        let nx = t.m00 * wd_x + t.m01 * wd_y;
+        let ny = t.m10 * wd_x + t.m11 * wd_y;
+        wd_x = nx;
+        wd_y = ny;
+        cur = p.parent;
+    }
+    (wd_x, wd_y)
+}
+
+fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) -> bool {
     match cmd {
         EditCommand::MoveNode {
             guid,
@@ -201,15 +228,17 @@ fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) {
                 (*new_x, *new_y)
             };
             let Some(&idx) = doc.guid_to_idx.get(guid) else {
-                return;
+                return false;
             };
             let dx = target_x - doc.nodes[idx].transform.m02;
             let dy = target_y - doc.nodes[idx].transform.m12;
             doc.nodes[idx].transform.m02 = target_x;
             doc.nodes[idx].transform.m12 = target_y;
             if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
-                shift_bounds_recursive(doc, *guid, dx, dy);
+                let (dwx, dwy) = local_delta_to_world(doc, *guid, dx, dy);
+                shift_bounds_recursive(doc, *guid, dwx, dwy);
             }
+            true
         }
         EditCommand::SetText {
             guid,
@@ -218,7 +247,7 @@ fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) {
             old_glyphs,
         } => {
             let Some(&idx) = doc.guid_to_idx.get(guid) else {
-                return;
+                return false;
             };
             let node = &mut doc.nodes[idx];
             if reverse {
@@ -229,18 +258,21 @@ fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) {
                 // Clear pre-shaped Figma glyph outlines so fallback Skia text shows the live edit immediately.
                 node.derived_glyphs.clear();
             }
+            true
         }
         EditCommand::SetOpacity { guid, old, new } => {
             let Some(&idx) = doc.guid_to_idx.get(guid) else {
-                return;
+                return false;
             };
             doc.nodes[idx].opacity = if reverse { *old } else { *new }.clamp(0.0, 1.0);
+            true
         }
         EditCommand::SetCornerRadius { guid, old, new } => {
             let Some(&idx) = doc.guid_to_idx.get(guid) else {
-                return;
+                return false;
             };
             doc.nodes[idx].corner_radii = if reverse { *old } else { *new };
+            true
         }
         EditCommand::SetSolidFill {
             guid,
@@ -248,13 +280,14 @@ fn apply_command(doc: &mut FigDocument, cmd: &EditCommand, reverse: bool) {
             new_fills,
         } => {
             let Some(&idx) = doc.guid_to_idx.get(guid) else {
-                return;
+                return false;
             };
             doc.nodes[idx].fills = if reverse {
                 old_fills.clone()
             } else {
                 new_fills.clone()
             };
+            true
         }
     }
 }
@@ -466,5 +499,81 @@ mod tests {
             );
         }
         assert_eq!(stack.len(), MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn missing_node_edit_preserves_undo_and_redo() {
+        let mut doc = sample_doc();
+        let mut stack = UndoStack::new();
+        stack.push_and_apply(
+            &mut doc,
+            EditCommand::SetOpacity {
+                guid: Guid::new(1, 2),
+                old: 1.0,
+                new: 0.5,
+            },
+        );
+        assert!(stack.undo(&mut doc));
+        assert!(stack.can_redo());
+
+        // Edit targeting a nonexistent node must not push an undo step or wipe redo.
+        stack.push_and_apply(
+            &mut doc,
+            EditCommand::SetOpacity {
+                guid: Guid::new(999, 999),
+                old: 1.0,
+                new: 0.2,
+            },
+        );
+        assert_eq!(stack.len(), 0);
+        assert!(stack.can_redo());
+    }
+
+    #[test]
+    fn move_under_scaled_parent_shifts_abs_bounds_in_world_space() {
+        let mut doc = sample_doc();
+        // Scale parent by 2x horizontally and 3x vertically.
+        doc.nodes[0].transform.m00 = 2.0;
+        doc.nodes[0].transform.m11 = 3.0;
+        let orig_x = doc.nodes[1].abs_bounds.x;
+        let orig_y = doc.nodes[1].abs_bounds.y;
+
+        let mut stack = UndoStack::new();
+        stack.push_and_apply(
+            &mut doc,
+            EditCommand::MoveNode {
+                guid: Guid::new(1, 2),
+                old_x: 0.0,
+                old_y: 0.0,
+                new_x: 10.0,
+                new_y: 5.0,
+            },
+        );
+        // World shift must be (2*10, 3*5) = (20, 15).
+        assert!((doc.nodes[1].abs_bounds.x - (orig_x + 20.0)).abs() < 1e-4);
+        assert!((doc.nodes[1].abs_bounds.y - (orig_y + 15.0)).abs() < 1e-4);
+
+        assert!(stack.undo(&mut doc));
+        assert!((doc.nodes[1].abs_bounds.x - orig_x).abs() < 1e-4);
+        assert!((doc.nodes[1].abs_bounds.y - orig_y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn move_on_cyclic_tree_terminates() {
+        let mut doc = sample_doc();
+        // Inject a cycle manually (parent <-> child).
+        doc.nodes[1].children.push(Guid::new(1, 1));
+        let mut stack = UndoStack::new();
+        stack.push_and_apply(
+            &mut doc,
+            EditCommand::MoveNode {
+                guid: Guid::new(1, 1),
+                old_x: 10.0,
+                old_y: 20.0,
+                new_x: 30.0,
+                new_y: 40.0,
+            },
+        );
+        assert!(stack.undo(&mut doc));
     }
 }

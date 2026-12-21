@@ -323,9 +323,46 @@ fn classify_css_var(name: &str, value: &str) -> TokenCategory {
     TokenCategory::Other
 }
 
+fn split_css_decls(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'{' | b'}' | b';' if paren_depth == 0 => {
+                    out.push(&src[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start < src.len() {
+        out.push(&src[start..]);
+    }
+    out
+}
+
 fn scan_css_src(src: &str, rel: &str, workspace: &mut DesignSystemWorkspace) {
     let cleaned = strip_css_comments(src);
-    for decl in cleaned.split(['{', '}', ';']) {
+    for decl in split_css_decls(&cleaned) {
         let trimmed = decl.trim();
         if let Some(rest) = trimmed.strip_prefix("--")
             && let Some((name, val_part)) = rest.split_once(':')
@@ -371,6 +408,12 @@ fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemW
 /// Generic repository scanner extracting Tailwind v2/v3 theme tokens and CSS custom properties.
 pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace) -> Result<()> {
     let root = root.as_ref();
+    if !root.exists() {
+        return Err(ponte_core::PonteError::DesignSystem(format!(
+            "Repository path does not exist: {}",
+            root.display()
+        )));
+    }
     workspace.sources.push(format!("repo:{}", root.display()));
 
     for entry in WalkDir::new(root)
@@ -395,7 +438,11 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         let path = entry.path();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname.starts_with("tailwind.config.")
-            && (fname.ends_with(".cjs") || fname.ends_with(".js") || fname.ends_with(".ts"))
+            && (fname.ends_with(".cjs")
+                || fname.ends_with(".js")
+                || fname.ends_with(".mjs")
+                || fname.ends_with(".ts")
+                || fname.ends_with(".mts"))
         {
             parse_tailwind_config(path, root, workspace);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {

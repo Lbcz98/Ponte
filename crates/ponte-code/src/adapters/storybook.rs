@@ -30,6 +30,13 @@ fn unwrap_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
             Expression::TSSatisfiesExpression(e) => expr = &e.expression,
             Expression::TSAsExpression(e) => expr = &e.expression,
             Expression::ParenthesizedExpression(e) => expr = &e.expression,
+            Expression::CallExpression(call) if call.arguments.len() == 1 => {
+                if let Some(arg) = call.arguments[0].as_expression() {
+                    expr = arg;
+                } else {
+                    return expr;
+                }
+            }
             _ => return expr,
         }
     }
@@ -185,6 +192,12 @@ fn normalize_rel_path(base_dir: &Path, rel_mod: &str) -> String {
 /// Parse CSF2/CSF3 Storybook files (`*.stories.{ts,tsx,js,jsx}`) with `oxc_parser`.
 pub fn load_storybook(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace) -> Result<()> {
     let root = root.as_ref();
+    if !root.exists() {
+        return Err(ponte_core::PonteError::DesignSystem(format!(
+            "Storybook path does not exist: {}",
+            root.display()
+        )));
+    }
     workspace
         .sources
         .push(format!("storybook:{}", root.display()));

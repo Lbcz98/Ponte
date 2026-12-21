@@ -40,23 +40,51 @@ fn fmt_dim(px: f32, ws: &DesignSystemWorkspace) -> String {
     }
 }
 
-fn normalize_css_var(var: &str) -> String {
-    let v = var.trim();
-    if v.starts_with("--") {
-        v.to_string()
-    } else {
-        format!("--{v}")
+pub(crate) fn sanitize_css_var(var: &str) -> Option<String> {
+    let trimmed = var.trim();
+    let name = trimmed.strip_prefix("--").unwrap_or(trimmed);
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
     }
+    Some(format!("--{name}"))
 }
 
 fn escape_jsx_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
+            '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '{' => out.push_str("{'{'}"),
             '}' => out.push_str("{'}'}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_css_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\a "),
+            '\r' => out.push_str("\\d "),
+            '\0' => out.push_str("\\fffd "),
+            '\u{2028}' => out.push_str("\\2028 "),
+            '\u{2029}' => out.push_str("\\2029 "),
+            '<' => out.push_str("\\3c "),
+            '*' if chars.peek() == Some(&'/') => {
+                chars.next();
+                out.push_str("*\\2f ");
+            }
             other => out.push(other),
         }
     }
@@ -129,8 +157,9 @@ fn format_jsx_prop_value(k: &str, v: &str) -> String {
 fn css_dim_or_var(px: f32, m: &TokenMatch, ws: &DesignSystemWorkspace) -> String {
     if m.verdict == TokenMatchVerdict::ExactSemantic
         && let Some(ref var) = m.css_var
+        && let Some(safe) = sanitize_css_var(var)
     {
-        return format!("var({})", normalize_css_var(var));
+        return format!("var({safe})");
     }
     fmt_dim(px, ws)
 }
@@ -231,7 +260,8 @@ pub fn generate_node_snippets(
         let css_val = if m.verdict == TokenMatchVerdict::ExactSemantic {
             m.css_var
                 .as_deref()
-                .map(|v| format!("var({})", normalize_css_var(v)))
+                .and_then(sanitize_css_var)
+                .map(|v| format!("var({v})"))
                 .unwrap_or_else(|| resolved.to_css_rgba())
         } else {
             resolved.to_css_rgba()
@@ -333,7 +363,7 @@ pub fn generate_node_snippets(
     // Typography.
     if let Some(ref ts) = node.text_style {
         if let Some(ref fam) = ts.font_family {
-            let _ = writeln!(css, "font-family: \"{fam}\", sans-serif;");
+            let _ = writeln!(css, "font-family: \"{}\", sans-serif;", escape_css_string(fam));
         }
         if let Some(fs) = ts.font_size
             && fs > 0.0
@@ -506,5 +536,49 @@ mod tests {
         assert!(!jsx.contains("Show Icon"), "jsx={jsx}");
         assert!(jsx.contains("label={\"Say \\\"hi\\\"\"}"), "jsx={jsx}");
         assert!(jsx.contains("{'{'}x{'}'} &lt;/Button&gt;"), "jsx={jsx}");
+    }
+
+    #[test]
+    fn sanitize_css_var_blocks_injection_and_empty_names() {
+        assert_eq!(sanitize_css_var("color-bg").as_deref(), Some("--color-bg"));
+        assert_eq!(sanitize_css_var("--color-bg").as_deref(), Some("--color-bg"));
+        assert_eq!(sanitize_css_var(""), None);
+        assert_eq!(sanitize_css_var("--"), None);
+        assert_eq!(sanitize_css_var("--x);background:url(//evil"), None);
+    }
+
+    #[test]
+    fn escapes_css_font_family_and_jsx_ampersand_entities() {
+        let ws = DesignSystemWorkspace::new();
+        let mut node = ponte_core::DesignNode::empty(ponte_core::Guid::new(1, 2), "TEXT");
+        node.text = Some("AT&amp;T <ok>".into());
+        node.text_style = Some(ponte_core::TextStyle {
+            font_family: Some("X\"; } body { color: red; } /* </style>\n".into()),
+            font_size: Some(16.0),
+            ..Default::default()
+        });
+        let cm = ComponentMatch {
+            component_name: "Label".into(),
+            file: None,
+            confidence: 1.0,
+            match_reason: "test".into(),
+            suggested_props: std::collections::BTreeMap::new(),
+            stories: Vec::new(),
+            anti_patterns: Vec::new(),
+        };
+        let sn = generate_node_snippets(&node, Some(&cm), &ws);
+        let font_line = sn
+            .css
+            .lines()
+            .find(|l| l.starts_with("font-family:"))
+            .expect("font-family line");
+        // Must not contain an unescaped closing quote, raw newline, or raw </style> / */.
+        assert!(!font_line.contains("X\""), "font_line={font_line}");
+        assert!(!font_line.contains("</style>"), "font_line={font_line}");
+        assert!(!font_line.contains("*/"), "font_line={font_line}");
+        assert!(font_line.ends_with("\", sans-serif;"), "font_line={font_line}");
+
+        let jsx = sn.react_jsx.unwrap();
+        assert!(jsx.contains("AT&amp;amp;T &lt;ok&gt;"), "jsx={jsx}");
     }
 }

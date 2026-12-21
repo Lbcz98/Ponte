@@ -7,11 +7,11 @@ use ponte_code::{
     load_chroma, load_code_connect, load_generic_repo, load_storybook, match_color, match_dimension,
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
-use ponte_core::{Color, Guid, Result, TokenCategory};
+use ponte_core::{Guid, PonteError, Result, TokenCategory};
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
-use ponte_mcp::{call_tool, serve_http, serve_stdio, McpState};
+use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
 use ponte_render::{render_node_to_png, GlyphPathCache, ImageCache};
 use serde_json::json;
 
@@ -153,6 +153,8 @@ enum DsCommands {
         values: Vec<String>,
         #[command(flatten)]
         ds: DsArgs,
+        #[arg(long, default_value = "spacing")]
+        category: String,
     },
 }
 
@@ -327,14 +329,13 @@ async fn run() -> Result<()> {
                 let lib_idx = load_libs(&libs)?;
                 let ws = load_ds(&ds)?;
                 let state = McpState::new(doc, None, lib_idx, ws);
-                let out = call_tool(
+                let out = call_tool_unbounded(
                     &state,
                     "ponte_get_node_spec",
                     &json!({
                         "node_id": guid,
                         "include_children_depth": 1,
                         "mode": mode,
-                        "_unbounded": true,
                     }),
                 )?;
                 println!("{out}");
@@ -346,9 +347,25 @@ async fn run() -> Result<()> {
                 scale,
                 bg,
             } => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(PonteError::InvalidArgument(format!(
+                        "Invalid --scale {scale}: must be a finite positive number"
+                    )));
+                }
+                let background =
+                    parse_color(&bg).ok_or_else(|| PonteError::InvalidColor(bg.clone()))?;
+                let same_file = match (fs::canonicalize(&file), fs::canonicalize(&out)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => file == out,
+                };
+                if same_file {
+                    return Err(PonteError::InvalidArgument(format!(
+                        "Refusing to overwrite input .fig file '{}'",
+                        file.display()
+                    )));
+                }
                 let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
                 let g: Guid = guid.parse()?;
-                let background = parse_color(&bg).unwrap_or_else(|| Color::new(0.08, 0.08, 0.08, 1.0));
                 let mut cache = ImageCache::new();
                 let mut glyph_cache = GlyphPathCache::default();
                 let (png, stats) = render_node_to_png(
@@ -371,6 +388,21 @@ async fn run() -> Result<()> {
                     stats.images_decoded,
                     out.display()
                 );
+                if stats.nodes_skipped_depth > 0
+                    || stats.missing_symbols > 0
+                    || stats.paint_failures > 0
+                    || stats.glyph_failures > 0
+                    || stats.dropped_vectors > 0
+                {
+                    eprintln!(
+                        "warning: skipped_depth={} missing_symbols={} paint_failures={} glyph_failures={} dropped_vectors={}",
+                        stats.nodes_skipped_depth,
+                        stats.missing_symbols,
+                        stats.paint_failures,
+                        stats.glyph_failures,
+                        stats.dropped_vectors
+                    );
+                }
             }
             FigCommands::Measure {
                 file,
@@ -462,20 +494,32 @@ async fn run() -> Result<()> {
                     );
                 }
             }
-            DsCommands::Nearest { values, ds } => {
+            DsCommands::Nearest {
+                values,
+                ds,
+                category,
+            } => {
+                let cat = match category.as_str() {
+                    "spacing" => TokenCategory::Spacing,
+                    "radius" => TokenCategory::Radius,
+                    "fontSize" => TokenCategory::FontSize,
+                    "borderWidth" => TokenCategory::BorderWidth,
+                    "size" => TokenCategory::Size,
+                    other => {
+                        return Err(PonteError::InvalidArgument(format!(
+                            "Invalid --category '{other}': expected spacing, radius, fontSize, borderWidth, or size"
+                        )));
+                    }
+                };
                 let ws = load_ds(&ds)?;
                 let mut rows = Vec::new();
                 for v in values {
                     if let Some(c) = parse_color(&v) {
                         rows.push(serde_json::to_value(match_color(&ws, c))?);
                     } else if let Some(px) = parse_dimension_px(&v, ws.platform.root_font_size) {
-                        rows.push(serde_json::to_value(match_dimension(
-                            &ws,
-                            TokenCategory::Spacing,
-                            px,
-                        ))?);
+                        rows.push(serde_json::to_value(match_dimension(&ws, cat, px))?);
                     } else {
-                        rows.push(json!({ "observed": v, "verdict": "unparsed" }));
+                        return Err(PonteError::InvalidColor(v));
                     }
                 }
                 println!("{}", serde_json::to_string_pretty(&rows)?);

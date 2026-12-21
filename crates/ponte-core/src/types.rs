@@ -237,7 +237,12 @@ impl Matrix2D {
         let max_x = p0.0.max(p1.0).max(p2.0).max(p3.0);
         let min_y = p0.1.min(p1.1).min(p2.1).min(p3.1);
         let max_y = p0.1.max(p1.1).max(p2.1).max(p3.1);
-        Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+        let rw = max_x - min_x;
+        let rh = max_y - min_y;
+        if !min_x.is_finite() || !min_y.is_finite() || !rw.is_finite() || !rh.is_finite() {
+            return Rect::default();
+        }
+        Rect::new(min_x, min_y, rw, rh)
     }
 }
 
@@ -1061,5 +1066,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(auto.resolved_line_height_px(), None);
+    }
+
+    #[test]
+    fn transform_rect_sanitizes_overflow_to_finite_default() {
+        let m = Matrix2D {
+            m00: -3e38,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 1.0,
+            m12: 0.0,
+        };
+        let r = m.transform_rect(10.0, 10.0);
+        assert_eq!(r, Rect::default());
+        assert!(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite());
     }
 }
