@@ -10,17 +10,20 @@ use serde_json::Value;
 use crate::workspace::{DesignSystemWorkspace, PatternSummary};
 
 fn map_category(t: &str, path: &str) -> TokenCategory {
+    let pl = path.to_ascii_lowercase();
     match t {
         "color" => TokenCategory::Color,
         "dimension" => {
-            if path.contains("radius") {
+            if pl.contains("radius") {
                 TokenCategory::Radius
-            } else if path.contains("stroke") || path.contains("border") || path.contains("focus.width") {
+            } else if pl.contains("stroke") || pl.contains("border") || pl.contains("focus.width") {
                 TokenCategory::BorderWidth
-            } else if path.contains("size") {
-                TokenCategory::Size
-            } else if path.contains("font") || path.contains("text.") {
+            } else if pl.contains("line-height") || pl.contains("line_height") || pl.contains("lineheight") {
+                TokenCategory::LineHeight
+            } else if pl.contains("font") || pl.contains("text.") {
                 TokenCategory::FontSize
+            } else if pl.contains("size") {
+                TokenCategory::Size
             } else {
                 TokenCategory::Spacing
             }
@@ -30,16 +33,16 @@ fn map_category(t: &str, path: &str) -> TokenCategory {
         "duration" => TokenCategory::Duration,
         "gradient" => TokenCategory::Gradient,
         "shadow" => TokenCategory::Shadow,
-        "number" if path.contains("opacity") => TokenCategory::Opacity,
-        "number" if path.contains("z.") || path.contains("z-index") => TokenCategory::ZIndex,
-        "number" if path.contains("line") => TokenCategory::LineHeight,
+        "number" if pl.contains("opacity") => TokenCategory::Opacity,
+        "number" if pl.contains("z.") || pl.contains("z-index") => TokenCategory::ZIndex,
+        "number" if pl.contains("line") => TokenCategory::LineHeight,
         _ => TokenCategory::Other,
     }
 }
 
 fn map_tier(t: &str) -> TokenTier {
-    match t {
-        "core" => TokenTier::Core,
+    match t.to_ascii_lowercase().as_str() {
+        "core" | "primitive" | "primitives" | "base" | "reference" => TokenTier::Core,
         "component" => TokenTier::Component,
         _ => TokenTier::Semantic,
     }
@@ -95,18 +98,23 @@ pub fn load_chroma(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace
             Some("legacy") => CssBaseline::Legacy,
             _ => CssBaseline::Modern,
         };
-        if let Some(rfs) = plat.get("rootFontSize").and_then(Value::as_f64) {
+        if let Some(rfs) = plat.get("rootFontSize").and_then(Value::as_f64)
+            && rfs.is_finite()
+            && rfs > 0.0
+        {
             rules.root_font_size = rfs as f32;
         }
         if let Some(unit) = plat.get("dimensionUnit").and_then(Value::as_str) {
-            rules.dimension_unit = unit.to_string();
+            rules.dimension_unit = unit.to_ascii_lowercase();
         }
         if let Some(scale) = plat.get("rootScale").and_then(Value::as_array) {
             for item in scale {
                 if let (Some(mw), Some(fs)) = (
                     item.get("minWidth").and_then(Value::as_u64),
                     item.get("fontSize").and_then(Value::as_f64),
-                ) {
+                ) && fs.is_finite()
+                    && fs > 0.0
+                {
                     rules.root_scale.push((mw as u32, fs as f32));
                 }
             }
@@ -121,7 +129,8 @@ pub fn load_chroma(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace
     let default_mode = cfg
         .get("defaultMode")
         .and_then(Value::as_str)
-        .unwrap_or("dark");
+        .or_else(|| workspace.platform.modes.first().map(String::as_str))
+        .unwrap_or("default");
 
     // Tokens from dist/manifest.json (richest source: includes tier, cssVar, description, usage).
     let manifest_path = root.join("packages/tokens/dist/manifest.json");
@@ -136,7 +145,10 @@ pub fn load_chroma(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace
                 let tier = t.get("tier").and_then(Value::as_str).unwrap_or("semantic");
                 let value = t
                     .get("resolved")
-                    .and_then(|r| r.get(default_mode).or_else(|| r.as_object().and_then(|m| m.values().next())))
+                    .and_then(|r| {
+                        r.get(default_mode)
+                            .or_else(|| r.as_object().and_then(|m| m.values().next()))
+                    })
                     .map(format_manifest_value)
                     .unwrap_or_default();
                 if value.is_empty() {
@@ -148,9 +160,17 @@ pub fn load_chroma(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace
                     .and_then(|arr| arr.first())
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let css_var = t.get("cssVar").and_then(Value::as_str).map(|v| {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("--") {
+                        trimmed.to_string()
+                    } else {
+                        format!("--{trimmed}")
+                    }
+                });
                 workspace.tokens.push(DesignToken {
                     path: path.to_string(),
-                    css_var: t.get("cssVar").and_then(Value::as_str).map(str::to_string),
+                    css_var,
                     tailwind_class: tw,
                     tier: map_tier(tier),
                     category: map_category(ttype, path),
@@ -296,5 +316,15 @@ mod tests {
             "150ms"
         );
         assert_eq!(format_manifest_value(&json!("#35c7f3")), "#35c7f3");
+    }
+
+    #[test]
+    fn classifies_font_size_line_height_and_primitive_tiers() {
+        assert_eq!(map_category("dimension", "font.size.body"), TokenCategory::FontSize);
+        assert_eq!(map_category("dimension", "font.line-height.body"), TokenCategory::LineHeight);
+        assert_eq!(map_category("dimension", "icon.size.md"), TokenCategory::Size);
+        assert_eq!(map_tier("primitive"), TokenTier::Core);
+        assert_eq!(map_tier("base"), TokenTier::Core);
+        assert_eq!(map_tier("reference"), TokenTier::Core);
     }
 }

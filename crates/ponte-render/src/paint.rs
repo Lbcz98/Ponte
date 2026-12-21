@@ -2,8 +2,8 @@ use ponte_core::{Color, ColorStop, Effect, Matrix2D, Paint as PontePaint};
 use ponte_fig::FigArchive;
 use skia_safe::gradient::{self, Colors, Gradient, Interpolation};
 use skia_safe::{
-    image_filters, BlendMode, Color as SkColor, Color4f, ImageFilter, Matrix, Paint,
-    PaintStyle, Point, SamplingOptions, TileMode,
+    image_filters, BlendMode, Color as SkColor, Color4f, FilterMode, ImageFilter, Matrix,
+    MipmapMode, Paint, PaintStyle, Point, SamplingOptions, TileMode,
 };
 
 use crate::image_cache::ImageCache;
@@ -39,6 +39,7 @@ pub fn to_sk_blend_mode(mode: Option<&str>) -> BlendMode {
         "SATURATION" => BlendMode::Saturation,
         "COLOR" => BlendMode::Color,
         "LUMINOSITY" => BlendMode::Luminosity,
+        "LINEAR_DODGE" => BlendMode::Plus,
         _ => BlendMode::SrcOver,
     }
 }
@@ -75,12 +76,59 @@ fn gradient_local_matrix(xf: Option<Matrix2D>, w: f32, h: f32) -> Matrix {
     to_sk_matrix(scale.multiply(inv))
 }
 
+fn image_transform_matrix(xf: Matrix2D, iw: f32, ih: f32, w: f32, h: f32) -> Matrix {
+    let det = xf.m00 * xf.m11 - xf.m01 * xf.m10;
+    let inv = if det.abs() > 1e-8 && det.is_finite() {
+        let id = 1.0 / det;
+        Matrix2D {
+            m00: xf.m11 * id,
+            m01: -xf.m01 * id,
+            m02: (xf.m01 * xf.m12 - xf.m11 * xf.m02) * id,
+            m10: -xf.m10 * id,
+            m11: xf.m00 * id,
+            m12: (xf.m10 * xf.m02 - xf.m00 * xf.m12) * id,
+        }
+    } else {
+        Matrix2D::identity()
+    };
+    let to_node = Matrix2D {
+        m00: w.max(1.0),
+        m01: 0.0,
+        m02: 0.0,
+        m10: 0.0,
+        m11: h.max(1.0),
+        m12: 0.0,
+    };
+    let from_img = Matrix2D {
+        m00: 1.0 / iw.max(1.0),
+        m01: 0.0,
+        m02: 0.0,
+        m10: 0.0,
+        m11: 1.0 / ih.max(1.0),
+        m12: 0.0,
+    };
+    to_sk_matrix(to_node.multiply(inv).multiply(from_img))
+}
+
 fn gradient_colors_and_pos(stops: &[ColorStop], opacity: f32) -> (Vec<Color4f>, Vec<f32>) {
-    let mut colors = Vec::with_capacity(stops.len().max(2));
-    let mut positions = Vec::with_capacity(stops.len().max(2));
+    let mut sorted: Vec<(f32, &ColorStop)> = stops
+        .iter()
+        .map(|s| {
+            let p = if s.position.is_finite() {
+                s.position.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p, s)
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut colors = Vec::with_capacity(sorted.len().max(2));
+    let mut positions = Vec::with_capacity(sorted.len().max(2));
     let mut prev = 0.0f32;
-    for s in stops {
-        let p = s.position.clamp(0.0, 1.0).max(prev);
+    for (raw_p, s) in sorted {
+        let p = raw_p.max(prev);
         prev = p;
         colors.push(to_sk_color4f(s.color, opacity));
         positions.push(p);
@@ -195,7 +243,7 @@ pub fn build_sk_paint(
             opacity,
             visible: true,
             scale_mode,
-            ..
+            transform,
         } => {
             let img = image_cache.get_or_load(hash, archive)?;
             let iw = img.width() as f32;
@@ -204,24 +252,43 @@ pub fn build_sk_paint(
                 return None;
             }
             let mode = scale_mode.as_deref().unwrap_or("FILL");
-            let local = match mode {
+            let (tile_mode, local) = match mode {
                 "FIT" => {
                     let s = (w / iw).min(h / ih);
                     let tx = (w - iw * s) * 0.5;
                     let ty = (h - ih * s) * 0.5;
-                    Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty])
+                    (
+                        (TileMode::Clamp, TileMode::Clamp),
+                        Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
+                    )
                 }
-                "STRETCH" => Matrix::from_affine(&[w / iw, 0.0, 0.0, h / ih, 0.0, 0.0]),
+                "CROP" | "STRETCH" => {
+                    let m = if let Some(xf) = *transform {
+                        image_transform_matrix(xf, iw, ih, w, h)
+                    } else {
+                        Matrix::from_affine(&[w / iw, 0.0, 0.0, h / ih, 0.0, 0.0])
+                    };
+                    ((TileMode::Clamp, TileMode::Clamp), m)
+                }
+                "TILE" => {
+                    let m = transform
+                        .map(|xf| image_transform_matrix(xf, iw, ih, w, h))
+                        .unwrap_or_else(Matrix::new_identity);
+                    ((TileMode::Repeat, TileMode::Repeat), m)
+                }
                 _ => {
                     let s = (w / iw).max(h / ih);
                     let tx = (w - iw * s) * 0.5;
                     let ty = (h - ih * s) * 0.5;
-                    Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty])
+                    (
+                        (TileMode::Clamp, TileMode::Clamp),
+                        Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
+                    )
                 }
             };
             let shader = img.to_shader(
-                (TileMode::Clamp, TileMode::Clamp),
-                SamplingOptions::default(),
+                tile_mode,
+                SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear),
                 &local,
             )?;
             paint.set_shader(shader);
@@ -280,21 +347,79 @@ pub fn backdrop_blur_filter(effects: &[Effect]) -> Option<ImageFilter> {
 }
 
 pub fn drop_shadow_filter(effects: &[Effect]) -> Option<ImageFilter> {
-    effects.iter().find_map(|e| match e {
-        Effect::DropShadow {
+    let mut filters: Vec<Option<ImageFilter>> = Vec::new();
+    for e in effects {
+        if let Effect::DropShadow {
             color,
             offset_x,
             offset_y,
             radius,
+            spread,
             visible: true,
-            ..
-        } => {
+        } = e
+        {
             let col = color
-                .map(|c| to_sk_color(c, 1.0))
-                .unwrap_or_else(|| SkColor::from_argb(64, 0, 0, 0));
+                .map(|c| to_sk_color4f(c, 1.0))
+                .unwrap_or_else(|| Color4f::new(0.0, 0.0, 0.0, 0.25));
             let sigma = (radius * 0.5).max(0.0);
-            image_filters::drop_shadow((*offset_x, *offset_y), (sigma, sigma), col, None, None, None)
+            let spread_in = if *spread > 0.1 {
+                image_filters::dilate((*spread, *spread), None, None)
+            } else if *spread < -0.1 {
+                image_filters::erode((-*spread, -*spread), None, None)
+            } else {
+                None
+            };
+            if let Some(f) = image_filters::drop_shadow_only(
+                (*offset_x, *offset_y),
+                (sigma, sigma),
+                col,
+                None,
+                spread_in,
+                None,
+            ) {
+                filters.push(Some(f));
+            }
         }
-        _ => None,
-    })
+    }
+    if filters.is_empty() {
+        return None;
+    }
+    // Draw original source alpha once on top of all merged shadows.
+    filters.push(None);
+    image_filters::merge(filters, None)
+}
+
+/// Combine all visible drop shadows with an optional layer blur.
+pub fn node_effects_filter(effects: &[Effect]) -> Option<ImageFilter> {
+    let shadows = drop_shadow_filter(effects);
+    let blur = layer_blur_filter(effects);
+    match (blur, shadows) {
+        (Some(b), Some(s)) => image_filters::compose(b, s),
+        (Some(b), None) => Some(b),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gradient_stops_are_sorted_before_clamping() {
+        let stops = vec![
+            ColorStop {
+                color: Color::new(1.0, 0.0, 0.0, 1.0),
+                position: 0.8,
+            },
+            ColorStop {
+                color: Color::new(0.0, 0.0, 1.0, 1.0),
+                position: 0.2,
+            },
+        ];
+        let (colors, positions) = gradient_colors_and_pos(&stops, 1.0);
+        assert_eq!(positions, vec![0.2, 0.8]);
+        assert!((colors[0].b - 1.0).abs() < 1e-4);
+        assert!((colors[1].r - 1.0).abs() < 1e-4);
+    }
 }

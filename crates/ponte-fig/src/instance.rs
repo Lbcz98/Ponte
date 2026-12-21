@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ponte_core::{
@@ -163,6 +164,32 @@ pub fn layer_component_props(
     next
 }
 
+/// Parent-linked override chain avoiding full cloning of outer override maps for every nested instance.
+#[derive(Debug, Default)]
+pub struct OverrideChain<'a> {
+    parent: Option<&'a OverrideChain<'a>>,
+    prefix_len: usize,
+    local: InstanceOverrideMap,
+}
+
+impl<'a> OverrideChain<'a> {
+    pub fn root(local: InstanceOverrideMap) -> Self {
+        Self {
+            parent: None,
+            prefix_len: 0,
+            local,
+        }
+    }
+
+    pub fn push_nested<'b>(&'b self, inst: &DesignNode, prefix_len: usize) -> OverrideChain<'b> {
+        OverrideChain {
+            parent: Some(self),
+            prefix_len,
+            local: InstanceOverrideMap::from_instance(inst),
+        }
+    }
+}
+
 /// Effective visual properties for a node after applying any enclosing instance overrides.
 pub struct EffectiveProps<'a> {
     pub visible: bool,
@@ -177,7 +204,7 @@ pub struct EffectiveProps<'a> {
     pub fill_geometry: &'a [GeometryRef],
     pub stroke_geometry: &'a [GeometryRef],
     pub derived_glyphs: &'a [GlyphRun],
-    pub component_prop_assignments: &'a [ComponentPropAssignment],
+    pub component_prop_assignments: Cow<'a, [ComponentPropAssignment]>,
 }
 
 pub fn apply_overrides<'a>(
@@ -266,9 +293,158 @@ pub fn apply_overrides_with_props<'a>(
             .and_then(|o| o.stroke_geometry.as_deref())
             .unwrap_or(&node.stroke_geometry),
         derived_glyphs,
-        component_prop_assignments: ov
-            .map(|o| o.component_prop_assignments.as_slice())
-            .unwrap_or(&[]),
+        component_prop_assignments: Cow::Borrowed(
+            ov.map(|o| o.component_prop_assignments.as_slice())
+                .unwrap_or(&[]),
+        ),
+    }
+}
+
+/// Resolve effective properties against a parent-linked `OverrideChain` (outer overrides win over inner).
+pub fn apply_override_chain_with_props<'a>(
+    node: &'a DesignNode,
+    path: &[Guid],
+    overrides: &'a OverrideChain<'_>,
+    active_props: &'a ComponentPropMap,
+) -> EffectiveProps<'a> {
+    let mut ov_visible: Option<bool> = None;
+    let mut ov_opacity: Option<f32> = None;
+    let mut ov_width: Option<f32> = None;
+    let mut ov_height: Option<f32> = None;
+    let mut ov_transform: Option<Matrix2D> = None;
+    let mut ov_fills: Option<&'a [Paint]> = None;
+    let mut ov_strokes: Option<&'a [Paint]> = None;
+    let mut ov_text: Option<&'a str> = None;
+    let mut ov_symbol_id: Option<Guid> = None;
+    let mut ov_fill_geometry: Option<&'a [GeometryRef]> = None;
+    let mut ov_stroke_geometry: Option<&'a [GeometryRef]> = None;
+    let mut ov_glyphs: Option<&'a [GlyphRun]> = None;
+    let mut assign_slices: Vec<&'a [ComponentPropAssignment]> = Vec::new();
+
+    // Walk from innermost (self) up to outermost (root), overwriting so outer wins.
+    let mut cur: Option<&'a OverrideChain<'_>> = if path.is_empty() {
+        None
+    } else {
+        Some(overrides)
+    };
+    while let Some(chain) = cur {
+        if path.len() > chain.prefix_len
+            && let Some(o) = chain.local.get(&path[chain.prefix_len..])
+        {
+            if let Some(v) = o.visible {
+                ov_visible = Some(v);
+            }
+            if let Some(v) = o.opacity {
+                ov_opacity = Some(v);
+            }
+            if let Some(v) = o.width {
+                ov_width = Some(v);
+            }
+            if let Some(v) = o.height {
+                ov_height = Some(v);
+            }
+            if let Some(v) = o.transform {
+                ov_transform = Some(v);
+            }
+            if let Some(ref v) = o.fills {
+                ov_fills = Some(v.as_slice());
+            }
+            if let Some(ref v) = o.strokes {
+                ov_strokes = Some(v.as_slice());
+            }
+            if let Some(v) = o.overridden_symbol_id {
+                ov_symbol_id = Some(v);
+            }
+            if let Some(ref v) = o.fill_geometry {
+                ov_fill_geometry = Some(v.as_slice());
+            }
+            if let Some(ref v) = o.stroke_geometry {
+                ov_stroke_geometry = Some(v.as_slice());
+            }
+            if let Some(ref t) = o.text {
+                ov_text = Some(t.as_str());
+                if let Some(ref g) = o.derived_glyphs {
+                    ov_glyphs = Some(g.as_slice());
+                } else {
+                    // Outer text replaced inner text without glyphs; drop stale inner glyphs.
+                    ov_glyphs = None;
+                }
+            } else if let Some(ref g) = o.derived_glyphs {
+                ov_glyphs = Some(g.as_slice());
+            }
+            if !o.component_prop_assignments.is_empty() {
+                assign_slices.push(o.component_prop_assignments.as_slice());
+            }
+        }
+        cur = chain.parent;
+    }
+
+    let mut prop_visible: Option<bool> = None;
+    let mut prop_text: Option<&'a str> = None;
+    let mut prop_symbol_id: Option<Guid> = None;
+    if !active_props.is_empty() && !node.component_prop_refs.is_empty() {
+        for pref in &node.component_prop_refs {
+            if let Some(val) = active_props.get(&pref.def_id) {
+                match (pref.field, val) {
+                    (ComponentPropField::Visible, ComponentPropVal::Bool(b)) => {
+                        prop_visible = Some(*b);
+                    }
+                    (ComponentPropField::TextData, ComponentPropVal::Text(s)) => {
+                        prop_text = Some(s.as_str());
+                    }
+                    (ComponentPropField::OverriddenSymbolId, ComponentPropVal::Guid(g)) => {
+                        prop_symbol_id = Some(*g);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let text = ov_text.or(prop_text).or(node.text.as_deref());
+    let derived_glyphs: &'a [GlyphRun] = if let Some(g) = ov_glyphs {
+        g
+    } else if text != node.text.as_deref() {
+        &[]
+    } else {
+        &node.derived_glyphs
+    };
+
+    let component_prop_assignments: Cow<'a, [ComponentPropAssignment]> = match assign_slices.len() {
+        0 => Cow::Borrowed(&[]),
+        1 => Cow::Borrowed(assign_slices[0]),
+        _ => {
+            // assign_slices is innermost-first; iterate in reverse so outer overwrites inner.
+            let mut merged: Vec<ComponentPropAssignment> = Vec::new();
+            for slice in assign_slices.into_iter().rev() {
+                for assign in slice {
+                    if let Some(existing) = merged.iter_mut().find(|a| a.def_id == assign.def_id) {
+                        existing.value = assign.value.clone();
+                    } else {
+                        merged.push(assign.clone());
+                    }
+                }
+            }
+            Cow::Owned(merged)
+        }
+    };
+
+    EffectiveProps {
+        visible: ov_visible.or(prop_visible).unwrap_or(node.visible),
+        opacity: ov_opacity.unwrap_or(node.opacity),
+        width: ov_width.unwrap_or(node.width),
+        height: ov_height.unwrap_or(node.height),
+        transform: ov_transform.unwrap_or(node.transform),
+        fills: ov_fills.unwrap_or(&node.fills),
+        strokes: ov_strokes.unwrap_or(&node.strokes),
+        text,
+        overridden_symbol_id: ov_symbol_id
+            .or(prop_symbol_id)
+            .or(node.overridden_symbol_id),
+        fill_geometry: ov_fill_geometry.unwrap_or(&node.fill_geometry),
+        stroke_geometry: ov_stroke_geometry.unwrap_or(&node.stroke_geometry),
+        derived_glyphs,
+        component_prop_assignments,
     }
 }
 
@@ -395,5 +571,56 @@ mod tests {
         );
         let eff2 = apply_overrides_with_props(&layer, &[], &ov_map, &props_overridden);
         assert!(eff2.visible);
+    }
+
+    #[test]
+    fn override_chain_prefers_outer_and_clears_stale_inner_glyphs() {
+        let inner_inst_ok = Guid::new(10, 1);
+        let leaf_ok = Guid::new(20, 2);
+
+        let mut outer = DesignNode::empty(Guid::new(1, 1), "INSTANCE");
+        outer.symbol_overrides.push(SymbolOverride {
+            guid_path: vec![inner_inst_ok, leaf_ok],
+            text: Some("Outer".into()),
+            fills: Some(vec![Paint::Solid {
+                color: Color::new(1.0, 0.0, 0.0, 1.0),
+                opacity: 1.0,
+                visible: true,
+                blend_mode: None,
+                variable_ref: None,
+            }]),
+            ..Default::default()
+        });
+
+        let mut inner = DesignNode::empty(Guid::new(2, 1), "INSTANCE");
+        inner.symbol_overrides.push(SymbolOverride {
+            guid_path: vec![leaf_ok],
+            width: Some(180.0),
+            text: Some("Inner".into()),
+            derived_glyphs: Some(vec![GlyphRun {
+                blob_index: 0,
+                x: 0.0,
+                y: 12.0,
+                font_size: 16.0,
+                rotation: 0.0,
+            }]),
+            ..Default::default()
+        });
+
+        let mut leaf = DesignNode::empty(Guid::new(3, 1), "TEXT");
+        leaf.override_key = Some(leaf_ok);
+        leaf.width = 50.0;
+        leaf.text = Some("Base".into());
+
+        let root_chain = OverrideChain::root(InstanceOverrideMap::from_instance(&outer));
+        let nested_chain = root_chain.push_nested(&inner, 1);
+        let path = [inner_inst_ok, leaf_ok];
+        let empty_props = ComponentPropMap::new();
+        let eff = apply_override_chain_with_props(&leaf, &path, &nested_chain, &empty_props);
+
+        assert_eq!(eff.width, 180.0);
+        assert_eq!(eff.text, Some("Outer"));
+        assert!(eff.derived_glyphs.is_empty());
+        assert!(matches!(eff.fills.first(), Some(Paint::Solid { color, .. }) if color.r == 1.0));
     }
 }

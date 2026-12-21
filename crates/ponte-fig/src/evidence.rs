@@ -25,6 +25,65 @@ type ObsKey = (
     String,
 );
 
+fn is_excluded_from_usage(doc: &FigDocument, node: &ponte_core::DesignNode) -> bool {
+    if node.style_type.is_some() {
+        return false;
+    }
+    if node.node_type == "SYMBOL" {
+        return true;
+    }
+    let mut cur = node;
+    for _ in 0..256 {
+        if !cur.visible
+            || cur.node_type == "SYMBOL"
+            || cur.name.eq_ignore_ascii_case("Internal Only Canvas")
+            || (doc.internal_canvas.is_some()
+                && doc.guid_to_idx.get(&cur.guid) == doc.internal_canvas.as_ref())
+        {
+            return true;
+        }
+        let Some(pg) = cur.parent else {
+            break;
+        };
+        if pg == cur.guid {
+            break;
+        }
+        let Some(parent) = doc.get_node(&pg) else {
+            break;
+        };
+        cur = parent;
+    }
+    false
+}
+
+fn find_style_ref_name(doc: &FigDocument, node: &ponte_core::DesignNode, needle: &str) -> Option<String> {
+    node.style_refs.iter().find_map(|(k, g)| {
+        if k.to_ascii_lowercase().contains(needle) {
+            doc.get_node(g).map(|n| n.name.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn derive_default_mode_hint(doc: &FigDocument) -> Option<String> {
+    if let Some(m) = doc
+        .variables
+        .by_guid
+        .values()
+        .find_map(|v| v.default_mode.as_deref().filter(|s| !s.is_empty()))
+    {
+        return Some(m.to_string());
+    }
+    doc.variables
+        .sets
+        .first()?
+        .modes
+        .iter()
+        .find(|m| !m.name.is_empty())
+        .map(|m| m.name.clone())
+}
+
 /// Export a full offline `.fig` file directly into Chroma's `schemaVersion: 1` Evidence format.
 pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvidence {
     let mut agg: BTreeMap<ObsKey, ObsAgg> = BTreeMap::new();
@@ -83,17 +142,21 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                         &loc,
                     );
                 }
-                Some(VariableValue::Float { value }) if value >= 0.0 => {
-                    let cat = if var.name.to_ascii_lowercase().contains("radius") {
-                        "radius"
-                    } else if var.name.to_ascii_lowercase().contains("font")
-                        || var.name.to_ascii_lowercase().contains("size")
-                    {
-                        "fontSize"
+                Some(VariableValue::Float { value }) if value.is_finite() && value >= 0.0 => {
+                    let lower = var.name.to_ascii_lowercase();
+                    let (cat, formatted) = if lower.contains("weight") {
+                        ("fontWeight", format!("{}", value.round() as i64))
+                    } else if lower.contains("line-height") || lower.contains("lineheight") {
+                        ("lineHeight", format_px(value))
+                    } else if lower.contains("opacity") {
+                        ("opacity", format!("{value:.2}"))
+                    } else if lower.contains("radius") {
+                        ("radius", format_px(value))
+                    } else if lower.contains("font") || lower.contains("text") {
+                        ("fontSize", format_px(value))
                     } else {
-                        "spacing"
+                        ("spacing", format_px(value))
                     };
-                    let formatted = format_px(value);
                     push(
                         cat,
                         formatted.clone(),
@@ -113,7 +176,7 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
 
     // 2. Visible nodes & styles across the scene graph.
     for node in &doc.nodes {
-        if !node.visible {
+        if !node.visible || is_excluded_from_usage(doc, node) {
             continue;
         }
         let loc = format!("node:{}", node.guid);
@@ -125,6 +188,15 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
         } else {
             None
         };
+        let fill_style_name = style_name
+            .clone()
+            .or_else(|| find_style_ref_name(doc, node, "fill"));
+        let stroke_style_name = style_name
+            .clone()
+            .or_else(|| find_style_ref_name(doc, node, "stroke"));
+        let text_style_name = style_name
+            .clone()
+            .or_else(|| find_style_ref_name(doc, node, "text"));
 
         for paint in &node.fills {
             match paint {
@@ -143,7 +215,7 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                     };
                     let vname = variable_ref
                         .and_then(|g| doc.variables.name_of(&g).map(str::to_string))
-                        .or_else(|| style_name.clone());
+                        .or_else(|| fill_style_name.clone());
                     push(
                         "color",
                         hex.clone(),
@@ -156,17 +228,32 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                         &loc,
                     );
                 }
-                Paint::GradientLinear { stops, visible: true, .. }
-                | Paint::GradientRadial { stops, visible: true, .. }
-                | Paint::GradientAngular { stops, visible: true, .. } => {
+                Paint::GradientLinear {
+                    stops,
+                    opacity,
+                    visible: true,
+                    ..
+                }
+                | Paint::GradientRadial {
+                    stops,
+                    opacity,
+                    visible: true,
+                    ..
+                }
+                | Paint::GradientAngular {
+                    stops,
+                    opacity,
+                    visible: true,
+                    ..
+                } => {
                     for stop in stops {
-                        let hex = stop.color.to_hex_rgba();
+                        let hex = stop.color.with_opacity(*opacity).to_hex_rgba();
                         push(
                             "color",
                             hex.clone(),
                             hex,
                             origin,
-                            style_name.clone(),
+                            fill_style_name.clone(),
                             Some("gradient-stop"),
                             None,
                             via,
@@ -183,16 +270,20 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                 color,
                 opacity,
                 visible: true,
+                variable_ref,
                 ..
             } = paint
             {
                 let hex = color.with_opacity(*opacity).to_hex_rgba();
+                let vname = variable_ref
+                    .and_then(|g| doc.variables.name_of(&g).map(str::to_string))
+                    .or_else(|| stroke_style_name.clone());
                 push(
                     "color",
                     hex.clone(),
                     hex,
                     origin,
-                    style_name.clone(),
+                    vname,
                     Some("border"),
                     None,
                     via,
@@ -236,7 +327,7 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                     v.clone(),
                     v.clone(),
                     origin,
-                    style_name.clone(),
+                    text_style_name.clone(),
                     None,
                     None,
                     via,
@@ -255,8 +346,8 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
                             name: Some(node.name.clone()),
                             font_family: ts.font_family.clone(),
                             font_weight: ts.font_weight.map(|w| w.to_string()),
-                            line_height: ts.line_height_px.map(|lh| format!("{lh:.2}")),
-                            letter_spacing: ts.letter_spacing.map(format_px),
+                            line_height: ts.resolved_line_height_px().map(|lh| format!("{lh:.2}")),
+                            letter_spacing: ts.resolved_letter_spacing_px().map(format_px),
                         }
                     });
                     entry.count += 1;
@@ -264,7 +355,7 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
             }
             if let Some(fw) = ts.font_weight {
                 let v = fw.to_string();
-                push("fontWeight", v.clone(), v, origin, style_name.clone(), None, None, via, &loc);
+                push("fontWeight", v.clone(), v, origin, text_style_name.clone(), None, None, via, &loc);
             }
             if let Some(ref fam) = ts.font_family {
                 let entry = font_map
@@ -333,7 +424,13 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
         source: EvidenceSource {
             id: source_id.to_string(),
             kind: "figma".to_string(),
-            source_ref: format!("offline:{}", doc.path),
+            source_ref: {
+                let fname = std::path::Path::new(&doc.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&doc.path);
+                format!("offline:{fname}")
+            },
             fed_at: doc
                 .meta
                 .exported_at
@@ -348,7 +445,7 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
         platform: EvidencePlatform {
             root_font_size: None,
             frameworks: vec!["figma:offline-kiwi".to_string()],
-            default_mode_hint: Some("dark".to_string()),
+            default_mode_hint: derive_default_mode_hint(doc),
         },
         observations,
         text_styles,
@@ -363,9 +460,124 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
 }
 
 fn format_px(v: f32) -> String {
-    if (v - v.round()).abs() < 0.01 {
-        format!("{}px", v.round() as i32)
+    if !v.is_finite() {
+        return "0px".to_string();
+    }
+    if (v - v.round()).abs() < 0.01 && v.abs() <= 1e15 {
+        format!("{}px", v.round() as i64)
     } else {
         format!("{v:.2}px")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FigMeta, LoadTimings, MediaStats, VariableDef, VariableMode, VariableSet, VariableTable};
+    use ponte_core::{Color, DesignNode, Guid};
+    use std::collections::HashMap;
+
+    #[test]
+    fn excludes_hidden_ancestors_attributes_strokes_and_categorizes_font_weight() {
+        let mut vars = VariableTable::default();
+        let mode_light = Guid::new(10, 1);
+        vars.sets.push(VariableSet {
+            guid: Guid::new(10, 0),
+            name: "Theme".into(),
+            modes: vec![VariableMode {
+                id: mode_light,
+                name: "Light".into(),
+            }],
+        });
+        let stroke_var = Guid::new(10, 2);
+        vars.by_guid.insert(
+            stroke_var,
+            VariableDef {
+                guid: stroke_var,
+                name: "border/primary".into(),
+                collection: Some("Theme".into()),
+                resolved_type: Some("COLOR".into()),
+                default_mode: Some("Light".into()),
+                values_by_mode: BTreeMap::new(),
+            },
+        );
+        let weight_var = Guid::new(10, 3);
+        vars.by_guid.insert(
+            weight_var,
+            VariableDef {
+                guid: weight_var,
+                name: "font-weight/bold".into(),
+                collection: Some("Theme".into()),
+                resolved_type: Some("FLOAT".into()),
+                default_mode: Some("Light".into()),
+                values_by_mode: BTreeMap::from([("Light".into(), VariableValue::Float { value: 700.0 })]),
+            },
+        );
+
+        let mut hidden_parent = DesignNode::empty(Guid::new(1, 1), "FRAME");
+        hidden_parent.visible = false;
+        hidden_parent.children = vec![Guid::new(1, 2)];
+
+        let mut hidden_child = DesignNode::empty(Guid::new(1, 2), "RECTANGLE");
+        hidden_child.parent = Some(Guid::new(1, 1));
+        hidden_child.visible = true;
+        hidden_child.fills.push(Paint::Solid {
+            color: Color::new(1.0, 0.0, 1.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        });
+
+        let mut vis = DesignNode::empty(Guid::new(2, 1), "RECTANGLE");
+        vis.visible = true;
+        vis.strokes.push(Paint::Solid {
+            color: Color::new(0.0, 1.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: Some(stroke_var),
+        });
+
+        let nodes = vec![hidden_parent, hidden_child, vis];
+        let guid_to_idx: HashMap<Guid, usize> =
+            nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect();
+        let doc = FigDocument {
+            path: "/tmp/sample.fig".into(),
+            meta: FigMeta {
+                file_name: Some("Sample".into()),
+                exported_at: None,
+            },
+            version: 110,
+            origin_file_key: None,
+            nodes,
+            guid_to_idx,
+            blobs: Vec::new(),
+            pages: Vec::new(),
+            internal_canvas: None,
+            variables: vars,
+            media_stats: MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 0,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        };
+
+        let ev = export_chroma_evidence(&doc, "test");
+        assert_eq!(ev.platform.default_mode_hint.as_deref(), Some("Light"));
+        assert!(!ev.observations.iter().any(|o| o.value == "#ff00ff"));
+        assert!(ev
+            .observations
+            .iter()
+            .any(|o| o.role.as_deref() == Some("border") && o.name.as_deref() == Some("border/primary")));
+        assert!(ev
+            .observations
+            .iter()
+            .any(|o| o.category == "fontWeight" && o.value == "700"));
     }
 }

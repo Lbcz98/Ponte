@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use ponte_core::{
     CodeComponent, DesignToken, Guid, PlatformRules, StoryRef, TokenTier,
@@ -36,7 +36,7 @@ pub struct DesignSystemWorkspace {
     pub patterns: Vec<PatternSummary>,
     pub design_md: Option<String>,
     /// Exact Figma `Guid -> (component_name, story_ref)` links extracted from Storybook addons or annotations.
-    pub figma_node_links: HashMap<Guid, (String, StoryRef)>,
+    pub figma_node_links: BTreeMap<Guid, (String, StoryRef)>,
     pub code_connect: CodeConnectConfig,
     pub storybook_files_scanned: usize,
 }

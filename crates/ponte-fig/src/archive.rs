@@ -115,16 +115,26 @@ impl FigArchive {
     }
 
     pub fn read_canvas_fig(&mut self) -> Result<Vec<u8>> {
-        let mut entry = self
+        const MAX_CANVAS_FIG_BYTES: u64 = 512 * 1024 * 1024;
+        const MAX_ZIP_PREALLOC: usize = 4 * 1024 * 1024;
+        let entry = self
             .archive
             .by_name("canvas.fig")
             .map_err(|e| PonteError::FigArchive(format!("Missing canvas.fig: {e}")))?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
+        let cap = (entry.size() as usize).min(MAX_ZIP_PREALLOC);
+        let mut buf = Vec::with_capacity(cap);
+        entry.take(MAX_CANVAS_FIG_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_CANVAS_FIG_BYTES {
+            return Err(PonteError::LimitExceeded(format!(
+                "canvas.fig exceeds {MAX_CANVAS_FIG_BYTES} byte limit"
+            )));
+        }
         Ok(buf)
     }
 
     pub fn extract_media(&mut self, hash_or_path: &str) -> Result<(String, Vec<u8>)> {
+        const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
+        const MAX_ZIP_PREALLOC: usize = 4 * 1024 * 1024;
         let key = hash_or_path
             .strip_prefix("images/")
             .or_else(|| hash_or_path.strip_prefix("videos/"))
@@ -139,12 +149,18 @@ impl FigArchive {
                 self.path.display()
             )));
         };
-        let mut entry = self
+        let entry = self
             .archive
             .by_name(&entry_path)
             .map_err(|e| PonteError::AssetNotFound(format!("{entry_path}: {e}")))?;
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        let cap = (entry.size() as usize).min(MAX_ZIP_PREALLOC);
+        let mut bytes = Vec::with_capacity(cap);
+        entry.take(MAX_MEDIA_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MEDIA_BYTES {
+            return Err(PonteError::LimitExceeded(format!(
+                "Media entry '{entry_path}' exceeds {MAX_MEDIA_BYTES} byte limit"
+            )));
+        }
         Ok((entry_path, bytes))
     }
 

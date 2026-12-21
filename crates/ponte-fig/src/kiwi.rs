@@ -41,14 +41,52 @@ pub struct KiwiSchema {
     pub field_maps: Vec<HashMap<u32, usize>>,
 }
 
+const MAX_PREALLOC: usize = 65_536;
+const MAX_KIWI_DEPTH: usize = 128;
+const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+#[inline]
+fn bounded_cap(count: usize, remaining: usize) -> usize {
+    count.min(remaining).min(MAX_PREALLOC)
+}
+
+fn check_struct_cycle(
+    defs: &[KiwiDef],
+    idx: usize,
+    state: &mut [u8],
+) -> Result<()> {
+    match state[idx] {
+        2 => return Ok(()),
+        1 => {
+            return Err(PonteError::KiwiDecode(format!(
+                "Cyclic non-array struct definition '{}'",
+                defs[idx].name
+            )));
+        }
+        _ => {}
+    }
+    state[idx] = 1;
+    for f in &defs[idx].fields {
+        if !f.is_array && f.type_id >= 0 {
+            let tid = f.type_id as usize;
+            if defs[tid].kind == KiwiDefKind::Struct {
+                check_struct_cycle(defs, tid, state)?;
+            }
+        }
+    }
+    state[idx] = 2;
+    Ok(())
+}
+
 impl KiwiSchema {
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = ByteReader::new(data);
         let num_defs = r.read_varuint()? as usize;
-        let mut defs = Vec::with_capacity(num_defs);
-        let mut def_by_name = HashMap::with_capacity(num_defs);
-        let mut enum_maps = Vec::with_capacity(num_defs);
-        let mut field_maps = Vec::with_capacity(num_defs);
+        let def_cap = bounded_cap(num_defs, r.remaining());
+        let mut defs = Vec::with_capacity(def_cap);
+        let mut def_by_name = HashMap::with_capacity(def_cap);
+        let mut enum_maps = Vec::with_capacity(def_cap);
+        let mut field_maps = Vec::with_capacity(def_cap);
 
         for idx in 0..num_defs {
             let name = r.read_string()?.to_string();
@@ -63,7 +101,8 @@ impl KiwiSchema {
                 }
             };
             let num_fields = r.read_varuint()? as usize;
-            let mut fields = Vec::with_capacity(num_fields);
+            let field_cap = bounded_cap(num_fields, r.remaining());
+            let mut fields = Vec::with_capacity(field_cap);
             let mut emap = HashMap::new();
             let mut fmap = HashMap::new();
             for fidx in 0..num_fields {
@@ -95,6 +134,31 @@ impl KiwiSchema {
                 r.pos,
                 data.len()
             )));
+        }
+
+        // Validate all field type_ids once so downstream decoders can index safely.
+        let n_defs = defs.len() as i32;
+        for def in &defs {
+            if def.kind == KiwiDefKind::Enum {
+                continue;
+            }
+            for f in &def.fields {
+                let valid = (-8..=-1).contains(&f.type_id) || (0..n_defs).contains(&f.type_id);
+                if !valid {
+                    return Err(PonteError::KiwiDecode(format!(
+                        "Invalid type_id {} for field '{}.{}' (defs len {})",
+                        f.type_id, def.name, f.name, n_defs
+                    )));
+                }
+            }
+        }
+
+        // Reject cyclic non-array Struct definitions (0-byte infinite recursion).
+        let mut cycle_state = vec![0u8; defs.len()];
+        for idx in 0..defs.len() {
+            if defs[idx].kind == KiwiDefKind::Struct && cycle_state[idx] == 0 {
+                check_struct_cycle(&defs, idx, &mut cycle_state)?;
+            }
         }
 
         Ok(Self {
@@ -167,6 +231,9 @@ impl<'a> ByteReader<'a> {
         let mut value = 0u32;
         loop {
             let b = self.read_byte()?;
+            if shift == 28 && (b & 0xf0) != 0 {
+                return Err(PonteError::KiwiDecode("varuint 5th byte overflow".into()));
+            }
             value |= u32::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
                 return Ok(value);
@@ -236,6 +303,15 @@ impl<'a> ByteReader<'a> {
 
     /// Zero-allocation skipper for any Kiwi type (used to breeze past heavy layout caches).
     pub fn skip_type(&mut self, schema: &KiwiSchema, type_id: i32) -> Result<()> {
+        self.skip_type_depth(schema, type_id, 0)
+    }
+
+    fn skip_type_depth(&mut self, schema: &KiwiSchema, type_id: i32, depth: usize) -> Result<()> {
+        if depth > MAX_KIWI_DEPTH {
+            return Err(PonteError::LimitExceeded(
+                "Kiwi nesting depth exceeded".into(),
+            ));
+        }
         if type_id < 0 {
             match type_id {
                 -1 | -2 => {
@@ -280,7 +356,7 @@ impl<'a> ByteReader<'a> {
             }
             KiwiDefKind::Struct => {
                 for field in &def.fields {
-                    self.skip_field(schema, field)?;
+                    self.skip_field_depth(schema, field, depth + 1)?;
                 }
             }
             KiwiDefKind::Message => {
@@ -296,7 +372,7 @@ impl<'a> ByteReader<'a> {
                             def.name
                         ))
                     })?;
-                    self.skip_field(schema, &def.fields[fidx])?;
+                    self.skip_field_depth(schema, &def.fields[fidx], depth + 1)?;
                 }
             }
         }
@@ -305,37 +381,86 @@ impl<'a> ByteReader<'a> {
 
     #[inline]
     fn skip_field(&mut self, schema: &KiwiSchema, field: &KiwiField) -> Result<()> {
+        self.skip_field_depth(schema, field, 0)
+    }
+
+    #[inline]
+    fn skip_field_depth(
+        &mut self,
+        schema: &KiwiSchema,
+        field: &KiwiField,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_KIWI_DEPTH {
+            return Err(PonteError::LimitExceeded(
+                "Kiwi nesting depth exceeded".into(),
+            ));
+        }
         if field.is_array {
             let count = self.read_varuint()? as usize;
             if field.type_id == -2 {
                 self.read_bytes(count)?;
+            } else if is_zero_sized_struct(schema, field.type_id, 0) {
+                return Ok(());
             } else {
+                if count > self.remaining() {
+                    return Err(PonteError::KiwiDecode(
+                        "Array count exceeds remaining bytes".into(),
+                    ));
+                }
                 for _ in 0..count {
-                    self.skip_type(schema, field.type_id)?;
+                    self.skip_type_depth(schema, field.type_id, depth + 1)?;
                 }
             }
             Ok(())
         } else {
-            self.skip_type(schema, field.type_id)
+            self.skip_type_depth(schema, field.type_id, depth + 1)
         }
     }
+}
+
+fn is_zero_sized_struct(schema: &KiwiSchema, type_id: i32, depth: usize) -> bool {
+    if depth > MAX_KIWI_DEPTH || type_id < 0 {
+        return false;
+    }
+    let Some(def) = schema.defs.get(type_id as usize) else {
+        return false;
+    };
+    if def.kind != KiwiDefKind::Struct {
+        return false;
+    }
+    def.fields
+        .iter()
+        .all(|f| !f.is_array && is_zero_sized_struct(schema, f.type_id, depth + 1))
+}
+
+fn read_limited(reader: impl Read, limit: u64, label: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| PonteError::KiwiDecode(format!("{label} decompress failed: {e}")))?;
+    if out.len() as u64 > limit {
+        return Err(PonteError::LimitExceeded(format!(
+            "{label} decompressed payload exceeds {limit} byte limit"
+        )));
+    }
+    Ok(out)
 }
 
 /// Auto-detect Zstd (`28 b5 2f fd`), raw DEFLATE, or zlib compression.
 pub fn decompress_chunk(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.starts_with(&ZSTD_MAGIC) {
-        return zstd::stream::decode_all(bytes)
-            .map_err(|e| PonteError::KiwiDecode(format!("Zstd decompress failed: {e}")));
+        let dec = zstd::stream::Decoder::new(bytes)
+            .map_err(|e| PonteError::KiwiDecode(format!("Zstd init failed: {e}")))?;
+        return read_limited(dec, MAX_DECOMPRESSED_BYTES, "Zstd");
     }
-    let mut out = Vec::new();
-    if DeflateDecoder::new(bytes).read_to_end(&mut out).is_ok() && !out.is_empty() {
-        return Ok(out);
+    match read_limited(DeflateDecoder::new(bytes), MAX_DECOMPRESSED_BYTES, "DEFLATE") {
+        Ok(out) if !out.is_empty() => return Ok(out),
+        Err(e @ PonteError::LimitExceeded(_)) => return Err(e),
+        _ => {}
     }
-    out.clear();
-    ZlibDecoder::new(bytes)
-        .read_to_end(&mut out)
-        .map_err(|e| PonteError::KiwiDecode(format!("DEFLATE/zlib decompress failed: {e}")))?;
-    Ok(out)
+    read_limited(ZlibDecoder::new(bytes), MAX_DECOMPRESSED_BYTES, "zlib")
 }
 
 #[derive(Debug, Clone)]
@@ -491,7 +616,7 @@ fn decode_message(
             }
             "nodeChanges" if field.is_array && field.type_id >= 0 => {
                 let count = r.read_varuint()? as usize;
-                nodes.reserve(count);
+                nodes.reserve(bounded_cap(count, r.remaining()));
                 for _ in 0..count {
                     let (node, var_set, var_def) =
                         decode_node_change(r, schema, field.type_id as usize)?;
@@ -506,7 +631,7 @@ fn decode_message(
             }
             "blobs" if field.is_array && field.type_id >= 0 => {
                 let count = r.read_varuint()? as usize;
-                blobs.reserve(count);
+                blobs.reserve(bounded_cap(count, r.remaining()));
                 for _ in 0..count {
                     blobs.push(decode_blob(r, schema, field.type_id as usize)?);
                 }
@@ -845,7 +970,7 @@ fn decode_paint(r: &mut ByteReader<'_>, schema: &KiwiSchema, def_idx: usize) -> 
             }
             "stops" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                stops.reserve(n);
+                stops.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     stops.push(decode_color_stop(r, schema, field.type_id as usize)?);
                 }
@@ -1032,7 +1157,7 @@ fn decode_guid_path(
         let field = &def.fields[fidx];
         if field.name == "guids" && field.is_array && field.type_id >= 0 {
             let n = r.read_varuint()? as usize;
-            guids.reserve(n);
+            guids.reserve(bounded_cap(n, r.remaining()));
             for _ in 0..n {
                 guids.push(decode_guid_struct(r, schema, field.type_id as usize)?);
             }
@@ -1104,7 +1229,7 @@ fn decode_derived_text_glyphs(
         let field = &def.fields[fidx];
         if field.name == "glyphs" && field.is_array && field.type_id >= 0 {
             let n = r.read_varuint()? as usize;
-            glyphs.reserve(n);
+            glyphs.reserve(bounded_cap(n, r.remaining()));
             for _ in 0..n {
                 if let Some(g) = decode_glyph(r, schema, field.type_id as usize)? {
                     glyphs.push(g);
@@ -1195,7 +1320,7 @@ fn decode_symbol_override(
             }
             "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                let mut paints = Vec::with_capacity(n);
+                let mut paints = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     paints.push(decode_paint(r, schema, field.type_id as usize)?);
                 }
@@ -1204,7 +1329,7 @@ fn decode_symbol_override(
             }
             "strokePaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                let mut paints = Vec::with_capacity(n);
+                let mut paints = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     paints.push(decode_paint(r, schema, field.type_id as usize)?);
                 }
@@ -1238,7 +1363,7 @@ fn decode_symbol_override(
             }
             "fillGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                let mut geos = Vec::with_capacity(n);
+                let mut geos = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
                         geos.push(g);
@@ -1249,7 +1374,7 @@ fn decode_symbol_override(
             }
             "strokeGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                let mut geos = Vec::with_capacity(n);
+                let mut geos = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
                         geos.push(g);
@@ -1782,6 +1907,8 @@ fn decode_node_change(
 
     let mut text_style = TextStyle::default();
     let mut has_text_style = false;
+    let mut fill_paints: Vec<Paint> = Vec::new();
+    let mut background_paints: Vec<Paint> = Vec::new();
 
     let mut var_set_modes = Vec::new();
     let mut var_set_id: Option<Guid> = None;
@@ -1841,16 +1968,23 @@ fn decode_node_change(
             "mask" => {
                 node.is_mask = r.read_bool()?;
             }
-            "fillPaints" | "backgroundPaints" if field.is_array && field.type_id >= 0 => {
+            "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
+                fill_paints.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
-                    node.fills
-                        .push(decode_paint(r, schema, field.type_id as usize)?);
+                    fill_paints.push(decode_paint(r, schema, field.type_id as usize)?);
+                }
+            }
+            "backgroundPaints" if field.is_array && field.type_id >= 0 => {
+                let n = r.read_varuint()? as usize;
+                background_paints.reserve(bounded_cap(n, r.remaining()));
+                for _ in 0..n {
+                    background_paints.push(decode_paint(r, schema, field.type_id as usize)?);
                 }
             }
             "strokePaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                node.strokes.reserve(n);
+                node.strokes.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     node.strokes
                         .push(decode_paint(r, schema, field.type_id as usize)?);
@@ -1868,7 +2002,7 @@ fn decode_node_change(
             "rectangleBottomRightCornerRadius" => corner_br = r.read_varfloat()?,
             "effects" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                node.effects.reserve(n);
+                node.effects.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     node.effects
                         .push(decode_effect(r, schema, field.type_id as usize)?);
@@ -2099,7 +2233,7 @@ fn decode_node_change(
             }
             "fillGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                node.fill_geometry.reserve(n);
+                node.fill_geometry.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
                         node.fill_geometry.push(g);
@@ -2108,7 +2242,7 @@ fn decode_node_change(
             }
             "strokeGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                node.stroke_geometry.reserve(n);
+                node.stroke_geometry.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
                         node.stroke_geometry.push(g);
@@ -2118,6 +2252,12 @@ fn decode_node_change(
             _ => r.skip_field(schema, field)?,
         }
     }
+
+    node.fills = if !fill_paints.is_empty() {
+        fill_paints
+    } else {
+        background_paints
+    };
 
     node.corner_radii = if independent_radii {
         CornerRadii {
@@ -2294,5 +2434,68 @@ mod tests {
         let schema = KiwiSchema::parse(&s).unwrap();
         assert_eq!(schema.enum_name(0, 1), "FRAME");
         assert_eq!(schema.enum_name(0, 1774975412), "UNKNOWN_1774975412");
+    }
+
+    #[test]
+    fn rejects_oom_schema_and_5th_byte_varuint_overflow() {
+        // 5-byte varuint claiming u32::MAX definitions must error cleanly, not abort on OOM.
+        let oom_schema = [0xffu8, 0xff, 0xff, 0xff, 0x0f];
+        assert!(KiwiSchema::parse(&oom_schema).is_err());
+
+        // 5th byte with upper bits set (0x1f > 0x0f) must error instead of truncating.
+        let overflow = [0xffu8, 0xff, 0xff, 0xff, 0x1f];
+        let mut r = ByteReader::new(&overflow);
+        assert!(r.read_varuint().is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_range_type_id_and_cyclic_struct() {
+        // Message with field type_id = 99 (out of bounds).
+        let mut s = Vec::new();
+        encode_varuint(1, &mut s); // 1 def
+        s.extend_from_slice(b"Msg\0");
+        s.push(2); // MESSAGE
+        encode_varuint(1, &mut s); // 1 field
+        s.extend_from_slice(b"bad\0");
+        encode_varint(99, &mut s);
+        s.push(0); // not array
+        encode_varuint(1, &mut s);
+        assert!(KiwiSchema::parse(&s).is_err());
+
+        // Struct S { self_ref: S } must be rejected.
+        let mut cyc = Vec::new();
+        encode_varuint(1, &mut cyc);
+        cyc.extend_from_slice(b"S\0");
+        cyc.push(1); // STRUCT
+        encode_varuint(1, &mut cyc);
+        cyc.extend_from_slice(b"x\0");
+        encode_varint(0, &mut cyc);
+        cyc.push(0); // non-array
+        encode_varuint(1, &mut cyc);
+        assert!(KiwiSchema::parse(&cyc).is_err());
+    }
+
+    #[test]
+    fn empty_struct_array_skip_completes_in_constant_time() {
+        let mut s = Vec::new();
+        encode_varuint(2, &mut s);
+        // Def 0: Empty {}
+        s.extend_from_slice(b"E\0");
+        s.push(1); // STRUCT
+        encode_varuint(0, &mut s);
+        // Def 1: Wrap { a: E[] }
+        s.extend_from_slice(b"W\0");
+        s.push(1); // STRUCT
+        encode_varuint(1, &mut s);
+        s.extend_from_slice(b"a\0");
+        encode_varint(0, &mut s);
+        s.push(1); // is_array
+        encode_varuint(1, &mut s);
+        let schema = KiwiSchema::parse(&s).unwrap();
+
+        let mut payload = Vec::new();
+        encode_varuint(u32::MAX, &mut payload);
+        let mut r = ByteReader::new(&payload);
+        assert!(r.skip_type(&schema, 1).is_ok());
     }
 }

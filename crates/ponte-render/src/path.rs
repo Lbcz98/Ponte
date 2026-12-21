@@ -14,7 +14,11 @@ pub fn commands_blob_to_path(blob: &[u8]) -> Option<Path> {
         let end = *pos + 4;
         let s = data.get(*pos..end)?;
         *pos = end;
-        Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        if !v.is_finite() {
+            return None;
+        }
+        Some(v)
     };
 
     while i < blob.len() {
@@ -261,7 +265,9 @@ pub fn node_fill_paths(
             pb.line_to((w, 0.0));
             vec![pb.detach()]
         }
-        _ => {
+        "RECTANGLE" | "ROUNDED_RECTANGLE" | "FRAME" | "SYMBOL" | "COMPONENT" | "COMPONENT_SET"
+        | "INSTANCE" | "SECTION" | "SLICE" | "GROUP" | "CANVAS" | "TABLE" | "STICKY"
+        | "SHAPE_WITH_TEXT" => {
             let mut pb = PathBuilder::new();
             if node.corner_radii.is_zero() {
                 pb.add_rect(rect, None, None);
@@ -279,6 +285,7 @@ pub fn node_fill_paths(
             }
             vec![pb.detach()]
         }
+        _ => Vec::new(),
     }
 }
 

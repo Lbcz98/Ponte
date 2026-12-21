@@ -5,30 +5,119 @@ use crate::workspace::DesignSystemWorkspace;
 const DRIFT_COLOR_DE: f32 = 3.0;
 const DRIFT_DIM_PX: f32 = 2.0;
 
-/// Parse `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, or `rgba(...)`.
+/// Parse `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent`, `rgb(...)`, `rgba(...)`, `hsl(...)`, or `hsla(...)`.
 pub fn parse_color(input: &str) -> Option<Color> {
     let s = input.trim();
+    if s.eq_ignore_ascii_case("transparent") {
+        return Some(Color::new(0.0, 0.0, 0.0, 0.0));
+    }
     if s.starts_with('#') {
         return Color::from_hex(s).ok();
     }
     let lower = s.to_ascii_lowercase();
-    let inner = lower
+    if let Some(inner) = lower
         .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))?
-        .strip_suffix(')')?;
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.len() < 3 {
-        return None;
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (channels_str, alpha_str) = if let Some((c, a)) = inner.split_once('/') {
+            (c.trim(), Some(a.trim()))
+        } else {
+            (inner.trim(), None)
+        };
+        let parts: Vec<&str> = if channels_str.contains(',') {
+            channels_str.split(',').map(str::trim).collect()
+        } else {
+            channels_str.split_whitespace().collect()
+        };
+        if parts.len() < 3 {
+            return None;
+        }
+        let r = parse_rgb_channel(parts[0])?;
+        let g = parse_rgb_channel(parts[1])?;
+        let b = parse_rgb_channel(parts[2])?;
+        let a = if let Some(a_raw) = alpha_str {
+            parse_alpha(a_raw)?
+        } else if parts.len() >= 4 {
+            parse_alpha(parts[3])?
+        } else {
+            1.0
+        };
+        return Some(Color::new(r, g, b, a));
     }
-    let r = parts[0].parse::<f32>().ok()? / 255.0;
-    let g = parts[1].parse::<f32>().ok()? / 255.0;
-    let b = parts[2].parse::<f32>().ok()? / 255.0;
-    let a = if parts.len() >= 4 {
-        parts[3].parse::<f32>().ok()?
+    if let Some(inner) = lower
+        .strip_prefix("hsla(")
+        .or_else(|| lower.strip_prefix("hsl("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (channels_str, alpha_str) = if let Some((c, a)) = inner.split_once('/') {
+            (c.trim(), Some(a.trim()))
+        } else {
+            (inner.trim(), None)
+        };
+        let parts: Vec<&str> = if channels_str.contains(',') {
+            channels_str.split(',').map(str::trim).collect()
+        } else {
+            channels_str.split_whitespace().collect()
+        };
+        if parts.len() < 3 {
+            return None;
+        }
+        let h = parts[0]
+            .trim_end_matches("deg")
+            .parse::<f32>()
+            .ok()?
+            .rem_euclid(360.0);
+        let sat = parts[1].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+        let lit = parts[2].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+        let a = if let Some(a_raw) = alpha_str {
+            parse_alpha(a_raw)?
+        } else if parts.len() >= 4 {
+            parse_alpha(parts[3])?
+        } else {
+            1.0
+        };
+        let (r, g, b) = hsl_to_rgb(h, sat.clamp(0.0, 1.0), lit.clamp(0.0, 1.0));
+        return Some(Color::new(r, g, b, a));
+    }
+    None
+}
+
+fn parse_rgb_channel(s: &str) -> Option<f32> {
+    if let Some(p) = s.strip_suffix('%') {
+        Some((p.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
     } else {
-        1.0
+        Some((s.trim().parse::<f32>().ok()? / 255.0).clamp(0.0, 1.0))
+    }
+}
+
+fn parse_alpha(s: &str) -> Option<f32> {
+    if let Some(p) = s.strip_suffix('%') {
+        Some((p.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+    } else {
+        Some(s.trim().parse::<f32>().ok()?.clamp(0.0, 1.0))
+    }
+}
+
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h = h_deg / 60.0;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
     };
-    Some(Color::new(r, g, b, a))
+    let m = l - c * 0.5;
+    (r1 + m, g1 + m, b1 + m)
 }
 
 /// Parse `16px` or `1rem` into pixels using `root_font_size`.
@@ -167,39 +256,45 @@ pub fn match_color(workspace: &DesignSystemWorkspace, target: Color) -> TokenMat
         };
         let d = delta_e_2000(target, tc);
         if tok.tier == TokenTier::Core {
-            if best_core.is_none_or(|(_, bd)| d < bd) {
+            if best_core.is_none_or(|(prev, bd)| {
+                d < bd - 1e-5 || ((d - bd).abs() <= 1e-5 && tok.path < prev.path)
+            }) {
                 best_core = Some((tok, d));
             }
-        } else if best_sem.is_none_or(|(_, bd)| d < bd) {
+        } else if best_sem.is_none_or(|(prev, bd)| {
+            d < bd - 1e-5 || ((d - bd).abs() <= 1e-5 && tok.path < prev.path)
+        }) {
             best_sem = Some((tok, d));
         }
     }
 
+    if let Some((tok, d)) = best_sem
+        && d <= 0.25
+    {
+        return TokenMatch {
+            observed,
+            verdict: TokenMatchVerdict::ExactSemantic,
+            token_path: Some(tok.path.clone()),
+            css_var: tok.css_var.clone(),
+            tailwind_class: tok.tailwind_class.clone(),
+            token_value: Some(tok.value.clone()),
+            distance: Some(d),
+        };
+    }
+    if let Some((core, cd)) = best_core
+        && cd <= 0.25
+    {
+        return TokenMatch {
+            observed,
+            verdict: TokenMatchVerdict::CoreOnly,
+            token_path: Some(core.path.clone()),
+            css_var: core.css_var.clone(),
+            tailwind_class: core.tailwind_class.clone(),
+            token_value: Some(core.value.clone()),
+            distance: Some(cd),
+        };
+    }
     if let Some((tok, d)) = best_sem {
-        if d <= 0.25 {
-            return TokenMatch {
-                observed,
-                verdict: TokenMatchVerdict::ExactSemantic,
-                token_path: Some(tok.path.clone()),
-                css_var: tok.css_var.clone(),
-                tailwind_class: tok.tailwind_class.clone(),
-                token_value: Some(tok.value.clone()),
-                distance: Some(d),
-            };
-        }
-        if let Some((core, cd)) = best_core
-            && cd <= 0.25
-        {
-            return TokenMatch {
-                observed,
-                verdict: TokenMatchVerdict::CoreOnly,
-                token_path: Some(core.path.clone()),
-                css_var: tok.css_var.clone(),
-                tailwind_class: tok.tailwind_class.clone(),
-                token_value: Some(core.value.clone()),
-                distance: Some(d),
-            };
-        }
         let verdict = if d <= DRIFT_COLOR_DE {
             TokenMatchVerdict::NearDrift
         } else {
@@ -250,39 +345,45 @@ pub fn match_dimension(
         };
         let d = (px - tpx).abs();
         if tok.tier == TokenTier::Core {
-            if best_core.is_none_or(|(_, bd)| d < bd) {
+            if best_core.is_none_or(|(prev, bd)| {
+                d < bd - 1e-5 || ((d - bd).abs() <= 1e-5 && tok.path < prev.path)
+            }) {
                 best_core = Some((tok, d));
             }
-        } else if best_sem.is_none_or(|(_, bd)| d < bd) {
+        } else if best_sem.is_none_or(|(prev, bd)| {
+            d < bd - 1e-5 || ((d - bd).abs() <= 1e-5 && tok.path < prev.path)
+        }) {
             best_sem = Some((tok, d));
         }
     }
 
+    if let Some((tok, d)) = best_sem
+        && d <= 0.1
+    {
+        return TokenMatch {
+            observed,
+            verdict: TokenMatchVerdict::ExactSemantic,
+            token_path: Some(tok.path.clone()),
+            css_var: tok.css_var.clone(),
+            tailwind_class: tok.tailwind_class.clone(),
+            token_value: Some(tok.value.clone()),
+            distance: Some(d),
+        };
+    }
+    if let Some((core, cd)) = best_core
+        && cd <= 0.1
+    {
+        return TokenMatch {
+            observed,
+            verdict: TokenMatchVerdict::CoreOnly,
+            token_path: Some(core.path.clone()),
+            css_var: core.css_var.clone(),
+            tailwind_class: core.tailwind_class.clone(),
+            token_value: Some(core.value.clone()),
+            distance: Some(cd),
+        };
+    }
     if let Some((tok, d)) = best_sem {
-        if d <= 0.1 {
-            return TokenMatch {
-                observed,
-                verdict: TokenMatchVerdict::ExactSemantic,
-                token_path: Some(tok.path.clone()),
-                css_var: tok.css_var.clone(),
-                tailwind_class: tok.tailwind_class.clone(),
-                token_value: Some(tok.value.clone()),
-                distance: Some(d),
-            };
-        }
-        if let Some((core, cd)) = best_core
-            && cd <= 0.1
-        {
-            return TokenMatch {
-                observed,
-                verdict: TokenMatchVerdict::CoreOnly,
-                token_path: Some(core.path.clone()),
-                css_var: tok.css_var.clone(),
-                tailwind_class: tok.tailwind_class.clone(),
-                token_value: Some(core.value.clone()),
-                distance: Some(d),
-            };
-        }
         let verdict = if d <= DRIFT_DIM_PX {
             TokenMatchVerdict::NearDrift
         } else {
@@ -333,5 +434,54 @@ mod tests {
         assert!((c.a - 0.3).abs() < 0.001);
         assert_eq!(parse_dimension_px("2.5rem", 16.0), Some(40.0));
         assert_eq!(parse_dimension_px("14px", 16.0), Some(14.0));
+    }
+
+    #[test]
+    fn parses_css_color4_and_breaks_ties_deterministically() {
+        let t = parse_color("transparent").unwrap();
+        assert_eq!(t.a, 0.0);
+        let sp = parse_color("rgb(0 128 255 / 50%)").unwrap();
+        assert!((sp.b - 1.0).abs() < 0.01);
+        assert!((sp.a - 0.5).abs() < 0.01);
+        let h = parse_color("hsl(240 100% 50%)").unwrap();
+        assert!(h.b > 0.99 && h.r < 0.01 && h.g < 0.01);
+
+        let mut ws = DesignSystemWorkspace::new();
+        for p in ["spacing.stack.md", "spacing.inset.md"] {
+            ws.tokens.push(ponte_core::DesignToken {
+                path: p.into(),
+                css_var: None,
+                tailwind_class: None,
+                tier: TokenTier::Semantic,
+                category: TokenCategory::Spacing,
+                value: "16px".into(),
+                description: None,
+                usage: None,
+                source: "test".into(),
+            });
+        }
+        let m = match_dimension(&ws, TokenCategory::Spacing, 16.0);
+        assert_eq!(m.token_path.as_deref(), Some("spacing.inset.md"));
+    }
+
+    #[test]
+    fn core_only_matches_without_semantic_and_returns_core_fields() {
+        let mut ws = DesignSystemWorkspace::new();
+        ws.tokens.push(ponte_core::DesignToken {
+            path: "blue.500".into(),
+            css_var: Some("--blue-500".into()),
+            tailwind_class: Some("bg-blue-500".into()),
+            tier: TokenTier::Core,
+            category: TokenCategory::Color,
+            value: "#0055ff".into(),
+            description: None,
+            usage: None,
+            source: "test".into(),
+        });
+        let m = match_color(&ws, Color::from_hex("#0055ff").unwrap());
+        assert_eq!(m.verdict, TokenMatchVerdict::CoreOnly);
+        assert_eq!(m.css_var.as_deref(), Some("--blue-500"));
+        assert_eq!(m.tailwind_class.as_deref(), Some("bg-blue-500"));
+        assert!(m.distance.unwrap() < 0.01);
     }
 }

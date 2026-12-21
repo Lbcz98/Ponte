@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -13,24 +14,83 @@ use crate::workspace::DesignSystemWorkspace;
 fn key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
-        PropertyKey::NumericLiteral(n) => Some(n.raw.as_ref().map(|r| r.to_string()).unwrap_or_else(|| n.value.to_string())),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            s.value.as_str().map(str::to_string)
+        }
+        PropertyKey::StaticNumericLiteral(n) | PropertyKey::NumericLiteral(n) => Some(
+            n.raw
+                .as_ref()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| n.value.to_string()),
+        ),
         _ => None,
     }
 }
 
+fn unwrap_obj_expr<'a>(mut expr: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
+    for _ in 0..8 {
+        match expr {
+            Expression::ObjectExpression(obj) => return Some(obj),
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::ParenthesizedExpression(e) => expr = &e.expression,
+            Expression::CallExpression(call) => {
+                if let Some(first) = call.arguments.first().and_then(|a| a.as_expression()) {
+                    expr = first;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn find_module_exports_object<'a>(body: &'a [Statement<'a>]) -> Option<&'a ObjectExpression<'a>> {
+    let mut const_objs: HashMap<&'a str, &'a ObjectExpression<'a>> = HashMap::new();
+    for stmt in body {
+        if let Statement::VariableDeclaration(decl) = stmt {
+            for d in &decl.declarations {
+                if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &d.id
+                    && let Some(init) = &d.init
+                    && let Some(obj) = unwrap_obj_expr(init)
+                {
+                    const_objs.insert(id.name.as_str(), obj);
+                }
+            }
+        }
+    }
+
     for stmt in body {
         if let Statement::ExpressionStatement(es) = stmt
             && let Expression::AssignmentExpression(assign) = &es.expression
-            && let Expression::ObjectExpression(obj) = &assign.right
         {
-            return Some(obj);
+            if let Some(obj) = unwrap_obj_expr(&assign.right) {
+                return Some(obj);
+            }
+            if let Expression::Identifier(id) = &assign.right
+                && let Some(obj) = const_objs.get(id.name.as_str())
+            {
+                return Some(obj);
+            }
         }
-        if let Statement::ExportDefaultDeclaration(ed) = stmt
-            && let Some(Expression::ObjectExpression(obj)) = ed.declaration.as_expression()
-        {
-            return Some(obj);
+        if let Statement::ExportDefaultDeclaration(ed) = stmt {
+            if let oxc_ast::ast::ExportDefaultDeclarationKind::Identifier(id) = &ed.declaration
+                && let Some(obj) = const_objs.get(id.name.as_str())
+            {
+                return Some(obj);
+            }
+            if let Some(expr) = ed.declaration.as_expression() {
+                if let Some(obj) = unwrap_obj_expr(expr) {
+                    return Some(obj);
+                }
+                if let Expression::Identifier(id) = expr
+                    && let Some(obj) = const_objs.get(id.name.as_str())
+                {
+                    return Some(obj);
+                }
+            }
         }
     }
     None
@@ -51,13 +111,101 @@ fn tw_category_and_prefix(section: &str) -> (TokenCategory, &'static str) {
     }
 }
 
-fn parse_tailwind_config(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
-    let Ok(src) = fs::read_to_string(path) else {
+#[allow(clippy::too_many_arguments)]
+fn extract_tw_entries(
+    obj: &ObjectExpression<'_>,
+    section: &str,
+    cat: TokenCategory,
+    prefix: &str,
+    path_prefix: &str,
+    tw_prefix: &str,
+    rel: &str,
+    depth: usize,
+    workspace: &mut DesignSystemWorkspace,
+) {
+    if depth > 8 {
         return;
-    };
+    }
+    for item in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(item) = item else {
+            continue;
+        };
+        let Some(name) = key_name(&item.key) else {
+            continue;
+        };
+        let full_path = if path_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{path_prefix}.{name}")
+        };
+        let tw_key = if name == "DEFAULT" && !tw_prefix.is_empty() {
+            tw_prefix.to_string()
+        } else if tw_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{tw_prefix}-{name}")
+        };
+
+        let val_expr = match &item.value {
+            Expression::TSSatisfiesExpression(e) => &e.expression,
+            Expression::TSAsExpression(e) => &e.expression,
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            other => other,
+        };
+
+        match val_expr {
+            Expression::StringLiteral(val) => {
+                workspace.tokens.push(DesignToken {
+                    path: format!("tailwind.{section}.{full_path}"),
+                    css_var: None,
+                    tailwind_class: Some(format!("{prefix}{tw_key}")),
+                    tier: TokenTier::Semantic,
+                    category: cat,
+                    value: val.value.as_str().unwrap_or_default().to_string(),
+                    description: Some(format!("From {rel}")),
+                    usage: None,
+                    source: "tailwind".to_string(),
+                });
+            }
+            Expression::ArrayExpression(arr) => {
+                if let Some(first) = arr.elements.first().and_then(|e| e.as_expression())
+                    && let Expression::StringLiteral(val) = first
+                {
+                    workspace.tokens.push(DesignToken {
+                        path: format!("tailwind.{section}.{full_path}"),
+                        css_var: None,
+                        tailwind_class: Some(format!("{prefix}{tw_key}")),
+                        tier: TokenTier::Semantic,
+                        category: cat,
+                        value: val.value.as_str().unwrap_or_default().to_string(),
+                        description: Some(format!("From {rel}")),
+                        usage: None,
+                        source: "tailwind".to_string(),
+                    });
+                }
+            }
+            Expression::ObjectExpression(nested) => {
+                extract_tw_entries(
+                    nested,
+                    section,
+                    cat,
+                    prefix,
+                    &full_path,
+                    &tw_key,
+                    rel,
+                    depth + 1,
+                    workspace,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_tailwind_src(src: &str, path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
     let alloc = Allocator::default();
     let st = SourceType::from_path(path).unwrap_or_default();
-    let parsed = Parser::new(&alloc, &src, st).parse();
+    let parsed = Parser::new(&alloc, src, st).parse();
 
     let Some(root_obj) = find_module_exports_object(&parsed.program.body) else {
         return;
@@ -76,93 +224,125 @@ fn parse_tailwind_config(path: &Path, root: &Path, workspace: &mut DesignSystemW
         if key_name(&p.key).as_deref() != Some("theme") {
             continue;
         }
-        let Expression::ObjectExpression(theme_obj) = &p.value else {
+        let Some(theme_obj) = unwrap_obj_expr(&p.value) else {
             continue;
         };
         for tp in &theme_obj.properties {
             let ObjectPropertyKind::ObjectProperty(tp) = tp else {
                 continue;
             };
-            if key_name(&tp.key).as_deref() != Some("extend") {
-                continue;
-            }
-            let Expression::ObjectExpression(extend_obj) = &tp.value else {
+            let Some(tkey) = key_name(&tp.key) else {
                 continue;
             };
-            for ep in &extend_obj.properties {
-                let ObjectPropertyKind::ObjectProperty(ep) = ep else {
-                    continue;
-                };
-                let Some(section) = key_name(&ep.key) else {
-                    continue;
-                };
-                let Expression::ObjectExpression(sec_obj) = &ep.value else {
-                    continue;
-                };
-                let (cat, prefix) = tw_category_and_prefix(&section);
+            let Some(tobj) = unwrap_obj_expr(&tp.value) else {
+                continue;
+            };
+            if tkey == "extend" {
+                for ep in &tobj.properties {
+                    let ObjectPropertyKind::ObjectProperty(ep) = ep else {
+                        continue;
+                    };
+                    let Some(section) = key_name(&ep.key) else {
+                        continue;
+                    };
+                    let Some(sec_obj) = unwrap_obj_expr(&ep.value) else {
+                        continue;
+                    };
+                    let (cat, prefix) = tw_category_and_prefix(&section);
+                    if matches!(cat, TokenCategory::Other) {
+                        continue;
+                    }
+                    extract_tw_entries(sec_obj, &section, cat, prefix, "", "", &rel, 0, workspace);
+                }
+            } else {
+                let (cat, prefix) = tw_category_and_prefix(&tkey);
                 if matches!(cat, TokenCategory::Other) {
                     continue;
                 }
-                for item in &sec_obj.properties {
-                    let ObjectPropertyKind::ObjectProperty(item) = item else {
-                        continue;
-                    };
-                    let Some(name) = key_name(&item.key) else {
-                        continue;
-                    };
-                    let Expression::StringLiteral(val) = &item.value else {
-                        continue;
-                    };
-                    workspace.tokens.push(DesignToken {
-                        path: format!("tailwind.{section}.{name}"),
-                        css_var: None,
-                        tailwind_class: Some(format!("{prefix}{name}")),
-                        tier: TokenTier::Semantic,
-                        category: cat,
-                        value: val.value.as_str().unwrap_or_default().to_string(),
-                        description: Some(format!("From {rel}")),
-                        usage: None,
-                        source: "tailwind".to_string(),
-                    });
-                }
+                extract_tw_entries(tobj, &tkey, cat, prefix, "", "", &rel, 0, workspace);
             }
         }
     }
 }
 
-fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+fn parse_tailwind_config(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
     let Ok(src) = fs::read_to_string(path) else {
         return;
     };
-    let rel = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    for line in src.lines() {
-        let trimmed = line.trim();
+    parse_tailwind_src(&src, path, root, workspace);
+}
+
+fn strip_css_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 2..];
+        if let Some(end) = rest.find("*/") {
+            rest = &rest[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn classify_css_var(name: &str, value: &str) -> TokenCategory {
+    let vl = value.to_ascii_lowercase();
+    if vl.starts_with('#')
+        || vl.starts_with("rgb")
+        || vl.starts_with("hsl")
+        || vl.starts_with("oklch")
+        || vl == "transparent"
+    {
+        return TokenCategory::Color;
+    }
+    if vl.ends_with("ms") || (vl.ends_with('s') && vl.trim_end_matches('s').parse::<f32>().is_ok()) {
+        return TokenCategory::Duration;
+    }
+    if vl.ends_with("px") || vl.ends_with("rem") {
+        let nl = name.to_ascii_lowercase();
+        if nl.contains("radius") || nl.contains("rounded") {
+            return TokenCategory::Radius;
+        }
+        if nl.contains("line-height") || nl.contains("lineheight") || nl.contains("leading") {
+            return TokenCategory::LineHeight;
+        }
+        if nl.contains("font-size") || nl.contains("fontsize") || nl.contains("text-") {
+            return TokenCategory::FontSize;
+        }
+        if nl.contains("border") || nl.contains("stroke") {
+            return TokenCategory::BorderWidth;
+        }
+        if nl.contains("width") || nl.contains("height") || nl.contains("size") {
+            return TokenCategory::Size;
+        }
+        return TokenCategory::Spacing;
+    }
+    TokenCategory::Other
+}
+
+fn scan_css_src(src: &str, rel: &str, workspace: &mut DesignSystemWorkspace) {
+    let cleaned = strip_css_comments(src);
+    for decl in cleaned.split(['{', '}', ';']) {
+        let trimmed = decl.trim();
         if let Some(rest) = trimmed.strip_prefix("--")
             && let Some((name, val_part)) = rest.split_once(':')
         {
-            let value = val_part.trim().trim_end_matches(';').trim();
-            if value.is_empty() || value.starts_with("theme(") || value.starts_with("var(") {
+            let name = name.trim();
+            let value = val_part.trim();
+            if name.is_empty()
+                || value.is_empty()
+                || value.starts_with("theme(")
+                || value.starts_with("var(")
+            {
                 continue;
             }
-            let cat = if value.starts_with('#')
-                || value.starts_with("rgb")
-                || value.starts_with("hsl")
-            {
-                TokenCategory::Color
-            } else if value.ends_with("px") || value.ends_with("rem") {
-                TokenCategory::Spacing
-            } else if value.ends_with("ms") {
-                TokenCategory::Duration
-            } else {
-                TokenCategory::Other
-            };
-            let var_name = format!("--{}", name.trim());
+            let cat = classify_css_var(name, value);
+            let var_name = format!("--{name}");
             workspace.tokens.push(DesignToken {
-                path: format!("css.{}", name.trim()),
+                path: format!("css.{name}"),
                 css_var: Some(var_name),
                 tailwind_class: None,
                 tier: TokenTier::Semantic,
@@ -176,14 +356,31 @@ fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemW
     }
 }
 
+fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+    let Ok(src) = fs::read_to_string(path) else {
+        return;
+    };
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    scan_css_src(&src, &rel, workspace);
+}
+
 /// Generic repository scanner extracting Tailwind v2/v3 theme tokens and CSS custom properties.
 pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace) -> Result<()> {
     let root = root.as_ref();
     workspace.sources.push(format!("repo:{}", root.display()));
 
     for entry in WalkDir::new(root)
+        .follow_links(true)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
@@ -207,4 +404,67 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     }
     crate::code_connect::try_load_default_code_connect(root, workspace)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ts_satisfies_nested_colors_default_and_tuple_font_size() {
+        let src = r##"
+const config = {
+  theme: {
+    colors: {
+      brand: {
+        DEFAULT: "#0055ff",
+        500: "#0044dd",
+      },
+    },
+    extend: {
+      fontSize: {
+        body: ["14px", { lineHeight: "20px" }],
+      },
+    },
+  },
+} satisfies Config;
+export default config;
+"##;
+        let mut ws = DesignSystemWorkspace::new();
+        parse_tailwind_src(src, Path::new("tailwind.config.ts"), Path::new("."), &mut ws);
+        assert!(ws.tokens.iter().any(|t| {
+            t.tailwind_class.as_deref() == Some("bg-brand") && t.value == "#0055ff"
+        }));
+        assert!(
+            ws.tokens.iter().any(|t| {
+                t.tailwind_class.as_deref() == Some("bg-brand-500") && t.value == "#0044dd"
+            }),
+            "tokens: {:?}",
+            ws.tokens
+                .iter()
+                .map(|t| (&t.path, &t.tailwind_class, &t.value))
+                .collect::<Vec<_>>()
+        );
+        assert!(ws.tokens.iter().any(|t| {
+            t.category == TokenCategory::FontSize
+                && t.tailwind_class.as_deref() == Some("text-body")
+                && t.value == "14px"
+        }));
+    }
+
+    #[test]
+    fn scans_single_line_and_multi_decl_css_custom_props_with_categories() {
+        let css = r#":root { --radius-md: 8px; --space-sm: 4px; /* comment */ --font-size-lg: 20px; }"#;
+        let mut ws = DesignSystemWorkspace::new();
+        scan_css_src(css, "tokens.css", &mut ws);
+        assert!(ws.tokens.iter().any(|t| {
+            t.css_var.as_deref() == Some("--radius-md") && t.category == TokenCategory::Radius
+        }));
+        assert!(ws.tokens.iter().any(|t| {
+            t.css_var.as_deref() == Some("--space-sm") && t.category == TokenCategory::Spacing
+        }));
+        assert!(ws.tokens.iter().any(|t| {
+            t.css_var.as_deref() == Some("--font-size-lg") && t.category == TokenCategory::FontSize
+        }));
+    }
 }

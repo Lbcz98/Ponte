@@ -6,5 +6,6 @@ pub mod text;
 
 pub use image_cache::ImageCache;
 pub use renderer::{
-    hit_test, render_node_to_png, render_viewport_rgba, Camera2D, RenderStats,
+    hit_test, hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, RenderStats,
 };
+pub use text::GlyphPathCache;
