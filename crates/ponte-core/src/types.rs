@@ -415,7 +415,8 @@ impl TextStyle {
         (fixed && line_height > 0.0).then(|| ((box_height + 0.5) / line_height).max(1.0) as usize)
     }
 
-    /// Resolve `line_height_px` into pixel units taking `line_height_unit` into account.
+    /// Resolve `line_height_px` into pixel units taking `line_height_unit` into account. `None`
+    /// is Figma's "Auto": the height that the font itself asks for.
     pub fn resolved_line_height_px(&self) -> Option<f32> {
         let v = self.line_height_px?;
         if !v.is_finite() || v <= 0.0 {
@@ -423,6 +424,8 @@ impl TextStyle {
         }
         match self.line_height_unit.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
             None | Some("PIXELS" | "PX") => Some(v),
+            // How `.fig` files store "Auto". A line height typed in as 100% is `RAW` 1.
+            Some("PERCENT") if v == 100.0 => None,
             Some("PERCENT" | "FONT_SIZE_%") => self
                 .font_size
                 .filter(|fs| fs.is_finite() && *fs > 0.0)
@@ -1160,6 +1163,13 @@ mod tests {
         };
         assert_eq!(pct.resolved_line_height_px(), Some(24.0));
         assert_eq!(pct.resolved_letter_spacing_px(), Some(1.0));
+
+        let mut stored_auto = pct.clone();
+        stored_auto.line_height_px = Some(100.0);
+        assert_eq!(stored_auto.resolved_line_height_px(), None);
+        stored_auto.line_height_px = Some(1.0);
+        stored_auto.line_height_unit = Some("RAW".into());
+        assert_eq!(stored_auto.resolved_line_height_px(), Some(20.0));
 
         let fs_pct = TextStyle {
             font_size: Some(16.0),

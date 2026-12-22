@@ -699,6 +699,7 @@ mod tests {
         assert!(sn.layout_notes.iter().any(|n| n.contains("2 lines")), "{:?}", sn.layout_notes);
 
         let sn = with(&|t| t.text_style.as_mut().unwrap().truncate = false);
+        has(&sn.css, &["line-height: normal;"]);
         assert!(!sn.css.contains("overflow"), "{}", sn.css);
     }
 
