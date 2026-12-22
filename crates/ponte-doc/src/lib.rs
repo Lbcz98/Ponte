@@ -1,0 +1,17 @@
+//! Editable documents on top of a read-only `.fig`.
+//!
+//! A [`Document`] applies [`Edit`]s, reflows auto-layout after each one, keeps the undo history,
+//! and saves the differences from the original design as a small `.ponte` text file. The `.fig`
+//! itself is never written.
+
+mod derive;
+mod document;
+mod edit;
+mod file;
+mod flow;
+mod instance;
+
+pub use document::{Document, MAX_UNDO_STEPS};
+pub use edit::Edit;
+pub use file::{Opened, DOCUMENT_EXTENSION};
+pub use flow::FlowSiblings;

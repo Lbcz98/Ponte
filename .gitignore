@@ -1,4 +1,5 @@
 /target
 *.fig
+?*.ponte
 .DS_Store
 .ponte/cache/

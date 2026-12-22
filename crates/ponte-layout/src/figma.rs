@@ -424,11 +424,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let mut outer = forced;
         for a in 0..2 {
             if outer[a].is_none() && !hug {
-                outer[a] = match self.fixed[i] {
-                    Some(size) => Some(clamp(item, a, size[a])),
-                    None if hugs(al, a) => None,
-                    None => Some(clamp(item, a, own[a])),
-                };
+                outer[a] = (!hugs(al, a)).then(|| clamp(item, a, own[a]));
             }
         }
         let inner = |o: Option<f32>, a: usize| o.map(|v| (v - pads[a]).max(0.0));

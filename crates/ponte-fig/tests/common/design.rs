@@ -1,0 +1,159 @@
+//! Synthetic designs with the fields that layout uses.
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::Path;
+
+use super::*;
+
+const BOOL: i32 = -1;
+const UINT: i32 = -3;
+const FLOAT: i32 = -5;
+const STRING: i32 = -6;
+
+const GUID: i32 = 0;
+const VECTOR: i32 = 1;
+const OPTIONAL_VECTOR: i32 = 2;
+const PARENT_INDEX: i32 = 3;
+const FIRST_ENUM: i32 = 4;
+
+const ENUMS: [(&str, &[&str]); 8] = [
+    ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT"]),
+    ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
+    ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
+    ("StackCounterAlign", &["MIN", "CENTER", "MAX", "STRETCH", "AUTO", "BASELINE"]),
+    ("StackPositioning", &["AUTO", "ABSOLUTE"]),
+    ("ConstraintType", &["MIN", "CENTER", "MAX", "STRETCH", "SCALE", "FIXED_MIN", "FIXED_MAX"]),
+    ("TextAutoResize", &["NONE", "WIDTH_AND_HEIGHT", "HEIGHT"]),
+    ("StackCounterAlignContent", &["AUTO", "SPACE_BETWEEN"]),
+];
+
+/// `NodeChange` fields; the field id is the position plus one.
+const FIELDS: [(&str, i32); 20] = [
+    ("guid", GUID),
+    ("parentIndex", PARENT_INDEX),
+    ("type", FIRST_ENUM),
+    ("size", VECTOR),
+    ("stackMode", FIRST_ENUM + 1),
+    ("stackPrimarySizing", FIRST_ENUM + 2),
+    ("stackChildPrimaryGrow", FLOAT),
+    ("stackChildAlignSelf", FIRST_ENUM + 3),
+    ("stackPositioning", FIRST_ENUM + 4),
+    ("horizontalConstraint", FIRST_ENUM + 5),
+    ("verticalConstraint", FIRST_ENUM + 5),
+    ("minSize", OPTIONAL_VECTOR),
+    ("maxSize", OPTIONAL_VECTOR),
+    ("bordersTakeSpace", BOOL),
+    ("resizeToFit", BOOL),
+    ("textAutoResize", FIRST_ENUM + 6),
+    ("stackSpacing", FLOAT),
+    ("stackCounterAlignContent", FIRST_ENUM + 7),
+    ("name", STRING),
+    ("stackCounterSizing", FIRST_ENUM + 2),
+];
+
+fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
+    cstr(name, out);
+    out.push(kind);
+    encode_varuint(fields.len() as u32, out);
+    for (name, type_id, is_array, value) in fields {
+        cstr(name, out);
+        encode_varint(*type_id, out);
+        out.push(u8::from(*is_array));
+        encode_varuint(*value, out);
+    }
+}
+
+fn schema() -> Vec<u8> {
+    let node_change = FIRST_ENUM + ENUMS.len() as i32;
+    let mut s = Vec::new();
+    encode_varuint(node_change as u32 + 2, &mut s);
+    def(&mut s, "GUID", 1, &[("sessionID", UINT, false, 1), ("localID", UINT, false, 2)]);
+    def(&mut s, "Vector", 1, &[("x", FLOAT, false, 1), ("y", FLOAT, false, 2)]);
+    def(&mut s, "OptionalVector", 2, &[("value", VECTOR, false, 1)]);
+    def(&mut s, "ParentIndex", 1, &[("guid", GUID, false, 1), ("position", STRING, false, 2)]);
+    for (name, values) in ENUMS {
+        let fields: Vec<_> = (0u32..).zip(values).map(|(v, n)| (*n, 0, false, v)).collect();
+        def(&mut s, name, 0, &fields);
+    }
+    let fields: Vec<_> = (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, false, v)).collect();
+    def(&mut s, "NodeChange", 2, &fields);
+    def(&mut s, "Message", 2, &[("nodeChanges", node_change, true, 1)]);
+    s
+}
+
+fn float(v: f32, out: &mut Vec<u8>) {
+    let bits = v.to_bits();
+    if bits == 0 {
+        out.push(0);
+    } else {
+        out.extend_from_slice(&bits.rotate_left(9).to_le_bytes());
+    }
+}
+
+/// One `NodeChange`.
+pub struct Node(Vec<u8>);
+
+impl Node {
+    pub fn new(guid: u32, parent: Option<u32>, kind: &str) -> Self {
+        let mut node = Self(Vec::new()).raw("guid", |o| {
+            encode_varuint(1, o);
+            encode_varuint(guid, o);
+        });
+        if let Some(p) = parent {
+            node = node.raw("parentIndex", |o| {
+                encode_varuint(1, o);
+                encode_varuint(p, o);
+                cstr(&format!("{guid:04}"), o);
+            });
+        }
+        node.name("type", kind)
+    }
+
+    pub fn raw(mut self, field: &str, write: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let id = FIELDS.iter().position(|f| f.0 == field).unwrap() + 1;
+        encode_varuint(id as u32, &mut self.0);
+        write(&mut self.0);
+        self
+    }
+
+    /// Write an enum field by value name.
+    pub fn name(self, field: &str, value: &str) -> Self {
+        let type_id = FIELDS.iter().find(|f| f.0 == field).unwrap().1;
+        let values = ENUMS[(type_id - FIRST_ENUM) as usize].1;
+        let v = values.iter().position(|n| *n == value).unwrap();
+        self.raw(field, |o| encode_varuint(v as u32, o))
+    }
+
+    pub fn float(self, field: &str, v: f32) -> Self {
+        self.raw(field, |o| float(v, o))
+    }
+
+    pub fn pair(self, field: &str, x: f32, y: f32) -> Self {
+        let optional = FIELDS.contains(&(field, OPTIONAL_VECTOR));
+        self.raw(field, |o| {
+            if optional {
+                o.push(1);
+            }
+            float(x, o);
+            float(y, o);
+            if optional {
+                o.push(0);
+            }
+        })
+    }
+}
+
+/// Write a `.fig` file with these layers.
+pub fn write_fig(path: &Path, nodes: Vec<Node>) {
+    let mut m = Vec::new();
+    encode_varuint(1, &mut m);
+    encode_varuint(nodes.len() as u32, &mut m);
+    for node in nodes {
+        m.extend_from_slice(&node.0);
+        m.push(0);
+    }
+    m.push(0);
+    let canvas = build_canvas_fig(&schema(), &m);
+    fs::write(path, build_zip(&[("canvas.fig", &canvas), ("meta.json", b"{}")])).unwrap();
+}

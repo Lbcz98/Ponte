@@ -11,17 +11,16 @@ use ponte_code::{
     NodeCodeSnippets,
 };
 use ponte_core::{
-    Color, ComponentMatch, CssBaseline, DesignNode, Guid, Matrix2D, Paint, Rect, TokenMatchVerdict,
+    AutoLayoutDirection, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
+    Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
 };
-use ponte_fig::{
-    export_node_svg, FigArchive, FigDocument, LibraryIndex, ResolvedInstance, VariableValue,
-};
+use ponte_doc::{Document, Edit, FlowSiblings};
+use ponte_fig::{export_node_svg, FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, GlyphPathCache,
     ImageCache,
 };
 
-use crate::history::{EditCommand, UndoStack};
 use crate::redline::compute_redlines;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,13 +39,20 @@ enum CodeTab {
 struct DragState {
     guid: Guid,
     start_world: (f32, f32),
-    orig_x: f32,
-    orig_y: f32,
-    current_x: f32,
-    current_y: f32,
-    parent_xf: Matrix2D,
-    current_world_dx: f32,
-    current_world_dy: f32,
+    kind: DragKind,
+}
+
+enum DragKind {
+    Move {
+        x: f32,
+        y: f32,
+        parent_xf: Matrix2D,
+    },
+    /// The layer is placed by auto-layout, so dragging it changes its order.
+    Reorder {
+        siblings: FlowSiblings,
+        center: (f32, f32),
+    },
 }
 
 struct InspectorCache {
@@ -60,13 +66,12 @@ struct InspectorCache {
 }
 
 pub struct PonteApp {
-    doc: FigDocument,
+    doc: Document,
     archive: FigArchive,
     lib_idx: LibraryIndex,
     ws: DesignSystemWorkspace,
     image_cache: ImageCache,
     glyph_cache: GlyphPathCache,
-    history: UndoStack,
     history_gen: u64,
 
     mode: AppMode,
@@ -91,20 +96,22 @@ pub struct PonteApp {
 
     inspector_cache: Option<InspectorCache>,
     drag_move: Option<DragState>,
-    edit_gesture_open: Option<(Guid, &'static str)>,
     edit_node_guid: Option<Guid>,
     edit_text_buf: String,
     edit_fill_buf: String,
     status_msg: Option<String>,
+    confirm_close: bool,
+    close_anyway: bool,
 }
 
 impl PonteApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        doc: FigDocument,
+        doc: Document,
         archive: FigArchive,
         lib_idx: LibraryIndex,
         ws: DesignSystemWorkspace,
+        status_msg: Option<String>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(30, 30, 32);
@@ -133,7 +140,6 @@ impl PonteApp {
             ws,
             image_cache: ImageCache::new(),
             glyph_cache: GlyphPathCache::default(),
-            history: UndoStack::new(),
             history_gen: 0,
             mode: AppMode::Inspect,
             code_tab: CodeTab::Css,
@@ -155,17 +161,18 @@ impl PonteApp {
             render_error: None,
             inspector_cache: None,
             drag_move: None,
-            edit_gesture_open: None,
             edit_node_guid: None,
             edit_text_buf: String::new(),
             edit_fill_buf: String::new(),
-            status_msg: None,
+            status_msg,
+            confirm_close: false,
+            close_anyway: false,
         }
     }
 
     fn select_node(&mut self, guid: Option<Guid>) {
         self.selected = guid;
-        self.edit_gesture_open = None;
+        self.doc.end_gesture();
         self.sync_edit_buffers(guid);
         if let Some(mut cur) = guid {
             for _ in 0..256 {
@@ -186,7 +193,6 @@ impl PonteApp {
 
     fn finish_history_step(&mut self, guid: Guid, verb: &str) {
         self.history_gen = self.history_gen.wrapping_add(1);
-        self.edit_gesture_open = None;
         self.dirty = true;
         self.edit_node_guid = None;
         if let Some(page_name) = self.doc.page_of(&guid)
@@ -220,7 +226,7 @@ impl PonteApp {
         if self.drag_move.is_some() {
             return;
         }
-        if let Some(guid) = self.history.undo_guid(&mut self.doc) {
+        if let Some(guid) = self.doc.undo() {
             self.finish_history_step(guid, "Undid");
         }
     }
@@ -229,8 +235,78 @@ impl PonteApp {
         if self.drag_move.is_some() {
             return;
         }
-        if let Some(guid) = self.history.redo_guid(&mut self.doc) {
+        if let Some(guid) = self.doc.redo() {
             self.finish_history_step(guid, "Redid");
+        }
+    }
+
+    /// Show the outcome of an edit.
+    fn edited(&mut self, result: Result<bool>, done: Option<&str>) {
+        match result {
+            Ok(changed) => {
+                if changed && let Some(done) = done {
+                    self.status_msg = Some(format!("{done} (0 tokens)"));
+                }
+            }
+            Err(e) => self.status_msg = Some(format!("Can't edit: {e}")),
+        }
+        // A live edit may also have taken back the previous one.
+        self.history_gen = self.history_gen.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    fn save(&mut self) -> bool {
+        if self.drag_move.is_some() {
+            return false;
+        }
+        let Some(path) = self.doc.default_path() else {
+            self.status_msg = Some("Save failed: no free file name next to the .fig".into());
+            return false;
+        };
+        let result = self.doc.save(&path);
+        self.status_msg = Some(match &result {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(e) => format!("Save failed: {e}"),
+        });
+        result.is_ok()
+    }
+
+    /// Ask before closing the window with unsaved edits.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.doc.has_unsaved_changes()
+            && !self.close_anyway
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
+            ui.heading("Save your edits before closing?");
+            ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+            if let Some(ref msg) = self.status_msg {
+                ui.small(msg);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() && self.save() {
+                    self.close_anyway = true;
+                }
+                if ui.button("Don't save").clicked() {
+                    self.close_anyway = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_close = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm_close = false;
+        }
+        if self.close_anyway {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -353,15 +429,24 @@ impl PonteApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::S);
+        if ctx.input_mut(|i| i.consume_shortcut(&save)) {
+            self.save();
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (undo_pressed, redo_pressed, zoom_in, zoom_out, zoom_fit) = ctx.input(|i| {
+        // Unlike `modifiers`, these match a quick key press that ends within one slow frame.
+        let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Z);
+        let redo = egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            Key::Z,
+        );
+        let redo_pressed = ctx.input_mut(|i| i.consume_shortcut(&redo));
+        let undo_pressed = ctx.input_mut(|i| i.consume_shortcut(&undo));
+        let (zoom_in, zoom_out, zoom_fit) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
-            let z = i.key_pressed(Key::Z);
             (
-                cmd && z && !i.modifiers.shift,
-                cmd && z && i.modifiers.shift,
                 cmd && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 cmd && i.key_pressed(Key::Minus),
                 cmd && i.key_pressed(Key::Num0),
@@ -458,16 +543,22 @@ impl PonteApp {
             ui.separator();
 
             if ui
-                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                .add_enabled(self.doc.can_undo(), egui::Button::new("Undo"))
                 .clicked()
             {
                 self.perform_undo();
             }
             if ui
-                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                .add_enabled(self.doc.can_redo(), egui::Button::new("Redo"))
                 .clicked()
             {
                 self.perform_redo();
+            }
+            if ui
+                .add_enabled(self.doc.has_unsaved_changes(), egui::Button::new("Save"))
+                .clicked()
+            {
+                self.save();
             }
 
             ui.separator();
@@ -619,7 +710,7 @@ impl PonteApp {
         ui.horizontal(|ui| {
             ui.add_space((depth as f32) * 12.0);
             if has_children {
-                let arrow = if is_expanded { "▾" } else { "▸" };
+                let arrow = if is_expanded { "-" } else { "+" };
                 if ui.small_button(arrow).clicked() {
                     if is_expanded {
                         self.expanded.remove(&guid);
@@ -731,44 +822,64 @@ impl PonteApp {
                 && wy >= b.y - hit_slop
                 && wy <= b.bottom() + hit_slop
             {
-                let parent_xf = parent_world_transform(&self.doc, sel);
-                self.drag_move = Some(DragState {
+                let kind = match self.doc.flow_siblings(&sel) {
+                    Some(siblings) => Some(DragKind::Reorder {
+                        siblings,
+                        center: (b.center_x(), b.center_y()),
+                    }),
+                    // Grid containers cannot be reordered yet.
+                    None if self.doc.is_placed_by_layout(&sel) => None,
+                    None => Some(DragKind::Move {
+                        x: node.transform.m02,
+                        y: node.transform.m12,
+                        parent_xf: self.doc.parent_world_transform(&sel),
+                    }),
+                };
+                self.doc.end_gesture();
+                self.drag_move = kind.map(|kind| DragState {
                     guid: sel,
                     start_world: (wx, wy),
-                    orig_x: node.transform.m02,
-                    orig_y: node.transform.m12,
-                    current_x: node.transform.m02,
-                    current_y: node.transform.m12,
-                    parent_xf,
-                    current_world_dx: 0.0,
-                    current_world_dy: 0.0,
+                    kind,
                 });
             }
         }
 
         if response.dragged() {
-            if let Some(ref mut drag) = self.drag_move
+            if let Some(ref drag) = self.drag_move
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let (wx, wy) =
                     self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-                let total_wdx = wx - drag.start_world.0;
-                let total_wdy = wy - drag.start_world.1;
-                let step_wdx = total_wdx - drag.current_world_dx;
-                let step_wdy = total_wdy - drag.current_world_dy;
-                let (local_dx, local_dy) =
-                    world_delta_to_parent_local(drag.parent_xf, total_wdx, total_wdy);
-                let new_x = drag.orig_x + local_dx;
-                let new_y = drag.orig_y + local_dy;
-                drag.current_x = new_x;
-                drag.current_y = new_y;
-                drag.current_world_dx = total_wdx;
-                drag.current_world_dy = total_wdy;
-                if let Some(&idx) = self.doc.guid_to_idx.get(&drag.guid) {
-                    self.doc.nodes[idx].transform.m02 = new_x;
-                    self.doc.nodes[idx].transform.m12 = new_y;
-                    shift_node_bounds_preview(&mut self.doc, drag.guid, step_wdx, step_wdy);
-                    self.dirty = true;
+                let (dx, dy) = (wx - drag.start_world.0, wy - drag.start_world.1);
+                let guid = drag.guid;
+                let edit = match drag.kind {
+                    // Ignore the tiny movements of a click.
+                    _ if dx.abs() <= 0.25 && dy.abs() <= 0.25 => None,
+                    DragKind::Move { x, y, parent_xf } => {
+                        let (dx, dy) = world_delta_to_parent_local(parent_xf, dx, dy);
+                        Some(Edit::Move {
+                            guid,
+                            x: x + dx,
+                            y: y + dy,
+                        })
+                    }
+                    DragKind::Reorder {
+                        ref siblings,
+                        center,
+                    } => Some(Edit::Reorder {
+                        guid,
+                        index: siblings.index_at(center.0 + dx, center.1 + dy),
+                    }),
+                };
+                match edit {
+                    Some(edit) => {
+                        let result = self.doc.edit_live(&edit);
+                        self.edited(result, Some("Moved layer"));
+                    }
+                    None => {
+                        self.doc.cancel_gesture();
+                        self.dirty = true;
+                    }
                 }
             } else {
                 let d = response.drag_delta();
@@ -778,35 +889,9 @@ impl PonteApp {
             }
         }
 
-        if response.drag_stopped()
-            && let Some(drag) = self.drag_move.take()
-        {
-            // Always restore original coords first so micro-drags don't leak untracked mutations.
-            if let Some(&idx) = self.doc.guid_to_idx.get(&drag.guid) {
-                self.doc.nodes[idx].transform.m02 = drag.orig_x;
-                self.doc.nodes[idx].transform.m12 = drag.orig_y;
-                shift_node_bounds_preview(
-                    &mut self.doc,
-                    drag.guid,
-                    -drag.current_world_dx,
-                    -drag.current_world_dy,
-                );
-            }
-            if drag.current_world_dx.abs() > 0.25 || drag.current_world_dy.abs() > 0.25 {
-                self.history.push_and_apply(
-                    &mut self.doc,
-                    EditCommand::MoveNode {
-                        guid: drag.guid,
-                        old_x: drag.orig_x,
-                        old_y: drag.orig_y,
-                        new_x: drag.current_x,
-                        new_y: drag.current_y,
-                    },
-                );
-                self.history_gen = self.history_gen.wrapping_add(1);
-                self.status_msg = Some("Moved layer (0 tokens)".into());
-            }
-            self.dirty = true;
+        if response.drag_stopped() && self.drag_move.take().is_some() {
+            self.doc.end_gesture();
+            self.history_gen = self.history_gen.wrapping_add(1);
         }
 
         let dpr = ctx.pixels_per_point();
@@ -925,7 +1010,7 @@ impl PonteApp {
             ui.heading("Inspector");
             ui.label("Click any layer or frame on the canvas.");
             ui.separator();
-            ui.small("Shortcuts:\n• Cmd/Ctrl+Click: deep select\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n• Cmd/Ctrl+Z: undo");
+            ui.small("Shortcuts:\n• Cmd/Ctrl+Click: deep select\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n• Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits");
             return;
         };
         let Some(node) = self.doc.get_node(&sel).cloned() else {
@@ -1211,81 +1296,102 @@ impl PonteApp {
         ui.small(format!("{} · {}", node.name, node.guid));
         ui.separator();
 
+        let guid = node.guid;
+        let is_page = matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT");
+        let mut live: Option<Edit> = None;
+        let mut released = false;
+        let mut track = |r: egui::Response| {
+            released |= r.drag_stopped() || r.lost_focus();
+            r.changed()
+        };
+
+        let placed = self.doc.is_placed_by_layout(&guid);
         let mut x = node.transform.m02;
         let mut y = node.transform.m12;
-        ui.horizontal(|ui| {
-            ui.label("X");
-            let rx = ui.add(egui::DragValue::new(&mut x).speed(1.0));
-            ui.label("Y");
-            let ry = ui.add(egui::DragValue::new(&mut y).speed(1.0));
-            if rx.changed() || ry.changed() {
-                let merge = self.edit_gesture_open == Some((node.guid, "pos"));
-                self.history.push_or_merge(
-                    &mut self.doc,
-                    EditCommand::MoveNode {
-                        guid: node.guid,
-                        old_x: node.transform.m02,
-                        old_y: node.transform.m12,
-                        new_x: x,
-                        new_y: y,
-                    },
-                    merge,
-                );
-                self.edit_gesture_open = Some((node.guid, "pos"));
-                self.history_gen = self.history_gen.wrapping_add(1);
-                self.dirty = true;
-            }
-            if (rx.drag_stopped() || rx.lost_focus() || ry.drag_stopped() || ry.lost_focus())
-                && self.edit_gesture_open == Some((node.guid, "pos"))
-            {
-                self.edit_gesture_open = None;
-            }
+        ui.add_enabled_ui(!is_page && !placed, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("X");
+                let cx = track(ui.add(egui::DragValue::new(&mut x).speed(1.0)));
+                ui.label("Y");
+                let cy = track(ui.add(egui::DragValue::new(&mut y).speed(1.0)));
+                if cx || cy {
+                    live = Some(Edit::Move { guid, x, y });
+                }
+            });
+        });
+        if placed {
+            ui.small("Placed by auto-layout: drag it on the canvas to reorder.");
+        }
+
+        let mut width = node.width;
+        let mut height = node.height;
+        ui.add_enabled_ui(!is_page, |ui| {
+            ui.horizontal(|ui| {
+                let size = |v| egui::DragValue::new(v).speed(1.0).range(0.0..=f32::MAX);
+                ui.label("W");
+                let cw = track(ui.add(size(&mut width)));
+                ui.label("H");
+                let ch = track(ui.add(size(&mut height)));
+                if cw || ch {
+                    live = Some(Edit::Resize {
+                        guid,
+                        width,
+                        height,
+                    });
+                }
+            });
         });
 
-        let mut opacity = node.opacity;
-        let ro = ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Opacity"));
-        if ro.changed() {
-            let merge = self.edit_gesture_open == Some((node.guid, "opacity"));
-            self.history.push_or_merge(
-                &mut self.doc,
-                EditCommand::SetOpacity {
-                    guid: node.guid,
-                    old: node.opacity,
-                    new: opacity,
-                },
-                merge,
-            );
-            self.edit_gesture_open = Some((node.guid, "opacity"));
-            self.history_gen = self.history_gen.wrapping_add(1);
-            self.dirty = true;
-        }
-        if (ro.drag_stopped() || ro.lost_focus())
-            && self.edit_gesture_open == Some((node.guid, "opacity"))
+        if let Some(ref al) = node.auto_layout
+            && al.direction != AutoLayoutDirection::Grid
+            && node.node_type != "INSTANCE"
         {
-            self.edit_gesture_open = None;
+            let mut spacing = al.spacing;
+            let mut padding = al.padding;
+            ui.horizontal(|ui| {
+                ui.label("Spacing");
+                if track(ui.add(egui::DragValue::new(&mut spacing).speed(1.0))) {
+                    live = Some(Edit::Spacing { guid, spacing });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Padding");
+                let mut changed = false;
+                for (side, v) in ["Top", "Right", "Bottom", "Left"].iter().zip(&mut padding) {
+                    let field = egui::DragValue::new(v).speed(1.0).range(0.0..=f32::MAX);
+                    changed |= track(ui.add(field).on_hover_text(*side));
+                }
+                if changed {
+                    live = Some(Edit::Padding { guid, padding });
+                }
+            });
+        }
+
+        let mut opacity = node.opacity;
+        if track(ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Opacity"))) {
+            live = Some(Edit::Opacity { guid, opacity });
         }
 
         let mut radius = node.corner_radii.top_left;
-        let rr = ui.add(egui::Slider::new(&mut radius, 0.0..=128.0).text("Radius"));
-        if rr.changed() {
-            let merge = self.edit_gesture_open == Some((node.guid, "radius"));
-            self.history.push_or_merge(
-                &mut self.doc,
-                EditCommand::SetCornerRadius {
-                    guid: node.guid,
-                    old: node.corner_radii,
-                    new: ponte_core::CornerRadii::uniform(radius),
-                },
-                merge,
-            );
-            self.edit_gesture_open = Some((node.guid, "radius"));
-            self.history_gen = self.history_gen.wrapping_add(1);
-            self.dirty = true;
+        if track(ui.add(egui::Slider::new(&mut radius, 0.0..=128.0).text("Radius"))) {
+            live = Some(Edit::CornerRadius {
+                guid,
+                radii: CornerRadii::uniform(radius),
+            });
         }
-        if (rr.drag_stopped() || rr.lost_focus())
-            && self.edit_gesture_open == Some((node.guid, "radius"))
-        {
-            self.edit_gesture_open = None;
+
+        if let Some(edit) = live {
+            let result = self.doc.edit_live(&edit);
+            self.edited(result, None);
+        }
+        if released {
+            self.doc.end_gesture();
+        }
+
+        let mut visible = node.visible;
+        if !is_page && ui.checkbox(&mut visible, "Visible").changed() {
+            let result = self.doc.edit(&Edit::Visible { guid, visible });
+            self.edited(result, Some("Updated visibility"));
         }
 
         if node.node_type == "TEXT" {
@@ -1293,19 +1399,9 @@ impl PonteApp {
             ui.label("Text");
             ui.text_edit_multiline(&mut self.edit_text_buf);
             if ui.button("Apply Text").clicked() {
-                self.edit_gesture_open = None;
-                self.history.push_and_apply(
-                    &mut self.doc,
-                    EditCommand::SetText {
-                        guid: node.guid,
-                        old_text: node.text.clone(),
-                        new_text: self.edit_text_buf.clone(),
-                        old_glyphs: node.derived_glyphs.clone(),
-                    },
-                );
-                self.history_gen = self.history_gen.wrapping_add(1);
-                self.dirty = true;
-                self.status_msg = Some("Updated text (0 tokens)".into());
+                let text = self.edit_text_buf.clone();
+                let result = self.doc.edit(&Edit::Text { guid, text });
+                self.edited(result, Some("Updated text"));
             }
         }
 
@@ -1317,7 +1413,6 @@ impl PonteApp {
                 if let Some(c) = parse_color(&self.edit_fill_buf)
                     .filter(|c| c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite())
                 {
-                    self.edit_gesture_open = None;
                     let mut new_fills = node.fills.clone();
                     if let Some(existing) = new_fills
                         .iter_mut()
@@ -1336,17 +1431,11 @@ impl PonteApp {
                             variable_ref: None,
                         });
                     }
-                    self.history.push_and_apply(
-                        &mut self.doc,
-                        EditCommand::SetSolidFill {
-                            guid: node.guid,
-                            old_fills: node.fills.clone(),
-                            new_fills,
-                        },
-                    );
-                    self.history_gen = self.history_gen.wrapping_add(1);
-                    self.dirty = true;
-                    self.status_msg = Some("Updated fill (0 tokens)".into());
+                    let result = self.doc.edit(&Edit::Fills {
+                        guid,
+                        fills: new_fills,
+                    });
+                    self.edited(result, Some("Updated fill"));
                 } else {
                     self.status_msg =
                         Some("Invalid color (use #RGB, #RRGGBB, or rgba(...))".into());
@@ -1359,7 +1448,10 @@ impl PonteApp {
 impl eframe::App for PonteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_shortcuts(&ctx);
+        if !self.confirm_close {
+            self.handle_shortcuts(&ctx);
+        }
+        self.guard_close(&ctx);
 
         egui::Panel::top("ponte_top_bar")
             .exact_size(40.0)
@@ -1389,29 +1481,6 @@ impl eframe::App for PonteApp {
     }
 }
 
-fn parent_world_transform(doc: &FigDocument, guid: Guid) -> Matrix2D {
-    let mut chain = Vec::new();
-    let mut cur = doc.get_node(&guid).and_then(|n| n.parent);
-    for _ in 0..256 {
-        let Some(pg) = cur else {
-            break;
-        };
-        let Some(node) = doc.get_node(&pg) else {
-            break;
-        };
-        if node.node_type == "CANVAS" || node.parent == Some(pg) {
-            break;
-        }
-        chain.push(node.transform);
-        cur = node.parent;
-    }
-    let mut world = Matrix2D::identity();
-    for xf in chain.into_iter().rev() {
-        world = world.multiply(xf);
-    }
-    world
-}
-
 fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32, f32) {
     let det = parent_xf.m00 * parent_xf.m11 - parent_xf.m01 * parent_xf.m10;
     if det.abs() < 1e-6 || !det.is_finite() {
@@ -1421,23 +1490,6 @@ fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32,
     let dlx = (parent_xf.m11 * dwx - parent_xf.m01 * dwy) * inv;
     let dly = (-parent_xf.m10 * dwx + parent_xf.m00 * dwy) * inv;
     (dlx, dly)
-}
-
-fn shift_node_bounds_preview(doc: &mut FigDocument, guid: Guid, dx: f32, dy: f32) {
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![guid];
-    while let Some(g) = stack.pop() {
-        if !visited.insert(g) {
-            continue;
-        }
-        let Some(&idx) = doc.guid_to_idx.get(&g) else {
-            continue;
-        };
-        let node = &mut doc.nodes[idx];
-        node.abs_bounds.x += dx;
-        node.abs_bounds.y += dy;
-        stack.extend(node.children.iter().copied());
-    }
 }
 
 fn draw_pill(painter: &Painter, center: Pos2, text: &str, bg: Color32) {

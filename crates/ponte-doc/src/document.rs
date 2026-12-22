@@ -1,0 +1,525 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
+use ponte_core::{DesignNode, Guid, LayoutMode, Result};
+use ponte_fig::{child_override_id, FigDocument};
+use ponte_layout::{hugs_axis, reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
+
+use crate::derive::{self, Outline, ScaledBlobs};
+use crate::edit::{filled_axes, plan, Change, Edit, Prop};
+use crate::file::{NodePatch, Source};
+use crate::flow::FlowSiblings;
+use crate::instance::{self, EditedLayers};
+
+pub const MAX_UNDO_STEPS: usize = 500;
+
+/// Instance heights and their surroundings can depend on each other. Real designs settle in two.
+const MAX_LAYOUT_PASSES: usize = 4;
+
+/// One undo step. Applying it swaps the stored values with the document's.
+#[derive(Debug)]
+struct Step {
+    id: u64,
+    guid: Guid,
+    changes: Vec<Change>,
+}
+
+/// A continuous gesture, such as a drag, whose edits become one undo step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Gesture {
+    guid: Guid,
+    kind: std::mem::Discriminant<Edit>,
+    /// Whether the newest undo step belongs to this gesture.
+    has_step: bool,
+}
+
+/// A design with edits. Reads like the [`FigDocument`] it wraps; changes go through [`Edit`]s.
+pub struct Document {
+    fig: FigDocument,
+    measurer: Box<dyn TextMeasurer>,
+    /// Edited layers as they are in the `.fig`.
+    pub(crate) base: HashMap<Guid, DesignNode>,
+    /// Saved edits for layers that the current `.fig` does not have.
+    pub(crate) orphans: BTreeMap<Guid, NodePatch>,
+    pub(crate) source: Option<Source>,
+    pub(crate) path: Option<PathBuf>,
+    scaled: ScaledBlobs,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
+    gesture: Option<Gesture>,
+    next_step: u64,
+    /// State reached by undoing everything that can still be undone.
+    oldest_state: u64,
+    saved_state: u64,
+}
+
+impl Deref for Document {
+    type Target = FigDocument;
+
+    fn deref(&self) -> &FigDocument {
+        &self.fig
+    }
+}
+
+impl Document {
+    pub fn new(fig: FigDocument, measurer: Box<dyn TextMeasurer>) -> Self {
+        Self {
+            fig,
+            measurer,
+            base: HashMap::new(),
+            orphans: BTreeMap::new(),
+            source: None,
+            path: None,
+            scaled: ScaledBlobs::default(),
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            gesture: None,
+            next_step: 1,
+            oldest_state: 0,
+            saved_state: 0,
+        }
+    }
+
+    /// The `.ponte` file this document was opened from or last saved to.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Apply an edit as its own undo step. Returns whether it changed anything.
+    pub fn edit(&mut self, edit: &Edit) -> Result<bool> {
+        self.end_gesture();
+        self.perform(edit)
+    }
+
+    /// Apply an edit that is part of a drag or slider movement. Consecutive edits of the same kind
+    /// to the same layer replace each other until [`Document::end_gesture`].
+    pub fn edit_live(&mut self, edit: &Edit) -> Result<bool> {
+        let kind = std::mem::discriminant(edit);
+        let same = self.gesture.filter(|g| g.guid == edit.guid() && g.kind == kind);
+        if same.is_some_and(|g| g.has_step) {
+            self.discard_last_step();
+        }
+        // The previous edit of the gesture is gone, even if this one fails.
+        let mut gesture = Gesture {
+            guid: edit.guid(),
+            kind,
+            has_step: false,
+        };
+        self.gesture = Some(gesture);
+        gesture.has_step = self.perform(edit)?;
+        self.gesture = Some(gesture);
+        Ok(gesture.has_step)
+    }
+
+    pub fn end_gesture(&mut self) {
+        self.gesture = None;
+    }
+
+    /// End the gesture and drop its edits.
+    pub fn cancel_gesture(&mut self) {
+        if self.gesture.take().is_some_and(|g| g.has_step) {
+            self.discard_last_step();
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Undo one step and return the layer it edited.
+    pub fn undo(&mut self) -> Option<Guid> {
+        self.end_gesture();
+        let mut step = self.undo.pop_back()?;
+        self.swap(&mut step, true);
+        let guid = step.guid;
+        self.redo.push(step);
+        Some(guid)
+    }
+
+    pub fn redo(&mut self) -> Option<Guid> {
+        self.end_gesture();
+        let mut step = self.redo.pop()?;
+        self.swap(&mut step, false);
+        let guid = step.guid;
+        self.undo.push_back(step);
+        Some(guid)
+    }
+
+    /// Whether there are edits that [`Document::save`] has not written.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.state() != self.saved_state
+    }
+
+    pub(crate) fn mark_saved(&mut self) {
+        // Later edits of a running gesture would otherwise replace the saved step.
+        self.end_gesture();
+        self.saved_state = self.state();
+    }
+
+    /// Siblings that a layer can be reordered among, or `None` if auto-layout does not place it.
+    pub fn flow_siblings(&self, guid: &Guid) -> Option<FlowSiblings> {
+        FlowSiblings::of(&self.fig, guid)
+    }
+
+    /// Whether the layer's position is decided by its parent's auto-layout.
+    pub fn is_placed_by_layout(&self, guid: &Guid) -> bool {
+        self.fig
+            .get_node(guid)
+            .is_some_and(|n| crate::edit::in_layout(&self.fig, n).is_some())
+    }
+
+    fn state(&self) -> u64 {
+        self.undo.back().map_or(self.oldest_state, |s| s.id)
+    }
+
+    fn discard_last_step(&mut self) {
+        if let Some(mut step) = self.undo.pop_back() {
+            self.swap(&mut step, true);
+        }
+    }
+
+    fn perform(&mut self, edit: &Edit) -> Result<bool> {
+        let plan = plan(&self.fig, edit)?;
+        if plan.changes.is_empty() && plan.layout.is_empty() {
+            return Ok(false);
+        }
+        let mut step = Step {
+            id: self.next_step,
+            guid: edit.guid(),
+            changes: plan.changes,
+        };
+        for change in &mut step.changes {
+            self.swap_one(change);
+        }
+        let mut resized = HashSet::new();
+        let mut pending = VecDeque::from([(edit.guid(), plan.layout)]);
+        while let Some((guid, edits)) = pending.pop_front() {
+            let mut geometry = self.reflow(guid, edits);
+            for change in &mut geometry {
+                self.swap_one(change);
+            }
+            // Instances take over a new size of their component. Each component is followed once,
+            // which also ends any cycle.
+            for change in &geometry {
+                if let Prop::Geometry([_, _, width, height]) = change.prop
+                    && self.is_symbol(&change.guid)
+                    && resized.insert(change.guid)
+                {
+                    pending.extend(self.follow_symbol_size(&change.guid, [width, height]));
+                }
+            }
+            step.changes.extend(geometry);
+        }
+        self.refresh(&step);
+        if step.changes.is_empty() {
+            return Ok(false);
+        }
+
+        self.next_step += 1;
+        self.redo.clear();
+        self.undo.push_back(step);
+        if self.undo.len() > MAX_UNDO_STEPS
+            && let Some(dropped) = self.undo.pop_front()
+        {
+            self.oldest_state = dropped.id;
+        }
+        Ok(true)
+    }
+
+    /// Solve the layout around an edit. The document still has the geometry from before it.
+    fn reflow(&mut self, guid: Guid, mut edits: Vec<LayoutEdit>) -> Vec<Change> {
+        if edits.is_empty() {
+            return Vec::new();
+        }
+        let root = self.top_layer(guid);
+        let mut result = Default::default();
+        for _ in 0..MAX_LAYOUT_PASSES {
+            let tree = LayoutTree::new(root, |g| self.fig.get_node(g));
+            result = reflow(&tree, LayoutMode::FigmaExact, &edits, self.measurer.as_mut());
+            // Instances are solved as plain boxes. Ask those that hug their content how large they
+            // want to be at the size they were given.
+            let mut settled = true;
+            for change in &result.changes {
+                let size = [change.width, change.height];
+                let Some(wanted) = self.instance_size(&change.guid, size) else {
+                    continue;
+                };
+                if (0..2).all(|a| (wanted[a] - size[a]).abs() <= EPSILON) {
+                    continue;
+                }
+                edits.retain(
+                    |e| !matches!(e, LayoutEdit::Resize { guid, .. } if *guid == change.guid),
+                );
+                edits.push(LayoutEdit::Resize {
+                    guid: change.guid,
+                    width: wanted[0],
+                    height: wanted[1],
+                });
+                settled = false;
+            }
+            if settled {
+                break;
+            }
+        }
+        result
+            .changes
+            .iter()
+            .map(|c| Change {
+                guid: c.guid,
+                prop: Prop::Geometry([c.x, c.y, c.width, c.height]),
+            })
+            .collect()
+    }
+
+    fn is_symbol(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| n.node_type == "SYMBOL")
+    }
+
+    /// Layout edits, by top layer, for the instances that had the `old` size of their component.
+    fn follow_symbol_size(&self, symbol: &Guid, old: [f32; 2]) -> Vec<(Guid, Vec<LayoutEdit>)> {
+        let Some(sym) = self.fig.get_node(symbol) else {
+            return Vec::new();
+        };
+        let mut by_root: BTreeMap<Guid, Vec<LayoutEdit>> = BTreeMap::new();
+        for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
+            if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol)
+                || (inst.width - old[0]).abs() > EPSILON
+                || (inst.height - old[1]).abs() > EPSILON
+            {
+                continue;
+            }
+            let filled = filled_axes(&self.fig, inst);
+            let size = [
+                if filled[0] { inst.width } else { sym.width },
+                if filled[1] { inst.height } else { sym.height },
+            ];
+            by_root
+                .entry(self.top_layer(inst.guid))
+                .or_default()
+                .push(LayoutEdit::Resize {
+                    guid: inst.guid,
+                    width: size[0],
+                    height: size[1],
+                });
+        }
+        by_root.into_iter().collect()
+    }
+
+    /// The original of an instance, brought up to date with the edits to its component.
+    fn instance_base(&self, guid: &Guid) -> Option<DesignNode> {
+        let base = self.base.get(guid).or_else(|| self.fig.get_node(guid))?;
+        let original_symbol = instance::main_component(&self.fig, base)
+            .and_then(|s| self.base.get(&s.guid));
+        Some(instance::follow_component(
+            &self.fig,
+            base,
+            original_symbol,
+            &self.edited_component_layers(),
+        ))
+    }
+
+    fn edited_component_layers(&self) -> EditedLayers<'_> {
+        self.base
+            .values()
+            .filter(|n| self.is_in_component(n.guid))
+            .map(|n| (child_override_id(n), n))
+            .collect()
+    }
+
+    /// The size a resized instance would take if its hugging axes followed the content.
+    fn instance_size(&mut self, guid: &Guid, size: [f32; 2]) -> Option<[f32; 2]> {
+        let node = self.fig.get_node(guid)?;
+        if node.node_type != "INSTANCE"
+            || (node.width - size[0]).abs() <= EPSILON && (node.height - size[1]).abs() <= EPSILON
+        {
+            return None;
+        }
+        let layout = instance::layout_of(&self.fig, node)?;
+        let filled = filled_axes(&self.fig, node);
+        let hug = [0, 1].map(|a| hugs_axis(layout, a) && !filled[a]);
+        if hug == [false, false] {
+            return None;
+        }
+        let base = self.instance_base(guid)?;
+        instance::fit(&self.fig, &base, size, hug, self.measurer.as_mut()).map(|f| f.size)
+    }
+
+    fn swap(&mut self, step: &mut Step, reverse: bool) {
+        if reverse {
+            for change in step.changes.iter_mut().rev() {
+                self.swap_one(change);
+            }
+        } else {
+            for change in &mut step.changes {
+                self.swap_one(change);
+            }
+        }
+        self.refresh(step);
+    }
+
+    fn swap_one(&mut self, change: &mut Change) {
+        if let Some(node) = self.node_mut(change.guid) {
+            change.prop.swap(node);
+        }
+    }
+
+    /// Mutable access to a layer. Remembers the original the first time.
+    pub(crate) fn node_mut(&mut self, guid: Guid) -> Option<&mut DesignNode> {
+        let idx = *self.fig.guid_to_idx.get(&guid)?;
+        let node = &mut self.fig.nodes[idx];
+        self.base.entry(guid).or_insert_with(|| node.clone());
+        Some(node)
+    }
+
+    /// Outermost layer that contains `guid`.
+    fn top_layer(&self, guid: Guid) -> Guid {
+        let mut top = guid;
+        for _ in 0..256 {
+            let parent = self.fig.get_node(&top).and_then(|n| n.parent);
+            match parent.and_then(|p| self.fig.get_node(&p)) {
+                Some(p) if !matches!(p.node_type.as_str(), "CANVAS" | "DOCUMENT") => top = p.guid,
+                _ => break,
+            }
+        }
+        top
+    }
+
+    fn refresh(&mut self, step: &Step) {
+        self.refresh_layers(step.changes.iter().map(|c| c.guid).collect());
+    }
+
+    /// Bring everything that follows from the edited properties up to date.
+    pub(crate) fn refresh_layers(&mut self, guids: BTreeSet<Guid>) {
+        let roots: BTreeSet<Guid> = guids.iter().map(|g| self.top_layer(*g)).collect();
+        for root in &roots {
+            self.fig.refresh_abs_bounds(root);
+        }
+        for guid in &guids {
+            if self.fig.get_node(guid).is_some_and(|n| n.node_type != "INSTANCE") {
+                self.refresh_outlines(*guid);
+            }
+        }
+        // Content of a resized instance also depends on its component.
+        let component_edited = guids.iter().any(|g| self.is_in_component(*g));
+        let instances: Vec<Guid> = if component_edited {
+            let edited: HashSet<Guid> = self.edited_component_layers().into_keys().collect();
+            self.fig
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == "INSTANCE")
+                .filter(|n| {
+                    self.base.contains_key(&n.guid)
+                        || n.derived_symbol_data
+                            .iter()
+                            .any(|o| o.guid_path.last().is_some_and(|id| edited.contains(id)))
+                })
+                .map(|n| n.guid)
+                .collect()
+        } else {
+            guids.iter().copied().collect()
+        };
+        for guid in instances {
+            if self.fig.get_node(&guid).is_none_or(|n| n.node_type != "INSTANCE") {
+                continue;
+            }
+            self.refresh_outlines(guid);
+            self.refresh_instance(guid);
+        }
+    }
+
+    fn is_in_component(&self, guid: Guid) -> bool {
+        let mut cur = Some(guid);
+        for _ in 0..256 {
+            let Some(node) = cur.and_then(|g| self.fig.get_node(&g)) else {
+                return false;
+            };
+            if node.node_type == "SYMBOL" {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
+    fn refresh_outlines(&mut self, guid: Guid) {
+        let (Some(base), Some(&idx)) = (self.base.get(&guid), self.fig.guid_to_idx.get(&guid))
+        else {
+            return;
+        };
+        let node = &self.fig.nodes[idx];
+        if node.node_type == "TEXT" {
+            let glyphs = derive::glyphs(base, node, self.measurer.as_mut());
+            self.fig.nodes[idx].derived_glyphs = glyphs;
+            return;
+        }
+        let owner = guid.to_string();
+        let mut resolve = |refs: &[_]| match derive::outline(base, node) {
+            Outline::Keep => refs.to_vec(),
+            Outline::Redraw => Vec::new(),
+            Outline::Scale(x, y) => {
+                self.scaled.scale(&mut self.fig.blobs, &owner, refs, (x, y))
+            }
+        };
+        let fill = resolve(&base.fill_geometry);
+        let stroke = resolve(&base.stroke_geometry);
+        let node = &mut self.fig.nodes[idx];
+        node.fill_geometry = fill;
+        node.stroke_geometry = stroke;
+    }
+
+    /// Reflow the content of an instance for its current size.
+    fn refresh_instance(&mut self, guid: Guid) {
+        let (Some(base), Some(&idx)) = (self.instance_base(&guid), self.fig.guid_to_idx.get(&guid))
+        else {
+            return;
+        };
+        self.node_mut(guid);
+        let node = &self.fig.nodes[idx];
+        let mut fitted = base.clone();
+        if !derive::same_size(&base, node)
+            && let Some(fit) = instance::fit(
+                &self.fig,
+                &base,
+                [node.width, node.height],
+                [false, false],
+                self.measurer.as_mut(),
+            )
+        {
+            for layer in fit.layers {
+                let path = layer.path.iter().map(Guid::to_string);
+                let owner = path.fold(guid.to_string(), |acc, g| acc + "/" + &g);
+                let mut resolve = |refs: &[_]| match layer.outline {
+                    Outline::Keep => None,
+                    Outline::Redraw => Some(Vec::new()),
+                    Outline::Scale(x, y) => {
+                        Some(self.scaled.scale(&mut self.fig.blobs, &owner, refs, (x, y)))
+                    }
+                };
+                let fill = resolve(&layer.before.fill_geometry);
+                let stroke = resolve(&layer.before.stroke_geometry);
+                instance::write_override(&mut fitted, &layer.path, |o| {
+                    o.transform = Some(layer.transform);
+                    o.width = Some(layer.width);
+                    o.height = Some(layer.height);
+                    if let Some(ref glyphs) = layer.glyphs {
+                        o.derived_glyphs = Some(glyphs.clone());
+                    }
+                    if let Some(ref fill) = fill {
+                        o.fill_geometry = Some(fill.clone());
+                    }
+                    if let Some(ref stroke) = stroke {
+                        o.stroke_geometry = Some(stroke.clone());
+                    }
+                });
+            }
+        }
+        let node = &mut self.fig.nodes[idx];
+        node.symbol_overrides = fitted.symbol_overrides;
+        node.derived_symbol_data = fitted.derived_symbol_data;
+    }
+}

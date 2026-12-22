@@ -1,0 +1,167 @@
+//! Saving and opening `.ponte` files next to a synthetic `.fig`.
+
+mod common;
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod fig;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{assert_same, id, rect, state, Mono};
+use fig::design::{write_fig, Node};
+use ponte_core::{Color, PonteError, Paint};
+use ponte_doc::{Document, Edit, Opened};
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ponte-doc-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("edits")).unwrap();
+        write_fig(&dir.join("design.fig"), design(100.0));
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn design(width: f32) -> Vec<Node> {
+    vec![
+        Node::new(1, None, "CANVAS"),
+        Node::new(2, Some(1), "FRAME")
+            .pair("size", width, 40.0)
+            .name("stackMode", "HORIZONTAL")
+            .name("stackPrimarySizing", "RESIZE_TO_FIT"),
+        Node::new(3, Some(2), "FRAME").pair("size", 60.0, 40.0),
+        Node::new(4, Some(2), "FRAME").pair("size", 40.0, 40.0),
+    ]
+}
+
+fn open(path: &Path) -> Result<Opened, PonteError> {
+    Document::open(path, None, Box::new(Mono))
+}
+
+fn edited(path: &Path) -> Document {
+    let mut doc = open(path).unwrap().document;
+    let red = Paint::Solid {
+        color: Color::new(0.9, 0.1, 0.123_456_79, 1.0),
+        opacity: 0.3,
+        visible: true,
+        blend_mode: None,
+        variable_ref: None,
+    };
+    for edit in [
+        Edit::Resize { guid: id(3), width: 81.3, height: 40.0 },
+        Edit::Reorder { guid: id(3), index: 1 },
+        Edit::Spacing { guid: id(2), spacing: 7.1 },
+        Edit::Fills { guid: id(4), fills: vec![red] },
+    ] {
+        assert!(doc.edit(&edit).unwrap());
+    }
+    doc
+}
+
+#[test]
+fn a_saved_document_opens_the_same() {
+    let dir = Folder::new("roundtrip");
+    let mut doc = edited(&dir.path("design.fig"));
+    let original = fs::read(dir.path("design.fig")).unwrap();
+    let path = dir.path("edits/mine.ponte");
+    assert!(doc.has_unsaved_changes());
+    doc.save(&path).unwrap();
+    assert!(!doc.has_unsaved_changes());
+
+    let mut again = open(&path).unwrap();
+    assert!(again.missing.is_empty() && !again.document.has_unsaved_changes());
+    assert_same(&state(&again.document), &state(&doc));
+
+    // Saving again writes the same bytes, and neither save touches the design.
+    let first = fs::read_to_string(&path).unwrap();
+    again.document.save(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    assert_eq!(fs::read(dir.path("design.fig")).unwrap(), original);
+    assert!(first.contains("\"../design.fig\""), "the path is relative: {first}");
+    let files = fs::read_dir(dir.path("edits")).unwrap().count();
+    assert_eq!(files, 1, "no temporary file is left behind");
+}
+
+#[test]
+fn only_differences_are_written() {
+    let dir = Folder::new("minimal");
+    let mut doc = open(&dir.path("design.fig")).unwrap().document;
+    doc.edit(&Edit::Opacity { guid: id(3), opacity: 0.5 }).unwrap();
+    doc.edit(&Edit::Opacity { guid: id(4), opacity: 0.5 }).unwrap();
+    doc.edit(&Edit::Opacity { guid: id(4), opacity: 1.0 }).unwrap();
+    let path = doc.default_path().unwrap();
+    assert_eq!(path.file_name().unwrap(), "design.ponte");
+    doc.save(&path).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"1:3\"") && !saved.contains("\"1:4\"") && !saved.contains("width"));
+}
+
+#[test]
+fn saving_never_replaces_an_unrelated_file() {
+    let dir = Folder::new("overwrite");
+    let mut doc = edited(&dir.path("design.fig"));
+    fs::write(dir.path("design.ponte"), "mine").unwrap();
+    assert!(doc.save(&dir.path("design.ponte")).is_err());
+    assert!(doc.save(&dir.path("design.fig")).is_err());
+    assert_eq!(fs::read_to_string(dir.path("design.ponte")).unwrap(), "mine");
+    assert_eq!(doc.default_path().unwrap(), fs::canonicalize(&dir.0).unwrap().join("design-2.ponte"));
+}
+
+#[test]
+fn a_changed_design_must_be_named_explicitly() {
+    let dir = Folder::new("changed");
+    let path = dir.path("mine.ponte");
+    edited(&dir.path("design.fig")).save(&path).unwrap();
+
+    // The new export lacks layer 4.
+    let mut nodes = design(60.0);
+    nodes.pop();
+    write_fig(&dir.path("design.fig"), nodes);
+    let error = open(&path).err().unwrap();
+    assert!(matches!(error, PonteError::Document(_)), "{error}");
+    assert!(error.hint().unwrap().contains("--fig"));
+
+    let fig = dir.path("design.fig");
+    let mut opened = Document::open(&path, Some(&fig), Box::new(Mono)).unwrap();
+    assert_eq!(opened.missing, [id(4)]);
+    assert_eq!(rect(&opened.document, 3)[2], 81.3);
+    opened.document.save(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("\"1:4\""), "its edits are kept");
+    assert_eq!(open(&path).unwrap().missing, [id(4)]);
+}
+
+#[test]
+fn damaged_files_are_refused() {
+    let dir = Folder::new("damaged");
+    let path = dir.path("mine.ponte");
+    edited(&dir.path("design.fig")).save(&path).unwrap();
+    let good = fs::read_to_string(&path).unwrap();
+    for bad in [
+        String::new(),
+        good[..good.len() / 2].to_string(),
+        good.replace("\"version\": 1", "\"version\": 2"),
+        good.replace("\"format\": \"ponte\"", "\"format\": \"other\""),
+        good.replace("\"width\"", "\"widht\""),
+        good.replace("design.fig", "gone.fig"),
+    ] {
+        assert_ne!(bad, good);
+        fs::write(&path, &bad).unwrap();
+        let error = open(&path).err().unwrap();
+        assert!(matches!(error, PonteError::Document(_)), "{error}");
+    }
+    // Values that cannot be drawn are corrected.
+    fs::write(&path, good.replace("\"width\": 81.3", "\"width\": -5")).unwrap();
+    assert_eq!(rect(&open(&path).unwrap().document, 3)[2], 0.0);
+}

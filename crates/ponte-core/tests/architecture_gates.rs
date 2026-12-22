@@ -30,6 +30,10 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-code", &["ponte-core"][..]),
         ("ponte-layout", &["ponte-core"][..]),
         (
+            "ponte-doc",
+            &["ponte-core", "ponte-fig", "ponte-layout"][..],
+        ),
+        (
             "ponte-render",
             &["ponte-core", "ponte-fig", "ponte-layout"][..],
         ),
@@ -50,7 +54,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ),
         (
             "ponte-app",
-            &["ponte-code", "ponte-core", "ponte-fig", "ponte-render"][..],
+            &["ponte-code", "ponte-core", "ponte-doc", "ponte-fig", "ponte-render"][..],
         ),
     ]);
 
