@@ -20,10 +20,14 @@ const FIRST_ENUM: i32 = 4;
 
 const IMAGE: i32 = FIRST_ENUM + ENUMS.len() as i32;
 const PAINT: i32 = IMAGE + 1;
-const NODE_CHANGE: i32 = PAINT + 1;
+const TEXT_DATA: i32 = PAINT + 1;
+const GUID_PATH: i32 = PAINT + 2;
+const OVERRIDE: i32 = PAINT + 3;
+const SYMBOL_DATA: i32 = PAINT + 4;
+const NODE_CHANGE: i32 = PAINT + 5;
 
 const ENUMS: [(&str, &[&str]); 11] = [
-    ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT"]),
+    ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE"]),
     ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
     ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
     ("StackCounterAlign", &["MIN", "CENTER", "MAX", "STRETCH", "AUTO", "BASELINE"]),
@@ -39,7 +43,7 @@ const ENUMS: [(&str, &[&str]); 11] = [
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 23] = [
+const FIELDS: [(&str, i32); 26] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -63,6 +67,9 @@ const FIELDS: [(&str, i32); 23] = [
     ("textTruncation", FIRST_ENUM + 8),
     ("maxLines", UINT),
     ("fillPaints", PAINT),
+    ("isStateGroup", BOOL),
+    ("textData", TEXT_DATA),
+    ("symbolData", SYMBOL_DATA),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
@@ -95,6 +102,12 @@ fn schema() -> Vec<u8> {
         ("imageScaleMode", FIRST_ENUM + 10, false, 3),
     ];
     def(&mut s, "Paint", 2, &paint);
+    def(&mut s, "TextData", 2, &[("characters", STRING, false, 1)]);
+    def(&mut s, "GUIDPath", 2, &[("guids", GUID, true, 1)]);
+    let symbol_override = [("guidPath", GUID_PATH, false, 1), ("textData", TEXT_DATA, false, 2)];
+    def(&mut s, "SymbolOverride", 2, &symbol_override);
+    let symbol_data = [("symbolID", GUID, false, 1), ("symbolOverrides", OVERRIDE, true, 2)];
+    def(&mut s, "SymbolData", 2, &symbol_data);
     let fields: Vec<_> =
         (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, t == PAINT, v)).collect();
     def(&mut s, "NodeChange", 2, &fields);
@@ -154,6 +167,41 @@ impl Node {
             o.extend(hash);
             o.extend([0, 3]);
             encode_varuint(mode, o);
+            o.push(0);
+        })
+    }
+
+    pub fn text(self, text: &str) -> Self {
+        self.raw("textData", |o| {
+            o.push(1);
+            cstr(text, o);
+            o.push(0);
+        })
+    }
+
+    /// Make this a set of variants.
+    pub fn state_group(self) -> Self {
+        self.raw("isStateGroup", |o| o.push(1))
+    }
+
+    /// Make this a copy of the component `symbol`, with other texts for some of its layers.
+    pub fn copy_of(self, symbol: u32, texts: &[(u32, &str)]) -> Self {
+        let guid = |id: u32, o: &mut Vec<u8>| {
+            encode_varuint(1, o);
+            encode_varuint(id, o);
+        };
+        self.raw("symbolData", |o| {
+            o.push(1);
+            guid(symbol, o);
+            o.push(2);
+            encode_varuint(texts.len() as u32, o);
+            for (layer, text) in texts {
+                o.extend([1, 1, 1]);
+                guid(*layer, o);
+                o.extend([0, 2, 1]);
+                cstr(text, o);
+                o.extend([0, 0]);
+            }
             o.push(0);
         })
     }

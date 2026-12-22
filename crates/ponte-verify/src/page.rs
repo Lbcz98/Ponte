@@ -1,7 +1,8 @@
-//! Loading a page and measuring its elements.
+//! Loading a page, measuring its elements and taking pictures of it.
 
 use std::time::{Duration, Instant};
 
+use data_encoding::BASE64;
 use ponte_core::{PonteError, Rect, Result};
 use serde_json::{json, Value};
 
@@ -53,7 +54,101 @@ pub fn check_url(url: &str) -> Result<()> {
     }
 }
 
+/// A page of its own in the browser. It stays open until [`Browser::close_tab`].
+pub struct Tab {
+    target: String,
+    session: String,
+}
+
 impl Browser {
+    /// Opens an empty page in a window of the given size. `scale` is the number of picture pixels
+    /// per CSS pixel.
+    pub fn open_tab(&mut self, [width, height]: [u32; 2], scale: f32) -> Result<Tab> {
+        let target = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
+        let target = text(&target, "targetId")?;
+        let session = self.call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+        )?;
+        let tab = Tab { target, session: text(&session, "sessionId")? };
+        self.call_tab(
+            &tab,
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false }),
+        )?;
+        Ok(tab)
+    }
+
+    pub fn close_tab(&mut self, tab: Tab) -> Result<()> {
+        self.call(None, "Target.closeTarget", json!({ "targetId": tab.target }))?;
+        Ok(())
+    }
+
+    fn call_tab(&mut self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
+        self.call(Some(&tab.session), method, params)
+    }
+
+    /// Runs `script` in every page that the tab opens from now on, before the page's own scripts.
+    pub fn run_first(&mut self, tab: &Tab, script: &str) -> Result<()> {
+        self.call_tab(tab, "Page.enable", json!({}))?;
+        self.call_tab(tab, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }))?;
+        Ok(())
+    }
+
+    /// Starts to load a page on this machine; see [`check_url`].
+    pub fn go_to(&mut self, tab: &Tab, url: &str) -> Result<()> {
+        check_url(url)?;
+        let result = self.call_tab(tab, "Page.navigate", json!({ "url": url }))?;
+        match result["errorText"].as_str().filter(|e| !e.is_empty()) {
+            Some(error) => Err(failed(format!("{url} did not load: {error}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The value of a JavaScript expression, waiting for it if it is a promise. `None` if the page
+    /// moved on to another one meanwhile.
+    pub fn evaluate(&mut self, tab: &Tab, expression: &str) -> Result<Option<Value>> {
+        let reply = self.call_tab(
+            tab,
+            "Runtime.evaluate",
+            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
+        );
+        let mut reply = match reply {
+            Err(e) if ["context", "navigated"].iter().any(|w| e.to_string().contains(w)) => {
+                return Ok(None);
+            }
+            reply => reply?,
+        };
+        let details = &reply["exceptionDetails"];
+        if details.is_object() {
+            let why = details["exception"]["description"].as_str().or(details["text"].as_str());
+            let why = why.unwrap_or("unknown error");
+            return Err(failed(format!("the page reports: {why}")));
+        }
+        Ok(Some(reply["result"]["value"].take()))
+    }
+
+    /// A PNG of `area`, in page coordinates. It is transparent where the page has no background.
+    pub fn picture(&mut self, tab: &Tab, area: Rect) -> Result<Vec<u8>> {
+        self.call_tab(
+            tab,
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+        )?;
+        let clip = json!({
+            "x": area.x, "y": area.y, "width": area.width, "height": area.height, "scale": 1,
+        });
+        let shot = self.call_tab(
+            tab,
+            "Page.captureScreenshot",
+            json!({ "format": "png", "clip": clip, "captureBeyondViewport": true }),
+        )?;
+        BASE64
+            .decode(text(&shot, "data")?.as_bytes())
+            .map_err(|e| failed(format!("the picture cannot be read: {e}")))
+    }
+
     /// Shows a page in a window of the given size, and measures every element with `attribute`.
     ///
     /// Waits until a page from a URL shows some, and until they have stopped moving.
@@ -65,50 +160,26 @@ impl Browser {
         if let Page::Url(url) = page {
             check_url(url)?;
         }
-        let target = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
-        let target = text(&target, "targetId")?;
-        let result = self.measure_in(&target, page, window, attribute);
-        let closed = self.call(None, "Target.closeTarget", json!({ "targetId": target }));
+        let tab = self.open_tab(window, 1.0)?;
+        let result = self.measure_in(&tab, page, attribute);
+        let closed = self.close_tab(tab);
         let boxes = result?;
         closed?;
         Ok(boxes)
     }
 
-    fn measure_in(
-        &mut self,
-        target: &str,
-        page: Page<'_>,
-        [width, height]: [u32; 2],
-        attribute: &str,
-    ) -> Result<Vec<MeasuredBox>> {
-        let session = self.call(
-            None,
-            "Target.attachToTarget",
-            json!({ "targetId": target, "flatten": true }),
-        )?;
-        let session = text(&session, "sessionId")?;
-        let session = Some(session.as_str());
-        self.call(
-            session,
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
-        )?;
+    fn measure_in(&mut self, tab: &Tab, page: Page<'_>, attribute: &str) -> Result<Vec<MeasuredBox>> {
         match page {
             Page::Html(html) => {
-                let tree = self.call(session, "Page.getFrameTree", json!({}))?;
+                let tree = self.call_tab(tab, "Page.getFrameTree", json!({}))?;
                 let frame = text(&tree["frameTree"]["frame"], "id")?;
-                self.call(
-                    session,
+                self.call_tab(
+                    tab,
                     "Page.setDocumentContent",
                     json!({ "frameId": frame, "html": html }),
                 )?;
             }
-            Page::Url(url) => {
-                let result = self.call(session, "Page.navigate", json!({ "url": url }))?;
-                if let Some(error) = result["errorText"].as_str().filter(|e| !e.is_empty()) {
-                    return Err(failed(format!("{url} did not load: {error}")));
-                }
-            }
+            Page::Url(url) => self.go_to(tab, url)?,
         }
 
         let script = format!(
@@ -124,27 +195,7 @@ impl Browser {
         let deadline = Instant::now() + SETTLE_TIMEOUT;
         let mut before: Option<Vec<MeasuredBox>> = None;
         loop {
-            let reply = self.call(
-                session,
-                "Runtime.evaluate",
-                json!({ "expression": script, "awaitPromise": true, "returnByValue": true }),
-            );
-            let now = match reply {
-                Ok(reply) if reply["exceptionDetails"].is_object() => {
-                    let details = &reply["exceptionDetails"];
-                    let why = details["exception"]["description"].as_str().or(details["text"].as_str());
-                    return Err(failed(format!("the page cannot be measured: {}", why.unwrap_or("unknown error"))));
-                }
-                Ok(reply) => boxes(&reply["result"]["value"]),
-                // The page moved on to another one while it was measured.
-                Err(e) if matches!(page, Page::Url(_)) && Instant::now() < deadline => {
-                    if !e.to_string().contains("context") && !e.to_string().contains("navigated") {
-                        return Err(e);
-                    }
-                    None
-                }
-                Err(e) => return Err(e),
-            };
+            let now = self.evaluate(tab, &script)?.as_ref().and_then(boxes);
             let settled = now.as_ref().is_some_and(|n| !n.is_empty()) && now == before;
             // Our own pages have no scripts that could still change them.
             let is_final = matches!(page, Page::Html(_)) && now.is_some();

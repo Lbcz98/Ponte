@@ -64,6 +64,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-lint",
             ][..],
         ),
+        ("ponte-live", &["ponte-code", "ponte-core", "ponte-fig", "ponte-verify"][..]),
         ("ponte-lint", &["ponte-code", "ponte-core", "ponte-layout"][..]),
         (
             "ponte-doc",
@@ -93,6 +94,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-git",
                 "ponte-layout",
                 "ponte-lint",
+                "ponte-live",
                 "ponte-mcp",
                 "ponte-render",
                 "ponte-verify",
@@ -176,6 +178,12 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 assert_eq!(
                     name, "ponte-verify",
                     "tungstenite is only allowed in ponte-verify, found in {name}"
+                );
+            }
+            if dep_name == "data-encoding" {
+                assert_eq!(
+                    name, "ponte-verify",
+                    "data-encoding is only allowed in ponte-verify, found in {name}"
                 );
             }
             if dep_name.starts_with("oxc_") {

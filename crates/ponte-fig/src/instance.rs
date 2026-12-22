@@ -6,6 +6,8 @@ use ponte_core::{
     GlyphRun, Guid, Matrix2D, Paint, SymbolOverride,
 };
 
+use crate::scene::FigDocument;
+
 /// Maximum nested instance expansion depth to protect against cyclic symbols.
 pub const MAX_INSTANCE_DEPTH: usize = 24;
 
@@ -445,6 +447,85 @@ pub fn apply_override_chain_with_props<'a>(
         stroke_geometry: ov_stroke_geometry.unwrap_or(&node.stroke_geometry),
         derived_glyphs,
         component_prop_assignments,
+    }
+}
+
+/// Larger components are not searched further for text.
+const MAX_TEXT_LAYERS: usize = 200;
+
+/// Name and content of every visible text layer inside an instance, in layer order.
+pub fn instance_texts(doc: &FigDocument, inst: &DesignNode) -> Vec<(String, String)> {
+    let mut search = TextSearch { doc, symbols: Vec::new(), found: Vec::new(), visited: 0 };
+    let chain = OverrideChain::root(InstanceOverrideMap::from_instance(inst));
+    search.instance(inst, inst.overridden_symbol_id, &[], &chain, &ComponentPropMap::new(), &[]);
+    search.found
+}
+
+struct TextSearch<'d> {
+    doc: &'d FigDocument,
+    symbols: Vec<Guid>,
+    found: Vec<(String, String)>,
+    visited: usize,
+}
+
+impl TextSearch<'_> {
+    fn instance(
+        &mut self,
+        inst: &DesignNode,
+        swapped: Option<Guid>,
+        path: &[Guid],
+        chain: &OverrideChain<'_>,
+        props: &ComponentPropMap,
+        assignments: &[ComponentPropAssignment],
+    ) {
+        let doc = self.doc;
+        let Some(sym) = swapped.or(inst.symbol_id).and_then(|s| doc.get_node(&s)) else {
+            return;
+        };
+        if self.symbols.contains(&sym.guid) || self.symbols.len() >= MAX_INSTANCE_DEPTH {
+            return;
+        }
+        let set = sym.parent.and_then(|p| doc.get_node(&p)).filter(|p| p.is_state_group);
+        let props = layer_component_props(props, inst, Some(sym), set, assignments);
+        self.symbols.push(sym.guid);
+        self.layers(&sym.children, path, chain, &props, 0);
+        self.symbols.pop();
+    }
+
+    fn layers(
+        &mut self,
+        layers: &[Guid],
+        parent_path: &[Guid],
+        chain: &OverrideChain<'_>,
+        props: &ComponentPropMap,
+        depth: usize,
+    ) {
+        let doc = self.doc;
+        for layer in layers.iter().filter_map(|l| doc.get_node(l)) {
+            self.visited += 1;
+            if self.visited > MAX_TEXT_LAYERS * 100
+                || self.found.len() >= MAX_TEXT_LAYERS
+                || depth > MAX_INSTANCE_DEPTH * 4
+            {
+                return;
+            }
+            // Only instances add a step to override paths.
+            let mut path = parent_path.to_vec();
+            path.push(child_override_id(layer));
+            let shown = apply_override_chain_with_props(layer, &path, chain, props);
+            if !shown.visible {
+                continue;
+            }
+            if let Some(text) = shown.text.filter(|t| layer.node_type == "TEXT" && !t.trim().is_empty()) {
+                self.found.push((layer.name.clone(), text.to_string()));
+            } else if layer.node_type == "INSTANCE" {
+                let nested = chain.push_nested(layer, path.len());
+                let assignments = shown.component_prop_assignments.to_vec();
+                self.instance(layer, shown.overridden_symbol_id, &path, &nested, props, &assignments);
+            } else {
+                self.layers(&layer.children, parent_path, chain, props, depth + 1);
+            }
+        }
     }
 }
 

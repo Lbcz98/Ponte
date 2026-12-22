@@ -2725,6 +2725,7 @@ dependencies = [
  "ponte-git",
  "ponte-layout",
  "ponte-lint",
+ "ponte-live",
  "ponte-mcp",
  "ponte-render",
  "ponte-verify",
@@ -2810,6 +2811,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ponte-live"
+version = "0.1.0"
+dependencies = [
+ "ponte-code",
+ "ponte-core",
+ "ponte-fig",
+ "ponte-verify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ponte-mcp"
 version = "0.1.0"
 dependencies = [
@@ -2844,6 +2857,7 @@ dependencies = [
 name = "ponte-verify"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "ponte-core",
  "ponte-layout",
  "serde",
