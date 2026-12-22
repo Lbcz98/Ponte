@@ -2623,6 +2623,7 @@ dependencies = [
  "ponte-core",
  "ponte-fig",
  "ponte-layout",
+ "ponte-lint",
  "ponte-mcp",
  "ponte-render",
  "serde",
@@ -2685,6 +2686,16 @@ dependencies = [
  "ponte-core",
  "serde",
  "taffy",
+]
+
+[[package]]
+name = "ponte-lint"
+version = "0.1.0"
+dependencies = [
+ "ponte-code",
+ "ponte-core",
+ "ponte-layout",
+ "serde",
 ]
 
 [[package]]

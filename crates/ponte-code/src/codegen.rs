@@ -1,18 +1,22 @@
 use std::fmt::Write;
 
 use ponte_core::{
-    AutoLayoutDirection, ComponentMatch, CssBaseline, DesignNode, Paint, TokenCategory,
-    TokenMatch, TokenMatchVerdict,
+    ComponentMatch, CssBaseline, DesignNode, Paint, TokenCategory, TokenMatch, TokenMatchVerdict,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::box_model::{tw_space, write_box, NodeLookup};
 use crate::matcher::{match_color, match_dimension};
 use crate::workspace::DesignSystemWorkspace;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeCodeSnippets {
     pub css_baseline: CssBaseline,
+    /// Declarations for the layer itself.
     pub css: String,
+    /// Complete rules for the layer's children, with the layer as `.its-name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_css: Option<String>,
     pub tailwind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub react_jsx: Option<String>,
@@ -22,16 +26,113 @@ pub struct NodeCodeSnippets {
     pub token_matches: Vec<TokenMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift_warnings: Vec<String>,
+    /// What the snippets cannot express, and what to do about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_notes: Vec<String>,
+}
+
+/// Snippets under construction.
+pub(crate) struct Snippet<'w> {
+    pub ws: &'w DesignSystemWorkspace,
+    css: String,
+    child_css: String,
+    class_name: String,
+    classes: Vec<String>,
+    scale_notes: Vec<String>,
+    token_matches: Vec<TokenMatch>,
+    drift_warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl<'w> Snippet<'w> {
+    fn new(node: &DesignNode, ws: &'w DesignSystemWorkspace) -> Self {
+        Self {
+            ws,
+            css: String::new(),
+            child_css: String::new(),
+            class_name: class_name(&node.name),
+            classes: Vec::new(),
+            scale_notes: Vec::new(),
+            token_matches: Vec::new(),
+            drift_warnings: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn css_line(&mut self, declaration: &str) {
+        let _ = writeln!(self.css, "{declaration};");
+    }
+
+    pub fn class(&mut self, class: impl Into<String>) {
+        let class = class.into();
+        if !class.is_empty() {
+            self.classes.push(class);
+        }
+    }
+
+    /// The same declaration as CSS and as Tailwind classes.
+    pub fn rule(&mut self, css: impl AsRef<str>, class: impl Into<String>) {
+        self.css_line(css.as_ref());
+        self.class(class);
+    }
+
+    pub fn length(&mut self, property: &str, class: &str, px: f32) {
+        self.css_line(&format!("{property}: {}", fmt_dim(px, self.ws)));
+        // Tailwind 2 has no spacing steps for minimum and maximum sizes.
+        self.class(if class.starts_with("min-") || class.starts_with("max-") {
+            format!("{class}-[{}]", fmt_dim(px, self.ws))
+        } else {
+            tw_space(class, px, self.ws)
+        });
+    }
+
+    pub fn child_rule(&mut self, selector: &str, declaration: &str) {
+        let name = &self.class_name;
+        let _ = writeln!(self.child_css, ".{name} {selector} {{ {declaration}; }}");
+    }
+
+    pub fn scale_note(&mut self, label: &str, px: f32) {
+        self.scale_notes.extend(scale_note_for(label, px, self.ws));
+    }
+
+    pub fn token(&mut self, label: &str, m: TokenMatch) {
+        push_drift(&mut self.drift_warnings, label, &m);
+        self.token_matches.push(m);
+    }
+}
+
+/// A CSS class name for a layer name.
+fn class_name(name: &str) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let slug = words.join("-");
+    if slug.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        slug
+    } else if slug.is_empty() {
+        "layer".into()
+    } else {
+        format!("layer-{slug}")
+    }
+}
+
+/// Up to three decimals, without trailing zeros.
+pub(crate) fn trim_number(v: f32) -> String {
+    let s = format!("{v:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".into() } else { trimmed.into() }
 }
 
 fn fmt_rem_number(rem: f32) -> String {
-    let s = format!("{rem:.3}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}rem")
+    format!("{}rem", trim_number(rem))
 }
 
-fn fmt_dim(px: f32, ws: &DesignSystemWorkspace) -> String {
-    if ws.platform.dimension_unit == "rem" && ws.platform.root_font_size > 0.0 {
+pub(crate) fn fmt_dim(px: f32, ws: &DesignSystemWorkspace) -> String {
+    if px.abs() < 0.005 {
+        "0".into()
+    } else if ws.platform.dimension_unit == "rem" && ws.platform.root_font_size > 0.0 {
         fmt_rem_number(px / ws.platform.root_font_size)
     } else if (px - px.round()).abs() < 0.01 {
         format!("{}px", px.round() as i32)
@@ -154,7 +255,7 @@ fn format_jsx_prop_value(k: &str, v: &str) -> String {
     }
 }
 
-fn css_dim_or_var(px: f32, m: &TokenMatch, ws: &DesignSystemWorkspace) -> String {
+pub(crate) fn css_dim_or_var(px: f32, m: &TokenMatch, ws: &DesignSystemWorkspace) -> String {
     if m.verdict == TokenMatchVerdict::ExactSemantic
         && let Some(ref var) = m.css_var
         && let Some(safe) = sanitize_css_var(var)
@@ -202,47 +303,18 @@ fn scale_note_for(label: &str, px: f32, ws: &DesignSystemWorkspace) -> Option<St
     Some(format!("{label}: {} ({})", fmt_rem_number(rem), parts.join(" · ")))
 }
 
-fn nearest_tw_space_step(px: f32) -> String {
-    let step = px / 4.0;
-    if (step - step.round()).abs() < 0.01 {
-        format!("{}", step.round() as i32)
-    } else if matches!(
-        (step * 2.0).round() as i32,
-        1 | 3 | 5 | 7
-    ) && ((step * 2.0) - (step * 2.0).round()).abs() < 0.01
-    {
-        format!("{step:.1}")
-    } else if (px - px.round()).abs() < 0.01 {
-        format!("[{}px]", px.round() as i32)
-    } else {
-        let s = format!("{px:.2}");
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        format!("[{trimmed}px]")
-    }
-}
-
 /// Generate CSS, Tailwind, and optional React JSX snippets respecting `PlatformRules.css_baseline`.
+///
+/// `get` looks up other layers of the same document: how a layer is sized and placed depends on
+/// its parent, and its spacing rules on its children.
 pub fn generate_node_snippets(
     node: &DesignNode,
+    get: NodeLookup<'_, '_>,
     comp_match: Option<&ComponentMatch>,
     workspace: &DesignSystemWorkspace,
 ) -> NodeCodeSnippets {
-    let legacy = workspace.platform.css_baseline == CssBaseline::Legacy;
-    let mut css = String::new();
-    let mut tw_classes: Vec<String> = Vec::new();
-    let mut scale_notes = Vec::new();
-    let mut token_matches = Vec::new();
-    let mut drift_warnings = Vec::new();
-
-    if node.width > 0.0 {
-        let _ = writeln!(css, "width: {};", fmt_dim(node.width, workspace));
-        if let Some(n) = scale_note_for("width", node.width, workspace) {
-            scale_notes.push(n);
-        }
-    }
-    if node.height > 0.0 {
-        let _ = writeln!(css, "height: {};", fmt_dim(node.height, workspace));
-    }
+    let mut out = Snippet::new(node, workspace);
+    write_box(node, get, &mut out);
 
     // Top-most visible solid paint (matching ponte-render paint order).
     if let Some(Paint::Solid {
@@ -267,27 +339,26 @@ pub fn generate_node_snippets(
             resolved.to_css_rgba()
         };
         if node.node_type == "TEXT" {
-            let _ = writeln!(css, "color: {css_val};");
+            out.css_line(&format!("color: {css_val}"));
             if m.verdict == TokenMatchVerdict::ExactSemantic
                 && let Some(ref tw) = m.tailwind_class
             {
-                tw_classes.push(tw.replacen("bg-", "text-", 1));
+                out.class(tw.replacen("bg-", "text-", 1));
             } else {
-                tw_classes.push(format!("text-[{}]", resolved.to_hex_rgba()));
+                out.class(format!("text-[{}]", resolved.to_hex_rgba()));
             }
-            push_drift(&mut drift_warnings, "color", &m);
+            out.token("color", m);
         } else {
-            let _ = writeln!(css, "background-color: {css_val};");
+            out.css_line(&format!("background-color: {css_val}"));
             if m.verdict == TokenMatchVerdict::ExactSemantic
                 && let Some(ref tw) = m.tailwind_class
             {
-                tw_classes.push(tw.clone());
+                out.class(tw.clone());
             } else {
-                tw_classes.push(format!("bg-[{}]", resolved.to_hex_rgba()));
+                out.class(format!("bg-[{}]", resolved.to_hex_rgba()));
             }
-            push_drift(&mut drift_warnings, "background", &m);
+            out.token("background", m);
         }
-        token_matches.push(m);
     }
 
     // Corner radius.
@@ -295,94 +366,43 @@ pub fn generate_node_snippets(
         && r > 0.0
     {
         let m = match_dimension(workspace, TokenCategory::Radius, r);
-        let _ = writeln!(css, "border-radius: {};", css_dim_or_var(r, &m, workspace));
+        out.css_line(&format!("border-radius: {}", css_dim_or_var(r, &m, workspace)));
         if m.verdict == TokenMatchVerdict::ExactSemantic
             && let Some(ref tw) = m.tailwind_class
         {
-            tw_classes.push(tw.clone());
+            out.class(tw.clone());
         } else {
-            tw_classes.push(format!("rounded-[{}]", fmt_dim(r, workspace)));
+            out.class(format!("rounded-[{}]", fmt_dim(r, workspace)));
         }
-        push_drift(&mut drift_warnings, "radius", &m);
-        token_matches.push(m);
-    }
-
-    // Auto-layout rules (never emit `gap` when css_baseline == Legacy!).
-    if let Some(ref al) = node.auto_layout {
-        let _ = writeln!(css, "display: flex;");
-        tw_classes.push("flex".to_string());
-        match al.direction {
-            AutoLayoutDirection::Horizontal => {
-                let _ = writeln!(css, "flex-direction: row;");
-                tw_classes.push("flex-row".to_string());
-            }
-            AutoLayoutDirection::Vertical => {
-                let _ = writeln!(css, "flex-direction: column;");
-                tw_classes.push("flex-col".to_string());
-            }
-            AutoLayoutDirection::Grid => {
-                let _ = writeln!(css, "flex-wrap: wrap;");
-                tw_classes.push("flex-wrap".to_string());
-            }
-        }
-        if al.spacing > 0.0 {
-            let m = match_dimension(workspace, TokenCategory::Spacing, al.spacing);
-            let sv = css_dim_or_var(al.spacing, &m, workspace);
-            if legacy {
-                let prop = match al.direction {
-                    AutoLayoutDirection::Horizontal => "margin-left",
-                    _ => "margin-top",
-                };
-                let _ = writeln!(css, "/* legacy baseline: use sibling margin, not gap */");
-                let _ = writeln!(css, "/* > * + * {{ {prop}: {sv}; }} */");
-                let axis = match al.direction {
-                    AutoLayoutDirection::Horizontal => "space-x",
-                    _ => "space-y",
-                };
-                tw_classes.push(format!("{axis}-{}", nearest_tw_space_step(al.spacing)));
-            } else {
-                let _ = writeln!(css, "gap: {sv};");
-                tw_classes.push(format!("gap-{}", nearest_tw_space_step(al.spacing)));
-            }
-            push_drift(&mut drift_warnings, "spacing", &m);
-            token_matches.push(m);
-        }
-        let [pt, pr, pb, pl] = al.padding;
-        if pt > 0.0 || pr > 0.0 || pb > 0.0 || pl > 0.0 {
-            let _ = writeln!(
-                css,
-                "padding: {} {} {} {};",
-                fmt_dim(pt, workspace),
-                fmt_dim(pr, workspace),
-                fmt_dim(pb, workspace),
-                fmt_dim(pl, workspace)
-            );
-        }
+        out.token("radius", m);
     }
 
     // Typography.
     if let Some(ref ts) = node.text_style {
         if let Some(ref fam) = ts.font_family {
-            let _ = writeln!(css, "font-family: \"{}\", sans-serif;", escape_css_string(fam));
+            out.css_line(&format!("font-family: \"{}\", sans-serif", escape_css_string(fam)));
         }
         if let Some(fs) = ts.font_size
             && fs > 0.0
         {
             let m = match_dimension(workspace, TokenCategory::FontSize, fs);
-            let _ = writeln!(css, "font-size: {};", css_dim_or_var(fs, &m, workspace));
-            if let Some(n) = scale_note_for("font-size", fs, workspace) {
-                scale_notes.push(n);
-            }
-            push_drift(&mut drift_warnings, "fontSize", &m);
-            token_matches.push(m);
+            out.css_line(&format!("font-size: {}", css_dim_or_var(fs, &m, workspace)));
+            out.scale_note("font-size", fs);
+            out.token("fontSize", m);
         }
         if let Some(fw) = ts.font_weight {
-            let _ = writeln!(css, "font-weight: {fw};");
+            out.css_line(&format!("font-weight: {fw}"));
+        }
+        if let Some(lh) = ts.resolved_line_height_px() {
+            out.css_line(&format!("line-height: {}", fmt_dim(lh, workspace)));
+        }
+        if let Some(spacing) = ts.resolved_letter_spacing_px().filter(|v| v.abs() >= 0.005) {
+            out.css_line(&format!("letter-spacing: {}", fmt_dim(spacing, workspace)));
         }
     }
 
     if node.opacity >= 0.0 && node.opacity < 0.999 {
-        let _ = writeln!(css, "opacity: {:.2};", node.opacity);
+        out.css_line(&format!("opacity: {:.2}", node.opacity));
     }
 
     let react_jsx = comp_match.map(|cm| {
@@ -410,19 +430,21 @@ pub fn generate_node_snippets(
 
     NodeCodeSnippets {
         css_baseline: workspace.platform.css_baseline,
-        css,
-        tailwind: tw_classes.join(" "),
+        css: out.css,
+        child_css: (!out.child_css.is_empty()).then_some(out.child_css),
+        tailwind: out.classes.join(" "),
         react_jsx,
-        scale_notes,
-        token_matches,
-        drift_warnings,
+        scale_notes: out.scale_notes,
+        token_matches: out.token_matches,
+        drift_warnings: out.drift_warnings,
+        layout_notes: out.notes,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ponte_core::{AutoLayout, Guid, PlatformRules};
+    use ponte_core::{AutoLayout, AutoLayoutDirection, Guid, PlatformRules};
 
     #[test]
     fn legacy_baseline_never_emits_forbidden_properties() {
@@ -446,7 +468,7 @@ mod tests {
             ..AutoLayout::default()
         });
 
-        let sn = generate_node_snippets(&node, None, &ws);
+        let sn = generate_node_snippets(&node, &|_| None, None, &ws);
         assert!(!sn.css.contains("\ngap:"), "CSS leaked gap: {}", sn.css);
         assert!(!sn.css.contains("inset:"), "CSS leaked inset: {}", sn.css);
         assert!(!sn.css.contains("@layer"), "CSS leaked @layer");
@@ -464,8 +486,12 @@ mod tests {
         assert_eq!(fmt_dim(88.0, &ws), "5.5rem");
         assert_eq!(fmt_dim(224.0, &ws), "14rem");
         assert_eq!(fmt_dim(6.0, &ws), "0.375rem");
-        assert_eq!(nearest_tw_space_step(6.0), "1.5");
-        assert_eq!(nearest_tw_space_step(10.5), "[10.5px]");
+        assert_eq!(fmt_dim(0.0, &ws), "0");
+        assert_eq!(tw_space("p", 6.0, &ws), "p-1.5");
+        assert_eq!(tw_space("p", -8.0, &ws), "-p-2");
+        // Steps that Tailwind 2 does not have, such as 4.5 and 17.
+        assert_eq!(tw_space("p", 18.0, &ws), "p-[1.125rem]");
+        assert_eq!(tw_space("p", 68.0, &ws), "p-[4.25rem]");
     }
 
     #[test]
@@ -516,7 +542,7 @@ mod tests {
             stories: Vec::new(),
             anti_patterns: Vec::new(),
         };
-        let sn = generate_node_snippets(&node, Some(&cm), &ws);
+        let sn = generate_node_snippets(&node, &|_| None, Some(&cm), &ws);
         // Top-most fill (#ff0000), not bottom fill (#ffffff).
         assert!(sn.css.contains("color: #ff0000;"), "css={}", sn.css);
         // Unmatched color must NOT emit `text-primary`.
@@ -562,7 +588,7 @@ mod tests {
             stories: Vec::new(),
             anti_patterns: Vec::new(),
         };
-        let sn = generate_node_snippets(&node, Some(&cm), &ws);
+        let sn = generate_node_snippets(&node, &|_| None, Some(&cm), &ws);
         let font_line = sn
             .css
             .lines()

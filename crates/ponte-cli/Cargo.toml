@@ -12,6 +12,7 @@ path = "src/main.rs"
 ponte-core.workspace = true
 ponte-fig.workspace = true
 ponte-layout.workspace = true
+ponte-lint.workspace = true
 ponte-code.workspace = true
 ponte-render.workspace = true
 ponte-mcp.workspace = true

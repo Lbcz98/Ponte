@@ -22,11 +22,15 @@ ponte-cli  (binary: `ponte`)
   │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
+  ├── ponte-lint    (checks before an edit and on laid-out layers)
+  │     ├── ponte-layout
+  │     ├── ponte-code
+  │     └── ponte-core
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
   ├── ponte-code
-  └── ponte-core    (zero workspace dependencies: IR types, errors, GUIDs, colors, evidence schema)
+  └── ponte-core    (zero workspace dependencies: IR types, `Edit`, auto-layout semantics, errors, GUIDs, colors, evidence schema)
 
 ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-token Edit Mode)
   ├── ponte-doc     (edits, undo, reflow after each edit, `.ponte` files)
@@ -41,7 +45,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-lint` — pre-apply schema linter + post-layout geometry linter (collapse, overflow, clipping, contrast, overlap)
 - `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
 - `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
 - `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
@@ -98,6 +101,16 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Instances:** a resized instance is expanded into ordinary layers, solved, and written back as overrides. Editing a main component updates the instances that showed the old value. An instance with its own text or size keeps those, and its content is not laid out again until the instance itself is resized.
 - **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file, and never writes the `.fig`.
 
+## Checks (`ponte-lint`)
+
+`ponte-lint` depends on `ponte-core`, `ponte-layout` and `ponte-code`. A finding has a rule, a severity, the layer's GUID and a message without layer names or text.
+
+- **Before an edit (`lint_edit`):** the layer exists and can take the edit, values are in range, and the edit would change something. It warns when a resize stops an axis from hugging or filling, and when a spacing, padding, radius or color is not a semantic token. `Edit` lives in `ponte-core` so that this crate does not depend on `ponte-doc`.
+- **After layout (`lint_geometry`):** collapsed layers, flow children and text that do not fit, content cut off by a clipping layer, layers that cover each other, and WCAG 2 AA contrast. It takes the result of either layout mode, so it can check what a browser would show.
+- **Contrast** is computed against the color really behind the text, with translucent layers mixed in. Text over an image, a gradient, an instance, a special blend mode or the edge of a surface is skipped rather than guessed.
+- **Not covered:** the contents of instances (their main component is checked instead), and text whose font is not installed, for size only.
+- **Command line:** `ponte fig lint <file> [--node <guid>] [--css-native]`, or `--edit '<json>'` to check proposed edits.
+
 ## Native Desktop Application (`ponte-app`)
 
 `ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
@@ -121,6 +134,9 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 ### Perceptual Token Matching & Baseline-Safe Codegen
 
 - sRGB -> CIE Lab -> **CIEDE2000** (`delta_e_2000`) classifies observed colors into `ExactSemantic`, `CoreOnly`, `NearDrift` (`ΔE <= 3.0`), or `Untracked`, alongside dimension/opacity drift thresholds (`<= 2px`, `<= 0.05`).
+- Snippets follow the mapping that the `CSS-Native` solver assumes. How a layer is sized and placed depends on its parent, so the generator looks up neighboring layers. Sizes that hug or fill are left out, children outside the flow are positioned from their constraints, and components and top-level layers stand on their own. Tailwind classes use the steps that Tailwind 2 has, and arbitrary values (JIT mode) otherwise.
+- Spacing that `gap` cannot express (the legacy baseline, or negative spacing) is a separate rule for the children, `child_css`. Wrapped rows give every child a right and bottom margin and take the same amount from the container's padding. `layout_notes` says when that needs an extra element, or when Tailwind has no matching class.
+- Grids are not translated: their children are positioned absolutely.
 - Code snippet generation enforces `PlatformRules.css_baseline`: when set to `legacy`, emitted CSS and Tailwind avoid `gap`, `row-gap`, `column-gap`, `inset`, `@layer`, `color-mix()`, and `:has()`, falling back to sibling margins / `space-x-*` / `space-y-*`, and reports clean trailing-zero-stripped `rem` values (e.g. `5.5rem`) with computed px at each `rootScale` viewport breakpoint.
 
 ## Local MCP Server Contract (`ponte-mcp`)

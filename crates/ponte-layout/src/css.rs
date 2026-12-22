@@ -11,14 +11,11 @@
 //!   content;
 //! * rotation is a `transform` with its origin at `0 0`, so it does not affect layout.
 
-use ponte_core::{AutoLayout, LayoutConstraint};
+use ponte_core::{AutoLayout, LayoutConstraint, TextSizing};
 use taffy::prelude::*;
 use taffy::{Overflow, Point};
 
-use crate::figma::{
-    cross_align, grows, hugs, limits, main_axis, space_between, stretches, stroke_inset, wraps,
-};
-use crate::measure::{measure_node, text_sizing, TextMeasurer, TextSizing};
+use crate::measure::{measure_node, TextMeasurer};
 use crate::tree::{Item, Kind, LayoutTree};
 use crate::{same, GeometryChange, LayoutEdit, LayoutResult};
 
@@ -109,7 +106,7 @@ fn solve(
     // A container takes its baseline from its first child, so text anywhere may matter.
     let uses_baselines = tree.items.iter().any(|item| {
         let parent = item.parent.and_then(|p| tree.items[p].auto_layout());
-        parent.is_some_and(|al| cross_align(al, item) == "BASELINE")
+        parent.is_some_and(|al| item.node.cross_align(al) == "BASELINE")
     });
     let root = (*ids.first()?)?;
     flex.compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _, context, style| {
@@ -128,7 +125,7 @@ fn solve(
         if let Some(idx) = text.filter(|_| uses_baselines) {
             let item = &tree.items[idx];
             let wrap_at =
-                (text_sizing(item.node) != TextSizing::AutoWidth).then_some(output.size.width);
+                (item.node.text_sizing() != TextSizing::AutoWidth).then_some(output.size.width);
             let baseline = measure_node(measurer, item.node, wrap_at).baseline;
             output.baselines = taffy::Baselines::from_first(Some(baseline));
         }
@@ -160,7 +157,7 @@ fn text_size(
     measurer: &mut dyn TextMeasurer,
 ) -> Size<f32> {
     let node = item.node;
-    if text_sizing(node) == TextSizing::AutoWidth {
+    if node.text_sizing() == TextSizing::AutoWidth {
         let (width, height) = if remeasure {
             let m = measure_node(measurer, node, None);
             (m.width, m.height)
@@ -194,10 +191,10 @@ fn item_style(tree: &LayoutTree<'_>, i: usize, resized: Option<[f32; 2]>) -> Sty
     let item = &tree.items[i];
     let node = item.node;
     let own = resized.unwrap_or([node.width, node.height]);
-    let sizing = text_sizing(node);
+    let sizing = node.text_sizing();
     let mut size: [Dimension; 2] = [0, 1].map(|a| {
         let follows_content = match item.kind {
-            Kind::Flex => item.auto_layout().is_some_and(|al| hugs(al, a)),
+            Kind::Flex => item.auto_layout().is_some_and(|al| al.hugs(a)),
             Kind::Text if a == 0 => resized.is_none() && sizing == TextSizing::AutoWidth,
             Kind::Text => sizing != TextSizing::Fixed,
             _ => false,
@@ -217,8 +214,8 @@ fn item_style(tree: &LayoutTree<'_>, i: usize, resized: Option<[f32; 2]>) -> Sty
             y: Overflow::Hidden,
         };
     }
-    let (min_w, max_w) = limits(item, 0);
-    let (min_h, max_h) = limits(item, 1);
+    let (min_w, max_w) = item.node.size_limits(0);
+    let (min_h, max_h) = item.node.size_limits(1);
     let limit = |v: Option<f32>| v.map_or(auto(), length);
     style.min_size = Size {
         width: limit(min_w),
@@ -236,11 +233,11 @@ fn item_style(tree: &LayoutTree<'_>, i: usize, resized: Option<[f32; 2]>) -> Sty
     match parent.map(|p| (p, p.auto_layout())) {
         None => {
             // The root keeps whatever size its own parent gave it.
-            if grows(item) || stretches(item) {
+            if item.node.fills_main_axis() || item.node.fills_cross_axis() {
                 size = own.map(length);
             }
         }
-        Some((parent, Some(al))) if item.in_flow() => {
+        Some((parent, Some(al))) if item.node.in_flow() => {
             flow_child_style(&mut style, &mut size, item, parent, al, tree, i);
         }
         Some((parent, _)) => absolute_style(&mut style, &mut size, item, parent, own),
@@ -269,16 +266,16 @@ fn container_style(style: &mut Style, item: &Item<'_>, al: &AutoLayout) {
         top: length(top),
         bottom: length(bottom),
     };
-    let border = length(stroke_inset(item));
+    let border = length(item.node.stroke_inset());
     style.border = Rect {
         left: border,
         right: border,
         top: border,
         bottom: border,
     };
-    let auto_gap = space_between(al.primary_align.as_deref());
+    let auto_gap = al.has_auto_spacing();
     let main_gap = if auto_gap { 0.0 } else { al.spacing.max(0.0) };
-    let horizontal = main_axis(al) == 0;
+    let horizontal = al.main_axis() == 0;
     style.flex_direction = if horizontal {
         FlexDirection::Row
     } else {
@@ -287,7 +284,7 @@ fn container_style(style: &mut Style, item: &Item<'_>, al: &AutoLayout) {
     style.gap = if horizontal {
         Size {
             width: length(main_gap),
-            height: length(if wraps(al) { al.counter_spacing.max(0.0) } else { 0.0 }),
+            height: length(if al.wraps() { al.counter_spacing.max(0.0) } else { 0.0 }),
         }
     } else {
         Size {
@@ -303,10 +300,10 @@ fn container_style(style: &mut Style, item: &Item<'_>, al: &AutoLayout) {
     };
     let counter = al.counter_align.as_deref().unwrap_or("MIN");
     style.align_items = align_keyword(counter);
-    if wraps(al) {
+    if al.wraps() {
         style.flex_wrap = FlexWrap::Wrap;
         style.align_content = match counter {
-            _ if space_between(al.counter_align_content.as_deref()) => AlignContent::SPACE_BETWEEN,
+            _ if al.has_auto_line_spacing() => AlignContent::SPACE_BETWEEN,
             "CENTER" => AlignContent::CENTER,
             "MAX" => AlignContent::FLEX_END,
             _ => AlignContent::FLEX_START,
@@ -323,21 +320,21 @@ fn flow_child_style(
     tree: &LayoutTree<'_>,
     i: usize,
 ) {
-    let m = main_axis(al);
-    if grows(item) {
+    let m = al.main_axis();
+    if item.node.fills_main_axis() {
         size[m] = auto();
         style.flex_grow = 1.0;
         style.flex_shrink = 1.0;
         style.flex_basis = length(0.0);
     }
-    style.align_self = Some(if stretches(item) {
+    style.align_self = Some(if item.node.fills_cross_axis() {
         size[1 - m] = auto();
         AlignItems::STRETCH
     } else {
-        align_keyword(cross_align(al, item))
+        align_keyword(item.node.cross_align(al))
     });
-    let is_first = parent.children.iter().find(|k| tree.items[**k].in_flow()) == Some(&i);
-    if al.spacing < 0.0 && !is_first && !space_between(al.primary_align.as_deref()) {
+    let is_first = parent.children.iter().find(|k| tree.items[**k].node.in_flow()) == Some(&i);
+    if al.spacing < 0.0 && !is_first && !al.has_auto_spacing() {
         let margin = length(al.spacing);
         if m == 0 {
             style.margin.left = margin;
@@ -356,7 +353,7 @@ fn absolute_style(
 ) {
     style.position = Position::Absolute;
     let node = item.node;
-    let border = stroke_inset(parent);
+    let border = parent.node.stroke_inset();
     let constraints = match parent.kind {
         Kind::Frame | Kind::Flex => [node.layout_child.horizontal, node.layout_child.vertical],
         _ => [LayoutConstraint::Min; 2],
@@ -378,14 +375,14 @@ fn absolute_style(
                 *start = percent(0.5);
                 *margin = length(lead - room * 0.5);
             }
-            LayoutConstraint::Stretch if item.axis_aligned() => {
+            LayoutConstraint::Stretch if item.node.axis_aligned() => {
                 *start = length(lead);
                 *end = length(trail);
                 size[a] = auto();
             }
             LayoutConstraint::Scale if room > 0.0 => {
                 *start = percent(lead / room);
-                if item.axis_aligned() {
+                if item.node.axis_aligned() {
                     size[a] = percent(own[a] / room);
                 }
             }

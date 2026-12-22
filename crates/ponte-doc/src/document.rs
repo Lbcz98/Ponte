@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use ponte_core::{DesignNode, Guid, LayoutMode, Result};
+use ponte_core::{DesignNode, Edit, Guid, LayoutMode, Result};
 use ponte_fig::{child_override_id, FigDocument};
-use ponte_layout::{hugs_axis, reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
+use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::derive::{self, Outline, ScaledBlobs};
-use crate::edit::{filled_axes, plan, Change, Edit, Prop};
+use crate::edit::{filled_axes, plan, Change, Prop};
 use crate::file::{NodePatch, Source};
 use crate::flow::FlowSiblings;
 use crate::instance::{self, EditedLayers};
@@ -341,7 +341,7 @@ impl Document {
         }
         let layout = instance::layout_of(&self.fig, node)?;
         let filled = filled_axes(&self.fig, node);
-        let hug = [0, 1].map(|a| hugs_axis(layout, a) && !filled[a]);
+        let hug = [0, 1].map(|a| layout.hugs(a) && !filled[a]);
         if hug == [false, false] {
             return None;
         }

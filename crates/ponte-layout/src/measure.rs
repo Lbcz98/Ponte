@@ -15,22 +15,6 @@ pub trait TextMeasurer {
     fn measure(&mut self, text: &str, style: &TextStyle, max_width: Option<f32>) -> TextMetrics;
 }
 
-/// How a text node's box follows its content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TextSizing {
-    Fixed,
-    AutoHeight,
-    AutoWidth,
-}
-
-pub(crate) fn text_sizing(node: &DesignNode) -> TextSizing {
-    match node.text_style.as_ref().and_then(|s| s.auto_resize.as_deref()) {
-        Some("WIDTH_AND_HEIGHT") => TextSizing::AutoWidth,
-        Some("HEIGHT") => TextSizing::AutoHeight,
-        _ => TextSizing::Fixed,
-    }
-}
-
 pub(crate) fn measure_node(
     measurer: &mut dyn TextMeasurer,
     node: &DesignNode,
