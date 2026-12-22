@@ -9,7 +9,7 @@ use oxc_span::SourceType;
 use ponte_core::{PonteError, Result};
 use walkdir::WalkDir;
 
-use super::classes::{css_imports, css_rules, CssRule, Themes};
+use super::classes::{ANY, CssRule, Themes, css_imports, css_rules};
 use super::syntax::{Expr, Kind, Module, Step, Taken, Span};
 use crate::guard::is_inside;
 
@@ -37,6 +37,8 @@ pub struct Project {
     css: HashMap<String, Vec<(usize, CssRule)>>,
     /// Classes that a stylesheet has a rule for, whatever it sets.
     css_classes: HashMap<String, Vec<usize>>,
+    /// The classes that a stylesheet which nothing loads asks for around an element.
+    asked: HashMap<String, Asked>,
     /// For every file, those that import it.
     loaded_by: Vec<Vec<usize>>,
     loads: Vec<Vec<usize>>,
@@ -48,6 +50,14 @@ pub struct Project {
     made_from: HashMap<Named, Vec<Named>>,
 }
 
+#[derive(Clone, Default)]
+struct Asked {
+    /// JavaScript files that write the class.
+    files: Vec<usize>,
+    /// These files with all that they load: a bit for each file.
+    below: OnceLock<Vec<u64>>,
+}
+
 /// A value at the top of a file.
 type Named = (usize, String);
 
@@ -56,6 +66,10 @@ type Named = (usize, String);
 pub enum Found {
     Value(usize, String),
     Module(usize),
+}
+
+fn has_bit(bits: &[u64], file: usize) -> bool {
+    bits.get(file / 64).is_some_and(|word| word >> (file % 64) & 1 == 1)
 }
 
 fn is_source(name: &str) -> bool {
@@ -103,12 +117,13 @@ impl Project {
         }
         project.link();
         project.count_uses();
+        project.find_asked();
         Ok(project)
     }
 
     /// The same project with other text in some files.
     pub fn with(&self, changed: &BTreeMap<usize, String>, themes: &Themes) -> Self {
-        let mut project = Self { packages: self.packages.clone(), ..Self::default() };
+        let mut project = Self { packages: self.packages.clone(), asked: self.asked.clone(), ..Self::default() };
         for (index, file) in self.files.iter().enumerate() {
             match changed.get(&index) {
                 Some(src) => project.add(file.path.clone(), src.clone(), themes),
@@ -174,18 +189,22 @@ impl Project {
             if self.loaded_by[css].is_empty() {
                 return Vec::new();
             }
-            let mut bits = vec![0u64; self.files.len().div_ceil(64)];
-            let mut open: Vec<usize> = self.importers(std::iter::once(css)).into_iter().collect();
-            while let Some(file) = open.pop() {
-                let (word, bit) = (&mut bits[file / 64], 1 << (file % 64));
-                if *word & bit == 0 {
-                    *word |= bit;
-                    open.extend(&self.loads[file]);
-                }
-            }
-            bits
+            self.all_loaded(self.importers(std::iter::once(css)).into_iter().collect())
         });
-        bits.get(file / 64).is_some_and(|word| word >> (file % 64) & 1 == 1)
+        has_bit(bits, file)
+    }
+
+    /// Some files with all that they load, directly or not: a bit for each file.
+    fn all_loaded(&self, mut open: Vec<usize>) -> Vec<u64> {
+        let mut bits = vec![0u64; self.files.len().div_ceil(64)];
+        while let Some(file) = open.pop() {
+            let (word, bit) = (&mut bits[file / 64], 1 << (file % 64));
+            if *word & bit == 0 {
+                *word |= bit;
+                open.extend(&self.loads[file]);
+            }
+        }
+        bits
     }
 
     /// What CSS files set for a class on an element that is written in `file`, and whether the
@@ -206,10 +225,45 @@ impl Project {
         self.css_classes.get(class).is_some_and(|files| files.iter().any(|css| self.is_with(file, *css)))
     }
 
-    /// What CSS files that are loaded with `file` set for elements without naming a class.
-    pub fn css_without_class(&self, file: usize, names: &[String]) -> impl Iterator<Item = (usize, &CssRule)> {
+    /// What CSS files set for elements without naming a class, and whether they are known to be loaded
+    /// with `file`. An HTML page can load one that nothing imports. Its rules count if they are for
+    /// elements in one with a class that is `around` this one, or that code which uses the file has.
+    pub fn css_without_class<'a>(
+        &'a self, file: usize, names: &'a [String], around: &'a HashMap<Box<str>, usize>,
+    ) -> impl Iterator<Item = (usize, &'a CssRule, bool)> {
         let rules = names.iter().filter_map(|name| self.css.get(name)).flatten();
-        rules.filter(move |(css, _)| self.is_with(file, *css)).map(|(css, rule)| (*css, rule))
+        rules.filter_map(move |(css, rule)| {
+            let is_loaded = self.is_with(file, *css);
+            let may_count = || self.loaded_by[*css].is_empty() && self.may_be_in(file, rule, around);
+            (is_loaded || may_count()).then_some((*css, rule, is_loaded))
+        })
+    }
+
+    fn may_be_in(&self, file: usize, rule: &CssRule, around: &HashMap<Box<str>, usize>) -> bool {
+        let Some(class) = rule.around.as_deref() else {
+            return false;
+        };
+        let is_below = |asked: &Asked| has_bit(asked.below.get_or_init(|| self.all_loaded(asked.files.clone())), file);
+        class == ANY || around.contains_key(class) || self.asked.get(class).is_some_and(is_below)
+    }
+
+    fn find_asked(&mut self) {
+        let lost = self.css.values().flatten().filter(|(css, _)| self.loaded_by[*css].is_empty());
+        let names = lost.filter_map(|(_, rule)| rule.around.clone()).filter(|name| name != ANY);
+        let mut asked: HashMap<String, Asked> = names.map(|name| (name, Asked::default())).collect();
+        if asked.is_empty() {
+            return;
+        }
+        let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '{' | '}' | '<' | '>');
+        for (index, file) in self.files.iter().enumerate().filter(|(_, file)| file.module.is_some()) {
+            for word in file.src.split(is_end) {
+                if let Some(asked) = asked.get_mut(word).filter(|asked| asked.files.last() != Some(&index)) {
+                    asked.files.push(index);
+                }
+            }
+        }
+        asked.retain(|_, asked| !asked.files.is_empty());
+        self.asked = asked;
     }
 
     fn add(&mut self, path: String, src: String, themes: &Themes) {

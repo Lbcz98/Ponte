@@ -381,21 +381,29 @@ impl Changed {
     }
 
     fn add(&mut self, target: &Expression<'_>) {
-        self.names.extend(root_name(target).map(str::to_string));
+        match target.as_member_expression() {
+            Some(member) => self.add_member(member),
+            None => self.names.extend(root_name(target).map(str::to_string)),
+        }
     }
 
     fn add_member(&mut self, member: &ast::MemberExpression<'_>) {
-        // `Card.displayName = "Card"` says nothing about what the card shows.
-        if let (Expression::Identifier(object), Some(name)) = (member.object(), member.static_property_name())
-            && is_component_name(&object.name)
-        {
-            self.extended.insert(object.name.to_string());
-            if name.as_str() == Some("defaultProps") {
-                self.with_defaults.insert(object.name.to_string());
-            }
-            return;
+        // The first name after the component, such as `Item` in `Card.Item.displayName`.
+        let mut first = member;
+        while let Some(inner) = first.object().get_inner_expression().as_member_expression() {
+            first = inner;
         }
-        self.add(member.object());
+        let root = root_name(first.object()).unwrap_or("").to_string();
+        // `Card.displayName = "Card"` says nothing about what the card shows.
+        match first.static_property_name() {
+            Some(name) if is_component_name(&root) => {
+                if name.as_str() == Some("defaultProps") {
+                    self.with_defaults.insert(root.clone());
+                }
+                self.extended.insert(root);
+            }
+            _ => self.names.extend((!root.is_empty()).then_some(root)),
+        }
     }
 }
 

@@ -438,6 +438,9 @@ pub struct Theme {
     is_complete: bool,
     /// `.dark .title` is how something looks in dark mode.
     has_dark_class: bool,
+    /// Variables that `@theme` sets, such as `--color-ink` or `--color-*`. They make the classes of
+    /// Tailwind 4, and are not read.
+    theme_names: BTreeSet<String>,
 }
 
 /// The configurations that decide the classes in a file, those that others are based on first.
@@ -488,32 +491,49 @@ impl Themes {
         }
         let mut themes = Self { all, folders, packages: Vec::new(), other };
         for package in ws.platform.tailwind.iter().flat_map(|t| &t.packages) {
-            let instead = themes.instead(ws, package).map(|theme| {
-                themes.all.push(theme);
-                themes.all.len() - 1
-            });
+            let instead = themes.instead(ws, package);
             themes.packages.push((package.folder.clone(), instead));
         }
         themes
     }
 
     /// What a package has if the nearest configuration is not made for it. `None` if it can be.
-    fn instead(&self, ws: &DesignSystemWorkspace, package: &TailwindPackage) -> Option<Theme> {
+    fn instead(&mut self, ws: &DesignSystemWorkspace, package: &TailwindPackage) -> Option<usize> {
         let rules = ws.platform.tailwind.as_ref()?;
         let packages = || rules.packages.iter().map(|p| (&*p.folder, &*p.folder));
-        let is_own = |config: &TailwindConfig| nearest(packages(), &config.path) == Some(&*package.folder);
-        if rules.configs.iter().any(is_own) {
-            return None;
-        }
-        let version = package.version?;
-        // Tailwind 4 has its theme in CSS, and only reads a configuration that is named there.
-        if version >= 4 && !rules.css_names_config {
-            let setup = Setup { configs: Vec::new(), version: Some(version), is_jit: false, is_unclear: false, is_unusual: false };
-            return Some(Theme::of(ws, &rules.configs, &setup));
-        }
-        let near = nearest(self.folders.iter().map(|(folder, theme)| (&**folder, *theme)), &format!("{}/", package.folder));
-        let is_other = self.all[near.unwrap_or(self.other)].version.is_some_and(|other| other != version);
-        is_other.then(|| Theme { is_off: true, ..Theme::empty(ws) })
+        let is_own = |path: &str| nearest(packages(), path) == Some(&*package.folder);
+        let has_own = rules.configs.iter().any(|config| is_own(&config.path));
+        let unknown = Theme { is_off: true, ..Theme::empty(ws) };
+        let theme = match package.version {
+            // Tailwind 4 has its theme in CSS, and only reads a configuration that is named there.
+            Some(4..) if rules.css_configs.is_empty() => {
+                let setup = Setup { configs: Vec::new(), version: package.version, is_jit: false, is_unclear: false, is_unusual: false };
+                Theme::of(ws, &rules.configs, &setup)
+            }
+            Some(4..) => {
+                let mut named: Vec<&str> = rules.css_configs.iter().filter(|(css, _)| is_own(css)).map(|(_, config)| &**config).collect();
+                named.sort_unstable();
+                named.dedup();
+                // With none of its own, it can still load a stylesheet of another package.
+                let found = if let [only] = named.as_slice() { rules.configs.iter().position(|c| without_end(&c.path) == *only) } else { None };
+                match found.map(|config| self.folders[config].1) {
+                    Some(theme) if self.all[theme].version == package.version => return Some(theme),
+                    _ => unknown,
+                }
+            }
+            _ if has_own => return None,
+            None => unknown,
+            version => {
+                let near = nearest(self.folders.iter().map(|(folder, theme)| (&**folder, *theme)), &format!("{}/", package.folder));
+                let is_other = self.all[near.unwrap_or(self.other)].version.is_some_and(|other| Some(other) != version);
+                if !is_other {
+                    return None;
+                }
+                unknown
+            }
+        };
+        self.all.push(theme);
+        Some(self.all.len() - 1)
     }
 
     fn setup(ws: &DesignSystemWorkspace, configs: &[TailwindConfig], index: usize) -> Setup {
@@ -534,8 +554,7 @@ impl Themes {
         }
         let config = &configs[index];
         for base in &config.based_on {
-            let bare = |path: &str| path.rsplit_once('.').map_or(path.to_string(), |(bare, _)| bare.to_string());
-            match configs.iter().position(|c| bare(&c.path) == *base) {
+            match configs.iter().position(|c| without_end(&c.path) == base) {
                 Some(base) => Self::add_config(configs, base, setup, seen),
                 None => setup.is_unclear = true,
             }
@@ -553,6 +572,11 @@ impl Themes {
         let near = || nearest(self.folders.iter().map(|(folder, theme)| (&**folder, *theme)), path);
         &self.all[instead.or_else(near).unwrap_or(self.other)]
     }
+}
+
+/// The path of a configuration as others name it.
+fn without_end(path: &str) -> &str {
+    path.rsplit_once('.').map_or(path, |(bare, _)| bare)
 }
 
 /// What belongs to the innermost of these folders that a file is in.
@@ -590,6 +614,7 @@ impl Theme {
             is_off: false,
             is_complete: false,
             has_dark_class: ws.platform.tailwind.as_ref().is_some_and(|t| t.has_dark_class),
+            theme_names: ws.platform.tailwind.as_ref().map(|t| t.theme_names.clone()).unwrap_or_default(),
         }
     }
 
@@ -823,20 +848,25 @@ impl Theme {
             return ClassSets::default();
         }
         let is_dark = variants == ["dark"];
-        let known = self.known_class(name).filter(|_| variants.is_empty() || is_dark);
-        let is_guess = known.is_none() && variants.is_empty() && self.is_complete && !self.is_in_css(name);
+        let (is_for_itself, inside) = reach(&variants);
+        let known = self.known_class(name).filter(|sets| {
+            (variants.is_empty() || is_dark) && !sets.iter().any(|(property, _)| self.is_in_css(name, variables_for(*property)))
+        });
+        let is_guess = known.is_none() && variants.is_empty() && self.is_complete && !self.is_in_css(name, &VARIABLES);
         let sets = known.unwrap_or_else(|| touched_by_class(name).into_iter().map(|p| (p, Setting::Unknown)).collect());
-        ClassSets { sets, is_important, is_always: variants.is_empty(), is_dark, is_guess }
+        ClassSets { sets, is_important, is_always: variants.is_empty(), is_dark, is_guess, is_for_itself, inside }
     }
 
+
     /// Whether a variable of the stylesheets could make a class with this name in Tailwind 4, as
-    /// `--color-title` does for `text-title`.
-    fn is_in_css(&self, name: &str) -> bool {
+    /// `--color-title` does for `text-title`, or take it away, as `--color-*: initial` does.
+    fn is_in_css(&self, name: &str, kinds: &[&str]) -> bool {
         let is_new = self.version.is_none_or(|version| version >= 4);
         // `t-card` and `card` in `rounded-t-card`.
-        let mut steps = name.match_indices('-').map(|(at, _)| &name[at + 1..]).take(3);
-        let kinds = ["color", "spacing", "text", "font", "font-weight", "leading", "radius", "container"];
-        is_new && steps.any(|step| kinds.iter().any(|kind| self.variables.contains_key(&format!("--{kind}-{step}"))))
+        let mut steps = name.match_indices('-').map(|(at, _)| name[at + 1..].split('/').next().unwrap_or("")).take(3);
+        let has = |name: &str| self.variables.contains_key(name) || self.theme_names.contains(name);
+        let is_cleared = || !kinds.is_empty() && (has("--*") || kinds.iter().any(|kind| has(&format!("--{kind}-*"))));
+        is_new && (is_cleared() || steps.any(|step| kinds.iter().any(|kind| has(&format!("--{kind}-{step}")))))
     }
 
     fn known_class(&self, token: &str) -> Option<Vec<(Property, Setting)>> {
@@ -1342,6 +1372,10 @@ pub struct ClassSets {
     pub is_dark: bool,
     /// Tailwind has no such class here. It is only known what one with this name would set.
     pub is_guess: bool,
+    /// `false` for `[&>p]:p-4`, which says nothing about the element itself.
+    pub is_for_itself: bool,
+    /// The tags of the elements in it that it is for, or `*`.
+    pub inside: Vec<String>,
 }
 
 /// `md:hover:p-4` as `md`, `hover` and `p-4`.
@@ -1359,6 +1393,54 @@ fn split_variants(token: &str) -> (Vec<&str>, &str) {
         }
     }
     (variants, &token[start..])
+}
+
+/// How the variables start that make the classes of Tailwind 4.
+const VARIABLES: [&str; 8] = ["color", "spacing", "text", "font", "font-weight", "leading", "radius", "container"];
+
+/// Those that can decide a property. `text-title` can be a colour or a size.
+fn variables_for(property: Property) -> &'static [&'static str] {
+    match property {
+        P::BackgroundOpacity | P::TextOpacity | P::Opacity | P::Direction | P::Display => &[],
+        P::Background => &["color"],
+        P::TextColor | P::FontSize | P::LineHeight => &["color", "text", "leading"],
+        P::FontWeight => &["font", "font-weight"],
+        _ if RADIUS.contains(&property) => &["radius"],
+        _ => &["spacing", "container"],
+    }
+}
+
+/// Whether a class with these variants is for the element itself, and the tags of those in it that it
+/// is for: `[&>p]`, `[&_*]`, `*`.
+fn reach(variants: &[&str]) -> (bool, Vec<String>) {
+    let (mut is_for_itself, mut inside) = (true, Vec::new());
+    for variant in variants {
+        if matches!(*variant, "*" | "**") {
+            (is_for_itself, inside) = (false, vec!["*".into()]);
+        }
+        let Some(selector) = variant.strip_prefix('[').and_then(|v| v.strip_suffix(']')).filter(|v| v.contains('&')) else {
+            continue;
+        };
+        let selector = selector.replace('_', " ");
+        let (mut has_own, mut tags) = (false, Vec::new());
+        for one in split_outside(&selector, |c| c == ',') {
+            let words = split_outside(one, |c| c.is_whitespace() || c == '>').filter(|word| !word.is_empty());
+            match words.last() {
+                Some(last) if !last.contains('&') => {
+                    // The last one of `h1 + p`.
+                    let last = last.rsplit(['+', '~']).next().unwrap_or(last);
+                    if !last.split(':').skip(1).any(is_state) {
+                        let tag: String = last.chars().take_while(|c| c.is_alphanumeric() || *c == '-').collect();
+                        tags.push(if tag.is_empty() { "*".into() } else { tag });
+                    }
+                }
+                _ => has_own = true,
+            }
+        }
+        is_for_itself &= has_own;
+        inside = tags;
+    }
+    (is_for_itself, inside)
 }
 
 /// Whether something is a state of an element that the design shows apart, or a piece of it that
@@ -1485,7 +1567,12 @@ pub struct CssRule {
     pub is_always: bool,
     /// The same, but only in dark mode.
     pub is_dark: bool,
+    /// For a rule without a class: one that an element around has to have, or [`ANY`].
+    pub around: Option<String>,
 }
+
+/// Stands for a class that is not known.
+pub const ANY: &str = "*";
 
 /// What is read from a stylesheet.
 #[derive(Debug, Default)]
@@ -1505,6 +1592,7 @@ struct Subject {
     is_dark: bool,
     /// Any class wins over the rule, unless it is `!important`.
     is_weak: bool,
+    around: Option<String>,
 }
 
 /// How [`CssRule::class`] names the elements that a rule is for by something else than a class.
@@ -1550,7 +1638,7 @@ pub fn css_rules(src: &str, theme: &Theme) -> Css {
                     let name = at.split(|c: char| !(c.is_alphanumeric() || c == '-')).next().unwrap_or("");
                     match name {
                         "layer" => outer.cloned().unwrap_or_default(),
-                        "utility" => vec![Subject { name: at[name.len()..].trim().to_string(), is_always: true, is_dark: false, is_weak: false }],
+                        "utility" => vec![Subject { name: at[name.len()..].trim().to_string(), is_always: true, is_dark: false, is_weak: false, around: None }],
                         "media" | "screen" | "supports" | "container" | "variants" | "responsive" => {
                             let condition: String = at[name.len()..].split_whitespace().collect();
                             let is_dark = name == "media" && condition == "(prefers-color-scheme:dark)";
@@ -1621,14 +1709,20 @@ struct Rules {
     by_class: HashMap<String, Vec<usize>>,
 }
 
+/// Rules for the same element in others are told apart up to this many.
+const MAX_AROUND: usize = 64;
+
 impl Rules {
-    fn add(&mut self, rule: CssRule) {
+    fn add(&mut self, mut rule: CssRule) {
+        let known = self.by_class.entry(rule.class.clone()).or_default();
+        if known.len() >= MAX_AROUND && rule.around.is_some() {
+            rule.around = Some(ANY.into());
+        }
         let is_same = |i: &&usize| {
             let known = &self.all[**i];
-            (known.property, known.is_important, known.is_always, known.is_dark)
-                == (rule.property, rule.is_important, rule.is_always, rule.is_dark)
+            (known.property, known.is_important, known.is_always, known.is_dark, &known.around)
+                == (rule.property, rule.is_important, rule.is_always, rule.is_dark, &rule.around)
         };
-        let known = self.by_class.entry(rule.class.clone()).or_default();
         match known.iter().find(is_same) {
             // The last one counts.
             Some(i) => self.all[*i] = rule,
@@ -1659,6 +1753,7 @@ impl Css {
             is_important: true,
             is_always: false,
             is_dark: false,
+            around: Some(ANY.into()),
         });
         Self { rules: rules.collect(), classes: HashSet::new() }
     }
@@ -1699,6 +1794,7 @@ fn add_declaration(css: &str, piece: Range<usize>, classes: &[Subject], theme: &
                 is_important,
                 is_always: subject.is_always,
                 is_dark,
+                around: subject.around.clone(),
             });
         }
     };
@@ -1801,7 +1897,7 @@ fn subjects(selector: &str, outer: Option<&Vec<Subject>>, has_outer: &mut bool, 
     classes.retain(|class| !class.is_empty());
     let (is_always, is_dark) = (is_plain && !is_in_dark, is_plain && is_in_dark);
     if !classes.is_empty() || (is_outer && outer.is_some()) {
-        return classes.into_iter().map(|name| Subject { name, is_always, is_dark, is_weak: false }).collect();
+        return classes.into_iter().map(|name| Subject { name, is_always, is_dark, is_weak: false, around: None }).collect();
     }
     // `.page p` wins over a class as well, and nobody knows here whether the text is in a `.page`.
     let is_weak = !selector.contains(['.', '#', '[']) && outer.is_none_or(|outer| outer.iter().all(|s| s.is_weak));
@@ -1817,7 +1913,13 @@ fn subjects(selector: &str, outer: Option<&Vec<Subject>>, has_outer: &mut bool, 
             None => return Vec::new(),
         },
     };
-    vec![Subject { is_dark: is_in_dark && *last == tag, name, is_always: false, is_weak }]
+    let around = words[..words.len() - 1].iter().find(|word| word.contains(['.', '#', '[', '(']));
+    let around = around.map(|around| {
+        let plain = around.split(['[', '(']).next().unwrap_or("");
+        plain.split_once(['.', '#']).map_or(ANY.to_string(), |(_, name)| word(name))
+    });
+    let outer = || outer.and_then(|outer| outer.first()).and_then(|s| s.around.clone().or_else(|| Some(s.name.trim_start_matches('#').to_string())));
+    vec![Subject { is_dark: is_in_dark && *last == tag, name, is_always: false, is_weak, around: around.or_else(outer) }]
 }
 
 /// `src` with spaces in place of its comments, so that everything else keeps its position.
@@ -2188,10 +2290,11 @@ mod tests {
         // Too many of them: nothing is known then.
         let list = (0..3_000).map(|i| format!(".a{i}")).collect::<Vec<_>>().join(",");
         let all = css_rules(&format!("{list} {{{}}}", "color: red;".repeat(3_000)), &t).rules;
-        assert!(all.iter().all(|r| r.class == "<*" && r.is_important && r.setting == Setting::Unknown));
+        assert!(all.iter().all(|r| r.class == "<*" && r.around.as_deref() == Some(ANY) && r.is_important && r.setting == Setting::Unknown));
         assert!([P::PaddingTop, P::TextColor, P::Background, P::RadiusTopLeft].iter().all(|p| all.iter().any(|r| r.property == *p)));
         let many: String = (0..1_000).map(|i| format!(".k{i} p {{ color: red }} .k{i} .a {{ color: red; color: blue !important }}\n")).collect();
-        assert_eq!(css_rules(&many, &t).rules.len(), 3);
+        // Up to some number, it is remembered what is around the `p`.
+        assert_eq!(css_rules(&many, &t).rules.len(), MAX_AROUND + 3);
         assert_eq!(css_rules("} .é{width:1px}", &t).rules.len(), 1);
     }
 }

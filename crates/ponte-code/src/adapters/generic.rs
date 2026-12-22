@@ -217,11 +217,25 @@ struct TailwindConfigs {
     replaced: BTreeSet<String>,
     screens: HashMap<String, f32>,
     all: Vec<TailwindConfig>,
-    css_names_config: bool,
+    css_configs: Vec<(String, String)>,
+    theme_names: BTreeSet<String>,
     has_dark_class: bool,
 }
 
 impl TailwindConfigs {
+    /// `@config "../tailwind.config.js";`
+    fn add_css_configs(&mut self, src: &str, path: &str) {
+        if !src.contains("@config") {
+            return;
+        }
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let src = strip_css_comments(src);
+        for (at, word) in src.match_indices("@config") {
+            let named = src[at + word.len()..].split([';', '\n']).next().unwrap_or("").trim().trim_matches(['"', '\'']);
+            self.css_configs.push((path.to_string(), neighbour(folder, named).unwrap_or_default()));
+        }
+    }
+
     /// Reads one configuration. `modules` are the names in its file that stand for other files.
     fn read(&mut self, config: &ObjectExpression<'_>, modules: &HashMap<&str, &str>, mut own: TailwindConfig) {
         let (mut jit, mut v2, mut shares, mut has_theme, mut is_spread) = (false, false, false, false, false);
@@ -378,7 +392,8 @@ impl TailwindConfigs {
             version: versions.min(),
             configs: self.all,
             packages: Vec::new(),
-            css_names_config: self.css_names_config,
+            css_configs: self.css_configs,
+            theme_names: self.theme_names,
             has_dark_class: self.has_dark_class,
         })
     }
@@ -736,7 +751,7 @@ fn is_global_rule(selector: &str) -> bool {
             .any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host" | "*"))
 }
 
-fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) -> RootSizes {
+fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>, theme_names: &mut BTreeSet<String>) -> RootSizes {
     let mut root_sizes = RootSizes::default();
     let cleaned = strip_css_comments(src);
     let mut rules: Vec<&str> = Vec::new();
@@ -751,6 +766,9 @@ fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) -> RootSizes {
         {
             let name = name.trim();
             let value = val_part.trim();
+            if rules.iter().any(|rule| rule.starts_with("@theme")) {
+                theme_names.insert(format!("--{name}"));
+            }
             if !(name.is_empty()
                 || value.is_empty()
                 || value.starts_with("theme(")
@@ -810,11 +828,11 @@ fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>, configs: &mut
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    configs.css_names_config |= src.contains("@config");
+    configs.add_css_configs(&src, &rel);
     // `@custom-variant dark (&:where(.dark, .dark *));`
     let mut variants = src.match_indices("@custom-variant").filter_map(|(at, _)| src[at..].split([';', '{']).next());
     configs.has_dark_class |= variants.any(|v| v.split_whitespace().nth(1) == Some("dark") && v.contains(".dark"));
-    scan_css_src(&src, &rel, vars)
+    scan_css_src(&src, &rel, vars, &mut configs.theme_names)
 }
 
 /// Generic repository scanner extracting Tailwind v2/v3 theme tokens and CSS custom properties.
@@ -869,6 +887,10 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
             parse_tailwind_config(path, root, workspace, &mut configs);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {
             root_sizes.push(scan_css_file(path, root, &mut css, &mut configs));
+        } else if [".scss", ".sass", ".less", ".pcss", ".postcss"].iter().any(|end| fname.ends_with(end)) {
+            if let (Ok(src), Ok(path)) = (fs::read_to_string(path), path.strip_prefix(root)) {
+                configs.add_css_configs(&src, &path.to_string_lossy().replace('\\', "/"));
+            }
         } else if fname == "package.json"
             && let (true, version) = tailwind_version(path, root)
         {
@@ -946,7 +968,7 @@ export default config;
         let css = r#":root { --radius-md: 8px; --space-sm: 4px; /* comment */ --font-size-lg: 20px; }"#;
         let mut ws = DesignSystemWorkspace::new();
         let mut vars = Vec::new();
-        scan_css_src(css, "tokens.css", &mut vars);
+        scan_css_src(css, "tokens.css", &mut vars, &mut BTreeSet::new());
         add_css_tokens(vars, &mut ws);
         assert!(ws.tokens.iter().any(|t| {
             t.css_var.as_deref() == Some("--radius-md") && t.category == TokenCategory::Radius
@@ -1041,11 +1063,13 @@ export default config;
              @media (min-width: 40em) { :root { --gap: 24px; } }",
             "theme.css",
             &mut vars,
+            &mut BTreeSet::new(),
         );
         scan_css_src(
             "@layer base { :root { --bg: #ffffff; --gap: 8px } } .card { --card: 4px; }",
             "base.css",
             &mut vars,
+            &mut BTreeSet::new(),
         );
         let mut ws = DesignSystemWorkspace::new();
         add_css_tokens(vars, &mut ws);

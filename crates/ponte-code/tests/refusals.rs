@@ -153,6 +153,16 @@ fn values_that_others_use_too_stay() {
     let own = [config, ("src/Page.jsx", &format!("const tone = \"text-white\";\n{twice}"))];
     assert_eq!(color("shared-3", &own, "#112233"), "no: it would also change the text color of Page");
 
+    // Another component around the same text takes the colour from it.
+    let around = |file: &str| [
+        config,
+        ("src/tone.js", "export const tone = \"text-white\";\n"),
+        ("src/Page.jsx", "import { tone } from \"./tone\";\nexport const Page = () => <main className=\"p-4\"><p className={tone}>Welcome to the page</p><p className=\"text-white\">Another text here</p></main>;\n"),
+        ("src/Other.jsx", if file.is_empty() { "" } else { "import { tone } from \"./tone\";\nexport const Other = () => <aside className={tone}><p>Something else</p></aside>;\n" }),
+    ];
+    assert_eq!(color("shared-4", &around("other"), "#112233"), "no: it would also change the text color of Other");
+    assert_eq!(color("shared-5", &around(""), "#112233"), "tone.js:1 text-white -> text-ink");
+
     // One option sets the padding, and in another table a shadow, a border and capital letters.
     let box_file = r#"const pads = { a: "p-4", b: "p-6" };
 const looks = { a: "shadow-sm", b: "LOOK" };
@@ -714,11 +724,11 @@ fn the_configuration_of_another_package_does_not_count() {
         assert!(found.starts_with("Page.jsx:3 p-4 -> p-6; no: "), "{found}");
     }
     // The configuration is asked for.
-    let asks = format!("{css}\n@config \"../../docs/tailwind.config.js\";");
-    let found = run("other-asks", &v4, &asks, &page, &[("docs/package.json", &v4)]);
+    let asks = "@config \"../../docs/tailwind.config.js\";";
+    let found = run("other-asks", &v4, asks, &page, &[("docs/package.json", &v4)]);
     assert!(found.starts_with("Page.jsx:3 p-card -> p-roomy"), "{found}");
     // It has one itself.
-    let own = [("package.json", &*v4), ("src/page.css", ""), ("src/Page.jsx", &page), ("tailwind.config.js", docs)];
+    let own = [("package.json", &*v4), ("src/page.css", "@config \"../tailwind.config.js\";"), ("src/Page.jsx", &page), ("tailwind.config.js", docs)];
     assert_eq!(pad("other-own", &own, 16.0, 24.0), "Page.jsx:3 p-card -> p-roomy");
     // One version cannot use what is made for the other.
     let found = run("other-v2", &v2, "", &page, &[("docs/package.json", &v3)]);
@@ -837,4 +847,211 @@ fn a_colour_for_dark_mode_stays_and_is_named() {
     // The dark colour is set on the text, and the light one around it.
     let (lines, _) = run("dark-around", "", "className=\"dark:text-black\"", white, ink);
     assert!(lines[0].starts_with("no: "), "{lines:?}");
+}
+
+/// `Card.Item.displayName = "Item"` changes the item, and not the card.
+#[test]
+fn a_name_for_a_piece_of_a_component_does_not_change_it() {
+    let page = "import Box from \"./Box\";\nexport const Page = () => <Box><p>Welcome to the page</p><p>Another text here</p></Box>;\n";
+    let run = |name: &str, more: &str| {
+        let is_memo = name.ends_with(['1', '3']);
+        let code = format!(
+            "import {{ memo }} from \"react\";\nconst Item = () => <i>x</i>;\nconst Root = ({{ pad = \"p-4\", children }}) => <main className={{pad}}>{{children}}</main>;\n\
+             Root.Item = Item;\n{more}\nexport default {};\n", if is_memo { "memo(Root)" } else { "Root" }
+        );
+        let source = read(name, &[PACKAGE, ("src/Box.jsx", &code), ("src/Page.jsx", page)], Vec::new());
+        planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]))
+    };
+    for (i, more) in [
+        "Root.Item.displayName = \"Root.Item\";",
+        "Object.assign(Root.Item, { displayName: \"Root.Item\" });",
+        "Object.assign(Root.Item, window.more);",
+        "delete Root.Item.displayName;",
+        "Root.Item.defaultProps = { pad: \"p-8\" };",
+    ].iter().enumerate() {
+        let (lines, plan) = run(&format!("piece-{i}"), more);
+        assert!(lines[0].ends_with("`p-4` by default -> pad=\"p-6\""), "{more}: {lines:?}");
+        assert!(!plan.changes[0].is_conditional, "{more}");
+    }
+    for (i, more) in [
+        "Root.defaultProps = {};\nRoot.defaultProps.pad = \"p-8\";",
+        "Root.defaultProps.pad = \"p-8\";",
+        "Root[\"defaultProps\"].pad = \"p-8\";",
+        "Object.assign(Root.defaultProps, { pad: \"p-8\" });",
+        "Root[window.name].pad = \"p-8\";",
+    ].iter().enumerate() {
+        let (lines, plan) = run(&format!("piece-props-{i}"), more);
+        assert!(lines[0].starts_with("no: ") || plan.changes[0].is_conditional, "{more}: {lines:?}");
+    }
+    let table = "const PADS = { box: { a: \"p-4\" } };\nPADS.box.a = window.pad;\nexport const Page = () => <main className={PADS.box.a}><p>Welcome to the page</p><p>Another text here</p></main>;\n";
+    let other = "const pads = { a: \"p-4\" };\nconst all = pads;\nall.a = window.pad;\nexport const Page = () => <main className={all.a}><p>Welcome to the page</p><p>Another text here</p></main>;\n";
+    assert!(pad("piece-other-name", &[("src/Page.jsx", other)], 16.0, 24.0).starts_with("no: "));
+    assert!(pad("piece-table", &[("src/Page.jsx", table)], 16.0, 24.0).starts_with("no: "));
+}
+
+/// Tailwind 4 has its theme in CSS, and reads a configuration only where a stylesheet names it.
+#[test]
+fn the_theme_of_tailwind_4_is_the_one_in_css() {
+    let package = |version: &str| format!(r#"{{"name":"demo","devDependencies":{{"tailwindcss":"{version}"}}}}"#);
+    let (v3, v4, latest) = (package("3.4.1"), package("4.1.0"), package("latest"));
+    let config = "module.exports = { theme: { extend: { spacing: { card: \"16px\", roomy: \"24px\", 4: \"99px\" } } } };";
+    let [plain, card] = ["p-4", "p-card"].map(|class| code(&format!("className=\"{class}\""), "className=\"text-white\""));
+    let own = "Page.jsx:3 p-4 -> p-6";
+    // The steps of Tailwind itself, with something else in `@theme`.
+    for (i, (css, expected)) in [
+        ("@import \"tailwindcss\";", own),
+        ("@theme { --color-ink: red; --radius-6: 1px; }", own),
+        ("@theme { --color-*: initial; }", own),
+        (":root { --other: 4px }", own),
+        ("@theme { --spacing-4: 20px; }", UNCLEAR),
+        ("@theme inline { --spacing-4: var(--four); }", UNCLEAR),
+        ("@theme { --spacing-6: var(--six); }", UNCLEAR),
+        ("@theme { --spacing-*: initial; }", UNCLEAR),
+        ("@theme { --*: initial; }", UNCLEAR),
+    ].into_iter().enumerate() {
+        let files = [("package.json", &*v4), ("src/page.css", css), ("src/Page.jsx", &plain)];
+        let found = pad(&format!("theme-{i}"), &files, 16.0, 24.0);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css}: {found}");
+    }
+    for (i, (css, is_known)) in [
+        ("", true), ("@theme { --spacing-white: 4px }", true), ("@theme { --color-white: var(--light) }", false),
+        ("@theme { --color-black: var(--dark) }", false), ("@theme { --color-*: initial }", false), ("@theme { --spacing-*: initial }", true),
+    ].into_iter().enumerate() {
+        let found = color(&format!("theme-color-{i}"), &[("package.json", &v4), ("src/page.css", css), ("src/Page.jsx", &plain)], "#000000");
+        assert_eq!(found == "Page.jsx:4 text-white -> text-black", is_known, "{css}: {found}");
+    }
+    // The name of a corner can have none after it.
+    let round = code("className=\"p-4 rounded\"", "");
+    let source = read("theme-round", &[("package.json", &v4), ("src/page.css", "@theme { --radius: 1px }"), ("src/Page.jsx", &round)], Vec::new());
+    let mut design = page_with([16.0; 4]);
+    design.0[0].corner_radii = CornerRadii::uniform(4.0);
+    let found = planned(&source, &design, &[(1, Value::CornerRadius)], |d| d.0[0].corner_radii = CornerRadii::uniform(8.0)).0;
+    assert!(found[0].starts_with("no: "), "{found:?}");
+
+    // A configuration that no stylesheet names does not count, also if it is in the same package.
+    let with = |css: &'static str| [("package.json", &*v4), ("tailwind.config.js", config), ("src/page.css", css)];
+    let named = "@config \"../tailwind.config.js\";";
+    for (i, (css, page, expected)) in [
+        ("", &plain, own), ("", &card, UNCLEAR), (named, &card, "Page.jsx:3 p-card -> p-roomy"), (named, &plain, "Page.jsx:3 p-4 -> p-roomy"),
+        ("@config '../tailwind.config';", &card, "Page.jsx:3 p-card -> p-roomy"), ("@config \"../other.js\";", &plain, UNCLEAR),
+        ("/* @config \"../tailwind.config.js\"; */", &plain, own),
+    ].into_iter().enumerate() {
+        let found = pad(&format!("config-{i}"), &[&with(css)[..], &[("src/Page.jsx", page)]].concat(), 16.0, 24.0);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css} {page}: {found}");
+    }
+    // It can be named in Sass, which is not read otherwise.
+    let files = [&with("")[..], &[("src/app.scss", named), ("src/Page.jsx", &card)]].concat();
+    assert_eq!(pad("config-sass", &files, 16.0, 24.0), "Page.jsx:3 p-card -> p-roomy");
+
+    // Only one of two packages names it. The other one may load that stylesheet, or not.
+    let two = |version: &str, css: &str, page: &str| {
+        let files = [
+            ("web/package.json", version), ("web/src/page.css", css), ("web/src/Page.jsx", page),
+            ("docs/package.json", &v4), ("docs/tailwind.config.js", config), ("docs/app.css", "@config \"./tailwind.config.js\";"),
+        ];
+        let source = read("config-two", &files, Vec::new());
+        planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0.join("; ")
+    };
+    assert!(two(&v4, "", &card).starts_with("no: "), "{}", two(&v4, "", &card));
+    assert!(two(&v4, "", &plain).starts_with("no: "), "{}", two(&v4, "", &plain));
+    assert_eq!(two(&v4, "@config \"../../docs/tailwind.config.js\";", &card), "Page.jsx:3 p-card -> p-roomy");
+    // One that names two of them.
+    let both = "@config \"../../docs/tailwind.config.js\";\n@config \"../tailwind.config.js\";";
+    assert!(two(&v4, both, &card).starts_with("no: "));
+
+    // One that is made for another version.
+    let old = [
+        ("web/package.json", &*v4), ("web/src/page.css", "@config \"../../docs/tailwind.config.js\";"), ("web/src/Page.jsx", &card),
+        ("docs/package.json", &v3), ("docs/tailwind.config.js", config),
+    ];
+    let source = read("config-old", &old, Vec::new());
+    let found = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0;
+    assert!(found[0].starts_with("no: "), "{found:?}");
+
+    // A version that cannot be read can be any.
+    for (i, (web, is_known)) in [(&latest, false), (&v3, true)].into_iter().enumerate() {
+        let files = [
+            ("web/package.json", &**web), ("web/src/page.css", ""), ("web/src/Page.jsx", &card),
+            ("docs/package.json", &v3), ("docs/tailwind.config.js", config),
+        ];
+        let source = read(&format!("version-{i}"), &files, Vec::new());
+        let found = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0;
+        assert_eq!(found == ["Page.jsx:3 p-card -> p-roomy"], is_known, "{web}: {found:?}");
+    }
+}
+
+/// What an element sets for those in it, and a stylesheet that perhaps only an HTML page loads.
+#[test]
+fn styles_from_elements_around_count() {
+    let run = |name: &str, root: &str, text: &str, files: &[(&str, &str)]| {
+        let page = code(root, text);
+        color(name, &[files, &[("src/Page.jsx", &*page)]].concat(), "#000000")
+    };
+    let own = "Page.jsx:4 text-white -> text-black";
+    let white = "className=\"text-white\"";
+    for (i, (class, expected)) in [
+        ("[&>p]:text-red-500", UNCLEAR), ("[&_p]:text-red-500", UNCLEAR), ("*:text-red-500", UNCLEAR), ("**:text-red-500", UNCLEAR),
+        ("[&>*]:text-red-500", UNCLEAR), ("[&_.title]:text-red-500", UNCLEAR), ("md:[&>p]:text-red-500", UNCLEAR), ("[&>p]:!text-red-500", UNCLEAR),
+        ("[&_p:first-child]:text-red-500", UNCLEAR), ("[&>div>p]:text-red-500", UNCLEAR), ("[&>h1,&>p]:text-red-500", UNCLEAR),
+        ("[&_h1+p]:text-red-500", UNCLEAR), ("[.x_&_p]:text-red-500", UNCLEAR), ("[&_p+svg]:text-red-500", own),
+        ("[&_svg]:text-red-500", own), ("[&>p]:p-2", own), ("[&>p]:hover:text-red-500", own), ("[&_p:hover]:text-red-500", own),
+        ("text-red-500", own),
+    ].into_iter().enumerate() {
+        let found = run(&format!("inner-{i}"), &format!("className=\"p-4 {class}\""), white, &[]);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{class}: {found}");
+    }
+    // It says nothing about the element itself.
+    for (i, (class, expected)) in [
+        ("[&>p]:p-2", "Page.jsx:3 p-4 -> p-6"), ("*:p-2", "Page.jsx:3 p-4 -> p-6"),
+        ("[&.x]:p-2", UNCLEAR), ("[.x_&]:p-2", UNCLEAR), ("[&:nth-child(3)]:p-2", UNCLEAR), ("[&>p,&]:p-2", UNCLEAR),
+    ].into_iter().enumerate() {
+        let found = pad(&format!("inner-own-{i}"), &[("src/Page.jsx", &code(&format!("className=\"p-4 {class}\""), white))], 16.0, 24.0);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{class}: {found}");
+    }
+
+    let page = "className=\"p-4 page\"";
+    for (i, (css, expected)) in [
+        (".page p { color: red }", UNCLEAR), (".page > p { color: red }", UNCLEAR), (".page { p { color: red } }", UNCLEAR),
+        (".page .x p { color: red }", UNCLEAR), ("p { color: red }", own), (".page p { padding: 1px }", own), (".page h1 { color: red }", own),
+        (":not(.sidebar) p { color: red }", UNCLEAR), ("[data-look] p { color: red }", UNCLEAR),
+        // Nothing has this class.
+        (".sidebar p { color: red }", own), (".sidebar { p { color: red } }", own),
+    ].into_iter().enumerate() {
+        let found = run(&format!("lost-{i}"), page, white, &[("public/app.css", css)]);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css}: {found}");
+    }
+    // Only another component has this class, and the text is not in it.
+    let modal = "export const Modal = ({ children }) => <div className=\"modal\">{children}</div>;\n";
+    let css = ("public/app.css", ".modal p { color: red } .modal[open] p { color: red }");
+    let files = [css, ("src/Modal.jsx", modal)];
+    assert_eq!(run("lost-modal", page, white, &files), own);
+    // It is next to it.
+    let next = format!("import {{ Modal }} from \"./Modal\";\n{}", code(page, white)).replace("    <p className=\"text-white\">Welcome", "    <Modal><i>x</i></Modal>\n    <p className=\"text-white\">Welcome");
+    assert_eq!(color("lost-next", &[css, files[1], ("src/Page.jsx", &next)], "#000000"), "Page.jsx:6 text-white -> text-black");
+    // It is in it, by the page, or by a page that uses it.
+    let used = format!("import {{ Modal }} from \"./Modal\";\n{}", code(page, white)).replace("<main ", "<Modal><main ").replace("</main>", "</main></Modal>");
+    assert!(color("lost-in-modal", &[css, files[1], ("src/Page.jsx", &used)], "#000000").starts_with(UNCLEAR));
+    let app = "import { Page } from \"./Page\";\nexport const App = () => <div className=\"modal\"><Page /></div>;\n";
+    assert!(run("lost-app", page, white, &[css, ("src/App.jsx", app)]).starts_with(UNCLEAR));
+    // It belongs to another page.
+    let other = [("public/app.css", ".page h1 { color: red }"), ("src/other.css", ".page p { color: red }"), ("src/Other.jsx", "import \"./other.css\";\nexport const Other = () => <i>Other</i>;\n")];
+    assert_eq!(run("lost-other", page, white, &other), own);
+    // Very many of them.
+    let many: String = (0..3000).map(|i| format!(".s{i} p {{ color: red }}\n")).collect();
+    assert!(run("lost-many", page, white, &[("public/app.css", &many)]).starts_with(UNCLEAR));
+
+    // One for dark mode, which nothing loads.
+    let dark = [
+        ("tailwind.config.js", "module.exports = { darkMode: \"class\" };"), ("public/app.css", ".dark p { color: black }"),
+        ("src/dark.js", "import { Page } from \"./Page\";\ndocument.body.className = \"dark\";\n"),
+    ];
+    assert!(run("lost-dark", page, white, &dark).starts_with("no: the code also"));
+
+    // Always in dark mode.
+    let both = "className=\"text-white dark:text-red-500\"";
+    for (i, (root, expected)) in [("p-4", own), ("p-4 dark", UNCLEAR), ("p-4 darker", own)].into_iter().enumerate() {
+        let found = run(&format!("always-dark-{i}"), &format!("className=\"{root}\""), both, &[]);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{root}: {found}");
+    }
+    assert_eq!(run("always-dark-only", "className=\"p-4 dark\"", white, &[]), own);
 }

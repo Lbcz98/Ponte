@@ -400,6 +400,9 @@ impl Source {
             if is_shown_dark(wanted) || (!hit.agrees && is_shown_dark(&hit.wanted)) {
                 return Err("the design shows the colour for dark mode, which stays as it is".into());
             }
+            if parts.is_always_dark(hit.part) && !parts.dark(hit.part, *property).is_empty() {
+                return Err("it is always shown in dark mode, where it has another colour".into());
+            }
             if hit.is_unclear {
                 return Err(Refusal::Unclear.reason().into());
             }
