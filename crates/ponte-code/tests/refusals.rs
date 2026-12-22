@@ -58,6 +58,8 @@ fn a_value_that_something_else_overrules_stays() {
         ("className=\"p-4\" style={{ paddingLeft: `${props.pad}px` }}", CANNOT_READ),
         ("className=\"p-4\" style={{ padding: \"calc(1rem + 2px)\" }}", CANNOT_READ),
         ("className=\"p-4\" style={{ padding: 16, ...props.style }}", CANNOT_READ),
+        ("className=\"p-4\" style={{ padding: 16, [props.side]: 8 }}", CANNOT_READ),
+        ("className=\"p-4\" style={{ padding: 16, ...(props.isWide ? window.more : {}) }}", CANNOT_READ),
         // Whoever uses the component may always add something.
         ("className=\"p-4\" style={props.style}", "Page.jsx:3 p-4 -> p-6"),
         ("className={`p-4 ${props.className}`}", "Page.jsx:3 p-4 -> p-6"),
@@ -217,6 +219,18 @@ fn the_design_system_is_the_one_of_the_file() {
         let files = [&two[..], &[(&*own[0], &*page), (&*own[1], "")]].concat();
         assert_eq!(pad(&format!("theme-{folder}"), &files, 16.0, 24.0), expected);
     }
+    // It is in neither of the two.
+    let found = pad("theme-none", &[&two[..], &[("src/Page.jsx", &page)]].concat(), 16.0, 24.0);
+    assert!(found.starts_with("no: "), "{found}");
+    // A variable counts as it is in the default theme, but there can be only one of those.
+    let page_with_variable = code("className=\"card\"", "className=\"text-white\"");
+    for (i, (more, is_known)) in [("", true), (".light { --pad: 8px }", true), (":root { --pad: 8px }", false)].into_iter().enumerate() {
+        let css = ":root { --pad: 16px; --more: 24px }\n.card { padding: var(--pad) }";
+        let files = [("src/page.css", css), ("src/other.css", more), ("src/Page.jsx", &page_with_variable)];
+        let found = pad(&format!("variable-{i}"), &files, 16.0, 24.0);
+        assert_eq!(found == "page.css:2 var(--pad) -> var(--more)", is_known, "{found}");
+        assert_eq!(found.starts_with("no: "), !is_known, "{found}");
+    }
     let preset = "module.exports = { presets: [require(\"elsewhere\")] };";
     let found = pad("preset", &[("tailwind.config.js", preset), ("src/Page.jsx", &page)], 16.0, 24.0);
     assert!(found.starts_with("no: "), "{found}");
@@ -366,12 +380,30 @@ fn code_that_changes_its_own_values_is_not_guessed() {
         ("const pads = { a: \"p-4\", ...window.pads };", "{pads.a}"),
         ("const pick = (x) => { switch (x) { case 1: return \"p-4\"; default: return \"p-8\"; } };", "{pick(props.x)}"),
         ("const pick = (x) => { switch (x) { case 1: case 2: return \"p-4\"; } return \"p-8\"; };", "{pick(props.x)}"),
+        ("const pick = (x) => { if (x) return \"p-4\"; return \"p-8\"; };", "{pick(props.x)}"),
     ].iter().enumerate() {
         let files = [PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &page(before, root))];
         let source = read(&format!("changed-one-{i}"), &files, Vec::new());
         let (lines, plan) = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
         assert_eq!(lines, ["Page.jsx:1 p-4 -> p-6"], "{before}");
         assert!(plan.changes[0].is_conditional, "{before}");
+    }
+    // Nothing is shown after an error.
+    let throws = page("const pick = (x) => { if (x) return \"p-4\"; throw new Error(x); };", "{pick(props.x)}");
+    let source = read("throws", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &throws)], Vec::new());
+    let (lines, plan) = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
+    assert_eq!(lines, ["Page.jsx:1 p-4 -> p-6"]);
+    assert!(!plan.changes[0].is_conditional);
+    // A prop that the element does not have can still get a value.
+    let boxed = |more: &str| format!(
+        "const Box = (props) => <main className={{props.pad || \"p-4\"}}>{{props.children}}</main>;\n{more}\n\
+         export const Page = () => <Box><p>Welcome to the page</p><p>Another text here</p></Box>;\n"
+    );
+    for (more, is_conditional) in [("", false), ("Box.defaultProps = { pad: \"p-8\" };", true)] {
+        let source = read(&format!("defaults-{is_conditional}"), &[PACKAGE, ("src/Page.jsx", &boxed(more))], Vec::new());
+        let (lines, plan) = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
+        assert_eq!(lines, ["Page.jsx:1 p-4 -> p-6"]);
+        assert_eq!(plan.changes[0].is_conditional, is_conditional, "{more}");
     }
 }
 

@@ -357,6 +357,8 @@ impl<'p> Eval<'p> {
     }
 
     fn scope(&self, file: usize, parent: Option<Rc<Scope>>) -> Rc<Scope> {
+        // A block takes room even if there is nothing in it.
+        self.steps.set(self.steps.get() + 1);
         let scope = Rc::new(Scope { names: RefCell::default(), missing: RefCell::default(), parent, file });
         // What is worked out for the top of a file is kept.
         let is_kept = !self.open.borrow().is_empty();
@@ -1259,8 +1261,8 @@ mod tests {
         let x = named(&[("X", "<p p-2@a.tsx:1>a@a.tsx:3</>")]);
         let mut has_been_shown = Vec::new();
         // The limit is between two of these.
-        for more in 0..4 {
-            let big = format!("const Big = () => {{ const all = [f16(), {}]; return <p className={{look}}>a</p>; }};", "f10(),".repeat(more));
+        for more in 0..6 {
+            let big = format!("const Big = () => {{ const all = [f15(), {}]; return <p className={{look}}>a</p>; }};", "f13(),".repeat(more));
             let found = shown(&format!("spoil-{more}"), &(start.clone() + &big));
             assert!(found.ends_with(&x), "{more}: {found:?}");
             has_been_shown.push(found.len() == 2);
@@ -1300,6 +1302,30 @@ mod tests {
             assert!(is_shown(name, &chain(&first, line, 3, "<div>a</div>")), "{name}");
             assert!(!is_shown(name, &chain(&first, line, 8_000, "<div>a</div>")), "{name}");
         }
+    }
+
+    /// Each block and each call has names of its own, also when there is nothing in it.
+    #[test]
+    fn scopes_count_as_work() {
+        let page = |blocks: usize, calls: usize| {
+            format!("const f = () => {{ {} }};\nexport function X() {{ {} return <div>a</div>; }}", "try {} catch {} ".repeat(blocks), (0..calls).map(|i| format!("const a{i} = f(); ")).collect::<String>())
+        };
+        assert!(is_shown("few-scopes", &page(50, 50)));
+        assert!(!is_shown("many-scopes", &page(2_000, 2_000)));
+    }
+
+    #[test]
+    fn a_component_leaves_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("ponte-eval-left-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.tsx"), "const f = () => 'a';\nexport function X() { const a = f(); return <div>{a}</div>; }").unwrap();
+        let project = Project::read(&root, &Themes::new(&DesignSystemWorkspace::new())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let eval = Eval::new(&project);
+        assert!(eval.component(0, "X").is_some());
+        let left = eval.scopes.borrow().len();
+        assert!(eval.component(0, "X").is_some());
+        assert_eq!((eval.scopes.borrow().len(), eval.of_component.borrow().len()), (left, 0));
     }
 
     /// Thousands of elements that all have the same thousands of classes.

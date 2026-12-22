@@ -260,6 +260,7 @@ Limits: values from `calc()`, `@apply` and units other than `px`, `rem` and `%` 
 - **Told with the diff:** how often a shared component is used, values that only count in some states, other tokens with the same value, and layers that would no longer be like the design.
 
 What it still cannot see, and why it does not write yet:
+- A CSS variable counts with its value in the default theme. In another theme, a change can look different.
 - The code is not run. Classes and styles that a script or another package adds while the page runs are not known.
 - Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
 - A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.

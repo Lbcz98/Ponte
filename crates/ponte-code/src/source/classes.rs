@@ -1348,11 +1348,8 @@ fn touched_by_class(name: &str) -> Vec<Property> {
     }
     if name == "rounded" || starts("rounded").is_some() {
         let own = CORNERS.iter().find(|(prefix, _)| name == *prefix || starts(prefix).is_some());
-        // `rounded-s-lg` and `rounded-ee-lg` depend on the direction of the text.
-        let is_logical = ["s", "e", "ss", "se", "ee", "es"].iter().any(|side| {
-            name["rounded".len()..].strip_prefix('-').and_then(|rest| rest.split('-').next()) == Some(side)
-        });
-        return own.filter(|_| !is_logical).map_or(RADIUS.to_vec(), |(_, corners)| corners.to_vec());
+        // `rounded-s-lg` and `rounded-ee-lg` depend on the direction of the text, so it could be any.
+        return own.map_or(RADIUS.to_vec(), |(_, corners)| corners.to_vec());
     }
     let logical: [(&str, &[Property]); 4] = [
         ("ps", &[P::PaddingLeft, P::PaddingRight]),
