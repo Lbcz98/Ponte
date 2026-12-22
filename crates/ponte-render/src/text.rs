@@ -101,11 +101,16 @@ fn font_size(style: &TextStyle) -> f32 {
         .max(1.0)
 }
 
-fn line_height(style: &TextStyle) -> f32 {
+/// The distance between baselines. Automatic line heights come from the font, in whole pixels as
+/// in Figma and browsers.
+fn line_height(style: &TextStyle, font: &Font) -> f32 {
     style
         .resolved_line_height_px()
         .filter(|lh| lh.is_finite() && *lh > 0.0)
-        .unwrap_or(font_size(style) * 1.25)
+        .unwrap_or_else(|| {
+            let (_, m) = font.metrics();
+            (m.descent - m.ascent + m.leading).round().max(1.0)
+        })
 }
 
 fn resolve_font(style: &TextStyle) -> Option<Font> {
@@ -245,7 +250,7 @@ impl TextBox<'_> {
         } = *self;
         // Only text known to have a fixed width wraps; auto-width text never does.
         let wrap_at = matches!(style.auto_resize.as_deref(), Some("HEIGHT" | "NONE")).then_some(w);
-        let line_h = line_height(style);
+        let line_h = line_height(style, font);
         let TextLines { paragraphs, lines } = break_lines(text, font, style, wrap_at, style.line_limit(h, line_h));
         let free_height = (h - line_h * lines.len() as f32).max(0.0);
         let mut y = font_size(style)
@@ -279,16 +284,17 @@ impl TextMeasurer for SkiaTextMeasurer {
             // No fonts at all: the renderer draws nothing, so an empty box is consistent.
             return TextMetrics {
                 width: 0.0,
-                height: line_height(style),
+                height: style.resolved_line_height_px().unwrap_or(font_size(style) * 1.2),
                 baseline: font_size(style),
             };
         };
         // How high a fixed box is does not change how much room its text needs.
-        let max_lines = style.line_limit(f32::INFINITY, line_height(style));
+        let line_h = line_height(style, &font);
+        let max_lines = style.line_limit(f32::INFINITY, line_h);
         let lines = break_lines(text, &font, style, max_width, max_lines).lines;
         TextMetrics {
             width: lines.iter().map(|l| l.width).fold(0.0, f32::max),
-            height: line_height(style) * lines.len() as f32,
+            height: line_h * lines.len() as f32,
             baseline: font_size(style),
         }
     }
@@ -447,6 +453,18 @@ mod tests {
         assert!((words.width - longest).abs() < 0.01);
         assert_eq!(m.measure("a\n\nb", &style(), None).height, 90.0);
         assert_eq!(m.measure("", &style(), None).height, 30.0);
+    }
+
+    #[test]
+    fn automatic_line_heights_come_from_the_font() {
+        let mut auto = style();
+        auto.line_height_px = Some(100.0);
+        auto.line_height_unit = Some("PERCENT".into());
+        let (_, metrics) = resolve_font(&auto).unwrap().metrics();
+        let natural = metrics.descent - metrics.ascent + metrics.leading;
+        let height = SkiaTextMeasurer.measure("a\nb", &auto, None).height;
+        assert!((height - 2.0 * natural).abs() <= 1.0, "{height} {natural}");
+        assert!(height > 40.0, "more than the size of the letters");
     }
 
     #[test]

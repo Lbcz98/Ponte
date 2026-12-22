@@ -404,9 +404,10 @@ pub fn generate_node_snippets(
         if let Some(fw) = ts.font_weight {
             out.css_line(&format!("font-weight: {fw}"));
         }
-        if let Some(lh) = ts.resolved_line_height_px() {
-            out.css_line(&format!("line-height: {}", fmt_dim(lh, workspace)));
-        }
+        // Written out even when automatic, because pages usually set another one.
+        let line_height = ts.resolved_line_height_px();
+        let line_height = line_height.map_or("normal".into(), |lh| fmt_dim(lh, workspace));
+        out.css_line(&format!("line-height: {line_height}"));
         if let Some(spacing) = ts.resolved_letter_spacing_px().filter(|v| v.abs() >= 0.005) {
             out.css_line(&format!("letter-spacing: {}", fmt_dim(spacing, workspace)));
         }
