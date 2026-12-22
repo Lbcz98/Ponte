@@ -123,8 +123,37 @@ fn is_loopback_host(value: &str) -> bool {
     matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
+/// What the HTTP handler needs: the design, and the key that requests must carry.
+#[derive(Clone)]
+struct Http {
+    state: Arc<McpState>,
+    key: Option<Arc<str>>,
+}
+
+fn has_key(headers: &HeaderMap, key: &str) -> bool {
+    let sent = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    // Compare every byte, so that the time taken does not tell how much of a guess was right.
+    sent.len() == key.len() && sent.bytes().zip(key.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// The key named in `PONTE_HTTP_KEY`, or a new one.
+fn edit_key() -> Result<String> {
+    if let Ok(key) = std::env::var("PONTE_HTTP_KEY")
+        && !key.is_empty()
+    {
+        return Ok(key);
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| PonteError::McpProtocol(format!("no random key: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 async fn handle_mcp_post(
-    State(state): State<Arc<McpState>>,
+    State(Http { state, key }): State<Http>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -146,6 +175,15 @@ async fn handle_mcp_post(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Origin not allowed; connect via loopback only." })),
+        )
+            .into_response();
+    }
+    if let Some(key) = &key
+        && !has_key(&headers, key)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Editing needs the key that the server printed when it started." })),
         )
             .into_response();
     }
@@ -197,12 +235,21 @@ pub async fn serve_http(state: Arc<McpState>, addr_str: &str) -> Result<()> {
             "Refusing to bind non-loopback address '{addr}'; use 127.0.0.1 or [::1]."
         )));
     }
+    // Any program or local web page can reach a loopback port, so editing asks for a key.
+    let key = match state.can_edit() {
+        true => Some(Arc::<str>::from(edit_key()?)),
+        false => None,
+    };
+    let http = Http { state, key: key.clone() };
     let app = Router::new()
         .route("/mcp", post(handle_mcp_post))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 1))
-        .with_state(state);
+        .with_state(http);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("ponte-mcp listening on http://{addr}/mcp");
+    if let Some(key) = key {
+        eprintln!("ponte-mcp: send the header `Authorization: Bearer {key}`");
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -220,6 +267,18 @@ mod tests {
         assert!(!is_loopback_host("evil.com"));
         assert!(!is_loopback_host("localhost@evil.com"));
         assert!(!is_loopback_host("0.0.0.0:7777"));
+    }
+
+    #[test]
+    fn only_the_right_key_is_accepted() {
+        let sent = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            has_key(&headers, "abc123")
+        };
+        assert!(sent("Bearer abc123"));
+        assert!(!sent("Bearer abc124") && !sent("Bearer abc12") && !sent("abc123"));
+        assert!(!has_key(&HeaderMap::new(), "abc123"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use ponte_core::{
     AutoLayout, CornerRadii, DesignNode, Edit, Guid, LayoutChild, Paint,
-    PonteError, Result,
+    PonteError, Result, MAX_LENGTH,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::{LayoutEdit, EPSILON};
@@ -197,10 +197,10 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
 }
 
 fn finite(values: &[f32]) -> Result<()> {
-    if values.iter().all(|v| v.is_finite()) {
+    if values.iter().all(|v| v.abs() <= MAX_LENGTH) {
         return Ok(());
     }
-    Err(PonteError::InvalidArgument("numbers must be finite".into()))
+    Err(PonteError::InvalidArgument(format!("numbers must be finite and at most {MAX_LENGTH}")))
 }
 
 fn layer(node: &DesignNode) -> Result<()> {

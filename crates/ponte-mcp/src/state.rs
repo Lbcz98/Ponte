@@ -1,5 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ponte_agent::Session;
@@ -13,6 +15,8 @@ use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
 pub struct McpState {
     /// Always locked before [`McpState::session`].
     doc: RwLock<Document>,
+    /// The design file as it was last seen, when edits are on.
+    fig: Option<Mutex<FigStamp>>,
     /// Present when the agent may edit the design.
     session: Option<Mutex<Session>>,
     manifest: OnceLock<String>,
@@ -31,11 +35,25 @@ pub struct McpOptions {
     pub fig: PathBuf,
     /// Where the agent's edits go. Without it, the design is read-only.
     pub edits: Option<PathBuf>,
+    /// Use `edits` although they were saved for another export of the design.
+    pub accept_new_export: bool,
     pub libs: LibraryIndex,
     pub ds: DesignSystemWorkspace,
     pub export_dir: Option<PathBuf>,
     /// The user's folder for app data by default.
     pub checkpoint_store: Option<PathBuf>,
+}
+
+/// Tells whether the design was exported again since it was opened.
+struct FigStamp {
+    path: PathBuf,
+    modified: Option<(SystemTime, u64)>,
+    crc32: u32,
+}
+
+fn modified(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 fn poisoned<T>(_: T) -> PonteError {
@@ -48,29 +66,64 @@ impl McpState {
         let (opened, session) = match &options.edits {
             None => (Document::open(&options.fig, None, measurer)?, None),
             Some(file) => {
-                let file = std::path::absolute(file)?;
+                let file = ponte_doc::follow_link(&std::path::absolute(file)?);
                 let store = match options.checkpoint_store {
                     Some(store) => store,
                     None => ponte_agent::default_store()?,
                 };
-                let opened = Document::open_with_edits(&options.fig, &file, measurer)?;
+                let accept = options.accept_new_export;
+                let opened = Document::open_with_edits(&options.fig, &file, accept, measurer)?;
                 (opened, Some(Session::new(&file, &store)?))
             }
         };
+        if opened.new_export {
+            eprintln!("ponte-mcp: the edits were saved for another export of this design");
+        }
         if !opened.missing.is_empty() {
             eprintln!(
                 "ponte-mcp: {} edited layers are not in this design; their edits are kept",
                 opened.missing.len()
             );
         }
+        let fig = match session {
+            Some(_) => {
+                let path = std::path::absolute(&options.fig)?;
+                let modified = modified(&path);
+                let crc32 = FigArchive::open(&path)?.canvas_crc32()?;
+                Some(Mutex::new(FigStamp { path, modified, crc32 }))
+            }
+            None => None,
+        };
         Ok(Self::build(
             opened.document,
             session,
+            fig,
             Some(opened.archive),
             options.libs,
             options.ds,
             options.export_dir,
             Vec::new(),
+        ))
+    }
+
+    /// Refuse to edit a design that has been exported again: saving would tie the edits to the
+    /// export that this server still has.
+    pub(crate) fn check_design(&self) -> Result<()> {
+        let Some(fig) = &self.fig else {
+            return Ok(());
+        };
+        let mut fig = fig.lock().map_err(poisoned)?;
+        let now = modified(&fig.path);
+        if now == fig.modified {
+            return Ok(());
+        }
+        // Touched or copied over with the same content is fine.
+        if FigArchive::open(&fig.path).and_then(|mut a| a.canvas_crc32()).ok() == Some(fig.crc32) {
+            fig.modified = now;
+            return Ok(());
+        }
+        Err(PonteError::InvalidArgument(
+            "the .fig was exported again or removed; restart the server, with --accept-new-export to keep the edits".into(),
         ))
     }
 
@@ -93,7 +146,16 @@ impl McpState {
         })?;
         let mut doc = self.doc_mut()?;
         let mut session = session.lock().map_err(poisoned)?;
-        f(&mut session, &mut doc)
+        // A panic must not leave the locks unusable, or half an edit in the document.
+        match catch_unwind(AssertUnwindSafe(|| f(&mut session, &mut doc))) {
+            Ok(result) => result,
+            Err(_) => {
+                session.recover(&mut doc)?;
+                Err(PonteError::Internal(
+                    "the edit failed unexpectedly; the design is as the file has it".into(),
+                ))
+            }
+        }
     }
 
     /// Follow changes that another program, such as the desktop app, made to the `.ponte` file.
@@ -101,11 +163,20 @@ impl McpState {
         if !self.doc()?.changed_on_disk()? {
             return Ok(());
         }
+        let was_missing = self.doc()?.file_missing();
         if self.can_edit() {
-            self.edit(|session, doc| session.sync(doc)).map(drop)
+            self.edit(|session, doc| session.sync(doc))?;
         } else {
-            self.doc_mut()?.reload().map(drop)
+            // Another request may have reloaded it while this one waited.
+            let mut doc = self.doc_mut()?;
+            if doc.changed_on_disk()? {
+                doc.reload()?;
+            }
         }
+        if !was_missing && self.doc()?.file_missing() {
+            eprintln!("ponte-mcp: the .ponte file is gone; its edits are kept until it is saved again");
+        }
+        Ok(())
     }
 
     pub(crate) fn manifest(&self) -> &str {
@@ -134,12 +205,14 @@ impl McpState {
         allowed_diff_dirs: Vec<PathBuf>,
     ) -> Arc<Self> {
         let doc = Document::new(doc, Box::new(SkiaTextMeasurer));
-        Self::build(doc, None, archive, libs, ds, export_dir, allowed_diff_dirs)
+        Self::build(doc, None, None, archive, libs, ds, export_dir, allowed_diff_dirs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         doc: Document,
         session: Option<Session>,
+        fig: Option<Mutex<FigStamp>>,
         archive: Option<FigArchive>,
         libs: LibraryIndex,
         ds: DesignSystemWorkspace,
@@ -165,6 +238,7 @@ impl McpState {
         }
         Arc::new(Self {
             doc: RwLock::new(doc),
+            fig,
             session: session.map(Mutex::new),
             manifest: OnceLock::new(),
             archive: archive.map(Mutex::new),
@@ -175,5 +249,37 @@ impl McpState {
             export_dir,
             allowed_diff_dirs,
         })
+    }
+}
+
+#[cfg(test)]
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod fig;
+
+#[cfg(test)]
+mod tests {
+    use super::fig::design::{write_fig, Node};
+    use super::*;
+
+    #[test]
+    fn a_panic_during_an_edit_leaves_the_server_working() {
+        let dir = std::env::temp_dir().join(format!("ponte-mcp-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fig(&dir.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
+        let state = McpState::open(McpOptions {
+            fig: dir.join("design.fig"),
+            edits: Some(dir.join("design.ponte")),
+            accept_new_export: false,
+            libs: LibraryIndex::new(),
+            ds: DesignSystemWorkspace::new(),
+            export_dir: None,
+            checkpoint_store: Some(dir.join("store")),
+        })
+        .unwrap();
+        let failed: Result<()> = state.edit(|_, _| panic!("test"));
+        assert!(failed.is_err());
+        assert_eq!(state.doc().unwrap().nodes.len(), 1);
+        state.edit(|_, _| Ok(())).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

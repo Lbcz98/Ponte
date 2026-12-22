@@ -311,7 +311,7 @@ fn edit_tools() -> [Value; 3] {
         json!({
             "name": "ponte_undo_edits",
             "description": "Take back the latest applied proposal, after a checkpoint. Call it again for the one before. Refused if someone else changed the file since.",
-            "inputSchema": { "type": "object", "properties": {} },
+            "inputSchema": { "type": "object", "properties": { "proposal_id": { "type": "string", "description": "Undo only if this is the latest applied proposal, such as when other agents edit too." } } },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
     ]
@@ -469,7 +469,25 @@ fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
 }
 
 pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
-    state.sync()?;
+    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits");
+    // A file that cannot be read stops edits. Reading goes on with what was read before.
+    let stale = match name {
+        "ponte_get_design_system" => None,
+        _ => match state.sync() {
+            Ok(()) => None,
+            Err(e) if edits => return Err(e),
+            Err(e) => Some(e),
+        },
+    };
+    let mut content = tool_content(state, name, args)?;
+    if let (Some(e), Some(items)) = (stale, content.as_array_mut()) {
+        let warning = format!("warning: the .ponte file cannot be read, so this may be out of date: {e}");
+        items.push(json!({ "type": "text", "text": warning }));
+    }
+    Ok(content)
+}
+
+fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
     if name == "ponte_render_image" {
         let doc = state.doc()?;
         let doc: &FigDocument = &doc;
@@ -550,6 +568,11 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
                 bg,
             )?
         };
+        let video_hint = match stats.video_stand_ins {
+            0 => None,
+            _ if cache.needs_ffmpeg() => Some("ffmpeg was not found: install it, or name it in PONTE_FFMPEG"),
+            _ => Some("these videos could not be read in time, or at all"),
+        };
         drop(glyph_cache);
         drop(cache);
 
@@ -566,7 +589,9 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
                 "missing_symbols": stats.missing_symbols,
                 "paint_failures": stats.paint_failures,
                 "glyph_failures": stats.glyph_failures,
-                "dropped_vectors": stats.dropped_vectors
+                "dropped_vectors": stats.dropped_vectors,
+                "video_stand_ins": stats.video_stand_ins,
+                "video_hint": video_hint
             });
             return Ok(json!([
                 { "type": "image", "data": b64, "mimeType": "image/png" },
@@ -588,7 +613,9 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
             "missing_symbols": stats.missing_symbols,
             "paint_failures": stats.paint_failures,
             "glyph_failures": stats.glyph_failures,
-            "dropped_vectors": stats.dropped_vectors
+            "dropped_vectors": stats.dropped_vectors,
+            "video_stand_ins": stats.video_stand_ins,
+            "video_hint": video_hint
         });
         return Ok(json!([{ "type": "text", "text": meta.to_string() }]));
     }
@@ -638,6 +665,11 @@ fn call_edit_tool(state: &McpState, name: &str, args: &Value) -> Option<Result<S
             .and_then(Value::as_str)
             .ok_or_else(|| PonteError::InvalidArgument(format!("Missing '{key}'")))
     };
+    if matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits")
+        && let Err(e) = state.check_design()
+    {
+        return Some(Err(e));
+    }
     let result = match name {
         "ponte_propose_edits" => parse_edits(args.get("edits").unwrap_or(&Value::Null))
             .and_then(|edits| Ok((edits, text("reason")?)))
@@ -649,7 +681,7 @@ fn call_edit_tool(state: &McpState, name: &str, args: &Value) -> Option<Result<S
             .and_then(|id| state.edit(|session, doc| session.apply(doc, id)))
             .and_then(|applied| Ok(serde_json::to_string(&applied)?)),
         "ponte_undo_edits" => state
-            .edit(|session, doc| session.undo(doc))
+            .edit(|session, doc| session.undo(doc, args.get("proposal_id").and_then(Value::as_str)))
             .and_then(|undone| Ok(serde_json::to_string(&undone)?)),
         _ => return None,
     };

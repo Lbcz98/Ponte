@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{guid_as_text, DesignNode, Edit, Guid, PonteError, Result};
+use ponte_core::{guid_as_text, printable, DesignNode, Edit, Guid, PonteError, Result};
 use ponte_doc::{Document, MAX_UNDO_STEPS};
 use ponte_git::{Checkpoint, Checkpoints};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Severity, TextFit};
@@ -22,9 +23,11 @@ pub struct Session {
     /// Goes up whenever the design changes, which makes earlier proposals out of date.
     revision: u64,
     next_id: u64,
+    /// Sets this session's proposal ids apart from those of an earlier one.
+    id_suffix: u32,
     proposals: VecDeque<Proposal>,
-    /// How many undo steps each applied proposal took, oldest first.
-    applied: Vec<usize>,
+    /// Each applied proposal and how many undo steps it took, oldest first.
+    applied: Vec<(String, usize)>,
 }
 
 struct Proposal {
@@ -86,6 +89,9 @@ pub struct Applied {
     pub layers_changed: usize,
     /// The `.ponte` file from just before.
     pub checkpoint: Checkpoint,
+    /// The file had been removed, and was written again with all edits, not only these.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored_missing_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,6 +100,9 @@ pub struct Undone {
     pub checkpoint: Checkpoint,
     /// Applied proposals that can still be undone.
     pub remaining: usize,
+    /// The file had been removed, and was written again with all remaining edits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored_missing_file: bool,
 }
 
 impl Session {
@@ -108,21 +117,35 @@ impl Session {
             file,
             revision: 0,
             next_id: 1,
+            id_suffix: RandomState::new().hash_one(std::process::id()) as u32,
             proposals: VecDeque::new(),
             applied: Vec::new(),
         })
     }
 
     /// Follow changes that another program, such as the desktop app, made to the file. Returns
-    /// whether there were any.
+    /// whether the edits were replaced. A removed file replaces nothing: the next save writes it
+    /// again.
     pub fn sync(&mut self, doc: &mut Document) -> Result<bool> {
         if !doc.changed_on_disk()? {
             return Ok(false);
         }
+        let replaced = doc.times_replaced();
         doc.reload()?;
+        if doc.times_replaced() == replaced {
+            return Ok(false);
+        }
         self.design_changed();
         self.applied.clear();
         Ok(true)
+    }
+
+    /// Go back to what the file holds, after a panic left the document in an unknown state.
+    pub fn recover(&mut self, doc: &mut Document) -> Result<()> {
+        self.design_changed();
+        self.applied.clear();
+        self.proposals.clear();
+        doc.reload().map(drop)
     }
 
     /// Try the edits in order, check the result, and leave the document as it was. `fit` measures
@@ -219,6 +242,7 @@ impl Session {
             )));
         }
         let checkpoint = self.checkpoint(&format!("Before agent edit: {}", proposal.reason))?;
+        let restored_missing_file = doc.file_missing();
         let mut steps = 0;
         let mut result = Ok(());
         for edit in &proposal.edits {
@@ -238,22 +262,31 @@ impl Session {
         }
         let layers_changed = doc.changed_layers(steps).len();
         self.design_changed();
-        self.applied.push(steps);
+        self.applied.push((proposal_id.to_string(), steps));
         // Trying a proposal can push the oldest steps out of the history.
-        while self.applied.iter().sum::<usize>() > MAX_UNDO_STEPS - MAX_EDITS {
+        while self.applied.iter().map(|a| a.1).sum::<usize>() > MAX_UNDO_STEPS - MAX_EDITS {
             self.applied.remove(0);
         }
         Ok(Applied {
             saved_to: self.file.clone(),
             layers_changed,
             checkpoint,
+            restored_missing_file,
         })
     }
 
     /// Take back the latest applied proposal, unless the file was changed by someone else since.
-    pub fn undo(&mut self, doc: &mut Document) -> Result<Undone> {
+    /// With `expected`, only if that is the proposal.
+    pub fn undo(&mut self, doc: &mut Document, expected: Option<&str>) -> Result<Undone> {
         let reloaded = self.sync(doc)?;
-        let Some(&steps) = self.applied.last() else {
+        if let (Some(expected), Some((latest, _))) = (expected, self.applied.last())
+            && expected != latest
+        {
+            return Err(PonteError::InvalidArgument(format!(
+                "cannot undo '{expected}': the latest applied proposal is '{latest}'"
+            )));
+        }
+        let Some(&(_, steps)) = self.applied.last() else {
             let why = if reloaded {
                 "the file was changed by another program, so its latest state is not the agent's"
             } else {
@@ -264,6 +297,7 @@ impl Session {
             )));
         };
         let checkpoint = self.checkpoint("Before undoing an agent edit")?;
+        let restored_missing_file = doc.file_missing();
         for _ in 0..steps {
             doc.undo();
         }
@@ -279,6 +313,7 @@ impl Session {
             saved_to: self.file.clone(),
             checkpoint,
             remaining: self.applied.len(),
+            restored_missing_file,
         })
     }
 
@@ -291,13 +326,12 @@ impl Session {
     }
 
     fn remember(&mut self, edits: Vec<Edit>, reason: &str) -> String {
-        let id = format!("p{}", self.next_id);
+        let id = format!("p{}-{:08x}", self.next_id, self.id_suffix);
         self.next_id += 1;
         if self.proposals.len() == MAX_PROPOSALS {
             self.proposals.pop_front();
         }
-        let words: Vec<&str> = reason.split_whitespace().collect();
-        let reason: String = words.join(" ").chars().take(MAX_REASON_CHARS).collect();
+        let reason: String = printable(reason).chars().take(MAX_REASON_CHARS).collect();
         self.proposals.push_back(Proposal {
             id: id.clone(),
             revision: self.revision,

@@ -61,6 +61,10 @@ enum Commands {
         /// when needed, and the .fig is never changed. Without this, the server only reads.
         #[arg(long, value_name = "FILE.ponte")]
         edits: Option<PathBuf>,
+        /// Use the --edits file although it was saved for an earlier export of the .fig. Saving
+        /// then ties it to the new one
+        #[arg(long = "accept-new-export", requires = "edits")]
+        accept_new_export: bool,
         #[arg(long = "lib")]
         libs: Vec<PathBuf>,
         #[command(flatten)]
@@ -403,7 +407,7 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
                 println!("No checkpoints.");
             }
             for c in list.iter().filter(|_| !json) {
-                let title = c.message.lines().next().unwrap_or("");
+                let title = ponte_core::printable(c.message.lines().next().unwrap_or(""));
                 println!("{}  {}  {title}", &c.id[..10], ago(c.time));
             }
             json!({ "checkpoints": list })
@@ -812,6 +816,8 @@ async fn run() -> Result<()> {
                 );
                 if cache.needs_ffmpeg() {
                     eprintln!("warning: install ffmpeg to see videos");
+                } else if stats.video_stand_ins > 0 {
+                    eprintln!("warning: {} videos are stand-ins: they could not be read", stats.video_stand_ins);
                 }
                 if stats.nodes_skipped_depth > 0
                     || stats.missing_symbols > 0
@@ -1005,11 +1011,12 @@ async fn run() -> Result<()> {
             http,
             export_dir,
             edits,
+            accept_new_export,
         } => {
             let libs = load_libs(&libs)?;
             let ds = load_ds(&ds)?;
             let (symbols, tokens, components) = (libs.symbol_count(), ds.tokens.len(), ds.components.len());
-            let state = McpState::open(McpOptions { fig, edits, libs, ds, export_dir, checkpoint_store: None })?;
+            let state = McpState::open(McpOptions { fig, edits, accept_new_export, libs, ds, export_dir, checkpoint_store: None })?;
             {
                 let doc = state.doc()?;
                 eprintln!(

@@ -87,6 +87,7 @@ fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result
         document: doc,
         archive,
         missing,
+        ..
     } = Document::open(file, fig, Box::new(SkiaTextMeasurer))?;
     let (lib_idx, ws) = system.load()?;
     let title = format!("Ponte — {}", doc.meta.file_name.as_deref().unwrap_or(&doc.path));
@@ -111,6 +112,7 @@ fn main() -> ExitCode {
     let mut recent = Recent::load();
     let mut title = "Ponte".to_string();
     let mut design = None;
+    let mut blocked = None;
     if let Some(file) = &args.file {
         match open_design(file, args.fig.as_deref(), &system) {
             Ok((app, name)) => {
@@ -118,11 +120,15 @@ fn main() -> ExitCode {
                 (design, title) = (Some(app), name);
             }
             Err(err) => {
-                eprintln!("error [{}]: {}", err.code(), err);
-                if let Some(hint) = err.hint() {
-                    eprintln!("hint: {hint}");
+                // The window can ask which design to use.
+                blocked = window::Blocked::from(file, &err).filter(|_| args.fig.is_none());
+                if blocked.is_none() {
+                    eprintln!("error [{}]: {}", err.code(), err);
+                    if let Some(hint) = err.hint() {
+                        eprintln!("hint: {hint}");
+                    }
+                    return ExitCode::FAILURE;
                 }
-                return ExitCode::FAILURE;
             }
         }
     }
@@ -143,7 +149,7 @@ fn main() -> ExitCode {
         options,
         Box::new(move |cc| {
             window::set_style(&cc.egui_ctx);
-            Ok(Box::new(Window::new(design, system, recent)))
+            Ok(Box::new(Window::new(design, system, recent, blocked)))
         }),
     );
     match res {

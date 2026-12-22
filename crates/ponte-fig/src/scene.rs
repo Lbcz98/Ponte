@@ -585,8 +585,9 @@ fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
                     };
                 }
             }
-            ponte_core::Paint::Image { opacity, .. }
-            | ponte_core::Paint::Video { opacity, .. } => {
+            ponte_core::Paint::Image { opacity, transform, .. }
+            | ponte_core::Paint::Video { opacity, transform, .. } => {
+                *transform = transform.filter(|m| is_finite_matrix(*m));
                 *opacity = f_op(*opacity);
             }
             ponte_core::Paint::Other { .. } => {}

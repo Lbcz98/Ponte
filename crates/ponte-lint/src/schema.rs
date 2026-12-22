@@ -1,5 +1,5 @@
 use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{
+use ponte_core::{MAX_LENGTH, 
     Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
     TokenMatchVerdict,
 };
@@ -37,7 +37,7 @@ pub fn lint_edit<'a>(
         return check.findings;
     }
     if !valid_numbers(edit) {
-        check.error(Rule::InvalidValue, "Numbers must be finite.");
+        check.error(Rule::InvalidValue, "Numbers must be finite and at most a million.");
         return check.findings;
     }
     let changes = check.edit(edit, &get);
@@ -47,8 +47,21 @@ pub fn lint_edit<'a>(
     check.findings
 }
 
+/// A number that does not fit becomes infinity, which a saved file cannot hold.
+fn finite_transform(paint: &Paint) -> bool {
+    let transform = match paint {
+        Paint::GradientLinear { transform, .. }
+        | Paint::GradientRadial { transform, .. }
+        | Paint::GradientAngular { transform, .. }
+        | Paint::Image { transform, .. }
+        | Paint::Video { transform, .. } => transform,
+        Paint::Solid { .. } | Paint::Other { .. } => return true,
+    };
+    transform.is_none_or(|m| [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12].iter().all(|v| v.is_finite()))
+}
+
 fn valid_numbers(edit: &Edit) -> bool {
-    let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
+    let finite = |values: &[f32]| values.iter().all(|v| v.abs() <= MAX_LENGTH);
     match edit {
         Edit::Move { x, y, .. } => finite(&[*x, *y]),
         Edit::Resize { width, height, .. } => finite(&[*width, *height]),
@@ -263,6 +276,9 @@ impl<'a> Check<'a, '_> {
                 .all(|v| (0.0..=1.0).contains(v))
         };
         let mut invalid = false;
+        if !fills.iter().all(finite_transform) {
+            self.error(Rule::InvalidValue, "Numbers must be finite.");
+        }
         for paint in fills {
             match paint {
                 Paint::Solid { color, opacity, visible, variable_ref, .. } => {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Key, Painter, Pos2, Rect as EguiRect, Sense, Stroke,
@@ -101,10 +101,15 @@ pub struct PonteApp {
     edit_node_guid: Option<Guid>,
     edit_text_buf: String,
     edit_fill_buf: String,
+    /// What the two fields were filled with. A field that differs holds typing that was not applied.
+    edit_text_from: String,
+    edit_fill_from: String,
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
     open_requested: bool,
+    /// Another program saved while there are edits that are not saved.
+    conflict: bool,
 }
 
 /// The shortcut to open a design.
@@ -164,10 +169,13 @@ impl PonteApp {
             edit_node_guid: None,
             edit_text_buf: String::new(),
             edit_fill_buf: String::new(),
+            edit_text_from: String::new(),
+            edit_fill_from: String::new(),
             status_msg,
             confirm_close: false,
             close_anyway: false,
             open_requested: false,
+            conflict: false,
         }
     }
 
@@ -178,11 +186,29 @@ impl PonteApp {
 
     /// Whether another design can take the place of this one. Says why if not.
     pub fn can_be_replaced(&mut self) -> bool {
-        let ok = !self.doc.has_unsaved_changes();
-        if !ok {
+        if self.doc.has_unsaved_changes() {
             self.status_msg = Some("Save your edits before opening another design".into());
+            return false;
         }
-        ok
+        if self.has_typing() {
+            self.status_msg = Some(
+                "Apply what you typed, or select another layer to drop it, before opening another design"
+                    .into(),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Whether something was typed in a field and not applied.
+    fn has_typing(&self) -> bool {
+        self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from
+    }
+
+    /// Open another export of the design: saving then ties the edits to it.
+    pub fn keep_new_export(&mut self) {
+        self.doc.keep_new_export();
+        self.status_msg = Some("Using the new export: save to keep it".into());
     }
 
     pub fn show_message(&mut self, message: String) {
@@ -199,6 +225,9 @@ impl PonteApp {
         }
         if self.image_cache.needs_ffmpeg() && self.status_msg.is_none() {
             self.status_msg = Some("Install ffmpeg to see videos (brew install ffmpeg)".into());
+        }
+        if self.image_cache.out_of_room() && self.status_msg.is_none() {
+            self.status_msg = Some("Too many videos to show at once: zoom in to see the others".into());
         }
     }
 
@@ -300,7 +329,72 @@ impl PonteApp {
             Ok(()) => format!("Saved {}", path.display()),
             Err(e) => format!("Save failed: {e}"),
         });
+        // A conflict shows at once.
+        self.next_file_check = 0.0;
         result.is_ok()
+    }
+
+    /// Save the edits next to the file that another program changed, and go on with the copy.
+    fn save_copy(&mut self) {
+        let Some(path) = self.doc.path().and_then(free_copy) else {
+            self.status_msg = Some("Save failed: no free file name".into());
+            return;
+        };
+        self.status_msg = Some(match self.doc.save(&path) {
+            Ok(()) => {
+                self.conflict = false;
+                format!("Saved a copy: {}", path.display())
+            }
+            Err(e) => format!("Save failed: {e}"),
+        });
+    }
+
+    /// Show what the file holds in place of what was on screen.
+    fn reload(&mut self) {
+        let was_missing = self.doc.file_missing();
+        let replaced = self.doc.times_replaced();
+        match self.doc.reload() {
+            Ok(_) if self.doc.file_missing() => {
+                self.status_msg = Some(
+                    "The .ponte file is gone. Your edits are still here: save to write it again".into(),
+                );
+            }
+            Ok(_) if was_missing && self.doc.times_replaced() == replaced => {
+                self.status_msg = Some("The .ponte file is back".into());
+            }
+            Ok(_) => {
+                self.history_gen = self.history_gen.wrapping_add(1);
+                self.dirty = true;
+                let replaced = self.reload_edit_buffers();
+                self.status_msg = Some(if replaced {
+                    "Another program changed what you were typing over: the field shows its value".into()
+                } else {
+                    "Updated: another program changed the file".into()
+                });
+            }
+            Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
+        }
+    }
+
+    fn conflict_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.conflict {
+            return;
+        }
+        egui::Panel::top("ponte_conflict").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::from_rgb(245, 158, 11),
+                    "Another program changed the file, so your edits can't be saved over it.",
+                );
+                if ui.button("Save mine as a copy").clicked() {
+                    self.save_copy();
+                }
+                if ui.button("Discard mine and reload").clicked() {
+                    self.reload();
+                    self.conflict = false;
+                }
+            });
+        });
     }
 
     /// Show what another program, such as a coding agent, saved in the same file. Unsaved edits are
@@ -313,19 +407,15 @@ impl PonteApp {
         let now = ctx.input(|i| i.time);
         if now >= self.next_file_check {
             self.next_file_check = now + SECONDS;
-            let idle = self.drag_move.is_none() && !self.doc.has_unsaved_changes();
+            let unsaved = self.doc.has_unsaved_edits();
+            // A file that cannot be read may still be on its way: try again next time.
+            match self.doc.changed_by_another() {
+                Ok(changed) => self.conflict = unsaved && changed,
+                Err(_) => self.conflict &= unsaved,
+            }
+            let idle = self.drag_move.is_none() && !unsaved;
             if idle && self.doc.changed_on_disk().unwrap_or(false) {
-                // A file that cannot be read may still be on its way: try again next time.
-                match self.doc.reload() {
-                    Ok(_) => {
-                        self.history_gen = self.history_gen.wrapping_add(1);
-                        self.dirty = true;
-                        self.edit_node_guid = None;
-                        self.sync_edit_buffers(self.selected);
-                        self.status_msg = Some("Updated: another program changed the file".into());
-                    }
-                    Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
-                }
+                self.reload();
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(SECONDS));
@@ -334,7 +424,7 @@ impl PonteApp {
     /// Ask before closing the window with unsaved edits.
     fn guard_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
-            && self.doc.has_unsaved_changes()
+            && (self.doc.has_unsaved_changes() || self.has_typing())
             && !self.close_anyway
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -344,17 +434,25 @@ impl PonteApp {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
-            ui.heading("Save your edits before closing?");
-            ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+            let unsaved = self.doc.has_unsaved_changes();
+            if unsaved {
+                ui.heading("Save your edits before closing?");
+                ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+            } else {
+                ui.heading("Close without applying what you typed?");
+            }
+            if unsaved && self.has_typing() {
+                ui.label("What you typed and did not apply is not saved.");
+            }
             if let Some(ref msg) = self.status_msg {
                 ui.small(msg);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() && self.save() {
+                if unsaved && ui.button("Save").clicked() && self.save() {
                     self.close_anyway = true;
                 }
-                if ui.button("Don't save").clicked() {
+                if ui.button(if unsaved { "Don't save" } else { "Close" }).clicked() {
                     self.close_anyway = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -476,16 +574,31 @@ impl PonteApp {
             return;
         }
         self.edit_node_guid = guid;
-        self.edit_text_buf.clear();
-        self.edit_fill_buf.clear();
-        if let Some(g) = guid
-            && let Some(node) = self.doc.get_node(&g)
-        {
-            self.edit_text_buf = node.text.clone().unwrap_or_default();
-            if let Some(Paint::Solid { color, .. }) = node.fills.first() {
-                self.edit_fill_buf = color.to_hex_rgba();
-            }
-        }
+        let (text, fill) = self.field_values(guid);
+        self.edit_text_buf.clone_from(&text);
+        self.edit_fill_buf.clone_from(&fill);
+        (self.edit_text_from, self.edit_fill_from) = (text, fill);
+    }
+
+    /// The text and fill color of a layer, as the edit fields show them.
+    fn field_values(&self, guid: Option<Guid>) -> (String, String) {
+        let Some(node) = guid.and_then(|g| self.doc.get_node(&g)) else {
+            return Default::default();
+        };
+        let fill = match node.fills.first() {
+            Some(Paint::Solid { color, .. }) => color.to_hex_rgba(),
+            _ => String::new(),
+        };
+        (node.text.clone().unwrap_or_default(), fill)
+    }
+
+    /// Follow a reloaded document without losing what was typed. Returns whether typing had to
+    /// make way, because the same property changed.
+    fn reload_edit_buffers(&mut self) -> bool {
+        let (text, fill) = self.field_values(self.edit_node_guid);
+        let text_lost = follow_field(&mut self.edit_text_buf, &mut self.edit_text_from, text);
+        let fill_lost = follow_field(&mut self.edit_fill_buf, &mut self.edit_fill_from, fill);
+        text_lost || fill_lost
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1338,7 +1451,9 @@ impl PonteApp {
                 }
             }
             if ui.button("Export PNG 2×").clicked() {
-                match render_node_to_png(
+                // The file must show the videos, not what stands in while they are read.
+                self.image_cache.set_videos_in_background(false);
+                let rendered = render_node_to_png(
                     &self.doc,
                     Some(&mut self.archive),
                     &mut self.image_cache,
@@ -1346,7 +1461,9 @@ impl PonteApp {
                     node.guid,
                     2.0,
                     Color::new(0.0, 0.0, 0.0, 0.0),
-                ) {
+                );
+                self.image_cache.set_videos_in_background(true);
+                match rendered {
                     Ok((png, stats)) => {
                         let out = export_path(node.guid, "png");
                         match safe_write_export(&out, &png) {
@@ -1355,16 +1472,18 @@ impl PonteApp {
                                     + stats.missing_symbols
                                     + stats.paint_failures
                                     + stats.glyph_failures
-                                    + stats.dropped_vectors;
+                                    + stats.dropped_vectors
+                                    + stats.video_stand_ins;
                                 if warn_total > 0 {
                                     self.status_msg = Some(format!(
-                                        "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={})",
+                                        "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={} video={})",
                                         out.display(),
                                         stats.nodes_skipped_depth,
                                         stats.missing_symbols,
                                         stats.paint_failures,
                                         stats.glyph_failures,
-                                        stats.dropped_vectors
+                                        stats.dropped_vectors,
+                                        stats.video_stand_ins
                                     ));
                                 } else {
                                     self.status_msg = Some(format!("Saved {}", out.display()));
@@ -1503,6 +1622,9 @@ impl PonteApp {
             if ui.button("Apply Text").clicked() {
                 let text = self.edit_text_buf.clone();
                 let result = self.doc.edit(&Edit::Text { guid, text });
+                if result.is_ok() {
+                    self.edit_text_from.clone_from(&self.edit_text_buf);
+                }
                 self.edited(result, Some("Updated text"));
             }
         }
@@ -1537,6 +1659,9 @@ impl PonteApp {
                         guid,
                         fills: new_fills,
                     });
+                    if result.is_ok() {
+                        self.edit_fill_from.clone_from(&self.edit_fill_buf);
+                    }
                     self.edited(result, Some("Updated fill"));
                 } else {
                     self.status_msg =
@@ -1563,6 +1688,7 @@ impl eframe::App for PonteApp {
                 ui.centered_and_justified(|ui| self.top_toolbar(ui));
             });
 
+        self.conflict_bar(ui);
         egui::Panel::left("ponte_layers")
             .resizable(true)
             .default_size(240.0)
@@ -1610,6 +1736,19 @@ fn trim_rem(rem: f32) -> String {
     format!("{}rem", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// Give an edit field the layer's new value, unless it holds typing and the value did not change.
+/// Returns whether typing was replaced.
+fn follow_field(typed: &mut String, from: &mut String, now: String) -> bool {
+    let typing = typed != from;
+    if typing && *from == now {
+        return false;
+    }
+    let lost = typing && *typed != now;
+    typed.clone_from(&now);
+    *from = now;
+    lost
+}
+
 fn export_path(guid: Guid, ext: &str) -> PathBuf {
     let safe = format!("{}-{}-{}", std::process::id(), guid.session_id, guid.local_id);
     std::env::temp_dir().join(format!("ponte-export-{safe}.{ext}"))
@@ -1639,5 +1778,36 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "RECTANGLE" => "[R]",
         "SECTION" => "[S]",
         _ => "[-]",
+    }
+}
+
+/// A name next to `path` that no file has yet.
+fn free_copy(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy();
+    (1..100)
+        .map(|n| match n {
+            1 => path.with_file_name(format!("{stem} copy.ponte")),
+            n => path.with_file_name(format!("{stem} copy {n}.ponte")),
+        })
+        .find(|copy| fs::symlink_metadata(copy).is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follow_field;
+
+    fn follow(typed: &str, from: &str, now: &str) -> (String, bool) {
+        let (mut typed, mut from) = (typed.to_string(), from.to_string());
+        let lost = follow_field(&mut typed, &mut from, now.to_string());
+        assert!(from == now);
+        (typed, lost)
+    }
+
+    #[test]
+    fn typing_stays_until_the_same_property_changes() {
+        assert_eq!(follow("mine", "old", "old"), ("mine".into(), false));
+        assert_eq!(follow("old", "old", "theirs"), ("theirs".into(), false));
+        assert_eq!(follow("mine", "old", "theirs"), ("theirs".into(), true));
+        assert_eq!(follow("same", "old", "same"), ("same".into(), false));
     }
 }

@@ -49,6 +49,12 @@ pub struct Document {
     pub(crate) path: Option<PathBuf>,
     /// Fingerprint of the `.ponte` file as this document last read or wrote it.
     pub(crate) on_disk: Option<u64>,
+    /// The file was there and is gone, so this document may be the only copy of its edits.
+    pub(crate) file_missing: bool,
+    /// How often the edits were replaced by those of the file.
+    pub(crate) replaced: u64,
+    /// Whether the edits are to be saved for another export of the design.
+    new_source: bool,
     scaled: ScaledBlobs,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -78,6 +84,9 @@ impl Document {
             source: None,
             path: None,
             on_disk: None,
+            file_missing: false,
+            replaced: 0,
+            new_source: false,
             scaled: ScaledBlobs::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -157,15 +166,39 @@ impl Document {
         Some(guid)
     }
 
-    /// Whether there are edits that [`Document::save`] has not written.
+    /// Whether [`Document::save`] has something to write: edits, or all of them again because the
+    /// file is gone.
     pub fn has_unsaved_changes(&self) -> bool {
+        self.file_missing || self.new_source || self.has_unsaved_edits()
+    }
+
+    /// Whether edits were made since the file was last read or written. Following another
+    /// program's version of the file would lose them.
+    pub fn has_unsaved_edits(&self) -> bool {
         self.state() != self.saved_state
+    }
+
+    /// Whether the `.ponte` file was there and has been removed, as [`Document::reload`] found.
+    pub fn file_missing(&self) -> bool {
+        self.file_missing
+    }
+
+    /// Goes up each time [`Document::reload`] replaces the edits.
+    pub fn times_replaced(&self) -> u64 {
+        self.replaced
     }
 
     pub(crate) fn mark_saved(&mut self) {
         // Later edits of a running gesture would otherwise replace the saved step.
         self.end_gesture();
         self.saved_state = self.state();
+        self.file_missing = false;
+        self.new_source = false;
+    }
+
+    /// Count the change to another export of the design as unsaved, so that saving keeps it.
+    pub fn keep_new_export(&mut self) {
+        self.new_source = true;
     }
 
     /// The layers changed by the latest `steps` undo steps, including those that auto-layout moved.
@@ -191,6 +224,8 @@ impl Document {
         self.oldest_state = self.next_step;
         self.saved_state = self.next_step;
         self.next_step += 1;
+        self.file_missing = false;
+        self.replaced += 1;
         edited
     }
 

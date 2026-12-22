@@ -79,7 +79,7 @@ impl Drop for Setup {
 
 fn open(dir: &std::path::Path) -> Document {
     let (fig, file) = (dir.join("design.fig"), dir.join("design.ponte"));
-    Document::open_with_edits(&fig, &file, Box::new(Mono)).unwrap().document
+    Document::open_with_edits(&fig, &file, false, Box::new(Mono)).unwrap().document
 }
 
 fn token(path: &str, px: f32) -> DesignToken {
@@ -126,12 +126,12 @@ fn a_proposal_changes_nothing_until_it_is_applied() {
 
     let id = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
     s.session.apply(&mut s.doc, &id).unwrap();
-    assert_eq!(s.session.undo(&mut s.doc).unwrap().remaining, 1);
+    assert_eq!(s.session.undo(&mut s.doc, None).unwrap().remaining, 1);
     assert_eq!(state(&s.doc), changed);
     assert_eq!(state(&open(&s.dir)), changed);
-    s.session.undo(&mut s.doc).unwrap();
+    s.session.undo(&mut s.doc, None).unwrap();
     assert_eq!(state(&open(&s.dir)), original);
-    assert!(s.session.undo(&mut s.doc).is_err());
+    assert!(s.session.undo(&mut s.doc, None).is_err());
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn a_proposal_is_only_valid_for_the_design_it_was_checked_on() {
     app.save(&s.file()).unwrap();
     assert!(s.session.apply(&mut s.doc, &third).is_err());
     assert_eq!(state(&s.doc), state(&app));
-    let e = s.session.undo(&mut s.doc).unwrap_err().to_string();
+    let e = s.session.undo(&mut s.doc, None).unwrap_err().to_string();
     assert!(e.contains("cannot undo"), "{e}");
     assert_eq!(state(&open(&s.dir)), state(&app));
 
@@ -246,4 +246,41 @@ fn the_manifest_is_stable_and_bounded() {
     assert!(text.len() < 16_000, "{}", text.len());
     ws.tokens.reverse();
     assert_eq!(manifest(&ws), text);
+}
+
+#[test]
+fn a_number_that_does_not_fit_cannot_ruin_the_file() {
+    let mut setup = Setup::new("infinite");
+    let paint = json!({"kind": "image", "opacity": 1.0, "visible": true,
+        "transform": {"m00": 1e39, "m01": 0.0, "m02": 0.0, "m10": 0.0, "m11": 1.0, "m12": 0.0}});
+    let edits = parse_edits(&json!([{"op": "fills", "guid": "1:3", "fills": [paint]}])).unwrap();
+    let review = setup.propose(&edits);
+    assert!(!review.can_apply && review.proposal_id.is_none(), "{review:?}");
+    // The document drops the number itself, too, so what it saves can be opened.
+    setup.doc.edit(&edits[0]).unwrap();
+    let file = setup.file();
+    setup.doc.save(&file).unwrap();
+    open(&setup.dir);
+}
+
+#[test]
+fn a_removed_file_is_written_again_with_every_edit() {
+    let mut setup = Setup::new("removed");
+    let resize = |width| Edit::Resize { guid: id(3), width, height: 40.0 };
+    let first = setup.propose(&[resize(70.0)]).proposal_id.unwrap();
+    let applied = setup.session.apply(&mut setup.doc, &first).unwrap();
+    assert!(!applied.restored_missing_file);
+
+    // Removed between a proposal and its apply.
+    let second = setup.propose(&[resize(80.0)]).proposal_id.unwrap();
+    fs::remove_file(setup.file()).unwrap();
+    let applied = setup.session.apply(&mut setup.doc, &second).unwrap();
+    assert!(applied.restored_missing_file);
+    assert_eq!(open(&setup.dir).get_node(&id(3)).unwrap().width, 80.0);
+
+    // The history is still there, also after another removal.
+    fs::remove_file(setup.file()).unwrap();
+    let undone = setup.session.undo(&mut setup.doc, None).unwrap();
+    assert!(undone.restored_missing_file && undone.remaining == 1);
+    assert_eq!(open(&setup.dir).get_node(&id(3)).unwrap().width, 70.0);
 }

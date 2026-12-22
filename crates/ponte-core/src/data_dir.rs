@@ -2,6 +2,16 @@ use std::path::PathBuf;
 
 use crate::error::{PonteError, Result};
 
+/// `text` as one line that is safe to print: no control characters, which a terminal would obey,
+/// and none that change the direction of the writing around them.
+pub fn printable(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    words.join(" ").chars().filter(|c| !hidden(*c)).collect()
+}
+
 /// Where Ponte keeps its own files: `PONTE_DATA_DIR`, or the user's folder for app data.
 pub fn data_dir() -> Result<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -13,6 +23,12 @@ pub fn data_dir() -> Result<PathBuf> {
         })
     };
     Ok(if let Some(dir) = var("PONTE_DATA_DIR") {
+        // A relative one would mean another folder wherever Ponte is started.
+        if !dir.is_absolute() {
+            return Err(PonteError::InvalidArgument(
+                "PONTE_DATA_DIR must be an absolute path".into(),
+            ));
+        }
         dir
     } else if cfg!(target_os = "macos") {
         home("HOME")?.join("Library/Application Support/Ponte")

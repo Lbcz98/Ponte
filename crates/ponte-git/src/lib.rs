@@ -22,6 +22,8 @@ pub use files::MAX_FILE_BYTES;
 
 const REF: &str = "refs/heads/checkpoints";
 /// Names the project folder inside the store.
+/// How often to try again when another process gets there first.
+const MAX_ATTEMPTS: u64 = 20;
 const ROOT_FILE: &str = "ponte-root";
 
 /// A saved state of some files.
@@ -93,21 +95,31 @@ impl Checkpoints {
         let current = self.read_files(&paths)?;
         self.ensure_store()?;
         let tree = self.write_tree(&current)?;
-        let head = self.head()?;
-        if let Some(head) = &head
-            && self.git.line(&["rev-parse", &format!("{head}^{{tree}}")], b"")? == tree
-        {
-            return Ok((self.describe(head)?, false));
+        // Another process may add a checkpoint at the same moment: then this one goes on top.
+        let mut attempt = 0;
+        loop {
+            let head = self.head()?;
+            if let Some(head) = &head
+                && self.git.line(&["rev-parse", &format!("{head}^{{tree}}")], b"")? == tree
+            {
+                return Ok((self.describe(head)?, false));
+            }
+            let mut args = vec!["commit-tree", &tree];
+            if let Some(head) = &head {
+                args.extend(["-p", head]);
+            }
+            let id = self.git.line(&args, message.trim().as_bytes())?;
+            // Fails if another process has added a checkpoint in the meantime.
+            let none = "0".repeat(id.len());
+            match self.git.run(&["update-ref", REF, &id, head.as_deref().unwrap_or(&none)], b"") {
+                Ok(_) => return Ok((self.describe(&id)?, true)),
+                Err(e) if attempt == MAX_ATTEMPTS => return Err(e),
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+                }
+            }
         }
-        let mut args = vec!["commit-tree", &tree];
-        if let Some(head) = &head {
-            args.extend(["-p", head]);
-        }
-        let id = self.git.line(&args, message.trim().as_bytes())?;
-        // Fails if another process has added a checkpoint in the meantime.
-        let none = "0".repeat(id.len());
-        self.git.run(&["update-ref", REF, &id, head.as_deref().unwrap_or(&none)], b"")?;
-        Ok((self.describe(&id)?, true))
     }
 
     /// The latest checkpoints, newest first.

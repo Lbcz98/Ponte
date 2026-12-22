@@ -7,6 +7,9 @@ use ponte_core::{CodeComponent, CssBaseline, DesignToken, TokenTier};
 const MAX_TOKEN_CHARS: usize = 12_000;
 const MAX_COMPONENT_CHARS: usize = 10_000;
 const MAX_PATTERN_CHARS: usize = 2_000;
+/// Of one component: the values listed for a property, and the text of all its properties.
+const MAX_VALUES: usize = 20;
+const MAX_PROPS_CHARS: usize = 600;
 
 /// The rules, tokens and components of a design system on one page. The same design system always
 /// gives the same text, so an agent's prompt cache can hold on to it.
@@ -66,7 +69,7 @@ fn tokens(ws: &DesignSystemWorkspace, out: &mut String) {
             let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
             format!("{} | {} | {} | {}", t.path, or_dash(&t.css_var), or_dash(&t.tailwind_class), one_line(&t.value))
         });
-        list(lines, budget, " List them with ponte_get_tokens.", out);
+        list(lines.map(|l| one_line(&l)), budget, " List them with ponte_get_tokens.", out);
     }
     let hidden = ws.tokens.iter().filter(|t| !shown(t)).count();
     if hidden > 0 {
@@ -79,11 +82,16 @@ fn components(ws: &DesignSystemWorkspace, out: &mut String) {
         return;
     }
     out.push_str("\n## Components\n");
-    list(ws.components.values().map(component), MAX_COMPONENT_CHARS, "", out);
+    list(
+        ws.components.values().map(component),
+        MAX_COMPONENT_CHARS,
+        " ponte_resolve_components names those that the design uses.",
+        out,
+    );
 }
 
 fn component(c: &CodeComponent) -> String {
-    let mut line = format!("- {}", c.name);
+    let mut line = format!("- {}", one_line(&c.name));
     if let Some(summary) = &c.summary {
         let _ = write!(line, ": {}", one_line(summary));
     }
@@ -92,11 +100,18 @@ fn component(c: &CodeComponent) -> String {
             .props
             .iter()
             .map(|p| match p.allowed_values.as_slice() {
-                [] => p.name.clone(),
-                values => format!("{} ({})", p.name, values.join("|")),
+                [] => one_line(&p.name),
+                values => {
+                    let more = match values.len().saturating_sub(MAX_VALUES) {
+                        0 => String::new(),
+                        n => format!("|{n} more"),
+                    };
+                    let shown = values[..values.len().min(MAX_VALUES)].join("|");
+                    format!("{} ({}{more})", one_line(&p.name), one_line(&shown))
+                }
             })
             .collect();
-        let _ = write!(line, " Props: {}.", props.join(", "));
+        let _ = write!(line, " Props: {}.", shorten(&props.join(", "), MAX_PROPS_CHARS));
     }
     if !c.when_to_use.is_empty() {
         let _ = write!(line, " Use for: {}", one_line(&c.when_to_use.join("; ")));
@@ -107,25 +122,31 @@ fn component(c: &CodeComponent) -> String {
     line
 }
 
-/// Write lines up to a budget, and say how many are missing.
+/// Write the lines that fit in a budget, and say how many are missing.
 fn list(lines: impl ExactSizeIterator<Item = String>, budget: usize, hint: &str, out: &mut String) {
     let total = lines.len();
     let end = out.len() + budget;
-    for (i, line) in lines.enumerate() {
-        if out.len() + line.len() > end {
-            let _ = writeln!(out, "... {} more.{hint}", total - i);
-            return;
+    let mut written = 0;
+    for line in lines {
+        // One long line does not hide the others.
+        if out.len() + line.len() < end {
+            out.push_str(&line);
+            out.push('\n');
+            written += 1;
         }
-        out.push_str(&line);
-        out.push('\n');
+    }
+    if written < total {
+        let _ = writeln!(out, "... {} more.{hint}", total - written);
     }
 }
 
 fn one_line(text: &str) -> String {
-    const MAX: usize = 240;
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(MAX) {
+    shorten(&text.split_whitespace().collect::<Vec<_>>().join(" "), 240)
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}...", &text[..cut]),
-        None => text,
+        None => text.to_string(),
     }
 }

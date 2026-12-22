@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds target/macos/Ponte.app and a zip of it, for the kind of Mac this runs on.
+# Builds Ponte.app and a zip of it in the macos folder of Cargo's target folder, for the kind of Mac
+# this runs on.
 #
 # Without settings the app is signed for this Mac only. To give it to others without a warning:
 #   PONTE_SIGN_IDENTITY    "Developer ID Application: ..." from an Apple Developer account
@@ -14,15 +15,26 @@ if [ -n "$profile" ] && [ -z "$identity" ]; then
     exit 1
 fi
 
-out=target/macos
-app=$out/Ponte.app
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-
 cargo build --release --locked -p ponte-app -p ponte-cli
+
+# Cargo may be set to build elsewhere than in target/.
+target=$(cargo metadata --format-version 1 --no-deps --locked |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+built=$target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release
+out=$target/macos
+app=$out/Ponte.app
+
+# Ask the program that goes into the app. macOS takes numbers only, so 1.2.0-beta.1 is 1.2.0.
+full=$("$built/ponte" --version | sed -n 's/^ponte //p')
+version=${full%%[-+]*}
+if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+(\.[0-9]+){0,2}'; then
+    echo "no usable version in: $full" >&2
+    exit 1
+fi
 
 rm -rf "$app" "$out/Ponte.iconset" "$out/Ponte.zip"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/Ponte.iconset"
-cp target/release/ponte-app target/release/ponte "$app/Contents/MacOS/"
+cp "$built/ponte-app" "$built/ponte" "$app/Contents/MacOS/"
 sed "s/@VERSION@/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
 

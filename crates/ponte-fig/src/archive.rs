@@ -35,6 +35,12 @@ pub struct MediaStats {
     pub videos_referenced_bytes: u64,
 }
 
+const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
+
+fn missing_video(hash: &str) -> PonteError {
+    PonteError::AssetNotFound(format!("video '{hash}'"))
+}
+
 /// Streaming `.fig` ZIP wrapper that NEVER buffers the full archive in memory.
 pub struct FigArchive {
     pub path: PathBuf,
@@ -194,19 +200,39 @@ impl FigArchive {
         Ok((entry_path, bytes))
     }
 
+    /// The first bytes of an embedded video, which tell what it is. Refuses one whose declared
+    /// size is too large to unpack, so that nothing is written for it.
+    pub fn video_start(&mut self, hash: &str) -> Result<Vec<u8>> {
+        let (path, size, compressed) = self.video(hash)?;
+        // Video is compressed already: what shrinks this much is padding meant to fill a disk.
+        let padding = size > 16 * 1024 * 1024 && size / compressed.max(1) > 100;
+        if size > MAX_VIDEO_BYTES || padding {
+            return Err(PonteError::LimitExceeded(format!("video '{hash}' is too large to unpack")));
+        }
+        let entry = self.archive.by_name(&path).map_err(|_| missing_video(hash))?;
+        let mut start = Vec::new();
+        entry.take(16).read_to_end(&mut start)?;
+        Ok(start)
+    }
+
     /// Write an embedded video to `out` without holding it in memory.
     pub fn copy_video(&mut self, hash: &str, out: &mut impl std::io::Write) -> Result<()> {
-        const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-        let missing = || PonteError::AssetNotFound(format!("video '{hash}'"));
-        let path = self.videos.get(hash).ok_or_else(missing)?.path.clone();
-        let entry = self.archive.by_name(&path).map_err(|_| missing())?;
-        let copied = std::io::copy(&mut entry.take(MAX_VIDEO_BYTES + 1), out)?;
-        if copied > MAX_VIDEO_BYTES {
+        let (path, size, _) = self.video(hash)?;
+        let entry = self.archive.by_name(&path).map_err(|_| missing_video(hash))?;
+        // The declared size was checked, so no more than that is written.
+        let limit = size.min(MAX_VIDEO_BYTES);
+        let copied = std::io::copy(&mut entry.take(limit + 1), out)?;
+        if copied > limit {
             return Err(PonteError::LimitExceeded(format!(
-                "video '{hash}' exceeds {MAX_VIDEO_BYTES} bytes"
+                "video '{hash}' is larger than it says"
             )));
         }
         Ok(())
+    }
+
+    fn video(&self, hash: &str) -> Result<(String, u64, u64)> {
+        let video = self.videos.get(hash).ok_or_else(|| missing_video(hash))?;
+        Ok((video.path.clone(), video.size_bytes, video.compressed_bytes))
     }
 
     pub fn compute_media_stats(&self, nodes: &[DesignNode]) -> MediaStats {

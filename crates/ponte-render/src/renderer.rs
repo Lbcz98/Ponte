@@ -101,6 +101,8 @@ pub struct RenderStats {
     pub paint_failures: usize,
     pub glyph_failures: usize,
     pub dropped_vectors: usize,
+    /// Videos shown as a stand-in instead of their first frame.
+    pub video_stand_ins: usize,
 }
 
 struct DrawCtx<'a> {
@@ -657,6 +659,7 @@ pub fn render_node_to_png(
     canvas.scale((w as f32 / nw, h as f32 / nh));
 
     let before_imgs = image_cache.decoded_count;
+    image_cache.begin_pass();
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
@@ -690,6 +693,7 @@ pub fn render_node_to_png(
         0,
         0,
     );
+    ctx.image_cache.end_pass();
 
     let img = surface.image_snapshot();
     let data = img
@@ -706,6 +710,7 @@ pub fn render_node_to_png(
         paint_failures: ctx.paint_failures,
         glyph_failures: ctx.glyph_failures,
         dropped_vectors: ctx.dropped_vectors,
+        video_stand_ins: ctx.image_cache.stand_ins(),
     };
     Ok((data.as_bytes().to_vec(), stats))
 }
@@ -756,6 +761,7 @@ pub fn render_viewport_rgba(
     let view_rect = SkRect::from_ltrb(vx0, vy0, vx1, vy1);
 
     let before_imgs = image_cache.decoded_count;
+    image_cache.begin_pass();
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
@@ -787,6 +793,7 @@ pub fn render_viewport_rgba(
         0,
         Some(view_rect),
     );
+    ctx.image_cache.end_pass();
 
     let info = ImageInfo::new(
         (w, h),
@@ -813,6 +820,7 @@ pub fn render_viewport_rgba(
             paint_failures: ctx.paint_failures,
             glyph_failures: ctx.glyph_failures,
             dropped_vectors: ctx.dropped_vectors,
+            video_stand_ins: ctx.image_cache.stand_ins(),
         },
     ))
 }

@@ -66,6 +66,10 @@ pub enum Edit {
     },
 }
 
+/// The largest position, size or spacing an edit may set, in pixels. Sums of such numbers stay
+/// numbers, which sums of the largest numbers a file can hold do not.
+pub const MAX_LENGTH: f32 = 1_000_000.0;
+
 impl Edit {
     pub fn guid(&self) -> Guid {
         match self {

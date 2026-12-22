@@ -1,6 +1,7 @@
 //! The designs opened last.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAX: usize = 8;
@@ -18,13 +19,9 @@ impl Recent {
     }
 
     fn load_from(file: PathBuf) -> Self {
-        let paths = fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
         Self {
+            paths: read(&file),
             file: Some(file),
-            paths,
         }
     }
 
@@ -37,16 +34,56 @@ impl Recent {
         let Ok(path) = std::path::absolute(path) else {
             return;
         };
+        // Another window may have added to the file since it was read.
+        if let Some(file) = &self.file {
+            let mut saved = read(file);
+            saved.extend(self.paths.drain(..).filter(|p| !saved.contains(p)).collect::<Vec<_>>());
+            self.paths = saved;
+        }
         self.paths.retain(|p| *p != path);
         self.paths.insert(0, path);
         self.paths.truncate(MAX);
-        if let Some(file) = &self.file
-            && let Some(dir) = file.parent()
-            && let Ok(json) = serde_json::to_vec_pretty(&self.paths)
-        {
-            let _ = fs::create_dir_all(dir);
-            let _ = fs::write(file, json);
+        if let Some(file) = &self.file {
+            write(file, &self.paths);
         }
+    }
+}
+
+/// The list in the file, without entries that are not paths.
+fn read(file: &Path) -> Vec<PathBuf> {
+    let entries: Vec<serde_json::Value> = fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in entries.iter().filter_map(|e| e.as_str()).map(PathBuf::from) {
+        if paths.len() < MAX && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Replace the file, readable by its owner only.
+fn write(file: &Path, paths: &[PathBuf]) {
+    // A path that is not UTF-8 cannot be written, and must not lose the others.
+    let paths: Vec<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
+    let (Some(dir), Ok(json)) = (file.parent(), serde_json::to_vec_pretty(&paths)) else {
+        return;
+    };
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::remove_file(&temporary);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&temporary)
+        .and_then(|mut f| f.write_all(&json))
+        .and_then(|()| fs::rename(&temporary, file));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
 }
 
@@ -72,6 +109,26 @@ mod tests {
         assert_eq!(Recent::load_from(file.clone()).existing(), expected);
         fs::write(&file, "broken").unwrap();
         assert!(Recent::load_from(file).existing().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_designs() {
+        let dir = std::env::temp_dir().join(format!("ponte-recent-two-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recent.json");
+        fs::write(&file, r#"[5, "/a.fig", "/a.fig"]"#).unwrap();
+        let (mut one, mut two) = (Recent::load_from(file.clone()), Recent::load_from(file.clone()));
+        assert_eq!(one.paths, [PathBuf::from("/a.fig")]);
+        one.add(Path::new("/b.fig"));
+        two.add(Path::new("/c.fig"));
+        let expected = ["/c.fig", "/b.fig", "/a.fig"].map(PathBuf::from);
+        assert_eq!(Recent::load_from(file.clone()).paths, expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -4,9 +4,13 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+#[cfg(unix)]
+use std::fs::TryLockError;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use ponte_core::{AutoLayout, CornerRadii, DesignNode, Guid, LayoutChild, Paint, PonteError, Result};
 use ponte_fig::{sanitize_node, FigArchive, FigDocument};
@@ -19,6 +23,10 @@ pub const DOCUMENT_EXTENSION: &str = "ponte";
 const FORMAT: &str = "ponte";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
+const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(unix)]
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `.fig` a document is based on.
 #[derive(Debug, Clone)]
@@ -163,6 +171,8 @@ pub struct Opened {
     pub archive: FigArchive,
     /// Edited layers that the design no longer has. Their edits are kept in the `.ponte` file.
     pub missing: Vec<Guid>,
+    /// Whether the edits were saved for another export of the design than the one that was opened.
+    pub new_export: bool,
 }
 
 fn invalid(path: &Path, why: impl std::fmt::Display) -> PonteError {
@@ -178,6 +188,17 @@ impl Document {
     /// Open a `.ponte` document, or a `.fig` as a new document. `fig` names the design to use
     /// instead of the one the `.ponte` refers to, which also accepts a newer export of it.
     pub fn open(path: &Path, fig: Option<&Path>, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Result<Opened> {
+        Self::open_checked(path, fig, fig.is_none(), measurer)
+    }
+
+    /// [`Document::open`], refusing a design that the edits were not saved for when `same_export`.
+    fn open_checked(
+        path: &Path,
+        fig: Option<&Path>,
+        same_export: bool,
+        measurer: Box<dyn TextMeasurer + Send + Sync>,
+    ) -> Result<Opened> {
+        let path = &follow_link(path);
         if !is_document(path) {
             if fig.is_some() {
                 return Err(PonteError::InvalidArgument(
@@ -189,17 +210,21 @@ impl Document {
                 document,
                 archive,
                 missing: Vec::new(),
+                new_export: false,
             });
         }
 
         let (saved, on_disk) = parse(path, &read_text(path)?)?;
-        let (source, expected) = match fig {
-            Some(fig) => (fig.to_path_buf(), None),
-            None => {
-                let dir = path.parent().unwrap_or(Path::new(""));
-                (dir.join(&saved.source.path), Some(source_crc32(path, &saved)?))
-            }
+        let source = match fig {
+            Some(fig) => fig.to_path_buf(),
+            None => path.parent().unwrap_or(Path::new("")).join(&saved.source.path),
         };
+        let saved_crc32 = source_crc32(path, &saved);
+        let expected = match same_export {
+            true => Some(saved_crc32?),
+            false => None,
+        };
+        let saved_crc32 = u32::from_str_radix(&saved.source.canvas_crc32, 16).ok();
         let (mut document, archive) = open_source(&source, expected, measurer).map_err(|e| match e {
             PonteError::Io(e) => invalid(path, format!("cannot open {}: {e}", source.display())),
             e => e,
@@ -208,18 +233,22 @@ impl Document {
         let missing = document.apply_saved(parse_layers(saved.layers)?, BTreeSet::new());
         document.path = Some(path.to_path_buf());
         document.on_disk = Some(on_disk);
+        let new_export = document.source.as_ref().map(|s| s.canvas_crc32) != saved_crc32;
         Ok(Opened {
             document,
             archive,
             missing,
+            new_export,
         })
     }
 
     /// Open the design `fig` with the edits in the `.ponte` file `path`, which [`Document::save`]
-    /// creates if there is none yet.
+    /// creates if there is none yet. Edits saved for another design are refused, unless
+    /// `accept_new_export` says that `fig` is a newer export of the same one.
     pub fn open_with_edits(
         fig: &Path,
         path: &Path,
+        accept_new_export: bool,
         measurer: Box<dyn TextMeasurer + Send + Sync>,
     ) -> Result<Opened> {
         if is_document(fig) || !is_document(path) {
@@ -227,8 +256,9 @@ impl Document {
                 "edits are kept in a .{DOCUMENT_EXTENSION} file, next to a .fig design"
             )));
         }
+        let path = &follow_link(path);
         if fs::symlink_metadata(path).is_ok() {
-            return Self::open(path, Some(fig), measurer);
+            return Self::open_checked(path, Some(fig), !accept_new_export, measurer);
         }
         let mut opened = Self::open(fig, None, measurer)?;
         opened.document.path = Some(path.to_path_buf());
@@ -241,18 +271,50 @@ impl Document {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        Ok(read_if_there(path)?.as_deref().map(fingerprint) != self.on_disk)
+        let now = read_if_there(path)?.as_deref().map(fingerprint);
+        Ok(match self.file_missing {
+            // Its return is a change, even with the same content.
+            true => now.is_some(),
+            false => now != self.on_disk,
+        })
     }
 
-    /// Replace the edits by those in the `.ponte` file, or by none if it is gone. The undo history
-    /// is lost. Returns the edited layers that the design does not have. Nothing changes on error.
+    /// Whether the file holds something else than this document last read or wrote there, so that
+    /// saving would be refused. A removed file does not count: saving writes it again.
+    pub fn changed_by_another(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        Ok(read_if_there(path)?.is_some_and(|text| Some(fingerprint(&text)) != self.on_disk))
+    }
+
+    /// The design that the `.ponte` file `path` was saved for.
+    pub fn design_of(path: &Path) -> Result<PathBuf> {
+        let path = &follow_link(path);
+        let (saved, _) = parse(path, &read_text(path)?)?;
+        Ok(path.parent().unwrap_or(Path::new("")).join(saved.source.path))
+    }
+
+    /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the edited
+    /// layers that the design does not have. Nothing changes on error.
+    ///
+    /// If the file was removed, the edits and their history stay, [`Document::file_missing`] says
+    /// so, and saving writes the file again. They also stay if it comes back as it was.
     pub fn reload(&mut self) -> Result<Vec<Guid>> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| PonteError::Unsupported("reloading a document without a file".into()))?;
         let (layers, on_disk) = match read_if_there(&path)? {
+            None if self.on_disk.is_some() => {
+                self.file_missing = true;
+                return Ok(Vec::new());
+            }
             None => (Vec::new(), None),
+            Some(text) if self.file_missing && Some(fingerprint(&text)) == self.on_disk => {
+                self.file_missing = false;
+                return Ok(Vec::new());
+            }
             Some(text) => {
                 let (saved, on_disk) = parse(&path, &text)?;
                 let ours = self.source.as_ref().map(|s| s.canvas_crc32);
@@ -299,6 +361,10 @@ impl Document {
                 path.display()
             )));
         }
+        // A link stays, and what it points at is replaced.
+        let path = &follow_link(path);
+        // Held until the file is replaced.
+        let _lock = lock_folder(path)?;
         if self.path.as_deref() != Some(path) {
             if fs::symlink_metadata(path).is_ok() {
                 return Err(PonteError::InvalidArgument(format!(
@@ -339,6 +405,15 @@ impl Document {
         };
         let mut text = serde_json::to_string_pretty(&saved)?;
         text.push('\n');
+        if text.len() as u64 > MAX_SAVED_BYTES {
+            return Err(PonteError::LimitExceeded(format!(
+                "{}: the edits are larger than {} MB, which a checkpoint cannot keep",
+                path.display(),
+                MAX_SAVED_BYTES / 1024 / 1024
+            )));
+        }
+        // Never replace a file by one that cannot be opened again.
+        parse(path, &text)?;
         replace_file(path, text.as_bytes())?;
         self.path = Some(path.to_path_buf());
         self.on_disk = Some(fingerprint(&text));
@@ -363,6 +438,24 @@ impl Document {
     }
 }
 
+/// The file that a link points at, so that it can be replaced without replacing the link. Other
+/// paths, and links that lead nowhere, stay as they are.
+pub fn follow_link(path: &Path) -> PathBuf {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    match is_link.then(|| fs::canonicalize(path)) {
+        Some(Ok(target)) => target,
+        _ => path.to_path_buf(),
+    }
+}
+
+const DESIGN_CHANGED: &str = "the design changed since the edits were saved";
+
+/// Whether opening failed because the design was exported again, which [`Document::open`] accepts
+/// when the design is named.
+pub fn is_design_changed(error: &PonteError) -> bool {
+    matches!(error, PonteError::Document(why) if why.ends_with(DESIGN_CHANGED))
+}
+
 fn open_source(
     path: &Path,
     expected_crc32: Option<u32>,
@@ -371,7 +464,7 @@ fn open_source(
     // Check the revision before decoding anything.
     let canvas_crc32 = FigArchive::open(path)?.canvas_crc32()?;
     if expected_crc32.is_some_and(|e| e != canvas_crc32) {
-        return Err(invalid(path, "the design changed since the edits were saved"));
+        return Err(invalid(path, DESIGN_CHANGED));
     }
     let (fig, archive) = FigDocument::open_with_archive(path)?;
     let mut document = Document::new(fig, measurer);
@@ -451,11 +544,7 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
 
 /// `target` as seen from the directory of `document`. Absolute if they share no root.
 fn relative_to(document: &Path, target: &Path) -> Result<PathBuf> {
-    let dir = match document.parent() {
-        Some(d) if d != Path::new("") => d,
-        _ => Path::new("."),
-    };
-    let dir = fs::canonicalize(dir)?;
+    let dir = fs::canonicalize(folder_of(document))?;
     let shared = dir
         .components()
         .zip(target.components())
@@ -468,18 +557,59 @@ fn relative_to(document: &Path, target: &Path) -> Result<PathBuf> {
     Ok(up.chain(target.components().skip(shared)).collect())
 }
 
+/// Held while a file is compared and replaced, so that two programs cannot both replace what they
+/// read. The lock is on the folder, which leaves no lock file behind and also covers a file that
+/// does not exist yet.
+#[cfg(unix)]
+fn lock_folder(path: &Path) -> Result<Option<File>> {
+    let folder = File::open(folder_of(path))?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match folder.try_lock() {
+            Ok(()) => return Ok(Some(folder)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(invalid(path, "another program is busy saving here; try again"));
+            }
+            // Some network drives cannot lock. Saving there works as it did without a lock.
+            Err(TryLockError::Error(_)) => return Ok(None),
+        }
+    }
+}
+
+/// Folders cannot be locked like this elsewhere.
+#[cfg(not(unix))]
+fn lock_folder(_path: &Path) -> Result<Option<File>> {
+    Ok(None)
+}
+
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(d) if d != Path::new("") => d,
+        _ => Path::new("."),
+    }
+}
+
 /// Write next to `path` first, so that a crash or a full disk cannot damage the existing file.
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path.file_name().unwrap_or(OsStr::new("document"));
+    // Random, so that a file left behind by a crash does not stand in the way.
     let mut temporary = OsStr::new(".").to_os_string();
     temporary.push(name);
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    temporary.push(format!(".{:016x}.tmp", RandomState::new().hash_one(std::process::id())));
     let temporary = path.with_file_name(temporary);
+    let permissions = fs::metadata(path).ok().map(|m| m.permissions());
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
         .and_then(|mut file| {
+            // Who could read the file before can read it now, and nobody else.
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&temporary, path)

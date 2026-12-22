@@ -154,3 +154,84 @@ fn what_is_not_a_video_keeps_the_stand_in() {
         assert_eq!(cache.decoded_count, 0);
     }
 }
+
+#[test]
+fn frames_that_do_not_fit_are_not_read_over_and_over() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let dir = Folder::new("budget");
+    let file = dir.0.join("a.mp4");
+    make_video(&ffmpeg, &file, &["-c:v", "mpeg4"]);
+    let bytes = fs::read(&file).unwrap();
+    let path = dir.0.join("design.fig");
+    let layer = |id, hash| Node::new(id, Some(2), "FRAME").pair("size", 50.0, 50.0).video(hash, "FILL");
+    let nodes = vec![
+        Node::new(1, None, "CANVAS"),
+        Node::new(2, Some(1), "FRAME").pair("size", 100.0, 100.0),
+        layer(3, b"\xab\xc1"),
+        layer(4, b"\xab\xc2"),
+    ];
+    write_fig_with(&path, nodes, &[("videos/abc1", &bytes), ("videos/abc2", &bytes)]);
+    let (doc, mut archive) = FigDocument::open_with_archive(&path).unwrap();
+
+    // Room for one 64x32 frame of 8192 bytes, not for two.
+    let mut cache = ImageCache::with_max_bytes(10_000).read_videos_in_background();
+    let mut draw = |cache: &mut ImageCache, node| {
+        let glyphs = &mut GlyphPathCache::default();
+        let black = Color::new(0.0, 0.0, 0.0, 1.0);
+        render_node_to_png(&doc, Some(&mut archive), cache, glyphs, Guid::new(1, node), 1.0, black)
+            .unwrap();
+    };
+    // As the app does: draw again only when frames arrived.
+    let mut settle = |cache: &mut ImageCache, node| {
+        let start = Instant::now();
+        draw(cache, node);
+        while cache.is_reading_videos() {
+            assert!(start.elapsed() < Duration::from_secs(30), "frames are read forever");
+            if cache.new_frames() {
+                draw(cache, node);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    settle(&mut cache, 2);
+    assert_eq!(cache.decoded_count, 2);
+    assert!(cache.out_of_room());
+    settle(&mut cache, 2);
+    assert_eq!(cache.decoded_count, 2);
+    // Zooming in on the one that was left out reads it.
+    settle(&mut cache, 4);
+    settle(&mut cache, 3);
+    assert!(cache.decoded_count >= 3 && !cache.out_of_room());
+}
+
+#[test]
+fn pixels_that_are_not_square_are_widened() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let dir = Folder::new("sar");
+    let file = dir.0.join("a.mp4");
+    make_video(&ffmpeg, &file, &["-c:v", "mpeg4"]);
+    let wide = dir.0.join("wide.mp4");
+    let done = Command::new(&ffmpeg)
+        .args(["-loglevel", "error", "-i"])
+        .arg(&file)
+        .args(["-vf", "setsar=2", "-c:v", "mpeg4"])
+        .arg(&wide)
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let (_, mut archive) = dir.design(&fs::read(&wide).unwrap(), "FILL");
+    let frame = ImageCache::new().video_frame("abc1", Some(&mut archive)).unwrap();
+    assert_eq!((frame.width(), frame.height()), (128, 32));
+}
+
+#[test]
+fn padding_that_would_fill_the_disk_is_not_unpacked() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = Folder::new("padding");
+    // A header that looks like a video, in an entry that says it is 1 GB.
+    let (_, mut archive) = dir.design(b"\0\0\0\x20ftypisom", "FIT");
+    archive.videos.get_mut("abc1").unwrap().size_bytes = 1024 * 1024 * 1024;
+    assert!(archive.video_start("abc1").is_err());
+}
