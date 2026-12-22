@@ -354,40 +354,59 @@ impl Builder<'_> {
 
     /// Splits a `className` into classes, each with its own place. Whether all of it is known.
     fn classes(&self, value: &Value, is_sure: bool, classes: &mut Vec<(Text, bool)>) -> bool {
+        self.classes_and_edges(value, is_sure, classes).0
+    }
+
+    /// The same, and how the value starts and ends.
+    fn classes_and_edges(&self, value: &Value, is_sure: bool, classes: &mut Vec<(Text, bool)>) -> (bool, Edges) {
         if classes.len() > MAX_VALUES {
-            return false;
+            return (false, Edges { starts: true, ends: true, is_empty: false });
         }
         match value {
             Value::Text(text) => {
                 self.split(text, is_sure, classes);
-                true
+                let is_part = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+                let edges = Edges {
+                    starts: is_part(text.text.chars().next()),
+                    ends: is_part(text.text.chars().next_back()),
+                    is_empty: text.text.is_empty(),
+                };
+                (true, edges)
             }
             Value::OneOf(values) => {
                 let mut is_known = true;
+                let mut edges = Edges::default();
                 for value in values.iter() {
-                    is_known &= self.classes(value, false, classes);
+                    let (is_this_known, these) = self.classes_and_edges(value, false, classes);
+                    is_known &= is_this_known;
+                    edges.starts |= these.starts;
+                    edges.ends |= these.ends;
                 }
-                is_known
+                (is_known, edges)
             }
             Value::Join(parts) => {
                 let mut is_known = true;
-                let mut is_open_end = false;
+                let mut edges = Edges { is_empty: true, ..Edges::default() };
                 for part in parts.iter() {
                     let before = classes.len();
-                    is_known &= self.classes(part, is_sure, classes);
-                    let (starts, ends) = edges(part);
+                    let (is_this_known, these) = self.classes_and_edges(part, is_sure, classes);
+                    is_known &= is_this_known;
+                    if these.is_empty {
+                        continue;
+                    }
                     // `w-${size}` is one class made of two pieces: neither of them says which.
-                    if is_open_end && starts && before > 0 {
+                    if edges.ends && these.starts && before > 0 {
                         classes.drain(before..classes.len().min(before + 1));
                         classes.remove(before - 1);
                         is_known = false;
                     }
-                    is_open_end = if starts || ends { ends } else { is_open_end && is_empty(part) };
+                    let starts = if edges.is_empty { these.starts } else { edges.starts };
+                    edges = Edges { starts, ..these };
                 }
-                is_known
+                (is_known, edges)
             }
-            Value::Nothing | Value::Bool(_) => true,
-            _ => false,
+            Value::Nothing | Value::Bool(_) => (true, Edges { is_empty: true, ..Edges::default() }),
+            _ => (false, Edges { starts: true, ends: true, is_empty: false }),
         }
     }
 
@@ -446,32 +465,12 @@ fn hash_value(value: &Value, hasher: &mut DefaultHasher, left: &mut usize, depth
     }
 }
 
-fn is_empty(value: &Value) -> bool {
-    match value {
-        Value::Text(t) => t.text.is_empty(),
-        Value::Nothing | Value::Bool(_) => true,
-        Value::Join(parts) => parts.iter().all(is_empty),
-        _ => false,
-    }
-}
-
 /// Whether a value starts and ends with something other than a space.
-fn edges(value: &Value) -> (bool, bool) {
-    match value {
-        Value::Text(t) => (
-            t.text.chars().next().is_some_and(|c| !c.is_whitespace()),
-            t.text.chars().next_back().is_some_and(|c| !c.is_whitespace()),
-        ),
-        Value::Join(parts) => {
-            let mut parts = parts.iter().filter(|p| !is_empty(p));
-            let first = parts.next().map(edges);
-            let last = parts.next_back().map(edges).or(first);
-            (first.is_some_and(|e| e.0), last.is_some_and(|e| e.1))
-        }
-        Value::OneOf(values) => values.iter().map(edges).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
-        Value::Nothing | Value::Bool(_) => (false, false),
-        _ => (true, true),
-    }
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    starts: bool,
+    ends: bool,
+    is_empty: bool,
 }
 
 impl Parts {
