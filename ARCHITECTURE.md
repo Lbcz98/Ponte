@@ -22,6 +22,8 @@ ponte-cli  (binary: `ponte`)
   │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
+  ├── ponte-git     (checkpoints of files in a git repository of its own)
+  │     └── ponte-core
   ├── ponte-lint    (checks before an edit and on laid-out layers)
   │     ├── ponte-layout
   │     ├── ponte-code
@@ -45,7 +47,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
 - `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
 - `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
 
@@ -112,6 +113,17 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Small differences** are not reported: text that is less than half a line too high, or that loses only the empty edge of its box. The command line lists findings that say the same once, with a count.
 - **Not covered:** the contents of instances (their main component is checked instead), and text whose font is not installed, for size only.
 - **Command line:** `ponte fig lint <file> [--node <guid>] [--css-native]`, or `--edit '<json>'` to check proposed edits.
+
+## Checkpoints (`ponte-git`)
+
+A checkpoint saves the current state of named files before something changes them. It needs the `git` command.
+
+- **Separate store:** one bare repository per project folder, in the user's app data folder (`~/Library/Application Support/Ponte/checkpoints` on macOS, `PONTE_DATA_DIR` to change it), readable by the user only.
+- **The user's repository is never involved:** only low-level git commands run, on the store, without a work tree. `GIT_*` variables, user settings, hooks, filters and attributes are ignored. Files are read and written by Ponte itself, byte for byte.
+- **Only named files:** never a whole folder. Paths outside the project folder, links, git's own files and files over 32 MB are refused.
+- **Restoring** saves the current state first, replaces each file in one step, and removes files that did not exist at the checkpoint. If it stops halfway, the error names the checkpoint to go back to.
+- **Command line:** `ponte checkpoint save <files> [-m <message>]`, `list`, `diff <id>`, `restore <id>`.
+- Checkpoints are kept until the user deletes the store.
 
 ## Native Desktop Application (`ponte-app`)
 

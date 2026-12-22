@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -14,6 +14,7 @@ use ponte_core::{
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
+use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
@@ -39,6 +40,16 @@ enum Commands {
         #[command(subcommand)]
         action: DsCommands,
     },
+    /// Save files before a change, and bring them back
+    Checkpoint {
+        /// The project folder; file paths are relative to it
+        #[arg(long, default_value = ".", global = true)]
+        root: PathBuf,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: CheckpointCommands,
+    },
     /// Start the unlimited local MCP server (stdio by default, or --http)
     Mcp {
         #[arg(long)]
@@ -52,6 +63,26 @@ enum Commands {
         #[arg(long = "export-dir")]
         export_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCommands {
+    /// Save the current state of the named files, and of no others
+    Save {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, short, default_value = "")]
+        message: String,
+    },
+    /// List checkpoints, newest first
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show what has changed since a checkpoint
+    Diff { id: String },
+    /// Bring the files of a checkpoint back. Their current state is saved first
+    Restore { id: String },
 }
 
 #[derive(Args, Clone, Default)]
@@ -347,6 +378,83 @@ fn lint_layers(
         ));
     }
     Ok(findings)
+}
+
+fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result<()> {
+    let checkpoints = Checkpoints::open(root, &Checkpoints::default_store()?)?;
+    let out = match action {
+        CheckpointCommands::Save { files, message } => {
+            // Named from the current folder, as in any other command.
+            let files = files.iter().map(|f| from_here(f)).collect::<Result<Vec<_>>>()?;
+            let (checkpoint, new) = checkpoints.create(&files, &message)?;
+            if !json {
+                let note = if new { "Saved" } else { "Nothing has changed since" };
+                println!("{note} {}", &checkpoint.id[..10]);
+            }
+            json!({ "checkpoint": checkpoint, "new": new })
+        }
+        CheckpointCommands::List { limit } => {
+            let list = checkpoints.list(limit)?;
+            if !json && list.is_empty() {
+                println!("No checkpoints.");
+            }
+            for c in list.iter().filter(|_| !json) {
+                let title = c.message.lines().next().unwrap_or("");
+                println!("{}  {}  {title}", &c.id[..10], ago(c.time));
+            }
+            json!({ "checkpoints": list })
+        }
+        CheckpointCommands::Diff { id } => {
+            let diff = checkpoints.diff(&id)?;
+            if !json {
+                print!("{diff}");
+            }
+            json!({ "diff": diff })
+        }
+        CheckpointCommands::Restore { id } => {
+            let done = checkpoints.restore(&id)?;
+            if !json {
+                for path in &done.written {
+                    println!("restored  {path}");
+                }
+                for path in &done.removed {
+                    println!("removed   {path}");
+                }
+                if done.written.is_empty() && done.removed.is_empty() {
+                    println!("Nothing to restore.");
+                } else {
+                    println!("To undo this, restore {}", &done.before.id[..10]);
+                }
+            }
+            serde_json::to_value(done)?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    Ok(())
+}
+
+/// A full path without `..`. The file itself is not followed if it is a link.
+fn from_here(file: &Path) -> Result<PathBuf> {
+    let full = std::path::absolute(file)?;
+    Ok(match (full.parent().map(Path::canonicalize), full.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => full,
+    })
+}
+
+/// How long ago a time in seconds since 1970 was, in one unit.
+fn ago(time: i64) -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64);
+    let seconds = (now - time).max(0);
+    let (n, unit) = match seconds {
+        0..60 => return "just now".into(),
+        60..3600 => (seconds / 60, "min"),
+        3600..86_400 => (seconds / 3600, "h"),
+        _ => (seconds / 86_400, "d"),
+    };
+    format!("{n} {unit} ago")
 }
 
 /// Findings that say the same, most common first, with at most `limit` groups per rule.
@@ -856,6 +964,7 @@ async fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             }
         },
+        Commands::Checkpoint { root, json, action } => run_checkpoint(&root, action, json)?,
         Commands::Mcp {
             fig,
             libs,
