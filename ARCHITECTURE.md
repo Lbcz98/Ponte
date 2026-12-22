@@ -28,6 +28,9 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-layout
   │     ├── ponte-code
   │     └── ponte-core
+  ├── ponte-verify  (runs an installed Chromium browser and compares its boxes with the design)
+  │     ├── ponte-layout
+  │     └── ponte-core
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
@@ -47,7 +50,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
 - `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
 
 Dependency boundaries are enforced automatically by `crates/ponte-core/tests/architecture_gates.rs`.
@@ -124,6 +126,17 @@ A checkpoint saves the current state of named files before something changes the
 - **Restoring** saves the current state first, replaces each file in one step, and removes files that did not exist at the checkpoint. If it stops halfway, the error names the checkpoint to go back to.
 - **Command line:** `ponte checkpoint save <files> [-m <message>]`, `list`, `diff <id>`, `restore <id>`.
 - Checkpoints are kept until the user deletes the store.
+
+## Checking in a Real Browser (`ponte-verify`)
+
+`ponte fig verify` shows a page in a real browser and compares every box with the design.
+
+- **The page** is either built from Ponte's own CSS snippets (`preview_page` in `ponte-code`) or your own (`--url`), for example a Storybook story. Your own elements name their layers in `data-node-id`; `--attribute` changes that.
+- **The browser** is an installed Chrome, Chromium, Edge or Brave (`PONTE_CHROME` to choose), without a window and with an empty temporary profile. It is controlled over a loopback port that it picks itself, and closed afterwards.
+- **Only local pages** are opened: `localhost`, loopback addresses and `file:///`. A page may still load what it asks for itself.
+- **Compared with** the geometry in the file, or with Ponte's CSS-Native layout (`--css-native`). Each box is compared relative to the nearest layer around it, so a shift is reported once, where it happens.
+- **Limits:** contents of instances are not compared. Text needs its font on this machine; the report counts layers without it. Legacy wrapped rows that need an inner element are counted, not built.
+- `tungstenite` (WebSocket) is only allowed in this crate. Tests that need a browser fail on CI if there is none, and are skipped with a message elsewhere.
 
 ## Native Desktop Application (`ponte-app`)
 

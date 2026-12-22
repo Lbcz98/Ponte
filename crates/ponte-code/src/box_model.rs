@@ -47,16 +47,8 @@ fn container<'a>(node: &DesignNode, get: NodeLookup<'_, 'a>) -> Option<&'a Desig
         return None;
     }
     let parent = node.parent.and_then(|p| get(&p))?;
-    (holds_layers(parent) && parent.node_type != "SECTION" && !parent.is_state_group)
+    (parent.holds_layers() && parent.node_type != "SECTION" && !parent.is_state_group)
         .then_some(parent)
-}
-
-/// Whether the layer's children become elements. The operands of a boolean shape do not.
-fn holds_layers(node: &DesignNode) -> bool {
-    matches!(
-        node.node_type.as_str(),
-        "FRAME" | "GROUP" | "SECTION" | "SYMBOL" | "INSTANCE"
-    )
 }
 
 fn is_flex(al: &AutoLayout) -> bool {
@@ -124,7 +116,7 @@ pub(crate) fn write_box(node: &DesignNode, get: NodeLookup<'_, '_>, out: &mut Sn
 
     // Positioned children need a positioned parent.
     if !place.absolute
-        && holds_layers(node)
+        && node.holds_layers()
         && children.iter().any(|c| flex.is_none() || c.layout_child.absolute)
     {
         out.rule("position: relative", "relative");
@@ -332,6 +324,11 @@ fn write_spacing(al: &AutoLayout, children: &[&DesignNode], out: &mut Snippet<'_
     let lines_css = value("line spacing", lines);
     let vertical = al.main_axis() == 1;
 
+    // Without children to carry the space, there is none to give back.
+    let has_flow = children.iter().any(|c| !c.layout_child.absolute);
+    if wrap && legacy && !has_flow {
+        return padding;
+    }
     if wrap && legacy && (spacing > 0.0 || lines > 0.0) {
         // Every child carries the space to its right and below it. The container gives the same
         // amount back from its padding, so lines break and align as they do with `gap`.
@@ -725,13 +722,16 @@ mod tests {
         has(&sn.css, &["flex-wrap: wrap;", "gap: 4px 12px;", "padding: 20px;"]);
         has(&sn.tailwind, &["gap-x-3", "gap-y-1", "p-5"]);
 
-        let sn = snippets(vec![frame.clone()], 0, CssBaseline::Legacy);
+        let empty = snippets(vec![frame.clone()], 0, CssBaseline::Legacy);
+        has(&empty.css, &["padding: 20px;"]);
+        let child = node(2, "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+        let sn = snippets(vec![frame.clone(), child.clone()], 0, CssBaseline::Legacy);
         assert!(!sn.css.contains("gap"), "{}", sn.css);
         has(&sn.css, &["padding: 20px 8px 16px 20px;"]);
         has(sn.child_css.as_deref().unwrap(), &["> * { margin: 0 12px 4px 0; }"]);
 
         frame.auto_layout.as_mut().unwrap().padding = [0.0; 4];
-        let sn = snippets(vec![frame], 0, CssBaseline::Legacy);
+        let sn = snippets(vec![frame, child], 0, CssBaseline::Legacy);
         has(&sn.layout_notes.join("\n"), &["margin-right: -12px", "margin-bottom: -4px"]);
     }
 
