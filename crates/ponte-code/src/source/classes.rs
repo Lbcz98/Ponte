@@ -1,6 +1,6 @@
 //! What a Tailwind class or a CSS declaration sets, in numbers that can be compared with a design.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use ponte_core::Color;
@@ -51,6 +51,16 @@ pub enum Property {
     Direction,
     /// A word: `flex`, `block`, `none`, …
     Display,
+}
+
+impl Property {
+    /// For people, such as `padding top`.
+    pub fn name(self) -> String {
+        if RADIUS.contains(&self) {
+            return "corner radius".into();
+        }
+        kebab(&format!("{self:?}")).trim_start_matches('-').replace('-', " ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -295,6 +305,8 @@ fn parent(section: &str) -> Option<&'static str> {
 pub struct Theme {
     /// Section, then step, then the value as CSS.
     sections: HashMap<String, HashMap<String, String>>,
+    /// Steps that the project defines, and not Tailwind.
+    own: HashSet<(String, String)>,
     replaced: BTreeSet<String>,
     variables: HashMap<String, String>,
     root: f32,
@@ -306,6 +318,7 @@ impl Theme {
         let root = ws.platform.root_font_size;
         let mut theme = Self {
             sections: HashMap::new(),
+            own: HashSet::new(),
             replaced: ws.platform.tailwind.as_ref().map(|t| t.replaced.clone()).unwrap_or_default(),
             variables: HashMap::new(),
             root: if root.is_finite() && root > 0.0 { root } else { 16.0 },
@@ -325,6 +338,7 @@ impl Theme {
             let step = class
                 .and_then(|class| class.strip_prefix(tw_category_and_prefix(section).1))
                 .map_or_else(|| step.replace('.', "-"), str::to_string);
+            theme.own.insert((section.into(), step.clone()));
             theme.sections.entry(section.into()).or_default().insert(step, token.value.clone());
         }
         theme
@@ -548,6 +562,189 @@ impl Theme {
         (size == format!("{rem}rem")).then_some(Setting::Number(1.0))
     }
 
+    /// All steps of a section with what they stand for, and whether the project defines them.
+    fn steps(&self, section: &str) -> Vec<(String, String, bool)> {
+        let mut steps: HashMap<&str, (String, bool)> = HashMap::new();
+        let mut next = Some(section);
+        while let Some(section) = next {
+            for step in self.sections.get(section).into_iter().flatten().map(|(step, _)| step) {
+                if let Some(css) = self.css(section, step) {
+                    let is_own = self.own.contains(&(section.to_string(), step.clone()));
+                    steps.entry(step).or_insert((css, is_own));
+                }
+            }
+            next = parent(section).filter(|_| !self.replaced.contains(section));
+        }
+        steps.into_iter().map(|(step, (css, is_own))| (step.to_string(), css, is_own)).collect()
+    }
+
+    /// The classes that set lengths like the class `like` does, such as `py-2 px-4` in place of
+    /// `p-3`. Sides that `wanted` has with 0 get no class if others have one.
+    pub fn length_classes(&self, like: &str, wanted: &[(Property, f32)]) -> Result<Pick, String> {
+        let corners = CORNERS.iter().map(|(prefix, properties)| (*prefix, "borderRadius", *properties));
+        let family: Vec<(&str, &str, &[Property])> = SCALED.into_iter().chain(corners).collect();
+        let unknown = || format!("`{like}` is not a class that can be changed");
+        let step_of = |prefix: &str| match like.strip_prefix(prefix)? {
+            "" => Some("DEFAULT"),
+            rest => rest.strip_prefix('-'),
+        };
+        let own = family.iter().find_map(|(prefix, section, _)| Some((*section, step_of(prefix)?)));
+        let (section, old) = own.filter(|(section, _)| matches!(*section, "padding" | "borderRadius")).ok_or_else(unknown)?;
+        // From all sides to a single one.
+        let mut prefixes: Vec<_> = family.into_iter().filter(|(_, s, _)| *s == section).collect();
+        prefixes.sort_by_key(|(_, _, properties)| std::cmp::Reverse(properties.len()));
+
+        let mut open: Vec<(Property, f32)> = wanted.to_vec();
+        if open.iter().any(|(_, px)| *px > 0.0) {
+            open.retain(|(_, px)| *px > 0.0);
+        }
+        let mut pick = Pick::default();
+        for (prefix, _, properties) in prefixes {
+            let sides: Vec<f32> = open.iter().filter(|(p, _)| properties.contains(p)).map(|(_, px)| *px).collect();
+            if sides.len() != properties.len() || sides.iter().any(|px| (px - sides[0]).abs() > 0.01) {
+                continue;
+            }
+            let (step, same) = self.length_step(section, prefix, old, sides[0])?;
+            pick.classes.push(class_name(prefix, &step));
+            pick.same.extend(same.iter().map(|step| class_name(prefix, step)));
+            open.retain(|(p, _)| !properties.contains(p));
+        }
+        if open.is_empty() && !pick.classes.is_empty() { Ok(pick) } else { Err(unknown()) }
+    }
+
+    /// The step of a length, and others that stand for the same.
+    fn length_step(&self, section: &str, prefix: &str, old: &str, wanted: f32) -> Result<(String, Vec<String>), String> {
+        let px = |css: &str| match self.length(css)? {
+            Setting::Px(px) => Some(px),
+            _ => None,
+        };
+        let is_round = |px: f32| px >= 999.0;
+        let steps: Vec<(String, f32, bool)> =
+            self.steps(section).into_iter().filter_map(|(step, css, is_own)| Some((step, px(&css)?, is_own))).collect();
+        let distance = |px: f32| if is_round(px) && is_round(wanted) { 0.0 } else { (px - wanted).abs() };
+        let fitting = steps.iter().filter(|(_, px, _)| distance(*px) <= 0.5);
+        let was_own = steps.iter().any(|(step, _, is_own)| step == old && *is_own);
+        if let Some(found) = best_step(fitting.map(|(step, px, is_own)| (step, distance(*px), *is_own == was_own)), old) {
+            return Ok(found);
+        }
+        // Only where it was already written like this.
+        if let Some(value) = self.arbitrary(old).filter(|v| !v.contains('(')) {
+            return Ok((format!("[{}]", like_length(&value, wanted, self.root)?), Vec::new()));
+        }
+        let mut near: Vec<&(String, f32, bool)> = steps.iter().filter(|(_, px, _)| !is_round(*px)).collect();
+        near.sort_by(|a, b| distance(a.1).total_cmp(&distance(b.1)).then(a.0.cmp(&b.0)));
+        near.dedup_by(|a, b| a.1 == b.1);
+        let near = near.iter().take(2).map(|(step, px, _)| format!("`{}` with {} px", class_name(prefix, step), short(*px)));
+        Err(missing(&format!("{} px", short(wanted)), near.collect()))
+    }
+
+    /// The class for a color like the class `like`, and the one for its opacity if it needs one or
+    /// had one before.
+    pub fn color_classes(&self, like: &str, wanted: Color, had_opacity: bool) -> Result<(Pick, Option<String>), String> {
+        let unknown = || format!("`{like}` is not a class that can be changed");
+        let (prefix, section, opacities) = match like.split('-').next() {
+            Some("bg") => ("bg", "backgroundColor", "backgroundOpacity"),
+            Some("text") => ("text", "textColor", "textOpacity"),
+            _ => return Err(unknown()),
+        };
+        let old = like.get(prefix.len() + 1..).ok_or_else(unknown)?;
+        let mut steps = self.steps(section);
+        steps.sort();
+        let known: Vec<(String, Color, bool)> = steps
+            .into_iter()
+            .filter_map(|(step, css, is_own)| match color(&css)? {
+                Setting::Color(color) => Some((step, color, is_own)),
+                _ => None,
+            })
+            .collect();
+        let find = |wanted: Color, is_mixed: bool| {
+            let fitting = known.iter().filter(|(step, color, _)| {
+                // Tailwind 2 cannot mix an opacity into a color that is a variable.
+                let can_mix = !is_mixed || self.step(section, step).is_some_and(|css| !css.contains("var("));
+                can_mix && color_distance(*color, wanted) <= 0.02
+            });
+            best_step(fitting.map(|(step, color, is_own)| (step, color_distance(*color, wanted), *is_own)), old)
+        };
+        let pick = |(step, same): (String, Vec<String>)| Pick {
+            classes: vec![class_name(prefix, &step)],
+            same: same.iter().map(|step| class_name(prefix, step)).collect(),
+        };
+        if !had_opacity && let Some(found) = find(wanted, false) {
+            return Ok((pick(found), None));
+        }
+        let mut shares = self.steps(opacities);
+        shares.sort();
+        let share = shares.iter().find(|(_, css, _)| opacity(css).is_some_and(|o| (o - wanted.a).abs() <= 0.011));
+        let solid = Color { a: 1.0, ..wanted };
+        if let Some(((step, ..), found)) = share.zip(find(solid, true)) {
+            return Ok((pick(found), Some(format!("{prefix}-opacity-{step}"))));
+        }
+        let mut near: Vec<&(String, Color, bool)> = known.iter().collect();
+        near.sort_by(|a, b| color_distance(a.1, wanted).total_cmp(&color_distance(b.1, wanted)).then(b.2.cmp(&a.2)));
+        near.dedup_by(|a, b| color_distance(a.1, b.1) < 0.001);
+        let near = near.iter().take(2).map(|(step, color, _)| format!("`{}` with {}", class_name(prefix, step), color_name(*color)));
+        Err(missing(&color_name(wanted), near.collect()))
+    }
+
+    /// A CSS value in the way `old` is written: with its unit, or another variable for a variable.
+    /// `sides` are the values of a shorthand in its order, or a single one.
+    pub fn css_value(&self, old: &str, sides: &[Setting]) -> Result<String, String> {
+        let old = old.trim();
+        let first = sides.first().ok_or("there is no value")?;
+        let is_one = sides.iter().all(|side| side == first);
+        if let Some(variable) = old.strip_prefix("var(").and_then(|rest| rest.strip_suffix(')')) {
+            if variable.contains([',', '(']) || !is_one {
+                return Err(format!("`{old}` is not a plain variable"));
+            }
+            let mut fitting: Vec<(String, f32, bool)> = Vec::new();
+            for (variable, value) in &self.variables {
+                let Some(value) = self.fill_in(value) else {
+                    continue;
+                };
+                let distance = match (first, color(&value), self.length(&value)) {
+                    (Setting::Color(wanted), Some(Setting::Color(known)), _) => color_distance(known, *wanted),
+                    (Setting::Px(wanted), _, Some(Setting::Px(known))) => (known - wanted).abs() * 0.04,
+                    _ => continue,
+                };
+                if distance <= 0.02 {
+                    fitting.push((variable.clone(), distance, true));
+                }
+            }
+            let found = best_step(fitting.iter().map(|(name, distance, is_own)| (name, *distance, *is_own)), variable.trim());
+            return match found {
+                Some((variable, _)) => Ok(format!("var({variable})")),
+                None => Err(format!("the design system has no variable with {}", value_name(first))),
+            };
+        }
+        if old.contains("var(") {
+            return Err(format!("`{old}` mixes variables and values"));
+        }
+        let mut lengths = Vec::new();
+        for side in sides {
+            match side {
+                Setting::Color(color) if sides.len() == 1 => return Ok(css_color(*color)),
+                Setting::Px(px) => lengths.push(like_length(old, *px, self.root)?),
+                other => return Err(format!("{} cannot be written", value_name(other))),
+            }
+        }
+        if let [top, right, bottom, left] = lengths.as_slice() {
+            let count = match (top == bottom, right == left) {
+                (true, true) if top == right => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+                _ => 4,
+            };
+            lengths.truncate(count);
+        }
+        Ok(lengths.join(" "))
+    }
+
+    /// What a single color or length stands for.
+    pub fn single(&self, value: &str) -> Option<Setting> {
+        let value = self.fill_in(without_important(value))?;
+        color(&value).or_else(|| self.length(&value))
+    }
+
     /// What a CSS declaration sets. `property` may be written as in a style object
     /// (`paddingTop`). Variables that the workspace does not know set nothing.
     pub fn declaration(&self, property: &str, value: &str) -> Vec<(Property, Setting)> {
@@ -624,6 +821,89 @@ impl Theme {
             _ => return None,
         };
         Some(properties.into_iter().zip(order).map(|(p, i)| (p, parts[i].clone())).collect())
+    }
+}
+
+/// Classes for a value, and others with the same value that were not taken.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pick {
+    pub classes: Vec<String>,
+    pub same: Vec<String>,
+}
+
+/// Out of steps with the same value: the nearest value, then the preferred ones, then the name most
+/// like the old one.
+pub fn best_step<'a>(
+    steps: impl Iterator<Item = (&'a String, f32, bool)>,
+    old: &str,
+) -> Option<(String, Vec<String>)> {
+    let alike = |step: &str| step.bytes().zip(old.bytes()).take_while(|(a, b)| a == b).count();
+    let mut steps: Vec<(i32, bool, usize, &String)> = steps
+        .map(|(step, distance, is_preferred)| ((distance * 1000.0).round() as i32, !is_preferred, usize::MAX - alike(step), step))
+        .collect();
+    steps.sort_by(|a, b| (a.0, a.1, a.2, a.3.len(), a.3).cmp(&(b.0, b.1, b.2, b.3.len(), b.3)));
+    let mut names = steps.into_iter().map(|(.., step)| step.clone());
+    Some((names.next()?, names.collect()))
+}
+
+fn class_name(prefix: &str, step: &str) -> String {
+    if step == "DEFAULT" { prefix.to_string() } else { format!("{prefix}-{step}") }
+}
+
+fn missing(wanted: &str, near: Vec<String>) -> String {
+    let near = if near.is_empty() { String::new() } else { format!(". The nearest are {}", near.join(" and ")) };
+    format!("the design system has nothing with {wanted}{near}")
+}
+
+fn color_distance(a: Color, b: Color) -> f32 {
+    [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)].iter().map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+fn channels(c: Color) -> [u8; 3] {
+    [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// `#1A2B3C at 40%`, for people.
+pub fn color_name(c: Color) -> String {
+    let [r, g, b] = channels(c);
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    if c.a < 0.995 { format!("{hex} at {:.0}%", c.a * 100.0) } else { hex }
+}
+
+/// `12 px` or a color, for people.
+pub fn value_name(setting: &Setting) -> String {
+    match setting {
+        Setting::Px(px) if *px >= 9999.0 => "round".into(),
+        Setting::Px(px) => format!("{} px", short(*px)),
+        Setting::Color(color) => color_name(*color),
+        Setting::Percent(share) => format!("{share}%"),
+        Setting::Number(number) => short(*number),
+        Setting::Word(word) => word.clone(),
+    }
+}
+
+/// In a form that old browsers know: no `#rrggbbaa` and no `rgb(1 2 3 / 40%)`.
+fn css_color(c: Color) -> String {
+    let [r, g, b] = channels(c);
+    if c.a < 0.995 { format!("rgba({r}, {g}, {b}, {})", short(c.a)) } else { format!("#{r:02x}{g:02x}{b:02x}") }
+}
+
+/// With up to four decimals.
+fn short(value: f32) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A length with the unit that `old` uses.
+fn like_length(old: &str, px: f32, root: f32) -> Result<String, String> {
+    if px == 0.0 {
+        return Ok("0".into());
+    }
+    let mut units = old.split_whitespace().map(|part| part.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-')));
+    match units.find(|unit| !unit.is_empty()).unwrap_or("px") {
+        "px" => Ok(format!("{}px", short(px))),
+        "rem" => Ok(format!("{}rem", short(px / root))),
+        unit => Err(format!("lengths in `{unit}` cannot be written")),
     }
 }
 

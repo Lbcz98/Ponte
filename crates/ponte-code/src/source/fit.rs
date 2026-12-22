@@ -197,8 +197,140 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
         *best = best.max(pair.score);
     }
     let shown = shown.values().sum();
-    let (pairs, has_proof) = pairs.sure(layers_of_design, layer);
+    let (mut pairs, has_proof) = pairs.sure(layers_of_design, layer);
+    if has_proof {
+        pairs.extend(boxes_left(layers_of_design, parts, layer, &pairs));
+        pairs.extend(texts_left(layers_of_design, parts, layer, &pairs));
+    }
     Some(Found { score, own, shown, pairs, has_proof })
+}
+
+/// Everything visible in a layer, and the layer itself.
+fn inside_of(layers: &Layers<'_>, layer: usize) -> Vec<usize> {
+    let mut all = vec![layer];
+    let mut next = 0;
+    while next < all.len() {
+        all.extend(&layers.all[all[next]].children);
+        next += 1;
+    }
+    all
+}
+
+/// Whether a text of the design can be a part, as far as its size says.
+fn has_size_of(layers: &Layers<'_>, parts: &Parts, layer: usize, part: usize) -> bool {
+    let size = layers.all[layer].node.text_style.as_ref().and_then(|s| s.font_size);
+    size.is_none_or(|size| compare(parts, part, Property::FontSize, &Setting::Px(size), 1.0) >= 0.0)
+}
+
+/// The text of the code that a text of the design took the place of: between the same other texts,
+/// always there, and with the same size. `None` if it could be another one, too.
+fn counterpart(layers: &Layers<'_>, parts: &Parts, pairs: &[(usize, usize)], around: (usize, usize), layer: usize) -> Option<usize> {
+    let part_of: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let used: HashSet<usize> = pairs.iter().map(|p| p.1).collect();
+    let mut order = Vec::new();
+    in_order(layers, around.0, &mut order);
+    order.retain(|l| layers.all[*l].node.node_type == "TEXT");
+    let at = order.iter().position(|l| *l == layer)?;
+    let partner = |next: Option<usize>| match next {
+        // The text next to it is not known either.
+        Some(next) => part_of.get(&next).map(|part| Some(*part)),
+        None => Some(None),
+    };
+    let before = partner(at.checked_sub(1).map(|i| order[i]))?;
+    let after = partner(order.get(at + 1).copied())?;
+    if before.is_none() && after.is_none() {
+        return None;
+    }
+    // A part is added before the ones in it and after it.
+    let is_between = |p: &usize| before.is_none_or(|before| *p > before) && after.is_none_or(|after| *p < after);
+    let holds = |p: usize| parts.around(p).any(|p| p == around.1);
+    let mut open = (0..parts.parts.len())
+        .filter(is_between)
+        .filter(|p| parts.parts[*p].shape == Shape::Text && !used.contains(p) && holds(*p));
+    let (Some(part), None) = (open.next(), open.next()) else {
+        return None;
+    };
+    let is_plain = |p: usize| {
+        let part = &parts.parts[p];
+        let is_action = matches!(part.name.as_str(), "a" | "button" | "label" | "option" | "input" | "select" | "textarea");
+        part.is_certain && !is_action
+    };
+    let mut between = parts.around(part).take_while(|p| *p != around.1 && !used.contains(p));
+    let is_written = matches!(parts.parts[part].texts.as_slice(), [text] if text.iter().all(Option::is_some));
+    (is_written && between.all(is_plain) && has_size_of(layers, parts, layer, part)).then_some(part)
+}
+
+/// A layer and those in it, in reading order.
+fn in_order(layers: &Layers<'_>, layer: usize, all: &mut Vec<usize>) {
+    all.push(layer);
+    layers.all[layer].children.iter().for_each(|child| in_order(layers, *child, all));
+}
+
+/// Boxes that look so different in the design and in the code that nothing speaks for them, but
+/// that hold the same texts and nothing else.
+fn boxes_left(layers: &Layers<'_>, parts: &Parts, root: usize, pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let part_of: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let used: HashSet<usize> = pairs.iter().map(|p| p.1).collect();
+    let is_text = |layer: usize| layers.all[layer].node.node_type == "TEXT";
+    let mut found: HashMap<usize, Vec<usize>> = HashMap::new();
+    for layer in inside_of(layers, root) {
+        let children = &layers.all[layer].children;
+        // A frame around only one card is not the card.
+        if part_of.contains_key(&layer) || children.is_empty() || (children.len() == 1 && !is_text(children[0])) {
+            continue;
+        }
+        let inside: HashSet<usize> = inside_of(layers, layer).into_iter().collect();
+        let own: Vec<usize> = pairs.iter().filter(|(l, _)| inside.contains(l)).map(|p| p.1).collect();
+        let is_proven = pairs.iter().any(|(l, p)| {
+            inside.contains(l) && is_text(*l) && is_written(layers.all[*l].node, &parts.parts[*p])
+        });
+        let Some(first) = own.first().filter(|_| is_proven) else {
+            continue;
+        };
+        let holds = |outer: usize, inner: usize| parts.around(inner).any(|p| p == outer);
+        let is_free = |p: &usize| parts.parts[*p].shape == Shape::Box && !used.contains(p);
+        let mut around = parts.around(*first).skip(1).filter(is_free);
+        let Some(part) = around.find(|p| own.iter().all(|inner| holds(*p, *inner))) else {
+            continue;
+        };
+        let is_shared = pairs.iter().any(|(l, p)| !inside.contains(l) && holds(part, *p));
+        // At most one text that says something else, if the code has another one, too.
+        let strange: Vec<usize> =
+            children.iter().copied().filter(|c| !inside_of(layers, *c).iter().any(|l| part_of.contains_key(l))).collect();
+        let is_other_text = |text: usize| is_text(text) && counterpart(layers, parts, pairs, (layer, part), text).is_some();
+        let fits = match strange.as_slice() {
+            [] => true,
+            [only] => is_other_text(*only),
+            _ => false,
+        };
+        if fits && !is_shared {
+            found.entry(part).or_default().push(layer);
+        }
+    }
+    found.into_iter().filter(|(_, layers)| layers.len() == 1).map(|(part, layers)| (layers[0], part)).collect()
+}
+
+/// Texts that say something else in the design than in the code. One belongs together with a part
+/// if both are the only ones left at the same place, and it does not look different.
+fn texts_left(layers: &Layers<'_>, parts: &Parts, root: usize, pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let part_of: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let mut texts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for layer in inside_of(layers, root) {
+        if layers.all[layer].node.node_type == "TEXT" && !part_of.contains_key(&layer)
+            && let Some(around) = layers.around(layer).find(|l| part_of.contains_key(l))
+        {
+            texts.entry(around).or_default().push(layer);
+        }
+    }
+    let one = |(around, left): (&usize, &Vec<usize>)| match left.as_slice() {
+        [layer] => counterpart(layers, parts, pairs, (*around, part_of[around]), *layer).map(|part| (*layer, part)),
+        _ => None,
+    };
+    let mut found: Vec<(usize, usize)> = texts.iter().filter_map(one).collect();
+    // Two that claim the same text are both wrong.
+    let all = found.clone();
+    found.retain(|(layer, part)| !all.iter().any(|(l, p)| p == part && l != layer));
+    found
 }
 
 impl Fit<'_> {

@@ -242,13 +242,30 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 1. `syntax` parses JavaScript and TypeScript with OXC into a small tree with byte ranges. `project` follows imports, `export *` and the packages of a monorepo. Tests, stories, configuration, `node_modules` and build output are skipped.
 2. `eval` works out what each component shows without running it: props, defaults, tables of options, templates, `clsx`, conditions, lists and wrappers. Each text keeps the place it was written. It has a limit of steps and depth.
 3. `parts` turns this into boxes with their styles from Tailwind classes, inline styles and plain CSS.
-4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score. A component only counts with proof, which is an exact text or a link, and each of its elements needs proof in it or enough equal values. Similar looks are not enough, because a wrong place is worse than none. Invisible layers are left out.
+4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score. A component only counts with proof, which is an exact text or a link, and each of its elements needs proof in it or enough equal values. Similar looks are not enough, because a wrong place is worse than none. A text or box that differs still belongs together if both sides have only this one left at the same place. Invisible layers are left out.
 5. `place` answers for each value:
    - **Found:** file, line, column, byte range and what stands there, whether the code has the design's value, the options of a prop, or the prop to add. If the component is used more than once, its name and number of uses are given.
    - **Not set:** the element is known, but nothing sets this there.
    - **Refused:** with the reason, such as no component, calculated, or more than one place. Ponte does not guess between places.
 
 Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` are not read. A component with more than one possible code match gets the one that fits best.
+
+### Suggesting Changes of the Source
+
+`ponte code change design.fig --repo FOLDER --node ID` shows a diff that could make the code look like the design. It is a suggestion to check, and nothing is written.
+
+- **What can change:** fixed texts, colors, corner radius and padding. All else is refused with a reason.
+- **How (`write`, writes no files):** only the value is replaced, and the formatting stays. A class becomes another one of the design system, or several if the sides differ. An option becomes another option of the same prop. A default becomes a prop on the element that lacks it. A CSS value keeps its unit, and a variable only becomes another variable. Values that the design system does not have are refused, and the nearest ones are named. Transparent colors are written as `rgba()` for old browsers.
+- **Check in memory:** each change is applied to a copy, and all components are read again. If any other value is seen to change, the change is refused. What the reader does not know, this check cannot see either.
+- **Told with the diff:** how often a shared component is used, values that only count in some states, other tokens with the same value, and layers that would no longer be like the design.
+
+Known mistakes, and why it does not write yet:
+- What overrides a value can be missed, such as `md:p-6`, `!p-2`, or a style calculated from a prop.
+- CSS is matched by the name of a class in the whole project, also in `.module.css` files.
+- The default colors are always those of Tailwind 2. Presets are not read, and configs of several packages are read as one.
+- A shared constant can recolor another component without a warning.
+- An option of a prop can be suggested for one value, such as the padding, although it also changes others, such as the shadow.
+- A text with other words is only matched if it stands alone between the same texts, but it can still be an unrelated one.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 
@@ -278,5 +295,5 @@ Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` a
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) suggests how texts, colors, corners and padding could change there, and writes nothing yet.
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

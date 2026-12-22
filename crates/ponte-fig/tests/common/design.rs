@@ -44,7 +44,7 @@ const ENUMS: [(&str, &[&str]); 12] = [
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 30] = [
+const FIELDS: [(&str, i32); 33] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -75,6 +75,9 @@ const FIELDS: [(&str, i32); 30] = [
     ("mask", BOOL),
     ("maskIsOutline", BOOL),
     ("maskType", FIRST_ENUM + 11),
+    ("cornerRadius", FLOAT),
+    ("stackHorizontalPadding", FLOAT),
+    ("stackVerticalPadding", FLOAT),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
