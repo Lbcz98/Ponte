@@ -39,6 +39,16 @@ impl DecodedPicture {
     }
 }
 
+impl LivePicture {
+    /// The picture of a layer that is `size` large, from [`crate::render_node_to_png`].
+    pub fn of_layer(png: &[u8], size: (f32, f32)) -> Option<Self> {
+        let image = images::deferred_from_encoded_data(Data::new_copy(png), None)?;
+        let image = image.make_raster_image(None, None)?;
+        let image = image.with_default_mipmaps().unwrap_or(image);
+        Some(Self { image, place: SkRect::from_wh(size.0, size.1), size })
+    }
+}
+
 impl From<DecodedPicture> for LivePicture {
     fn from(decoded: DecodedPicture) -> Self {
         Self { image: decoded.image.into_inner(), place: decoded.place, size: decoded.size }
@@ -46,6 +56,11 @@ impl From<DecodedPicture> for LivePicture {
 }
 
 impl LivePicture {
+    /// The component's size.
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
     /// Draws it in place of a copy that is `w` by `h`: from the same corner, or in the middle if it
     /// is the same shape in another size.
     pub(crate) fn draw(&self, canvas: &Canvas, (w, h): (f32, f32), paint: &Paint) {

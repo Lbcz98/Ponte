@@ -1743,7 +1743,7 @@ impl eframe::App for PonteApp {
             });
 
         self.conflict_bar(ui);
-        self.live.bar(ui);
+        self.live.bar(ui, &self.doc);
         egui::Panel::left("ponte_layers")
             .resizable(true)
             .default_size(240.0)
@@ -1759,6 +1759,12 @@ impl eframe::App for PonteApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(20, 20, 22)))
             .show(ui, |ui| self.canvas_area(ui, &ctx));
+        self.live.variants_window(&ctx, &self.doc, self.history_gen, |guid, scale| {
+            let clear = Color::new(0.0, 0.0, 0.0, 0.0);
+            let (images, glyphs) = (&mut self.image_cache, &mut self.glyph_cache);
+            let archive = Some(&mut self.archive);
+            render_node_to_png(&self.doc, archive, images, glyphs, guid, scale, clear).ok().map(|(png, _)| png)
+        });
 
         if self.dirty {
             ctx.request_repaint();

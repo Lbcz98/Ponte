@@ -7,9 +7,10 @@ use ponte_code::{
     DesignSystemWorkspace,
 };
 use ponte_core::{ComponentMatch, DesignNode, Guid, Result};
-use ponte_fig::{instance_texts, FigDocument, LibraryIndex};
+use ponte_fig::{instance_contents, FigDocument, LibraryIndex};
 use ponte_verify::Browser;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
 use crate::storybook::{by_component, BrokenStory, PictureOptions, Story, Storybook};
@@ -109,6 +110,9 @@ pub struct Link {
     pub status: LinkStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<Pick>,
+    /// The stories of the component that load.
+    #[serde(skip)]
+    pub stories: Vec<String>,
     /// How large the first pick is in the design and in the browser.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sizes: Option<Sizes>,
@@ -178,9 +182,10 @@ impl Catalog {
         self.broken.extend(broken.into_iter().map(|b| (b.id, b.reason)));
     }
 
-    /// The stories whose details [`Catalog::links`] needs and does not have yet.
+    /// The stories whose details [`Catalog::links`] needs and does not have yet. Their details may
+    /// lead to others, so ask again until there are none.
     pub fn unknown(
-        &self,
+        &mut self,
         doc: &FigDocument,
         components: &[DesignComponent],
         ws: &mut DesignSystemWorkspace,
@@ -188,8 +193,63 @@ impl Catalog {
         let stories = by_component(&self.stories, ws);
         let found: BTreeSet<String> =
             components.iter().filter_map(|c| find_code(doc, c, ws)).map(|m| m.component_name).collect();
-        let ids = found.iter().filter_map(|name| stories.get(name)).flatten().map(|s| &s.id);
-        ids.filter(|id| !self.details.contains_key(*id) && !self.broken.contains_key(*id)).cloned().collect()
+        let mut ids: BTreeSet<&String> =
+            found.iter().filter_map(|name| stories.get(name)).flatten().map(|s| &s.id).collect();
+
+        // Props whose values are a list of another component, such as the names of its icons.
+        let mut borrowed: Vec<(String, String, Vec<Value>)> = Vec::new();
+        for (id, details) in self.details.iter().filter(|(id, _)| ids.contains(id)).collect::<Vec<_>>() {
+            for (name, prop) in &details.props {
+                let Some((component, theirs)) = prop.same_as(name) else {
+                    continue;
+                };
+                let owner = || stories.get(component).into_iter().flatten().map(|s| &s.id);
+                match owner().find_map(|id| self.details.get(id)?.props.get(theirs)) {
+                    // A story with another value shows that the lists differ.
+                    Some(found) if details.args.get(name).is_none_or(|own| found.options.contains(own)) => {
+                        borrowed.push((id.clone(), name.clone(), found.options.clone()));
+                    }
+                    Some(_) => {}
+                    None => ids.extend(owner()),
+                }
+            }
+        }
+        let is_new = |id: &&String| !self.details.contains_key(*id) && !self.broken.contains_key(*id);
+        let ids = ids.into_iter().filter(is_new).cloned().collect();
+        for (id, name, options) in borrowed {
+            if let Some(prop) = self.details.get_mut(&id).and_then(|d| d.props.get_mut(&name)) {
+                prop.options = options;
+            }
+        }
+        ids
+    }
+
+    /// Everything that is known of a story.
+    pub fn details(&self, story: &str) -> Option<&StoryDetails> {
+        self.details.get(story)
+    }
+
+    /// Asks for everything that [`Catalog::links`] needs.
+    pub fn load(
+        &mut self,
+        doc: &FigDocument,
+        components: &[DesignComponent],
+        storybook: &Storybook,
+        browser: &mut Browser,
+        ws: &mut DesignSystemWorkspace,
+    ) -> Result<()> {
+        loop {
+            let unknown = self.unknown(doc, components, ws);
+            if unknown.is_empty() {
+                return Ok(());
+            }
+            let (details, broken) = storybook.details(browser, &unknown)?;
+            self.add(details, broken);
+            // Every story counts as asked, or this would never end.
+            for id in unknown.into_iter().filter(|id| !self.details.contains_key(id)) {
+                self.broken.entry(id).or_insert_with(|| "Storybook knows nothing about it".into());
+            }
+        }
     }
 
     /// The code for every component, in the same order.
@@ -210,6 +270,7 @@ impl Catalog {
         stories: &BTreeMap<String, Vec<&Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
+        let mut ids = Vec::new();
         let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
@@ -222,6 +283,7 @@ impl Catalog {
                         let reason = why.unwrap_or_else(|| "its stories did not load".into());
                         (LinkStatus::Broken { component: m.component_name, reason }, Vec::new())
                     } else {
+                        ids = loaded.iter().map(|d| d.id.clone()).collect();
                         let picks = pick_stories(doc, component, &m, &loaded, ws);
                         (LinkStatus::Linked { component: m.component_name, reason: m.match_reason }, picks)
                     }
@@ -237,6 +299,7 @@ impl Catalog {
             count: component.uses.len(),
             status,
             picks,
+            stories: ids,
             sizes: None,
             suggestions,
         }
@@ -252,8 +315,7 @@ pub fn link_report(
     ws: &mut DesignSystemWorkspace,
 ) -> Result<Vec<Link>> {
     let mut catalog = Catalog::new(storybook.stories.clone());
-    let (details, broken) = storybook.details(browser, &catalog.unknown(doc, components, ws))?;
-    catalog.add(details, broken);
+    catalog.load(doc, components, storybook, browser, ws)?;
     let mut links = catalog.links(doc, components, ws);
     for link in &mut links {
         let first = link.picks.first().and_then(|p| Some((doc.get_node(&p.node)?, &p.choice)));
@@ -309,10 +371,13 @@ fn pick_stories(
         .into_iter()
         .filter_map(|(variants, uses)| {
             let first = uses[0];
+            let contents = doc.get_node(&first.guid).map(|n| instance_contents(doc, n));
+            let contents = contents.unwrap_or_default();
             let mut wanted = Wanted {
                 variants: variants.clone(),
                 props: BTreeMap::new(),
-                texts: doc.get_node(&first.guid).map(|n| instance_texts(doc, n)).unwrap_or_default(),
+                texts: contents.texts,
+                components: contents.components,
             };
             if let Some(rule) = rule {
                 let mapped: Vec<String> =

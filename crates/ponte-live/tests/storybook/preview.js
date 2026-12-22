@@ -5,13 +5,17 @@ const props = {
   isFocused: { type: { name: "boolean" } },
   size: { type: { name: "enum", value: ["sm", "lg"] }, options: ["sm", "lg"] },
   onPress: { type: { name: "function" } },
+  // Storybook does not say that these are the names of the other component.
+  iconName: { type: { name: "string" } },
 };
+const icon = { name: { type: { name: "string" }, options: ["back", "check"] } };
 const own = { title: "Example", isFocused: false, onPress: () => {} };
 const stories = {
   "components-button--default": { initialArgs: own, argTypes: props, moduleExport: {} },
   "components-button--broken": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
   "components-button--dot": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
   "components-button--moving": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
+  "components-icon--default": { initialArgs: { name: "back" }, argTypes: icon, moduleExport: {} },
 };
 
 const listeners = {};

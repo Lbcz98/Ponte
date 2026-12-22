@@ -14,7 +14,7 @@ mod common;
 use common::design::{write_fig, Node};
 use ponte_code::{CodeConnectRule, DesignSystemWorkspace};
 use ponte_core::{Guid, Rect};
-use ponte_fig::{instance_texts, FigDocument, LibraryIndex};
+use ponte_fig::{instance_contents, FigDocument, LibraryIndex};
 use ponte_live::{
     design_options, is_shown, link_report, suggested_config, CopyState, DesignComponent, LinkStatus,
     LivePage, Location, PictureOptions, Sizes, Storybook,
@@ -55,8 +55,10 @@ fn design(name: &str) -> FigDocument {
             named(12, 11, "TEXT", "Label").text("Label"),
             named(13, 10, "SYMBOL", "State=Focused, Size=Large, Shape=Round"),
             named(14, 13, "TEXT", "Label").text("Label"),
+            named(15, 13, "INSTANCE", "Glyph").copy_of(22, &[]),
             named(20, 1, "SYMBOL", "Lista de Cards"),
             named(21, 1, "SYMBOL", "Avatar"),
+            named(22, 1, "SYMBOL", "Basic / Check"),
             named(30, 1, "FRAME", "Screen").pair("size", 1920.0, 1080.0),
             named(31, 30, "INSTANCE", "Button").copy_of(13, &[(14, "Olá, coração")]).pair("size", 300.0, 48.0),
             named(32, 30, "INSTANCE", "Button").copy_of(13, &[]),
@@ -83,7 +85,7 @@ fn every_copy_gets_a_story_or_a_reason() {
     let Some((mut browser, storybook)) = launch() else { return };
     let doc = design("live-links");
     let copy = doc.get_node(&Guid::new(1, 31)).unwrap();
-    assert_eq!(instance_texts(&doc, copy), [("Label".to_string(), "Olá, coração".to_string())]);
+    assert_eq!(instance_contents(&doc, copy).texts, [("Label".to_string(), "Olá, coração".to_string())]);
     let options = design_options(&doc, copy);
     assert_eq!((options.window, options.width), ([1920, 1080], Some(300.0)));
     assert!(is_shown(&doc, copy));
@@ -99,7 +101,9 @@ fn every_copy_gets_a_story_or_a_reason() {
         .iter()
         .map(|p| (p.count, p.choice.story.as_str(), Value::Object(p.choice.args.clone())))
         .collect();
-    let focused = json!({ "isFocused": true, "size": "lg", "title": "Olá, coração" });
+    let focused = json!({
+        "iconName": "check", "isFocused": true, "size": "lg", "title": "Olá, coração",
+    });
     assert_eq!(
         picks,
         [
@@ -115,7 +119,8 @@ fn every_copy_gets_a_story_or_a_reason() {
     assert_eq!(button.picks[0].choice.unmatched, missing);
 
     let rest: Vec<_> = links[1..].iter().map(|l| (l.design.as_str(), &l.status)).collect();
-    assert_eq!(rest, [("Avatar", &LinkStatus::NoCode), ("Lista de Cards", &LinkStatus::NoCode)]);
+    let names = ["Avatar", "Basic / Check", "Lista de Cards"];
+    assert_eq!(rest, names.map(|name| (name, &LinkStatus::NoCode)));
     let config = suggested_config(&links);
     assert_eq!(config.rules.len(), 1);
     assert_eq!(config.rules[0].code_component, "CardList");
@@ -254,7 +259,7 @@ fn a_page_shows_the_components_of_a_folder_that_is_built_again() {
     let mut shown = Shown::new("live-page", folder.to_str().unwrap(), launch);
     shown.until("first pictures", |s| s.state(31) == CopyState::Live && s.state(33) == CopyState::Live);
     let ids: Vec<u32> = shown.page.copies().iter().map(|c| c.guid.local_id).collect();
-    assert_eq!(ids, [31, 32, 33, 34, 35], "without the hidden one");
+    assert_eq!(ids, [15, 31, 32, 33, 34, 35], "without the hidden one");
     assert_eq!(shown.height(31), Some(96.0));
     let sizes = shown.page.sizes(&shown.doc, shown.page.copy(Guid::new(1, 31)).unwrap()).unwrap();
     assert!(sizes.differ());
@@ -283,6 +288,52 @@ fn a_page_shows_the_components_of_a_folder_that_is_built_again() {
     let start = Instant::now();
     drop(shown);
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn variants_and_props_are_shown_without_changing_the_design() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-variants");
+    let mut shown = Shown::new("live-variants", folder.to_str().unwrap(), launch);
+    let copy = |id| Guid::new(1, id);
+    shown.until("first pictures", |s| s.state(33) == CopyState::Live);
+    assert_eq!(shown.height(33), Some(48.0));
+
+    // Another prop, and back.
+    let large = Map::from_iter([("size".to_string(), json!("lg"))]);
+    shown.page.change(copy(33), Some(("components-button--default".into(), large)));
+    assert_eq!((shown.state(33), shown.height(33)), (CopyState::Loading, Some(48.0)), "until the next one");
+    shown.until("the larger one", |s| s.state(33) == CopyState::Live && s.height(33) == Some(96.0));
+    assert!(shown.page.is_changed(shown.page.copy(copy(33)).unwrap()));
+    shown.page.design_changed();
+    shown.until("the same after edits", |s| s.state(33) == CopyState::Live);
+    assert_eq!(shown.height(33), Some(96.0));
+    shown.page.change(copy(33), None);
+    assert_eq!((shown.state(33), shown.height(33)), (CopyState::Live, Some(48.0)));
+    assert!(!shown.page.is_changed(shown.page.copy(copy(33)).unwrap()));
+
+    // Every variant of the component, also those that are not on the page.
+    assert!(shown.page.variants().is_none());
+    shown.page.show_variants(Some(copy(33)));
+    shown.until("all variants", |s| {
+        let variants = s.page.variants().map(|v| &v.copies);
+        variants.is_some_and(|v| v.iter().all(|c| s.page.state(c) == CopyState::Live))
+    });
+    let variants = shown.page.variants().unwrap();
+    let guids: Vec<_> = variants.copies.iter().map(|c| c.guid).collect();
+    assert_eq!((variants.set.name.as_str(), guids), ("Button", vec![copy(11), copy(13)]));
+    let lines = variants.differences.lines();
+    let lines: Vec<_> = lines.iter().map(|(what, which)| (*what, which.as_str())).collect();
+    // The broken story loads, but only draws with another title.
+    let stories = "Broken, Dot, Moving";
+    assert_eq!(
+        lines,
+        [("Only in the design", "Shape = Round"), ("Only in the code", "size = sm"), ("Stories like no variant", stories)]
+    );
+    shown.page.show_variants(None);
+    assert!(shown.page.variants().is_none());
+    drop(shown);
     fs::remove_dir_all(&folder).unwrap();
 }
 

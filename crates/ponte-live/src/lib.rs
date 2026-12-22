@@ -9,6 +9,7 @@ mod matching;
 mod page;
 mod serve;
 mod storybook;
+mod variants;
 mod worker;
 
 pub use links::{
@@ -16,7 +17,8 @@ pub use links::{
     Link, LinkStatus, Pick, Sizes, Suggestion,
 };
 pub use matching::{choose, Choice, Prop, StoryDetails, Wanted};
-pub use page::{CopyState, LiveCopy, LivePage, Update};
+pub use page::{CopyState, LiveCopy, LivePage, LiveVariants, Update};
+pub use variants::{variant_title, Differences, VariantSet};
 pub use storybook::{
     by_component, BrokenStory, Location, Picture, PictureOptions, Shot, Story, Storybook,
 };

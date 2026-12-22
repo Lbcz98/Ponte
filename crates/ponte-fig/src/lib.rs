@@ -15,8 +15,8 @@ pub use diff::{diff_documents, diff_subtrees, DesignDiff, NodeFieldDiff};
 pub use evidence::export_chroma_evidence;
 pub use instance::{
     apply_override_chain_with_props, apply_overrides, apply_overrides_with_props,
-    child_override_id, instance_texts, layer_component_props, ComponentPropMap, EffectiveProps,
-    InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
+    child_override_id, instance_contents, layer_component_props, ComponentPropMap, EffectiveProps,
+    InstanceContents, InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
 };
 pub use library::{LibraryIndex, LibrarySymbolEntry, ResolvedInstance};
 pub use scene::{sanitize_node, FigDocument, LoadTimings, MeasurementResult, OutlineItem};
