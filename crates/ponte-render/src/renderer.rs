@@ -2190,6 +2190,23 @@ mod tests {
     }
 
     #[test]
+    fn spaces_are_not_letters_that_failed() {
+        let glyph = |blob_index| ponte_core::GlyphRun {
+            blob_index,
+            x: 0.0,
+            y: 10.0,
+            font_size: 10.0,
+            rotation: 0.0,
+        };
+        let mut text = shape(1, 0, "TEXT", 0.0, 40.0);
+        text.fills.push(WHITE);
+        // A letter, a space, a broken shape and one that is not in the file.
+        text.derived_glyphs = [0, 1, 2, 9].map(glyph).to_vec();
+        let (_, stats) = view(vec![text], vec![square_blob(1.0), Vec::new(), vec![1, 0]]);
+        assert_eq!(stats.glyph_failures, 2);
+    }
+
+    #[test]
     fn masks_let_through_as_much_as_they_are_opaque_or_bright() {
         let stop = |position, color| ponte_core::ColorStop { position, color };
         // Hard edge in the middle: the left half is one colour, the right half the other.

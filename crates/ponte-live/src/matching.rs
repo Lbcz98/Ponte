@@ -145,6 +145,17 @@ fn typed(prop: &Prop, own: Option<&Value>, value: &str) -> Option<Value> {
     }
 }
 
+/// Whether the story's name says that it shows `value`, as "With Icon" does for `Icon`.
+fn is_named_after(story: &StoryDetails, value: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        words.map(stem).collect()
+    };
+    let (name, wanted) = (words(&story.name), words(value));
+    key(value) == key(&story.name)
+        || !wanted.is_empty() && wanted.iter().all(|word| name.contains(word))
+}
+
 struct Attempt {
     choice: Choice,
     rank: (bool, usize, bool, usize),
@@ -193,7 +204,7 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
         );
         if let (Some((name, value)), None) = (accepting.next(), accepting.next()) {
             args.entry(name).or_insert(value);
-        } else if key(value) != key(&story.name) {
+        } else if !is_named_after(story, value) {
             unmatched.insert(property.clone(), value.clone());
         }
     }
@@ -321,6 +332,20 @@ mod tests {
         assert_eq!((focused.story.as_str(), args(&focused)), ("b--plain", json!({ "isFocused": true })));
         let round = choose(&wanted(&[("Shape", "Round")]), &stories).unwrap();
         assert_eq!((round.story.as_str(), round.unmatched.len()), ("b--round", 0));
+    }
+
+    #[test]
+    fn a_story_is_found_by_a_word_in_its_name() {
+        let stories = [
+            story("b--default", "Default", json!({ "title": "A", "isFocused": false })),
+            story("b--with-picture", "With Picture", json!({ "title": "A", "isFocused": false })),
+            story("b--focused-picture", "Focused Picture", json!({ "title": "A", "isFocused": true })),
+        ];
+        let pick = |v: &[(&str, &str)]| choose(&wanted(v), &stories).unwrap();
+        assert_eq!(pick(&[("Style", "Picture"), ("Focus", "off")]).story, "b--with-picture");
+        assert_eq!(pick(&[("Style", "Picture"), ("Focus", "on")]).story, "b--focused-picture");
+        let other = pick(&[("Style", "Pictures Only"), ("Focus", "off")]);
+        assert_eq!((other.story.as_str(), other.unmatched.len()), ("b--default", 1));
     }
 
     #[test]
