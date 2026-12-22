@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -868,6 +868,16 @@ pub enum CssBaseline {
     Modern,
 }
 
+/// What the project's Tailwind generates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailwindRules {
+    /// Whether classes such as `w-[13px]` work: Tailwind 3 and later, or 2 in JIT mode.
+    pub arbitrary_values: bool,
+    /// Sections of the theme that the project replaces, so Tailwind's own steps do not exist.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformRules {
     pub css_baseline: CssBaseline,
@@ -878,6 +888,9 @@ pub struct PlatformRules {
     pub modes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_backdrop: Option<String>,
+    /// `None` when no Tailwind configuration was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailwind: Option<TailwindRules>,
 }
 
 impl Default for PlatformRules {
@@ -889,6 +902,7 @@ impl Default for PlatformRules {
             root_scale: Vec::new(),
             modes: vec!["default".to_string()],
             picture_backdrop: None,
+            tailwind: None,
         }
     }
 }

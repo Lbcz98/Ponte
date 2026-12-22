@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -6,10 +6,12 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use ponte_core::{DesignToken, Result, TokenCategory, TokenTier};
+use ponte_core::{DesignToken, Result, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
+use super::root_size::{self, RootSizes};
 use crate::guard::{is_inside, parse_bounded};
+use crate::matcher::parse_dimension_px;
 use crate::workspace::DesignSystemWorkspace;
 
 fn key_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -93,15 +95,20 @@ fn find_module_exports_object<'a>(body: &'a [Statement<'a>]) -> Option<&'a Objec
     None
 }
 
-fn tw_category_and_prefix(section: &str) -> (TokenCategory, &'static str) {
+pub(crate) fn tw_category_and_prefix(section: &str) -> (TokenCategory, &'static str) {
     match section {
         "colors" => (TokenCategory::Color, "bg-"),
         "borderRadius" => (TokenCategory::Radius, "rounded-"),
         "width" => (TokenCategory::Size, "w-"),
         "height" => (TokenCategory::Size, "h-"),
+        "minWidth" => (TokenCategory::Size, "min-w-"),
+        "maxWidth" => (TokenCategory::Size, "max-w-"),
         "minHeight" => (TokenCategory::Size, "min-h-"),
         "maxHeight" => (TokenCategory::Size, "max-h-"),
         "padding" => (TokenCategory::Spacing, "p-"),
+        "margin" => (TokenCategory::Spacing, "m-"),
+        "gap" => (TokenCategory::Spacing, "gap-"),
+        "inset" => (TokenCategory::Spacing, "inset-"),
         "spacing" => (TokenCategory::Spacing, "space-"),
         "fontSize" => (TokenCategory::FontSize, "text-"),
         _ => (TokenCategory::Other, ""),
@@ -199,16 +206,141 @@ fn extract_tw_entries(
     }
 }
 
-fn parse_tailwind_src(src: &str, path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+/// What all Tailwind configurations of a repository say together.
+#[derive(Default)]
+struct TailwindConfigs {
+    /// The lowest major version in a `package.json`.
+    version: Option<u32>,
+    /// For each configuration with settings of its own: JIT mode, and options that only exist
+    /// in Tailwind 2.
+    modes: Vec<(bool, bool)>,
+    replaced: BTreeSet<String>,
+    screens: HashMap<String, f32>,
+}
+
+impl TailwindConfigs {
+    fn read(&mut self, config: &ObjectExpression<'_>) {
+        let (mut jit, mut v2, mut shares) = (false, false, false);
+        for prop in &config.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                shares = true;
+                continue;
+            };
+            let Some(name) = key_name(&p.key) else {
+                continue;
+            };
+            match name.as_str() {
+                "presets" => shares = true,
+                "mode" => jit = matches!(&p.value, Expression::StringLiteral(s) if s.value.as_str() == Some("jit")),
+                "purge" | "variants" => v2 = true,
+                "theme" => {
+                    if let Some(theme) = unwrap_obj_expr(&p.value) {
+                        self.read_theme(theme);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A configuration built on another one has that one's mode.
+        if jit || v2 || !shares {
+            self.modes.push((jit, v2));
+        }
+    }
+
+    fn read_theme(&mut self, theme: &ObjectExpression<'_>) {
+        for prop in &theme.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let Some(name) = key_name(&p.key) else {
+                continue;
+            };
+            let section = unwrap_obj_expr(&p.value);
+            match (name.as_str(), section) {
+                ("screens", Some(screens)) => self.read_screens(screens),
+                ("extend", Some(extend)) => {
+                    for prop in &extend.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = prop
+                            && key_name(&p.key).as_deref() == Some("screens")
+                            && let Some(screens) = unwrap_obj_expr(&p.value)
+                        {
+                            self.read_screens(screens);
+                        }
+                    }
+                }
+                _ => {
+                    self.replaced.insert(name);
+                }
+            }
+        }
+    }
+
+    fn read_screens(&mut self, screens: &ObjectExpression<'_>) {
+        for prop in &screens.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let value = match &p.value {
+                Expression::ObjectExpression(range) => range.properties.iter().find_map(|r| match r {
+                    ObjectPropertyKind::ObjectProperty(r) if key_name(&r.key).as_deref() == Some("min") => {
+                        Some(&r.value)
+                    }
+                    _ => None,
+                }),
+                other => Some(other),
+            };
+            if let (Some(name), Some(Expression::StringLiteral(value))) = (key_name(&p.key), value)
+                && let Some(px) = value.value.as_str().and_then(|v| parse_dimension_px(v, 16.0))
+            {
+                self.screens.insert(name, px);
+            }
+        }
+    }
+
+    fn rules(self) -> Option<TailwindRules> {
+        if self.modes.is_empty() {
+            return None;
+        }
+        let old = |v2: bool| self.version.map_or(v2, |v| v < 3);
+        Some(TailwindRules {
+            arbitrary_values: self.modes.iter().all(|&(jit, v2)| jit || !old(v2)),
+            replaced: self.replaced,
+        })
+    }
+}
+
+/// The major version of Tailwind that a `package.json` asks for.
+fn tailwind_version(path: &Path) -> Option<u32> {
+    let package: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    ["dependencies", "devDependencies", "peerDependencies"].iter().find_map(|kind| {
+        let range = package[kind]["tailwindcss"].as_str()?;
+        let digits = range.trim_start_matches(|c: char| !c.is_ascii_digit());
+        digits.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    })
+}
+
+fn parse_tailwind_src(
+    src: &str,
+    path: &Path,
+    root: &Path,
+    workspace: &mut DesignSystemWorkspace,
+    configs: &mut TailwindConfigs,
+) {
     let parsed = parse_bounded(src, || {
-        extract_tailwind(src, path, root, workspace);
+        extract_tailwind(src, path, root, workspace, configs);
     });
     if parsed.is_none() {
         eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
     }
 }
 
-fn extract_tailwind(src: &str, path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+fn extract_tailwind(
+    src: &str,
+    path: &Path,
+    root: &Path,
+    workspace: &mut DesignSystemWorkspace,
+    configs: &mut TailwindConfigs,
+) {
     let alloc = Allocator::default();
     let st = SourceType::from_path(path).unwrap_or_default();
     let parsed = Parser::new(&alloc, src, st).parse();
@@ -216,6 +348,7 @@ fn extract_tailwind(src: &str, path: &Path, root: &Path, workspace: &mut DesignS
     let Some(root_obj) = find_module_exports_object(&parsed.program.body) else {
         return;
     };
+    configs.read(root_obj);
 
     let rel = path
         .strip_prefix(root)
@@ -271,11 +404,16 @@ fn extract_tailwind(src: &str, path: &Path, root: &Path, workspace: &mut DesignS
     }
 }
 
-fn parse_tailwind_config(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+fn parse_tailwind_config(
+    path: &Path,
+    root: &Path,
+    workspace: &mut DesignSystemWorkspace,
+    configs: &mut TailwindConfigs,
+) {
     let Ok(src) = fs::read_to_string(path) else {
         return;
     };
-    parse_tailwind_src(&src, path, root, workspace);
+    parse_tailwind_src(&src, path, root, workspace, configs);
 }
 
 fn strip_css_comments(src: &str) -> String {
@@ -386,7 +524,8 @@ fn is_global_rule(selector: &str) -> bool {
             .any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host" | "*"))
 }
 
-fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) {
+fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) -> RootSizes {
+    let mut root_sizes = RootSizes::default();
     let cleaned = strip_css_comments(src);
     let mut rules: Vec<&str> = Vec::new();
     for (piece, end) in split_css_decls(&cleaned) {
@@ -413,11 +552,14 @@ fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) {
                     dark: rules.iter().any(|r| r.to_ascii_lowercase().contains("dark")),
                 });
             }
+        } else {
+            root_sizes.read(trimmed, &rules);
         }
         if end == b'}' {
             rules.pop();
         }
     }
+    root_sizes
 }
 
 /// Code that uses `var(--x)` gets the value of the default theme, so that is the only value a
@@ -447,16 +589,16 @@ fn add_css_tokens(vars: Vec<CssVar>, workspace: &mut DesignSystemWorkspace) {
     }
 }
 
-fn scan_css_custom_props(path: &Path, root: &Path, vars: &mut Vec<CssVar>) {
+fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>) -> RootSizes {
     let Ok(src) = fs::read_to_string(path) else {
-        return;
+        return RootSizes::default();
     };
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    scan_css_src(&src, &rel, vars);
+    scan_css_src(&src, &rel, vars)
 }
 
 /// Generic repository scanner extracting Tailwind v2/v3 theme tokens and CSS custom properties.
@@ -471,6 +613,8 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     workspace.sources.push(format!("repo:{}", root.display()));
     let real_root = fs::canonicalize(root)?;
     let mut css = Vec::new();
+    let mut root_sizes = Vec::new();
+    let mut configs = TailwindConfigs::default();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -504,12 +648,20 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
                 || fname.ends_with(".ts")
                 || fname.ends_with(".mts"))
         {
-            parse_tailwind_config(path, root, workspace);
+            parse_tailwind_config(path, root, workspace, &mut configs);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {
-            scan_css_custom_props(path, root, &mut css);
+            root_sizes.push(scan_css_file(path, root, &mut css));
+        } else if fname == "package.json"
+            && let Some(version) = tailwind_version(path)
+        {
+            configs.version = Some(configs.version.map_or(version, |v| v.min(version)));
         }
     }
     add_css_tokens(css, workspace);
+    root_size::apply(root_sizes, &configs.screens, workspace);
+    if workspace.platform.tailwind.is_none() {
+        workspace.platform.tailwind = configs.rules();
+    }
     crate::code_connect::try_load_default_code_connect(root, workspace)?;
     Ok(())
 }
@@ -539,7 +691,7 @@ const config = {
 export default config;
 "##;
         let mut ws = DesignSystemWorkspace::new();
-        parse_tailwind_src(src, Path::new("tailwind.config.ts"), Path::new("."), &mut ws);
+        parse_tailwind_src(src, Path::new("tailwind.config.ts"), Path::new("."), &mut ws, &mut TailwindConfigs::default());
         assert!(ws.tokens.iter().any(|t| {
             t.tailwind_class.as_deref() == Some("bg-brand") && t.value == "#0055ff"
         }));
@@ -576,6 +728,80 @@ export default config;
         assert!(ws.tokens.iter().any(|t| {
             t.css_var.as_deref() == Some("--font-size-lg") && t.category == TokenCategory::FontSize
         }));
+    }
+
+    /// A small repository with these files.
+    fn repo(name: &str, files: &[(&str, &str)]) -> DesignSystemWorkspace {
+        let root = std::env::temp_dir().join(format!("ponte-repo-{name}-{}", std::process::id()));
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut ws = DesignSystemWorkspace::new();
+        let result = load_generic_repo(&root, &mut ws);
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+        ws
+    }
+
+    #[test]
+    fn root_sizes_and_tailwind_rules_come_from_the_project() {
+        let app = "module.exports = { purge: [], theme: {
+            screens: { desk: '1280px', wall: { min: '1920px' } },
+            padding: { card: '1rem' },
+            extend: { width: { panel: '18.75rem' }, spacing: { gutter: '0.8125rem' }, minWidth: { row: '7rem' } },
+        } }";
+        let files = [
+            ("app/tailwind.config.cjs", app),
+            ("ui/tailwind.config.cjs", "module.exports = { ...require('../app/tailwind.config.cjs') }"),
+            ("app/package.json", r#"{ "devDependencies": { "tailwindcss": "^2.2.19" } }"#),
+            (
+                "app/base.css",
+                "@layer base { html { font-size: 16px; } .small, p { font-size: 4px }
+                 @screen wall { html, body { color: red; font-size: 24px } } }
+                 @media screen and (min-width: 3840px) { :root { font-size: 48px !important; } }
+                 @media (max-width: 300px) { html { font-size: 2px } }
+                 @media print { html { font-size: 3px } }",
+            ),
+            ("app/other.css", "html { font-size: 62.5% }"),
+        ];
+        let ws = repo("legacy", &files);
+        assert_eq!(ws.platform.root_font_size, 16.0);
+        assert_eq!(ws.platform.root_scale, [(1920, 24.0), (3840, 48.0)]);
+        assert_eq!(ws.platform.dimension_unit, "rem");
+        let tailwind = ws.platform.tailwind.clone().unwrap();
+        assert!(!tailwind.arbitrary_values);
+        assert_eq!(tailwind.replaced, BTreeSet::from(["padding".to_string()]));
+
+        let class = |prefix: &str, px: f32| crate::tailwind::tw_space(prefix, px, &ws);
+        assert_eq!(class("w", 16.0), "w-4");
+        assert_eq!(class("w", 300.0), "w-panel");
+        assert_eq!(class("h", 300.0), "h-[18.75rem]", "a width is no height");
+        assert_eq!(class("ml", -13.0), "-ml-gutter");
+        assert_eq!(class("max-h", 13.0), "max-h-gutter");
+        assert_eq!(class("min-w", 112.0), "min-w-row");
+        assert_eq!(class("max-w", 16.0), "max-w-[1rem]", "Tailwind 2 has no such step");
+        // The project replaced the steps for padding.
+        assert_eq!(class("px", 16.0), "px-card");
+        assert_eq!(class("p", 8.0), "p-[0.5rem]");
+    }
+
+    #[test]
+    fn brackets_work_in_jit_mode_and_since_tailwind_3() {
+        let brackets = |name: &str, config: &str, version: &str| {
+            let package = format!(r#"{{ "dependencies": {{ "tailwindcss": "{version}" }} }}"#);
+            let ws = repo(name, &[("tailwind.config.js", config), ("package.json", &package)]);
+            ws.platform.tailwind.unwrap().arbitrary_values
+        };
+        assert!(brackets("jit", "module.exports = { mode: 'jit', purge: [] }", "2.2.16"));
+        assert!(!brackets("v2", "module.exports = { theme: {} }", "~2.2.16"));
+        assert!(brackets("v3", "export default { content: [] }", "^3.4.1"));
+        // Without a version that can be read, `purge` tells.
+        assert!(!brackets("catalog", "module.exports = { purge: [] }", "catalog:"));
+        let ws = repo("percent", &[("a.css", "html { font-size: 62.5% }")]);
+        assert_eq!((ws.platform.root_font_size, ws.platform.tailwind), (10.0, None));
+        assert_eq!(ws.platform.dimension_unit, "px");
     }
 
     #[test]

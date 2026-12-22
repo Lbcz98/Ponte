@@ -6,6 +6,7 @@ mod guard;
 pub mod matcher;
 mod preview;
 pub mod resolver;
+mod tailwind;
 pub mod workspace;
 
 pub use adapters::chroma::load_chroma;

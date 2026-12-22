@@ -5,7 +5,8 @@ use ponte_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::box_model::{tw_space, write_box, NodeLookup};
+use crate::box_model::{write_box, NodeLookup};
+use crate::tailwind::{has_arbitrary_values, tw_space};
 use crate::matcher::{match_color, match_dimension};
 use crate::workspace::DesignSystemWorkspace;
 
@@ -38,6 +39,8 @@ pub(crate) struct Snippet<'w> {
     child_css: String,
     class_name: String,
     classes: Vec<String>,
+    /// Classes that the project's Tailwind would not generate.
+    missing_classes: Vec<String>,
     scale_notes: Vec<String>,
     token_matches: Vec<TokenMatch>,
     drift_warnings: Vec<String>,
@@ -52,6 +55,7 @@ impl<'w> Snippet<'w> {
             child_css: String::new(),
             class_name: class_name(&node.name),
             classes: Vec::new(),
+            missing_classes: Vec::new(),
             scale_notes: Vec::new(),
             token_matches: Vec::new(),
             drift_warnings: Vec::new(),
@@ -64,9 +68,11 @@ impl<'w> Snippet<'w> {
     }
 
     pub fn class(&mut self, class: impl Into<String>) {
-        let class = class.into();
-        if !class.is_empty() {
-            self.classes.push(class);
+        let arbitrary = has_arbitrary_values(self.ws);
+        for class in class.into().split_whitespace() {
+            let works = arbitrary || !class.contains("-[");
+            let list = if works { &mut self.classes } else { &mut self.missing_classes };
+            list.push(class.to_string());
         }
     }
 
@@ -78,12 +84,7 @@ impl<'w> Snippet<'w> {
 
     pub fn length(&mut self, property: &str, class: &str, px: f32) {
         self.css_line(&format!("{property}: {}", fmt_dim(px, self.ws)));
-        // Tailwind 2 has no spacing steps for minimum and maximum sizes.
-        self.class(if class.starts_with("min-") || class.starts_with("max-") {
-            format!("{class}-[{}]", fmt_dim(px, self.ws))
-        } else {
-            tw_space(class, px, self.ws)
-        });
+        self.class(tw_space(class, px, self.ws));
     }
 
     pub fn child_rule(&mut self, selector: &str, declaration: &str) {
@@ -440,6 +441,14 @@ pub fn generate_node_snippets(
         }
     });
 
+    if !out.missing_classes.is_empty() {
+        out.notes.push(format!(
+            "This project's Tailwind has no JIT mode, so classes with values in brackets do \
+             nothing. Use the CSS for what is left out: {}.",
+            out.missing_classes.join(" ")
+        ));
+    }
+
     NodeCodeSnippets {
         css_baseline: workspace.platform.css_baseline,
         css: out.css,
@@ -456,7 +465,7 @@ pub fn generate_node_snippets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ponte_core::{AutoLayout, AutoLayoutDirection, Guid, PlatformRules};
+    use ponte_core::{AutoLayout, AutoLayoutDirection, Guid, PlatformRules, TailwindRules};
 
     #[test]
     fn legacy_baseline_never_emits_forbidden_properties() {
@@ -468,6 +477,7 @@ mod tests {
             root_scale: vec![(1920, 24.0), (3840, 48.0)],
             modes: vec!["dark".into()],
             picture_backdrop: Some("#ffffff".into()),
+            tailwind: None,
         };
         let mut node = DesignNode::empty(Guid::new(1, 1), "FRAME");
         node.width = 240.0;
@@ -488,6 +498,22 @@ mod tests {
         assert!(!sn.css.contains(":has("), "CSS leaked :has()");
         assert!(sn.tailwind.contains("space-x-3"), "tailwind={}", sn.tailwind);
         assert!(!sn.scale_notes.is_empty());
+    }
+
+    #[test]
+    fn classes_that_need_jit_mode_are_left_out_with_a_note() {
+        let mut ws = DesignSystemWorkspace::new();
+        let mut node = DesignNode::empty(Guid::new(1, 1), "FRAME");
+        (node.width, node.height) = (13.0, 48.0);
+        let sn = generate_node_snippets(&node, &|_| None, None, &ws);
+        assert!(sn.tailwind.contains("w-[13px]"), "{}", sn.tailwind);
+
+        ws.platform.tailwind =
+            Some(TailwindRules { arbitrary_values: false, replaced: Default::default() });
+        let sn = generate_node_snippets(&node, &|_| None, None, &ws);
+        assert_eq!(sn.tailwind, "h-12");
+        assert!(sn.css.contains("width: 13px;"), "{}", sn.css);
+        assert!(sn.layout_notes[0].contains("JIT") && sn.layout_notes[0].contains("w-[13px]"));
     }
 
     #[test]
