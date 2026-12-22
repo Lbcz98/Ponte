@@ -13,7 +13,7 @@ mod figma;
 mod measure;
 mod tree;
 
-use ponte_core::{Guid, LayoutMode};
+use ponte_core::{AutoLayout, AutoLayoutDirection, Guid, LayoutMode};
 use serde::Serialize;
 
 pub use audit::{audit, AuditMismatch, AuditReport, UnspecifiedAxes};
@@ -29,7 +29,8 @@ pub enum LayoutEdit {
     /// The node's text or text style changed, so it has to be measured again.
     Text(Guid),
     /// Give the node this size. The [`LayoutTree`] must still hold the size from before the
-    /// resize. A fill or stretch axis keeps following its parent: clear it first to detach it.
+    /// resize. An axis that fills its parent or hugs its content keeps doing so: change that
+    /// setting first to detach it.
     Resize {
         guid: Guid,
         width: f32,
@@ -67,6 +68,16 @@ pub struct LayoutResult {
     pub changes: Vec<GeometryChange>,
     /// Containers left as stored because their layout type is not supported (grid).
     pub unsupported: Vec<Guid>,
+}
+
+/// Whether an auto-layout container's size on `axis` (0 is x, 1 is y) follows its content.
+pub fn hugs_axis(layout: &AutoLayout, axis: usize) -> bool {
+    layout.direction != AutoLayoutDirection::Grid && figma::hugs(layout, axis)
+}
+
+/// Whether `axis` (0 is x, 1 is y) is the one the container places its children along.
+pub fn is_main_axis(layout: &AutoLayout, axis: usize) -> bool {
+    figma::main_axis(layout) == axis
 }
 
 impl LayoutResult {

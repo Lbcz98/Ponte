@@ -42,6 +42,9 @@ pub enum PonteError {
     #[error("Limit exceeded: {0}")]
     LimitExceeded(String),
 
+    #[error("Invalid .ponte document: {0}")]
+    Document(String),
+
     #[error("Render error: {0}")]
     Render(String),
 
@@ -65,6 +68,7 @@ impl PonteError {
             Self::Unsupported(_) => "PONTE_UNSUPPORTED",
             Self::InvalidArgument(_) => "PONTE_INVALID_ARGUMENT",
             Self::LimitExceeded(_) => "PONTE_LIMIT_EXCEEDED",
+            Self::Document(_) => "PONTE_DOCUMENT",
             Self::Render(_) => "PONTE_RENDER",
             Self::Internal(_) => "PONTE_INTERNAL",
         }
@@ -78,6 +82,7 @@ impl PonteError {
             Self::NodeNotFound(_) => Some("Call ponte_get_outline or ponte_find_nodes to list valid GUIDs."),
             Self::AssetNotFound(_) => Some("Verify the node has vector geometry or a referenced embedded media hash."),
             Self::InvalidArgument(_) => Some("Check tool argument names, types, and allowed values."),
+            Self::Document(_) => Some("If the .fig moved or was exported again, name it explicitly with --fig."),
             Self::LimitExceeded(_) => Some("Reduce input size, depth, or limit and retry."),
             _ => None,
         }

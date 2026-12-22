@@ -134,6 +134,16 @@ impl FigArchive {
         }
     }
 
+    /// CRC-32 of `canvas.fig` from the archive index, which identifies a revision of the design
+    /// without reading it.
+    pub fn canvas_crc32(&mut self) -> Result<u32> {
+        let entry = self
+            .archive
+            .by_name("canvas.fig")
+            .map_err(|e| PonteError::FigArchive(format!("Missing canvas.fig: {e}")))?;
+        Ok(entry.crc32())
+    }
+
     pub fn read_canvas_fig(&mut self) -> Result<Vec<u8>> {
         const MAX_CANVAS_FIG_BYTES: u64 = 512 * 1024 * 1024;
         const MAX_ZIP_PREALLOC: usize = 4 * 1024 * 1024;

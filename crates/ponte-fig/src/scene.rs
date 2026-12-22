@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -302,6 +302,44 @@ impl FigDocument {
         self.guid_to_idx.get(guid).map(|&i| &self.nodes[i])
     }
 
+    /// Transform from the node's parent space to page space.
+    pub fn parent_world_transform(&self, guid: &Guid) -> Matrix2D {
+        let mut world = Matrix2D::identity();
+        let mut cur = self.get_node(guid).and_then(|n| n.parent);
+        for _ in 0..256 {
+            let Some(node) = cur.and_then(|g| self.get_node(&g)) else {
+                break;
+            };
+            if matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT") {
+                break;
+            }
+            world = node.transform.multiply(world);
+            cur = node.parent;
+        }
+        world
+    }
+
+    /// Recompute `abs_bounds` for the subtree at `guid` after its geometry changed.
+    pub fn refresh_abs_bounds(&mut self, guid: &Guid) {
+        let mut visited = HashSet::new();
+        let mut stack = vec![(*guid, self.parent_world_transform(guid))];
+        while let Some((g, parent_xf)) = stack.pop() {
+            let Some(&idx) = self.guid_to_idx.get(&g) else {
+                continue;
+            };
+            if !visited.insert(g) {
+                continue;
+            }
+            let node = &mut self.nodes[idx];
+            let world = match node.node_type.as_str() {
+                "CANVAS" | "DOCUMENT" => Matrix2D::identity(),
+                _ => parent_xf.multiply(node.transform),
+            };
+            node.abs_bounds = world.transform_rect(node.width, node.height);
+            stack.extend(node.children.iter().map(|c| (*c, world)));
+        }
+    }
+
     pub fn visible_pages(&self) -> Vec<&DesignNode> {
         self.pages.iter().map(|&i| &self.nodes[i]).collect()
     }
@@ -552,7 +590,8 @@ fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
     }
 }
 
-fn sanitize_node(node: &mut DesignNode) {
+/// Replace values that cannot be drawn or laid out (non-finite, negative sizes, bad opacity).
+pub fn sanitize_node(node: &mut DesignNode) {
     let nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     node.opacity = if node.opacity.is_finite() {
         node.opacity.clamp(0.0, 1.0)

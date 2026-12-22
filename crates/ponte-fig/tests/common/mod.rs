@@ -1,6 +1,8 @@
 //! Writers for synthetic `.fig` files.
 #![allow(dead_code)]
 
+pub mod design;
+
 use std::path::PathBuf;
 
 pub fn encode_varuint(mut v: u32, out: &mut Vec<u8>) {

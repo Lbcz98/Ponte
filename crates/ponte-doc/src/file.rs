@@ -1,0 +1,381 @@
+//! The `.ponte` file: a readable JSON list of what differs from the original design. It refers to
+//! the `.fig` instead of copying it, so it stays small and works with plain-text diffs.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use ponte_core::{AutoLayout, CornerRadii, DesignNode, Guid, LayoutChild, Paint, PonteError, Result};
+use ponte_fig::{sanitize_node, FigArchive, FigDocument};
+use ponte_layout::TextMeasurer;
+use serde::{Deserialize, Serialize};
+
+use crate::document::Document;
+
+pub const DOCUMENT_EXTENSION: &str = "ponte";
+const FORMAT: &str = "ponte";
+const VERSION: u32 = 1;
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The `.fig` a document is based on.
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    path: PathBuf,
+    canvas_crc32: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Header {
+    format: String,
+    version: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedDocument {
+    format: String,
+    version: u32,
+    source: SavedSource,
+    layers: Vec<NodePatch>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSource {
+    /// Relative to the `.ponte` file.
+    path: PathBuf,
+    /// Checksum of the design data, as 8 hex digits.
+    canvas_crc32: String,
+}
+
+/// The current values of a layer's edited properties.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct NodePatch {
+    guid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    y: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corner_radii: Option<CornerRadii>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fills: Option<Vec<Paint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_auto_resize: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_layout: Option<AutoLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_child: Option<LayoutChild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<String>>,
+}
+
+fn auto_resize(node: &DesignNode) -> Option<&String> {
+    node.text_style.as_ref().and_then(|s| s.auto_resize.as_ref())
+}
+
+impl NodePatch {
+    fn between(base: &DesignNode, node: &DesignNode) -> Self {
+        fn changed<T: PartialEq + Clone>(old: &T, new: &T) -> Option<T> {
+            (old != new).then(|| new.clone())
+        }
+        Self {
+            guid: node.guid.to_string(),
+            x: changed(&base.transform.m02, &node.transform.m02),
+            y: changed(&base.transform.m12, &node.transform.m12),
+            width: changed(&base.width, &node.width),
+            height: changed(&base.height, &node.height),
+            visible: changed(&base.visible, &node.visible),
+            opacity: changed(&base.opacity, &node.opacity),
+            corner_radii: changed(&base.corner_radii, &node.corner_radii),
+            fills: changed(&base.fills, &node.fills),
+            text: changed(&base.text, &node.text).flatten(),
+            text_auto_resize: changed(&auto_resize(base), &auto_resize(node))
+                .flatten()
+                .cloned(),
+            auto_layout: changed(&base.auto_layout, &node.auto_layout).flatten(),
+            layout_child: changed(&base.layout_child, &node.layout_child),
+            children: changed(&base.children, &node.children)
+                .map(|c| c.iter().map(Guid::to_string).collect()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self
+            == Self {
+                guid: self.guid.clone(),
+                ..Self::default()
+            }
+    }
+
+    fn apply(&self, node: &mut DesignNode) {
+        fn set<T: Clone>(target: &mut T, value: &Option<T>) {
+            if let Some(v) = value {
+                *target = v.clone();
+            }
+        }
+        set(&mut node.transform.m02, &self.x);
+        set(&mut node.transform.m12, &self.y);
+        set(&mut node.width, &self.width);
+        set(&mut node.height, &self.height);
+        set(&mut node.visible, &self.visible);
+        set(&mut node.opacity, &self.opacity);
+        set(&mut node.corner_radii, &self.corner_radii);
+        set(&mut node.fills, &self.fills);
+        set(&mut node.layout_child, &self.layout_child);
+        if self.text.is_some() {
+            node.text = self.text.clone();
+        }
+        if self.text_auto_resize.is_some() {
+            node.text_style.get_or_insert_default().auto_resize = self.text_auto_resize.clone();
+        }
+        if self.auto_layout.is_some() {
+            node.auto_layout = self.auto_layout.clone();
+        }
+        // Only an order of the children the design has makes sense.
+        if let Some(ref children) = self.children
+            && let Ok(order) = children.iter().map(|c| c.parse()).collect::<Result<Vec<Guid>>>()
+            && order.len() == node.children.len()
+            && order.iter().collect::<BTreeSet<_>>() == node.children.iter().collect()
+        {
+            node.children = order;
+        }
+        sanitize_node(node);
+    }
+}
+
+pub struct Opened {
+    pub document: Document,
+    pub archive: FigArchive,
+    /// Edited layers that the design no longer has. Their edits are kept in the `.ponte` file.
+    pub missing: Vec<Guid>,
+}
+
+fn invalid(path: &Path, why: impl std::fmt::Display) -> PonteError {
+    PonteError::Document(format!("{}: {why}", path.display()))
+}
+
+fn is_document(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(DOCUMENT_EXTENSION))
+}
+
+impl Document {
+    /// Open a `.ponte` document, or a `.fig` as a new document. `fig` names the design to use
+    /// instead of the one the `.ponte` refers to, which also accepts a newer export of it.
+    pub fn open(path: &Path, fig: Option<&Path>, measurer: Box<dyn TextMeasurer>) -> Result<Opened> {
+        if !is_document(path) {
+            if fig.is_some() {
+                return Err(PonteError::InvalidArgument(
+                    "a replacement .fig can only be given for a .ponte document".into(),
+                ));
+            }
+            let (document, archive) = open_source(path, None, measurer)?;
+            return Ok(Opened {
+                document,
+                archive,
+                missing: Vec::new(),
+            });
+        }
+
+        let saved = read(path)?;
+        let (source, expected) = match fig {
+            Some(fig) => (fig.to_path_buf(), None),
+            None => {
+                let dir = path.parent().unwrap_or(Path::new(""));
+                let crc = u32::from_str_radix(&saved.source.canvas_crc32, 16)
+                    .map_err(|_| invalid(path, "the source checksum is malformed"))?;
+                (dir.join(&saved.source.path), Some(crc))
+            }
+        };
+        let (mut document, archive) = open_source(&source, expected, measurer).map_err(|e| match e {
+            PonteError::Io(e) => invalid(path, format!("cannot open {}: {e}", source.display())),
+            e => e,
+        })?;
+
+        let mut touched = BTreeSet::new();
+        let mut missing = Vec::new();
+        for patch in saved.layers {
+            let guid: Guid = patch.guid.parse()?;
+            match document.node_mut(guid) {
+                Some(node) => {
+                    patch.apply(node);
+                    touched.insert(guid);
+                }
+                None => {
+                    missing.push(guid);
+                    document.orphans.insert(guid, patch);
+                }
+            }
+        }
+        document.refresh_layers(touched);
+        document.path = Some(path.to_path_buf());
+        Ok(Opened {
+            document,
+            archive,
+            missing,
+        })
+    }
+
+    /// Save to `path`, which must end in `.ponte`. An existing file is only replaced when the
+    /// document was opened from it or saved to it before.
+    pub fn save(&mut self, path: &Path) -> Result<()> {
+        if !is_document(path) {
+            return Err(PonteError::InvalidArgument(format!(
+                "{}: the file name must end in .{DOCUMENT_EXTENSION}",
+                path.display()
+            )));
+        }
+        if self.path.as_deref() != Some(path) && fs::symlink_metadata(path).is_ok() {
+            return Err(PonteError::InvalidArgument(format!(
+                "{} already exists",
+                path.display()
+            )));
+        }
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| PonteError::Unsupported("saving a design that has no .fig file".into()))?;
+
+        let mut layers = self.orphans.clone();
+        for (guid, base) in &self.base {
+            if let Some(node) = self.get_node(guid) {
+                let patch = NodePatch::between(base, node);
+                if !patch.is_empty() {
+                    layers.insert(*guid, patch);
+                }
+            }
+        }
+        let saved = SavedDocument {
+            format: FORMAT.into(),
+            version: VERSION,
+            source: SavedSource {
+                path: relative_to(path, &source.path)?,
+                canvas_crc32: format!("{:08x}", source.canvas_crc32),
+            },
+            layers: layers.into_values().collect(),
+        };
+        let mut text = serde_json::to_string_pretty(&saved)?;
+        text.push('\n');
+        replace_file(path, text.as_bytes())?;
+        self.path = Some(path.to_path_buf());
+        self.mark_saved();
+        Ok(())
+    }
+
+    /// Where to save: the current file, or a free name next to the `.fig`.
+    pub fn default_path(&self) -> Option<PathBuf> {
+        if self.path.is_some() {
+            return self.path.clone();
+        }
+        let fig = &self.source.as_ref()?.path;
+        let stem = fig.file_stem()?.to_string_lossy().into_owned();
+        (1..1000)
+            .map(|n| match n {
+                1 => format!("{stem}.{DOCUMENT_EXTENSION}"),
+                n => format!("{stem}-{n}.{DOCUMENT_EXTENSION}"),
+            })
+            .map(|name| fig.with_file_name(name))
+            .find(|p| fs::symlink_metadata(p).is_err())
+    }
+}
+
+fn open_source(
+    path: &Path,
+    expected_crc32: Option<u32>,
+    measurer: Box<dyn TextMeasurer>,
+) -> Result<(Document, FigArchive)> {
+    // Check the revision before decoding anything.
+    let canvas_crc32 = FigArchive::open(path)?.canvas_crc32()?;
+    if expected_crc32.is_some_and(|e| e != canvas_crc32) {
+        return Err(invalid(path, "the design changed since the edits were saved"));
+    }
+    let (fig, archive) = FigDocument::open_with_archive(path)?;
+    let mut document = Document::new(fig, measurer);
+    document.source = Some(Source {
+        path: fs::canonicalize(path)?,
+        canvas_crc32,
+    });
+    Ok((document, archive))
+}
+
+fn read(path: &Path) -> Result<SavedDocument> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(PonteError::LimitExceeded(format!(
+            "{} exceeds {MAX_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let header: Header = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+    if header.format != FORMAT {
+        return Err(invalid(path, "not a Ponte document"));
+    }
+    if header.version != VERSION {
+        return Err(invalid(
+            path,
+            format!("version {} needs a newer Ponte", header.version),
+        ));
+    }
+    serde_json::from_str(&text).map_err(|e| invalid(path, e))
+}
+
+/// `target` as seen from the directory of `document`. Absolute if they share no root.
+fn relative_to(document: &Path, target: &Path) -> Result<PathBuf> {
+    let dir = match document.parent() {
+        Some(d) if d != Path::new("") => d,
+        _ => Path::new("."),
+    };
+    let dir = fs::canonicalize(dir)?;
+    let shared = dir
+        .components()
+        .zip(target.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == 0 {
+        return Ok(target.to_path_buf());
+    }
+    let up = dir.components().skip(shared).map(|_| Component::ParentDir);
+    Ok(up.chain(target.components().skip(shared)).collect())
+}
+
+/// Write next to `path` first, so that a crash or a full disk cannot damage the existing file.
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.file_name().unwrap_or(OsStr::new("document"));
+    let mut temporary = OsStr::new(".").to_os_string();
+    temporary.push(name);
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, path)
+        });
+    if let Err(e) = written {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&temporary);
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}

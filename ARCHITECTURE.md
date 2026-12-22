@@ -29,6 +29,10 @@ ponte-cli  (binary: `ponte`)
   └── ponte-core    (zero workspace dependencies: IR types, errors, GUIDs, colors, evidence schema)
 
 ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-token Edit Mode)
+  ├── ponte-doc     (edits, undo, reflow after each edit, `.ponte` files)
+  │     ├── ponte-fig
+  │     ├── ponte-layout
+  │     └── ponte-core
   ├── ponte-render
   ├── ponte-fig
   ├── ponte-code
@@ -37,7 +41,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-doc` — edit commands, undo history, `.ponte` save/load, reflow after each edit
 - `ponte-lint` — pre-apply schema linter + post-layout geometry linter (collapse, overflow, clipping, contrast, overlap)
 - `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
 - `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
@@ -69,7 +72,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 `ponte-render` uses `skia-safe` (`0.159`, software rasterization only; Metal is deferred because its setup calls are `unsafe` and will need a small dedicated crate):
 
-- **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Falls back to system fonts (`textlayout`) after zero-token live text edits clear `derived_glyphs`.
+- **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Edited text falls back to system fonts, with the alignment and letter spacing of the layer.
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.
 - **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, broadcast placeholders for embedded video paints, drop/inner shadows, layer blur, and backdrop blur.
 - **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
@@ -81,19 +84,30 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **`Figma-Exact`:** starts at each edited node and climbs only while an ancestor's geometry depends on the result. Everything else keeps its stored geometry, and text is measured again only when its content or available width changed. Covers hugging, filling, min/max limits, wrapping, baseline and "Auto" spacing, out-of-flow children, constraints, rotated children, groups and strokes that take space.
 - **`CSS-Native`:** solves the whole tree as nested flexboxes with `taffy`. The mapping in `css.rs` is the one generated code is expected to follow.
 - **Known differences:** CSS keeps a filling child at least as large as its content, limits a hugging row that wraps to its parent's width, counts the natural width of filling text in a hugging column, collapses a hugging axis when every child fills it, and handles negative spacing next to an empty filling child differently. Outside these cases seeded random documents must agree within 0.5 px.
-- **Not covered yet:** grid containers are reported as unsupported and left as stored. Instances are sized from outside; reflowing their expanded content comes with `ponte-doc`. Per-side border weights are not decoded.
-- **Checking real files:** `ponte fig layout-check <file>` re-solves every visible container and compares it with the stored geometry. It prints GUIDs, layout settings and numbers only, never names or text. When a container has no sizing mode, its main axis hugs and its cross axis is fixed. A real file confirmed this: every such main axis fit its content exactly, and many cross axes did not. The report keeps counting both, so other files can be checked too.
+- **Not covered yet:** grid containers are reported as unsupported and left as stored. Instances are sized from outside; `ponte-doc` reflows their content. Per-side border weights are not decoded.
+- **Checking real files:** `ponte fig layout-check <file>` re-solves every visible container and compares it with the stored geometry. It prints GUIDs, layout settings and numbers only, never names or text. When a container has no sizing mode, its main axis hugs and its cross axis is fixed. A real file confirmed this: every such main axis fit its content exactly, and many cross axes did not. The report keeps counting both, so other files can be checked too. It also compares text measured on this machine with the sizes Figma stored, separately for fonts that are installed and fonts that are not.
+
+## Editable Documents (`ponte-doc`)
+
+A `Document` wraps a decoded `.fig` and is the only place that changes it. It depends on `ponte-core`, `ponte-fig` and `ponte-layout`; the font measurer is passed in.
+
+- **Edits:** `Edit` describes an outcome (move, resize, reorder, text, visibility, opacity, radius, fills, spacing, padding) and serializes to JSON, so the later agent tools can propose the same edits. Moving a child that auto-layout places is refused; it is reordered instead. Resizing an axis stops it from hugging or filling.
+- **Reflow:** every edit runs the `Figma-Exact` solver from the outermost layer, and the resulting geometry belongs to the same undo step.
+- **Undo:** a step is a list of property values that are swapped with the document's, so undo and redo are the same operation. A drag or slider movement (`edit_live`) becomes one step. History holds 500 steps.
+- **Glyphs and outlines:** Figma's precomputed glyphs and shapes are always derived again from the original layer, never from an earlier edit. Editing a value back restores exactly what Figma drew.
+- **Instances:** a resized instance is expanded into ordinary layers, solved, and written back as overrides. Editing a main component updates the instances that showed the old value. An instance with its own text or size keeps those, and its content is not laid out again until the instance itself is resized.
+- **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file, and never writes the `.fig`.
 
 ## Native Desktop Application (`ponte-app`)
 
-`ponte-app` wraps `ponte-fig`, `ponte-code`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
+`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
 
-- **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), DS `cssBaseline` pill, and live render timing badge.
+- **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), Save (`Cmd/Ctrl+S`, asks before closing with unsaved edits), DS `cssBaseline` pill, and live render timing badge.
 - **Layers Sidebar:** Searchable collapsible hierarchy tree with click-to-select and double-click zoom-to-fit.
-- **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag-to-move in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
+- **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag to move or reorder in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
 - **Right Inspector / Editor Panel:**
   - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
-  - *Edit mode:* Reversible zero-token `UndoStack` edits for `X/Y`, `Opacity`, uniform `CornerRadius`, `Text` (clearing/restoring `derived_glyphs`), and primary `Solid` fill hex.
+  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), and primary `Solid` fill hex.
 
 ## Pluggable Design System Providers (`ponte-code`)
 

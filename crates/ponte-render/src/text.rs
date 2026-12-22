@@ -31,6 +31,7 @@ impl GlyphPathCache {
 struct FontCache {
     mgr: FontMgr,
     typefaces: HashMap<(String, i32, bool), Option<Typeface>>,
+    installed: HashMap<String, bool>,
 }
 
 impl FontCache {
@@ -38,7 +39,17 @@ impl FontCache {
         Self {
             mgr: FontMgr::new(),
             typefaces: HashMap::new(),
+            installed: HashMap::new(),
         }
+    }
+
+    fn is_installed(&mut self, family: &str) -> bool {
+        if let Some(&known) = self.installed.get(family) {
+            return known;
+        }
+        let found = self.mgr.match_family(family).count() > 0;
+        self.installed.insert(family.to_string(), found);
+        found
     }
 
     fn get(&mut self, family: &str, weight: i32, italic: bool) -> Option<Typeface> {
@@ -60,6 +71,13 @@ impl FontCache {
 
 thread_local! {
     static FONT_CACHE: RefCell<FontCache> = RefCell::new(FontCache::new());
+}
+
+/// Whether this machine has the font family of `style`, rather than a stand-in for it.
+pub fn font_installed(style: &TextStyle) -> bool {
+    style.font_family.as_deref().is_some_and(|family| {
+        FONT_CACHE.with(|cache| cache.borrow_mut().is_installed(family))
+    })
 }
 
 fn font_size(style: &TextStyle) -> f32 {
@@ -142,6 +160,69 @@ fn break_lines<'t>(
         });
     }
     lines
+}
+
+fn draw_line(
+    canvas: &Canvas,
+    text: &str,
+    (mut x, y): (f32, f32),
+    font: &Font,
+    style: &TextStyle,
+    paint: &skia_safe::Paint,
+) {
+    let spacing = style.resolved_letter_spacing_px().unwrap_or(0.0);
+    if spacing.abs() < 1e-3 {
+        canvas.draw_str(text, (x, y), font, paint);
+        return;
+    }
+    let mut utf8 = [0u8; 4];
+    for c in text.chars() {
+        let glyph: &str = c.encode_utf8(&mut utf8);
+        canvas.draw_str(glyph, (x, y), font, paint);
+        x += font.measure_str(glyph, None).0 + spacing;
+    }
+}
+
+/// Text without stored glyphs, laid out in a layer's box.
+struct TextBox<'a> {
+    text: &'a str,
+    font: &'a Font,
+    style: &'a TextStyle,
+    size: (f32, f32),
+}
+
+impl TextBox<'_> {
+    fn draw(&self, canvas: &Canvas, paint: &skia_safe::Paint) {
+        let Self {
+            text,
+            font,
+            style,
+            size: (w, h),
+        } = *self;
+        // Only text known to have a fixed width wraps; auto-width text never does.
+        let wrap_at = matches!(style.auto_resize.as_deref(), Some("HEIGHT" | "NONE")).then_some(w);
+        let line_h = line_height(style);
+        let lines = break_lines(text, font, style, wrap_at);
+        let free_height = (h - line_h * lines.len() as f32).max(0.0);
+        let mut y = font_size(style)
+            + match style.align_vertical.as_deref() {
+                Some("CENTER") => free_height * 0.5,
+                Some("BOTTOM") => free_height,
+                _ => 0.0,
+            };
+        for line in lines {
+            let x = match style.align_horizontal.as_deref() {
+                Some("CENTER") => (w - line.width) * 0.5,
+                Some("RIGHT") => w - line.width,
+                _ => 0.0,
+            };
+            draw_line(canvas, line.text, (x, y), font, style, paint);
+            y += line_h;
+            if h > 0.0 && y > h + line_h {
+                break;
+            }
+        }
+    }
 }
 
 /// Measures text exactly the way [`draw_text_node`] lays out text without stored glyphs.
@@ -239,17 +320,13 @@ pub fn draw_text_node(
     let Some(font) = resolve_font(style) else {
         return (paint_failures, glyph_failures);
     };
-    // Only text known to have a fixed width wraps; auto-width text never does.
-    let wrap_at = matches!(style.auto_resize.as_deref(), Some("HEIGHT" | "NONE")).then_some(w);
-    let line_h = line_height(style);
-    let mut y = font_size(style);
-    for line in break_lines(text_str, &font, style, wrap_at) {
-        canvas.draw_str(line.text, (0.0, y), &font, &paint);
-        y += line_h;
-        if h > 0.0 && y > h + line_h {
-            break;
-        }
-    }
+    let text_box = TextBox {
+        text: text_str,
+        font: &font,
+        style,
+        size: (w, h),
+    };
+    text_box.draw(canvas, &paint);
     (paint_failures, glyph_failures)
 }
 
@@ -291,11 +368,72 @@ mod tests {
     }
 
     #[test]
+    fn only_real_families_count_as_installed() {
+        let mut named = style();
+        assert!(!font_installed(&named), "no family is named");
+        named.font_family = Some("Ponte Test Family That Does Not Exist".into());
+        assert!(!font_installed(&named));
+        let real = FontMgr::new().family_names().next();
+        named.font_family = Some(real.expect("the test host needs at least one font"));
+        // The second answer comes from the cache.
+        assert!(font_installed(&named) && font_installed(&named));
+    }
+
+    #[test]
     fn letter_spacing_widens_text() {
         let mut m = SkiaTextMeasurer;
         let mut spaced = style();
         spaced.letter_spacing = Some(2.0);
         let delta = m.measure("abcd", &spaced, None).width - m.measure("abcd", &style(), None).width;
         assert!((delta - 8.0).abs() < 0.01);
+    }
+
+    /// Columns and rows `[left, right, top, bottom]` that text without glyphs paints in a
+    /// 200 x 100 box.
+    fn painted(style: &TextStyle) -> [i32; 4] {
+        let info = skia_safe::ImageInfo::new_n32_premul((200, 100), None);
+        let mut surface = skia_safe::surfaces::raster(&info, None, None).unwrap();
+        let font = resolve_font(style).expect("the test host needs at least one font");
+        let lines = TextBox {
+            text: "HH",
+            font: &font,
+            style,
+            size: (200.0, 100.0),
+        };
+        lines.draw(surface.canvas(), &skia_safe::Paint::default());
+        let image = surface.image_snapshot();
+        let pixmap = image.peek_pixels().unwrap();
+        let mut found = [200, -1, 100, -1];
+        for y in 0..100 {
+            for x in 0..200 {
+                if pixmap.get_color((x, y)).a() > 127 {
+                    found = [found[0].min(x), found[1].max(x), found[2].min(y), found[3].max(y)];
+                }
+            }
+        }
+        assert!(found[1] >= 0, "nothing was painted");
+        found
+    }
+
+    #[test]
+    fn edited_text_keeps_alignment_and_letter_spacing() {
+        let start = painted(&style());
+        let mut centered = style();
+        centered.align_horizontal = Some("CENTER".into());
+        centered.align_vertical = Some("CENTER".into());
+        let middle = painted(&centered);
+        assert!((middle[0] + middle[1] - 199).abs() <= 3, "{middle:?}");
+        assert_eq!(middle[2] - start[2], 35);
+
+        let mut end = style();
+        end.align_horizontal = Some("RIGHT".into());
+        end.align_vertical = Some("BOTTOM".into());
+        let end = painted(&end);
+        assert!((199 - end[1] - start[0]).abs() <= 3, "{start:?} {end:?}");
+        assert_eq!(end[2] - start[2], 70);
+
+        let mut spaced = style();
+        spaced.letter_spacing = Some(10.0);
+        assert!((painted(&spaced)[1] - start[1] - 10).abs() <= 1);
     }
 }

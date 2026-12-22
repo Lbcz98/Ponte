@@ -11,9 +11,9 @@ use ponte_core::{Guid, PonteError, Result, TokenCategory};
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
-use ponte_layout::{audit, AuditReport, LayoutTree};
+use ponte_layout::{audit, AuditReport, LayoutTree, TextMeasurer};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
-use ponte_render::{render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
+use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -203,6 +203,60 @@ fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1_000_000.0
 }
 
+/// How well this machine measures text, compared with the sizes that Figma stored.
+#[derive(Default, serde::Serialize)]
+struct TextCheck {
+    /// Layers whose width follows their text.
+    auto_width: usize,
+    /// Median and 95th percentile of the width difference, in percent of Figma's width.
+    width_error_median: f32,
+    width_error_p95: f32,
+    /// Layers with a fixed width whose height follows their text.
+    auto_height: usize,
+    /// How many of those break into the same number of lines.
+    same_lines: usize,
+}
+
+/// Results for text whose font is installed, and for text that uses a stand-in.
+fn check_text(doc: &FigDocument) -> [TextCheck; 2] {
+    let mut checks = [TextCheck::default(), TextCheck::default()];
+    let mut errors = [Vec::new(), Vec::new()];
+    for node in doc.nodes.iter().filter(|n| n.node_type == "TEXT") {
+        let (Some(text), Some(style)) = (node.text.as_deref(), node.text_style.as_ref()) else {
+            continue;
+        };
+        if text.is_empty() || node.width < 1.0 {
+            continue;
+        }
+        let group = usize::from(!font_installed(style));
+        match style.auto_resize.as_deref() {
+            Some("WIDTH_AND_HEIGHT") => {
+                let measured = SkiaTextMeasurer.measure(text, style, None);
+                errors[group].push((measured.width - node.width).abs() / node.width * 100.0);
+            }
+            Some("HEIGHT") => {
+                let line = SkiaTextMeasurer.measure("", style, None).height;
+                let measured = SkiaTextMeasurer.measure(text, style, Some(node.width));
+                checks[group].auto_height += 1;
+                checks[group].same_lines +=
+                    usize::from((measured.height - node.height).abs() < line * 0.5);
+            }
+            _ => {}
+        }
+    }
+    for (check, errors) in checks.iter_mut().zip(&mut errors) {
+        errors.sort_by(f32::total_cmp);
+        let at = |q: f32| {
+            let last = errors.len().saturating_sub(1) as f32;
+            errors.get((last * q).round() as usize).copied().unwrap_or(0.0)
+        };
+        check.auto_width = errors.len();
+        check.width_error_median = at(0.5);
+        check.width_error_p95 = at(0.95);
+    }
+    checks
+}
+
 fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: bool) -> Result<()> {
     let mut report = AuditReport {
         tolerance,
@@ -215,8 +269,11 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
     let total_mismatches = report.mismatches.len();
     report.mismatches.truncate(limit);
 
+    let [installed, stand_in] = check_text(doc);
+
     if json {
         let mut out = serde_json::to_value(&report)?;
+        out["text"] = json!({ "font_installed": installed, "font_missing": stand_in });
         out["mismatches_total"] = json!(total_mismatches);
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -240,6 +297,14 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
         println!(
             "    {axis:<13}  {} axes: {} fit their content exactly, {} overflow",
             n.total, n.fitting_content, n.overflowing
+        );
+    }
+    println!("  Text measured on this machine, compared with Figma:");
+    for (label, t) in [("font installed", installed), ("font missing", stand_in)] {
+        println!(
+            "    {label:<14}  {} auto-width layers: width differs {:.1}% (median), {:.1}% (95th percentile); \
+             {} / {} wrapped layers have the same number of lines",
+            t.auto_width, t.width_error_median, t.width_error_p95, t.same_lines, t.auto_height
         );
     }
     if total_mismatches > 0 {

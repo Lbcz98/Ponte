@@ -197,7 +197,7 @@ fn item_style(tree: &LayoutTree<'_>, i: usize, resized: Option<[f32; 2]>) -> Sty
     let sizing = text_sizing(node);
     let mut size: [Dimension; 2] = [0, 1].map(|a| {
         let follows_content = match item.kind {
-            Kind::Flex => resized.is_none() && item.auto_layout().is_some_and(|al| hugs(al, a)),
+            Kind::Flex => item.auto_layout().is_some_and(|al| hugs(al, a)),
             Kind::Text if a == 0 => resized.is_none() && sizing == TextSizing::AutoWidth,
             Kind::Text => sizing != TextSizing::Fixed,
             _ => false,
