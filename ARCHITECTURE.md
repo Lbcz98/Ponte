@@ -241,14 +241,14 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 
 1. `syntax` parses JavaScript and TypeScript with OXC into a small tree with byte ranges. `project` follows imports, `export *` and the packages of a monorepo. Tests, stories, configuration, `node_modules` and build output are skipped.
 2. `eval` works out what each component shows without running it: props, defaults, tables of options, templates, `clsx`, conditions, lists and wrappers. Each text keeps the place it was written. It has a limit of steps and depth.
-3. `parts` turns this into boxes with their styles from Tailwind classes, inline styles and plain CSS.
+3. `parts` turns this into boxes with their styles from Tailwind classes, inline styles and plain CSS. Everything that sets a property counts, also what is only half understood: `md:p-6`, `!p-2`, `pl-[calc(…)]` or a style from a prop make the value unknown instead of being left out. Stylesheets only count for the files that load them, through imports. A rule for the same class that nothing loads makes the value unknown. A class of the project's own that only has a name like one of Tailwind (`.p-card`) is what its rule says. The theme is the one of the nearest `tailwind.config.js`, with the default colors and classes of its version (2 or 3). A package that asks for Tailwind 4, or for another version than that, does not take the configuration of a neighbour, unless a stylesheet names one with `@config`. With a preset that cannot be read, another version, or a size of `rem` that cannot be read, the steps that depend on it are unknown.
 4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score. A component only counts with proof, which is an exact text or a link, and each of its elements needs proof in it or enough equal values. Similar looks are not enough, because a wrong place is worse than none. A text or box that differs still belongs together if both sides have only this one left at the same place. Invisible layers are left out.
 5. `place` answers for each value:
    - **Found:** file, line, column, byte range and what stands there, whether the code has the design's value, the options of a prop, or the prop to add. If the component is used more than once, its name and number of uses are given.
    - **Not set:** the element is known, but nothing sets this there.
-   - **Refused:** with the reason, such as no component, calculated, or more than one place. Ponte does not guess between places.
+   - **Refused:** with the reason, such as no component, calculated, overruled in a way that is not understood, or more than one place. Ponte does not guess between places.
 
-Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` are not read. A component with more than one possible code match gets the one that fits best.
+Limits: values from `calc()`, `@apply` and units other than `px`, `rem` and `%` are not read. It is only known that they set something. A component with more than one possible code match gets the one that fits best.
 
 ### Suggesting Changes of the Source
 
@@ -257,15 +257,16 @@ Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` a
 - **What can change:** fixed texts, colors, corner radius and padding. All else is refused with a reason.
 - **How (`write`, writes no files):** only the value is replaced, and the formatting stays. A class becomes another one of the design system, or several if the sides differ. An option becomes another option of the same prop. A default becomes a prop on the element that lacks it. A CSS value keeps its unit, and a variable only becomes another variable. Values that the design system does not have are refused, and the nearest ones are named. Transparent colors are written as `rgba()` for old browsers.
 - **Check in memory:** each change is applied to a copy, and all components are read again. If any other value is seen to change, the change is refused. What the reader does not know, this check cannot see either.
+- **Dark mode:** the colour for dark mode (`dark:bg-black`, `@media (prefers-color-scheme: dark)`, or `.dark .title` if the project turns dark mode on with that class) never changes. A change of the light one says so, in the text and as `dark` in `--json`. If the design shows the dark colour, nothing is suggested.
 - **Told with the diff:** how often a shared component is used, values that only count in some states, other tokens with the same value, and layers that would no longer be like the design.
 
-Known mistakes, and why it does not write yet:
-- What overrides a value can be missed, such as `md:p-6`, `!p-2`, or a style calculated from a prop.
-- CSS is matched by the name of a class in the whole project, also in `.module.css` files.
-- The default colors are always those of Tailwind 2. Presets are not read, and configs of several packages are read as one.
-- A shared constant can recolor another component without a warning.
-- An option of a prop can be suggested for one value, such as the padding, although it also changes others, such as the shadow.
-- A text with other words is only matched if it stands alone between the same texts, but it can still be an unrelated one.
+What it still cannot see, and why it does not write yet:
+- A CSS variable counts with its value in the default theme. In another theme, a change can look different.
+- The code is not run. Classes and styles that a script or another package adds while the page runs are not known.
+- Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
+- Not read are a stylesheet that only an HTML page loads if its rule names no class (`.page p`), `@theme` in Tailwind 4, and classes for the children of an element (`[&>p]:text-red-500`).
+- A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.
+- There is no undo, and no check in a browser.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 

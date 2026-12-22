@@ -7,14 +7,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use ponte_core::{DesignNode, Guid, Result};
 use serde::Serialize;
 
-use super::classes::{best_step, value_name, Property, Setting};
+use super::classes::{best_step, value_name, Property, Setting, Theme};
 use super::eval::{Chosen, DefaultOf, Place, Text};
-use super::parts::{is_same, Kind, Parts, Set};
-use super::place::{full_values, opacity_of, Answer, Hit, Placed, Places, Shared, Source, Value};
+use super::parts::{is_same, opacity_of, Kind, Parts, Set, Token};
+use super::place::{full_values, Answer, Hit, Placed, Places, Refusal, Shared, Source, Value};
+use super::syntax::Span;
 
 /// A value that the code should have.
 pub struct Wish<'a> {
@@ -41,6 +43,9 @@ pub struct Change {
     pub shared: Option<Shared>,
     /// It only counts while some condition holds, such as having the focus.
     pub is_conditional: bool,
+    /// The colour that it has in dark mode. That one stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<String>,
     /// Others in the design system with the same value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub same_value: Vec<String>,
@@ -277,12 +282,24 @@ impl Source {
         let is_text = wish.value == Value::Text;
         let mut may_change: BTreeSet<Property> = targets.iter().map(|(property, _)| *property).collect();
         may_change.extend(targets.iter().filter_map(|(property, _)| opacity_of(*property)));
+        let meant = self.meant(edits, placed);
         for (old, new) in self.components.iter().zip(&after.components) {
-            if (&old.name, old.file, old.parts.parts.len()) != (&new.name, new.file, new.parts.parts.len()) {
+            if (&old.name, old.file) != (&new.name, new.file) {
                 return Err(broken());
             }
-            if let Some(other) = first_difference(&old.parts, &new.parts, &may_change, is_text) {
-                return Err(format!("it would also change the {other} of {}", old.name));
+            if Arc::ptr_eq(&old.parts, &new.parts) {
+                continue;
+            }
+            if old.parts.parts.len() != new.parts.parts.len() {
+                return Err(format!("it would also change what else {} shows", old.name));
+            }
+            for part in 0..old.parts.parts.len() {
+                let is_meant = meant.iter().any(|meant| meant.holds(&old.parts, part));
+                let may_change = if !is_meant { MayChange::Nothing } else if is_text { MayChange::Text } else { MayChange::Only(&may_change) };
+                let theme = self.theme_at(old.parts.parts[part].place.file);
+                if let Some(other) = difference(&old.parts, &new.parts, part, &may_change, theme) {
+                    return Err(format!("it would also change the {other} of {}", old.name));
+                }
             }
         }
         let first = &placed.set_by[0];
@@ -297,13 +314,28 @@ impl Source {
                     return *wanted == Setting::Px(0.0);
                 };
                 match after.set(parts, hit.part, *property, wanted) {
-                    Ok(Some(now)) => now.agrees,
+                    Ok(Some(now)) => now.agrees && !now.is_unclear,
                     Ok(None) => *wanted == Setting::Px(0.0),
                     Err(_) => false,
                 }
             })
         };
         if is_there { Ok(()) } else { Err("something else in the code overrules this value".into()) }
+    }
+
+    /// The elements that edits are made for.
+    fn meant(&self, edits: &[Edit], placed: &Placed) -> Vec<Meant> {
+        let mut all = Vec::new();
+        for edit in edits {
+            let at = Span { start: edit.start as u32, end: edit.end as u32 };
+            let component = self.project.component_around(edit.file, at).map(|around| (edit.file, around));
+            for hit in &placed.set_by {
+                let parts = &self.components[hit.component].parts;
+                let place = Meant::place(parts, hit.part, component);
+                all.extend(place.map(|place| Meant { component, place, element: parts.parts[hit.part].place }));
+            }
+        }
+        all
     }
 
     /// Colors for an element that is transparent as a whole in the code, but not in the design.
@@ -364,6 +396,13 @@ impl Source {
             if done.contains(&place) || parts.is_set_to(hit.part, set, wanted) {
                 continue;
             }
+            let is_shown_dark = |color| parts.is_dark(hit.part, *property, color);
+            if is_shown_dark(wanted) || (!hit.agrees && is_shown_dark(&hit.wanted)) {
+                return Err("the design shows the colour for dark mode, which stays as it is".into());
+            }
+            if hit.is_unclear {
+                return Err(Refusal::Unclear.reason().into());
+            }
             if hit.is_inherited {
                 return Err(format!(
                     "it is set on an element around this one, for everything in it, see {}:{}",
@@ -397,25 +436,32 @@ impl Source {
                 wanted.push((mate.property, setting.clone()));
             }
         }
+        if set.kind == Kind::Class && set.is_important {
+            return Err(format!("`{}` is written so that it overrules everything else", set.text.text));
+        }
+        let theme = self.theme_at(set.text.place.map_or(self.components[hit.component].file, |place| place.file));
         if set.text.chosen.is_some() {
             return self.rewrite_option(placed, hit, set, &wanted, rewrite);
         }
         if set.kind != Kind::Class {
             let sides: Vec<Setting> = wanted.iter().map(|(_, setting)| setting.clone()).collect();
-            let new = if set.text.is_number {
+            let (new, same) = if set.text.is_number {
                 match sides.as_slice() {
-                    [Setting::Px(px)] => px.to_string(),
+                    [Setting::Px(px)] => (px.to_string(), Vec::new()),
                     _ => return Err("this number cannot be changed".into()),
                 }
             } else {
-                self.theme.css_value(&set.text.text, &sides)?
+                theme.css_value(&set.text.text, &sides)?
             };
-            return self.replace(placed, hit, &set.text, &new, Vec::new(), rewrite);
+            return self.replace(placed, hit, &set.text, &new, same, rewrite);
         }
         if let [(_, Setting::Color(color))] = wanted.as_slice() {
             let opacity = opacity_of(hit.property)
                 .and_then(|opacity| placed.set_by.iter().find(|h| h.property == opacity && h.part == hit.part));
-            let (pick, share) = self.theme.color_classes(&set.text.text, *color, opacity.is_some())?;
+            if opacity.and_then(|opacity| opacity.set.as_ref()).is_some_and(|opacity| opacity.is_sure != set.is_sure) {
+                return Err("its opacity depends on something that happens while the page runs".into());
+            }
+            let (pick, share) = theme.color_classes(&set.text.text, *color, opacity.is_some())?;
             let mut new = pick.classes.join(" ");
             match (opacity, share) {
                 (Some(opacity), Some(share)) => {
@@ -439,7 +485,7 @@ impl Source {
             Setting::Px(px) => Ok((*property, *px)),
             _ => Err(format!("`{}` cannot be changed", set.text.text)),
         });
-        let pick = self.theme.length_classes(&set.text.text, &lengths.collect::<Try<Vec<_>>>()?)?;
+        let pick = theme.length_classes(&set.text.text, &lengths.collect::<Try<Vec<_>>>()?)?;
         self.replace(placed, hit, &set.text, &pick.classes.join(" "), pick.same, rewrite)
     }
 
@@ -471,21 +517,24 @@ impl Source {
             wanted.iter().find(|(p, _)| *p == property).map(|(_, wanted)| is_same(setting, wanted))
         };
         // Whether an option sets all that is wanted and is like the old one in everything else.
+        let theme = self.theme_at(set.text.place.map_or(self.components[hit.component].file, |place| place.file));
         let fits = |text: &str| {
             if set.kind != Kind::Class {
-                let single = self.theme.single(text);
+                let single = theme.single(text);
                 return single.is_some_and(|setting| wanted.len() == 1 && is_same(&setting, &wanted[0].1));
             }
             let differs = |a: &str, b: &str| {
                 let other: Vec<&str> = b.split_whitespace().collect();
                 let own = a.split_whitespace().filter(|class| !other.contains(class));
                 own.flat_map(|class| {
-                    let sets = self.theme.class(class);
-                    if sets.is_empty() { vec![None] } else { sets.into_iter().map(|(p, _)| is_wanted(p, &Setting::Px(-1.0))).collect() }
+                    let known = theme.class(class);
+                    let is_other = known.sets.is_empty() || !known.is_always || known.is_important;
+                    if is_other { vec![None] } else { known.sets.into_iter().map(|(p, _)| is_wanted(p, &Setting::Unknown)).collect() }
                 })
                 .any(|known| known.is_none())
             };
-            let sets: Vec<(Property, Setting)> = text.split_whitespace().flat_map(|class| self.theme.class(class)).collect();
+            let sets: Vec<(Property, Setting)> = 
+                text.split_whitespace().map(|class| theme.class(class)).filter(|known| known.is_always).flat_map(|known| known.sets).collect();
             let has_all = wanted.iter().all(|(property, setting)| {
                 sets.iter().rev().find(|(p, _)| p == property).is_some_and(|(_, own)| is_same(own, setting))
             });
@@ -504,8 +553,10 @@ impl Source {
 
     /// Replaces a written text, or adds the prop whose default it is.
     fn replace(&self, placed: &Placed, hit: &Hit, old: &Text, new: &str, same: Vec<String>, rewrite: &mut Rewrite) -> Try<()> {
-        let is_plain = |text: &str| !text.contains(['"', '\'', '`', '\\', '\n', '\r', '{', '}', '<', '>']);
-        if !is_plain(new) {
+        if new.contains(is_unseen) {
+            return Err("it has characters that cannot be seen".into());
+        }
+        if new.contains(['"', '\'', '`', '\\', '{', '}', '<', '>']) {
             return Err(format!("`{new}` has characters with a meaning of their own in code"));
         }
         let (edit, before, after) = if let Some(default_of) = &old.default_of {
@@ -524,6 +575,12 @@ impl Source {
             }
             (Edit { file: place.file, start, end, new: new.into() }, old.text.to_string(), new.to_string())
         };
+        let mut dark: Vec<&str> = Vec::new();
+        for set in self.components[hit.component].parts.dark(hit.part, hit.property) {
+            if hit.set.is_some() && !dark.contains(&&*set.text.text) {
+                dark.push(&set.text.text);
+            }
+        }
         let before_edit = &self.project.files[edit.file].src[..edit.start];
         rewrite.changes.push(Change {
             guid: placed.guid,
@@ -535,6 +592,7 @@ impl Source {
             after,
             shared: hit.spot.shared.clone(),
             is_conditional: hit.set.as_ref().is_some_and(|set| !set.is_sure),
+            dark: (!dark.is_empty()).then(|| dark.join(" ")),
             same_value: same,
         });
         rewrite.edits.push(edit);
@@ -605,33 +663,96 @@ fn named(placed: &Placed) -> Named {
     Named { guid: placed.guid, layer: placed.layer.clone(), value: placed.value }
 }
 
+/// Control characters, and those without a width or that turn the direction of a text around. They
+/// make code look like something else than it is.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
 /// With single spaces.
 fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The first thing that is not the same in two versions of a component, apart from what may change.
-fn first_difference(old: &Parts, new: &Parts, may_change: &BTreeSet<Property>, may_change_text: bool) -> Option<String> {
-    let sets = |parts: &Parts, part: usize| -> Vec<(Property, Setting, Kind, bool)> {
-        let others = parts.parts[part].sets.iter().filter(|s| !may_change.contains(&s.property));
-        others.map(|s| (s.property, s.setting.clone(), s.kind, s.is_sure)).collect()
-    };
-    let texts = |parts: &Parts, part: usize| -> Vec<Vec<Option<String>>> {
-        let texts = parts.parts[part].texts.iter();
-        texts.map(|pieces| pieces.iter().map(|t| t.as_ref().map(|t| t.text.to_string())).collect()).collect()
-    };
-    for part in 0..old.parts.len() {
-        let (a, b) = (sets(old, part), sets(new, part));
-        if a != b {
-            let changed = a.iter().chain(&b).find(|set| !(a.contains(set) && b.contains(set)));
-            return Some(changed.map_or("layout".into(), |(property, ..)| property.name()));
-        }
-        if !may_change_text && texts(old, part) != texts(new, part) {
-            return Some("text".into());
-        }
-        if (&old.parts[part].name, old.parts[part].is_open) != (&new.parts[part].name, new.parts[part].is_open) {
-            return Some("layout".into());
-        }
+/// An element that a change is made for. A component that is used often shows it often.
+struct Meant {
+    /// The file and range of the component with the edited code. `None` for a stylesheet or a table.
+    component: Option<(usize, Span)>,
+    /// The element of that component that shows the part, which can be another component in it.
+    place: Place,
+    /// The element itself. A component can have several that follow the same prop.
+    element: Place,
+}
+
+impl Meant {
+    fn place(parts: &Parts, part: usize, component: Option<(usize, Span)>) -> Option<Place> {
+        let Some((file, around)) = component else {
+            return Some(parts.parts[part].place);
+        };
+        let is_in = |place: &Place| place.file == file && around.start <= place.at.start && place.at.end <= around.end;
+        parts.around(part).map(|p| parts.parts[p].place).find(is_in)
     }
-    None
+
+    fn holds(&self, parts: &Parts, part: usize) -> bool {
+        parts.parts[part].place == self.element && Self::place(parts, part, self.component) == Some(self.place)
+    }
+}
+
+enum MayChange<'a> {
+    Nothing,
+    Text,
+    Only(&'a BTreeSet<Property>),
+}
+
+/// The first thing about a part that is not the same in two versions of a component, apart from
+/// what may change.
+fn difference(old: &Parts, new: &Parts, part: usize, may_change: &MayChange<'_>, theme: &Theme) -> Option<String> {
+    let may = |property: &Property| matches!(may_change, MayChange::Only(properties) if properties.contains(property));
+    let sets = |parts: &Parts| -> Vec<(Property, Setting, Kind, bool, bool)> {
+        let others = parts.parts[part].sets.iter().filter(|s| !may(&s.property));
+        others.map(|s| (s.property, s.setting.clone(), s.kind, s.is_sure, s.is_important)).collect()
+    };
+    let (a, b) = (sets(old), sets(new));
+    if a != b {
+        let changed = a.iter().chain(&b).find(|set| !(a.contains(set) && b.contains(set)));
+        return Some(changed.map_or("layout".into(), |(property, ..)| property.name()));
+    }
+    let texts = |parts: &Parts| -> Vec<Vec<Option<Arc<str>>>> {
+        parts.parts[part].texts.iter().map(|pieces| pieces.iter().map(|t| t.as_ref().map(|t| t.text.clone())).collect()).collect()
+    };
+    if !matches!(may_change, MayChange::Text) && texts(old) != texts(new) {
+        return Some("text".into());
+    }
+    let (was, is) = (&old.parts[part], &new.parts[part]);
+    if (&was.name, was.is_open, was.others, was.shape) != (&is.name, is.is_open, is.others, is.shape) {
+        return Some("behaviour".into());
+    }
+    // Shadows, borders and everything else that has no property of its own here.
+    let is_meant = |token: &&Token| {
+        let known = match token.kind {
+            Kind::Style => {
+                let (name, value) = token.text.split_once(": ").unwrap_or((&token.text, ""));
+                theme.declaration(name, value)
+            }
+            _ => Some(theme.class(&token.text)).filter(|known| known.is_always).map(|known| known.sets).unwrap_or_default(),
+        };
+        !known.is_empty() && known.iter().all(|(property, _)| may(property))
+    };
+    let is_new = |token: &&Token, others: &[Token]| !others.contains(token);
+    let gone = was.tokens.iter().filter(|token| is_new(token, &is.tokens));
+    let added = is.tokens.iter().filter(|token| is_new(token, &was.tokens));
+    if !gone.chain(added).all(|token| is_meant(&token)) {
+        return Some("look".into());
+    }
+    // The colour of an element is also that of the texts in it.
+    let color = |parts: &Parts| -> Vec<(Setting, bool)> {
+        parts.sets(part, Property::TextColor).into_iter().map(|s| (s.setting.clone(), s.is_sure)).collect()
+    };
+    let has_text = !was.texts.is_empty() && matches!(may_change, MayChange::Nothing);
+    (has_text && color(old) != color(new)).then(|| Property::TextColor.name())
 }

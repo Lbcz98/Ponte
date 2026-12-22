@@ -3,10 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement};
+use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use ponte_core::{DesignToken, Result, TailwindRules, TokenCategory, TokenTier};
+use ponte_core::{DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
 use super::root_size::{self, RootSizes};
@@ -216,43 +216,96 @@ struct TailwindConfigs {
     modes: Vec<(bool, bool)>,
     replaced: BTreeSet<String>,
     screens: HashMap<String, f32>,
+    all: Vec<TailwindConfig>,
+    css_names_config: bool,
+    has_dark_class: bool,
 }
 
 impl TailwindConfigs {
-    fn read(&mut self, config: &ObjectExpression<'_>) {
-        let (mut jit, mut v2, mut shares) = (false, false, false);
+    /// Reads one configuration. `modules` are the names in its file that stand for other files.
+    fn read(&mut self, config: &ObjectExpression<'_>, modules: &HashMap<&str, &str>, mut own: TailwindConfig) {
+        let (mut jit, mut v2, mut shares, mut has_theme, mut is_spread) = (false, false, false, false, false);
+        let folder = own.path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
+        let based_on = |expression: &Expression<'_>| module_name(expression, modules).and_then(|name| neighbour(&folder, name));
         for prop in &config.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                shares = true;
-                continue;
+            let p = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => p,
+                ObjectPropertyKind::SpreadProperty(s) => {
+                    (shares, is_spread) = (true, true);
+                    match based_on(&s.argument) {
+                        Some(base) => own.based_on.push(base),
+                        None => own.is_unclear = true,
+                    }
+                    continue;
+                }
+                _ => {
+                    (shares, own.is_unclear) = (true, true);
+                    continue;
+                }
             };
             let Some(name) = key_name(&p.key) else {
+                own.is_unclear = true;
                 continue;
             };
             match name.as_str() {
-                "presets" => shares = true,
+                "presets" => {
+                    shares = true;
+                    match &p.value {
+                        // An empty list turns Tailwind's own theme off.
+                        Expression::ArrayExpression(list) if !list.elements.is_empty() => {
+                            for preset in &list.elements {
+                                match preset.as_expression().and_then(based_on) {
+                                    Some(base) => own.based_on.push(base),
+                                    None => own.is_unclear = true,
+                                }
+                            }
+                        }
+                        _ => own.is_unclear = true,
+                    }
+                }
                 "mode" => jit = matches!(&p.value, Expression::StringLiteral(s) if s.value.as_str() == Some("jit")),
                 "purge" | "variants" => v2 = true,
+                "darkMode" => {
+                    let mode = match &p.value {
+                        Expression::ArrayExpression(list) if list.elements.len() == 1 => list.elements[0].as_expression(),
+                        other => Some(other),
+                    };
+                    let is_class = |s: &StringLiteral<'_>| matches!(s.value.as_str(), Some("class" | "selector"));
+                    self.has_dark_class |= matches!(mode, Some(Expression::StringLiteral(s)) if is_class(s));
+                }
+                "prefix" => own.is_unusual |= !matches!(&p.value, Expression::StringLiteral(s) if s.value.is_empty()),
+                "important" => own.is_unusual |= !matches!(&p.value, Expression::BooleanLiteral(b) if !b.value),
+                "separator" => own.is_unusual |= !matches!(&p.value, Expression::StringLiteral(s) if s.value.as_str() == Some(":")),
+                "corePlugins" => own.is_unclear = true,
                 "theme" => {
-                    if let Some(theme) = unwrap_obj_expr(&p.value) {
-                        self.read_theme(theme);
+                    has_theme = true;
+                    match unwrap_obj_expr(&p.value) {
+                        Some(theme) => self.read_theme(theme, &mut own),
+                        None => own.is_unclear = true,
                     }
                 }
                 _ => {}
             }
         }
+        // A theme of its own takes the place of the whole theme that was spread before it.
+        own.is_unusual |= is_spread && has_theme;
         // A configuration built on another one has that one's mode.
         if jit || v2 || !shares {
             self.modes.push((jit, v2));
         }
+        // Completed with the version in `package.json`.
+        (own.version, own.is_jit) = (v2.then_some(2), jit);
+        self.all.push(own);
     }
 
-    fn read_theme(&mut self, theme: &ObjectExpression<'_>) {
+    fn read_theme(&mut self, theme: &ObjectExpression<'_>, own: &mut TailwindConfig) {
         for prop in &theme.properties {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                own.is_unclear = true;
                 continue;
             };
             let Some(name) = key_name(&p.key) else {
+                own.is_unclear = true;
                 continue;
             };
             let section = unwrap_obj_expr(&p.value);
@@ -260,15 +313,26 @@ impl TailwindConfigs {
                 ("screens", Some(screens)) => self.read_screens(screens),
                 ("extend", Some(extend)) => {
                     for prop in &extend.properties {
-                        if let ObjectPropertyKind::ObjectProperty(p) = prop
-                            && key_name(&p.key).as_deref() == Some("screens")
-                            && let Some(screens) = unwrap_obj_expr(&p.value)
-                        {
-                            self.read_screens(screens);
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            own.is_unclear = true;
+                            continue;
+                        };
+                        let (Some(name), section) = (key_name(&p.key), unwrap_obj_expr(&p.value)) else {
+                            own.is_unclear = true;
+                            continue;
+                        };
+                        match section {
+                            Some(screens) if name == "screens" => self.read_screens(screens),
+                            Some(section) if is_plain_object(&p.value) => add_unread_steps(section, &name, own, 0),
+                            _ => {
+                                own.replaced.insert(name);
+                            }
                         }
                     }
                 }
+                ("extend", None) => own.is_unclear = true,
                 _ => {
+                    own.replaced.insert(name.clone());
                     self.replaced.insert(name);
                 }
             }
@@ -298,25 +362,144 @@ impl TailwindConfigs {
     }
 
     fn rules(self) -> Option<TailwindRules> {
-        if self.modes.is_empty() {
+        if self.all.is_empty() && self.version.is_none() {
             return None;
         }
         let old = |v2: bool| self.version.map_or(v2, |v| v < 3);
+        let arbitrary_values = if self.modes.is_empty() {
+            !old(false)
+        } else {
+            self.modes.iter().all(|&(jit, v2)| jit || !old(v2))
+        };
+        let versions = self.version.into_iter().chain(self.all.iter().filter_map(|c| c.version));
         Some(TailwindRules {
-            arbitrary_values: self.modes.iter().all(|&(jit, v2)| jit || !old(v2)),
+            arbitrary_values,
             replaced: self.replaced,
+            version: versions.min(),
+            configs: self.all,
+            packages: Vec::new(),
+            css_names_config: self.css_names_config,
+            has_dark_class: self.has_dark_class,
         })
     }
 }
 
-/// The major version of Tailwind that a `package.json` asks for.
-fn tailwind_version(path: &Path) -> Option<u32> {
-    let package: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-    ["dependencies", "devDependencies", "peerDependencies"].iter().find_map(|kind| {
-        let range = package[kind]["tailwindcss"].as_str()?;
-        let digits = range.trim_start_matches(|c: char| !c.is_ascii_digit());
-        digits.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-    })
+/// The module that an expression stands for: `require('./a')`, or a name for it.
+fn module_name<'a>(expression: &'a Expression<'_>, modules: &HashMap<&str, &'a str>) -> Option<&'a str> {
+    match expression {
+        Expression::Identifier(id) => modules.get(id.name.as_str()).copied(),
+        Expression::CallExpression(call) => match (&call.callee, call.arguments.first()?.as_expression()?) {
+            (Expression::Identifier(id), Expression::StringLiteral(name)) if id.name == "require" => name.value.as_str(),
+            _ => None,
+        },
+        Expression::ParenthesizedExpression(e) => module_name(&e.expression, modules),
+        _ => None,
+    }
+}
+
+/// The path that `./name` means in a file of `folder`, without its extension.
+fn neighbour(folder: &str, name: &str) -> Option<String> {
+    if !name.starts_with('.') {
+        return None;
+    }
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    let end = [".cjs", ".mjs", ".mts", ".js", ".ts"].iter().find_map(|end| path.strip_suffix(end));
+    Some(end.unwrap_or(&path).to_string())
+}
+
+/// Whether it is an object as it is written, and not one that goes through a function.
+fn is_plain_object(expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::ObjectExpression(_) => true,
+        Expression::TSSatisfiesExpression(e) => is_plain_object(&e.expression),
+        Expression::TSAsExpression(e) => is_plain_object(&e.expression),
+        Expression::ParenthesizedExpression(e) => is_plain_object(&e.expression),
+        _ => false,
+    }
+}
+
+/// Adds the steps of a section whose values are not written there. They may take the place of
+/// Tailwind's own.
+fn add_unread_steps(section: &ObjectExpression<'_>, path: &str, own: &mut TailwindConfig, depth: usize) {
+    for prop in &section.properties {
+        let name = match prop {
+            ObjectPropertyKind::ObjectProperty(p) => key_name(&p.key).map(|name| (name, &p.value)),
+            _ => None,
+        };
+        let Some((name, value)) = name.filter(|_| depth < 8) else {
+            own.replaced.insert(path.split('.').next().unwrap_or(path).to_string());
+            continue;
+        };
+        let path = format!("{path}.{name}");
+        let is_written = |e: &Expression<'_>| matches!(e, Expression::StringLiteral(_));
+        match value {
+            Expression::ArrayExpression(list) if list.elements.first().and_then(|e| e.as_expression()).is_some_and(is_written) => {}
+            value if is_written(value) => {}
+            value => match unwrap_obj_expr(value).filter(|_| is_plain_object(value)) {
+                Some(inner) => add_unread_steps(inner, &path, own, depth + 1),
+                None => {
+                    own.replaced.insert(path);
+                }
+            },
+        }
+    }
+}
+
+/// The major version of Tailwind in a range such as `^2.2.16`. `None` for anything that could be
+/// more than one, or a name for a version that stands elsewhere.
+fn major_version(range: &str) -> Option<u32> {
+    let range = range.trim();
+    // `npm:@tailwindcss/postcss7-compat@^2.0.0`
+    let range = range.strip_prefix("npm:").map_or(Some(range), |other| Some(other.rsplit_once('@')?.1))?;
+    let number = range.strip_prefix("workspace:").unwrap_or(range).trim_start_matches(['^', '~', '=', 'v', ' ']);
+    let is_plain = !number.is_empty() && number.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '*'));
+    let major = number.split('.').next().filter(|_| is_plain)?;
+    major.parse().ok()
+}
+
+/// The major version of Tailwind that a `package.json` asks for, or that is installed for it.
+/// Whether it asks for Tailwind at all.
+fn tailwind_version(path: &Path, root: &Path) -> (bool, Option<u32>) {
+    let read = |path: &Path| -> Option<serde_json::Value> { serde_json::from_str(&fs::read_to_string(path).ok()?).ok() };
+    let package = read(path);
+    let range = package.as_ref().and_then(|package| {
+        ["dependencies", "devDependencies", "peerDependencies"].iter().find_map(|kind| package[kind]["tailwindcss"].as_str())
+    });
+    let Some(range) = range else {
+        return (false, None);
+    };
+    if let Some(version) = major_version(range) {
+        return (true, Some(version));
+    }
+    let folders = path.ancestors().skip(1).take_while(|folder| folder.starts_with(root));
+    let installed = folders.map(|folder| folder.join("node_modules/tailwindcss/package.json")).find_map(|path| {
+        major_version(read(&path)?["version"].as_str()?)
+    });
+    // pnpm: `catalog:name` stands for a version in the workspace file.
+    let from_catalog = || {
+        range.strip_prefix("catalog:")?;
+        let catalog = fs::read_to_string(root.join("pnpm-workspace.yaml")).ok()?;
+        let versions = catalog.lines().filter_map(|line| {
+            let (name, version) = line.trim().split_once(':')?;
+            let name = name.trim_matches(['"', '\'']);
+            let version = version.split('#').next()?.trim().trim_matches(['"', '\'']);
+            (name == "tailwindcss" && !version.is_empty()).then(|| major_version(version))
+        });
+        let mut versions: Vec<Option<u32>> = versions.collect();
+        versions.dedup();
+        if let [only] = versions.as_slice() { *only } else { None }
+    };
+    (true, installed.or_else(from_catalog))
 }
 
 fn parse_tailwind_src(
@@ -345,16 +528,45 @@ fn extract_tailwind(
     let st = SourceType::from_path(path).unwrap_or_default();
     let parsed = Parser::new(&alloc, src, st).parse();
 
-    let Some(root_obj) = find_module_exports_object(&parsed.program.body) else {
-        return;
-    };
-    configs.read(root_obj);
-
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
+    let own = TailwindConfig { path: rel.clone(), ..TailwindConfig::default() };
+    let Some(root_obj) = find_module_exports_object(&parsed.program.body) else {
+        configs.all.push(TailwindConfig { is_unclear: true, ..own });
+        return;
+    };
+    // `withPreset({ … })` may add anything.
+    let before = src.get(..root_obj.span.start as usize).unwrap_or("").trim_end();
+    let is_wrapped = before.ends_with('(') && !before.ends_with("defineConfig(") && !before.ends_with("=(") && !before.ends_with("= (");
+    let own = TailwindConfig { is_unclear: is_wrapped, ..own };
+    let mut modules: HashMap<&str, &str> = HashMap::new();
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::VariableDeclaration(variables) => {
+                for d in &variables.declarations {
+                    if let (oxc_ast::ast::BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                        && let Some(name) = module_name(init, &HashMap::new())
+                    {
+                        modules.insert(id.name.as_str(), name);
+                    }
+                }
+            }
+            Statement::ImportDeclaration(import) => {
+                for specifier in import.specifiers.iter().flatten() {
+                    if let (oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s), Some(name)) =
+                        (specifier, import.source.value.as_str())
+                    {
+                        modules.insert(s.local.name.as_str(), name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    configs.read(root_obj, &modules, own);
 
     for prop in &root_obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -589,7 +801,7 @@ fn add_css_tokens(vars: Vec<CssVar>, workspace: &mut DesignSystemWorkspace) {
     }
 }
 
-fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>) -> RootSizes {
+fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>, configs: &mut TailwindConfigs) -> RootSizes {
     let Ok(src) = fs::read_to_string(path) else {
         return RootSizes::default();
     };
@@ -598,6 +810,10 @@ fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>) -> RootSizes 
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
+    configs.css_names_config |= src.contains("@config");
+    // `@custom-variant dark (&:where(.dark, .dark *));`
+    let mut variants = src.match_indices("@custom-variant").filter_map(|(at, _)| src[at..].split([';', '{']).next());
+    configs.has_dark_class |= variants.any(|v| v.split_whitespace().nth(1) == Some("dark") && v.contains(".dark"));
     scan_css_src(&src, &rel, vars)
 }
 
@@ -615,6 +831,8 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     let mut css = Vec::new();
     let mut root_sizes = Vec::new();
     let mut configs = TailwindConfigs::default();
+    // Folder of a `package.json` that asks for Tailwind, and the version.
+    let mut versions: Vec<(String, Option<u32>)> = Vec::new();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -650,17 +868,28 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         {
             parse_tailwind_config(path, root, workspace, &mut configs);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {
-            root_sizes.push(scan_css_file(path, root, &mut css));
+            root_sizes.push(scan_css_file(path, root, &mut css, &mut configs));
         } else if fname == "package.json"
-            && let Some(version) = tailwind_version(path)
+            && let (true, version) = tailwind_version(path, root)
         {
-            configs.version = Some(configs.version.map_or(version, |v| v.min(version)));
+            let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).unwrap_or(Path::new(""));
+            versions.push((folder.to_string_lossy().replace('\\', "/"), version));
         }
+    }
+    configs.version = versions.iter().filter_map(|(_, version)| *version).min();
+    for config in &mut configs.all {
+        // The package that the configuration is in, or the only version there is.
+        let holds = |folder: &str| folder.is_empty() || config.path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
+        let nearest = versions.iter().filter(|(folder, _)| holds(folder)).max_by_key(|(folder, _)| folder.len());
+        let is_one = versions.iter().all(|(_, version)| *version == versions[0].1);
+        let version = nearest.or(versions.first().filter(|_| is_one)).and_then(|(_, version)| *version);
+        config.version = version.or(config.version);
     }
     add_css_tokens(css, workspace);
     root_size::apply(root_sizes, &configs.screens, workspace);
     if workspace.platform.tailwind.is_none() {
-        workspace.platform.tailwind = configs.rules();
+        let packages = versions.into_iter().map(|(folder, version)| TailwindPackage { folder, version }).collect();
+        workspace.platform.tailwind = configs.rules().map(|rules| TailwindRules { packages, ..rules });
     }
     crate::code_connect::try_load_default_code_connect(root, workspace)?;
     Ok(())

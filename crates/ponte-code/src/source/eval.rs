@@ -242,9 +242,10 @@ impl Value {
                 let first = values.first()?.truth()?;
                 values.iter().all(|v| v.truth() == Some(first)).then_some(first)
             }
-            Value::Unknown => None,
-            Value::Repeat(_) | Value::Object(_) | Value::List(_) | Value::Function(_) | Value::Outside(_)
-            | Value::Module(_) | Value::Nodes(_) => Some(true),
+            // `process.env.DEBUG` or a flag of a package can be anything.
+            Value::Unknown | Value::Outside(_) => None,
+            Value::Repeat(_) | Value::Object(_) | Value::List(_) | Value::Function(_) | Value::Module(_)
+            | Value::Nodes(_) => Some(true),
         }
     }
 
@@ -299,18 +300,25 @@ pub struct Eval<'p> {
     open: RefCell<HashSet<(usize, String)>>,
     /// Scopes and the functions in them hold each other, so they are emptied at the end.
     scopes: RefCell<Vec<Rc<Scope>>>,
+    /// The same for those that a component was worked out with. They are not needed after it.
+    of_component: RefCell<Vec<Rc<Scope>>>,
     steps: Cell<u32>,
     depth: Cell<u32>,
     levels: Cell<u32>,
     is_too_deep: Cell<bool>,
 }
 
+fn empty(scopes: &RefCell<Vec<Rc<Scope>>>) {
+    for scope in scopes.take() {
+        let names = std::mem::take(&mut *scope.names.borrow_mut());
+        drop(names);
+    }
+}
+
 impl Drop for Eval<'_> {
     fn drop(&mut self) {
-        for scope in self.scopes.borrow().iter() {
-            let names = std::mem::take(&mut *scope.names.borrow_mut());
-            drop(names);
-        }
+        empty(&self.scopes);
+        empty(&self.of_component);
     }
 }
 
@@ -321,6 +329,7 @@ impl<'p> Eval<'p> {
             known: RefCell::default(),
             open: RefCell::default(),
             scopes: RefCell::default(),
+            of_component: RefCell::default(),
             steps: Cell::new(0),
             depth: Cell::new(0),
             levels: Cell::new(0),
@@ -342,12 +351,18 @@ impl<'p> Eval<'p> {
         };
         let has_nodes = |v: &Value| matches!(v, Value::Nodes(nodes) if !nodes.is_empty());
         let is_component = shown.each().iter().any(has_nodes);
-        (is_component && !self.is_stopped()).then(|| shown.nodes())
+        let nodes = is_component.then(|| shown.nodes());
+        empty(&self.of_component);
+        nodes.filter(|_| !self.is_stopped())
     }
 
     fn scope(&self, file: usize, parent: Option<Rc<Scope>>) -> Rc<Scope> {
+        // A block takes room even if there is nothing in it.
+        self.steps.set(self.steps.get() + 1);
         let scope = Rc::new(Scope { names: RefCell::default(), missing: RefCell::default(), parent, file });
-        self.scopes.borrow_mut().push(scope.clone());
+        // What is worked out for the top of a file is kept.
+        let is_kept = !self.open.borrow().is_empty();
+        if is_kept { &self.scopes } else { &self.of_component }.borrow_mut().push(scope.clone());
         scope
     }
 
@@ -536,9 +551,18 @@ impl<'p> Eval<'p> {
                         Key::Name(name, _) => object.fields.push((name.clone(), value)),
                         Key::Computed(key) => match eval(key) {
                             Value::Text(key) => object.fields.push((key.text.to_string(), value)),
-                            _ => object.is_open = true,
+                            _ => object.cover(),
                         },
-                        Key::Spread => object.spread(&value),
+                        Key::Spread => {
+                            let is_known = value.each().iter().all(|v| match v {
+                                Value::Object(other) => !other.is_open,
+                                other => matches!(other, Value::Nothing | Value::Bool(_)),
+                            });
+                            if !is_known {
+                                object.cover();
+                            }
+                            object.spread(&value);
+                        }
                     }
                 }
                 Value::Object(Rc::new(object))
@@ -696,6 +720,13 @@ impl<'p> Eval<'p> {
         let scope = self.scope(closure.scope.file, Some(closure.scope.clone()));
         for (i, (pattern, default)) in closure.function.params.iter().enumerate() {
             let value = arguments.get(i).cloned().unwrap_or(Value::Nothing);
+            let value = match value {
+                Value::Object(props) if i == 0 && closure.function.has_defaults => {
+                    let (fields, missing) = (props.fields.clone(), props.missing.clone());
+                    Value::Object(Rc::new(Object { fields, missing, is_open: true, ..*props }))
+                }
+                value => value,
+            };
             let value = match (value, default) {
                 (Value::Nothing, Some(default)) => self.eval(default, &scope),
                 (value, _) => value,
@@ -811,6 +842,7 @@ impl<'p> Eval<'p> {
                         return true;
                     }
                 }
+                Step::Throw => return true,
                 Step::Maybe(steps) => {
                     self.run(steps, &self.scope(scope.file, Some(scope.clone())), returned);
                 }
@@ -893,6 +925,16 @@ impl<'p> Eval<'p> {
 }
 
 impl Object {
+    /// Something unknown comes after the fields so far, and can replace each of them.
+    fn cover(&mut self) {
+        self.is_open = true;
+        let names: std::collections::BTreeSet<String> = self.fields.iter().map(|(name, _)| name.clone()).collect();
+        for name in names {
+            let either = one_of(vec![self.get(&name), Value::Unknown]);
+            self.fields.push((name, either));
+        }
+    }
+
     fn spread(&mut self, value: &Value) {
         match value {
             Value::Object(other) if self.fields.len() + other.fields.len() > MAX_WEIGHT => {
@@ -907,6 +949,30 @@ impl Object {
                 self.element = other.element.or(self.element);
             }
             Value::Nothing | Value::Bool(_) => {}
+            // `{...(big ? { className: "p-8" } : {})}`: each prop is one of these, or what it was.
+            Value::OneOf(options) => {
+                let mut names: Vec<&String> = Vec::new();
+                for option in options.iter() {
+                    match option {
+                        Value::Object(other) => {
+                            self.is_open |= other.is_open;
+                            names.extend(other.fields.iter().map(|(name, _)| name).filter(|name| !names.contains(name)).collect::<Vec<_>>());
+                        }
+                        Value::Nothing | Value::Bool(_) => {}
+                        _ => self.is_open = true,
+                    }
+                }
+                let of = |option: &Value, name: &str| match option {
+                    Value::Object(other) => other.fields.iter().rev().find(|(field, _)| field == name).map(|(_, value)| value.clone()),
+                    _ => None,
+                };
+                let fields = names.into_iter().map(|name| {
+                    let values = options.iter().map(|option| of(option, name).unwrap_or_else(|| self.get(name)));
+                    (name.clone(), one_of(values.collect()))
+                });
+                let fields: Vec<(String, Value)> = fields.collect();
+                self.fields.extend(fields);
+            }
             _ => self.is_open = true,
         }
     }
@@ -926,7 +992,7 @@ fn mark_default(value: Value, prop: &str, props: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::classes::Theme;
+    use super::super::classes::Themes;
     use super::*;
     use crate::workspace::DesignSystemWorkspace;
 
@@ -938,7 +1004,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, src).unwrap();
         }
-        let project = Project::read(&root, &Theme::new(&DesignSystemWorkspace::new())).unwrap();
+        let project = Project::read(&root, &Themes::new(&DesignSystemWorkspace::new())).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let file = project.files.iter().position(|f| f.path == component.0).unwrap();
         let nodes = Eval::new(&project).component(file, component.1).unwrap();
@@ -1051,13 +1117,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         files.iter().for_each(|(file, src)| std::fs::write(root.join(file), src).unwrap());
-        let theme = Theme::new(&DesignSystemWorkspace::new());
-        let project = Project::read(&root, &theme).unwrap();
+        let themes = Themes::new(&DesignSystemWorkspace::new());
+        let project = Project::read(&root, &themes).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let show = || {
             let file = project.files.iter().position(|f| f.path == files[0].0)?;
             let nodes = Eval::new(&project).component(file, "X")?;
-            super::super::parts::Builder { project: &project, theme: &theme }.build(&nodes)
+            super::super::parts::Builder { project: &project, themes: &themes }.build(&nodes)
         };
         std::thread::scope(|scope| {
             let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, show).unwrap();
@@ -1146,12 +1212,23 @@ mod tests {
         }
     }
 
+    /// Without an end, a case also does what the next ones do.
+    #[test]
+    fn a_switch_inside_the_cases_of_others_ends() {
+        let nested = |levels: usize| {
+            let inside = (0..levels).fold("return 'p-2';".to_string(), |inside, _| format!("switch (on) {{ case 1: use(on); case 2: {inside} }}"));
+            format!("export function X({{ on }}) {{ const look = () => {{ {inside} return 'p-4'; }}; return <div className={{look()}}>a</div>; }}")
+        };
+        assert!(is_shown("switch-few", &nested(3)));
+        assert!(is_shown("switch-many", &nested(40)));
+    }
+
     /// The components of a file that can be shown, as text.
     fn shown(name: &str, src: &str) -> Vec<(String, String)> {
         let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.tsx"), src).unwrap();
-        let project = Project::read(&root, &Theme::new(&DesignSystemWorkspace::new())).unwrap();
+        let project = Project::read(&root, &Themes::new(&DesignSystemWorkspace::new())).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let mut names: Vec<&String> = project.files[0].module.as_ref().unwrap().values.keys().collect();
         names.sort();
@@ -1184,8 +1261,8 @@ mod tests {
         let x = named(&[("X", "<p p-2@a.tsx:1>a@a.tsx:3</>")]);
         let mut has_been_shown = Vec::new();
         // The limit is between two of these.
-        for more in 0..4 {
-            let big = format!("const Big = () => {{ const all = [f16(), {}]; return <p className={{look}}>a</p>; }};", "f10(),".repeat(more));
+        for more in 0..6 {
+            let big = format!("const Big = () => {{ const all = [f15(), {}]; return <p className={{look}}>a</p>; }};", "f13(),".repeat(more));
             let found = shown(&format!("spoil-{more}"), &(start.clone() + &big));
             assert!(found.ends_with(&x), "{more}: {found:?}");
             has_been_shown.push(found.len() == 2);
@@ -1217,7 +1294,7 @@ mod tests {
         for (name, first, line) in [
             ("filter", format!("[{items}]"), "const $1 = a0.filter(Boolean);"),
             ("join", format!("[{}]", &items[..36_000]), "const $1 = a0.join(' ');"),
-            ("map", format!("[{items}]"), "const $1 = [a0.reverse(), a0.filter(on)];"),
+            ("map", format!("[{items}]"), "const $1 = [a0.slice(), a0.filter(on)];"),
             ("spread", format!("{{{options}}}"), "const $1 = { ...a0 };"),
             ("props", format!("{{{options}}}"), "const $1 = <b {...a0} />;"),
             ("options", format!("{{{options}}}"), "const $1 = a0['o1'];"),
@@ -1225,6 +1302,30 @@ mod tests {
             assert!(is_shown(name, &chain(&first, line, 3, "<div>a</div>")), "{name}");
             assert!(!is_shown(name, &chain(&first, line, 8_000, "<div>a</div>")), "{name}");
         }
+    }
+
+    /// Each block and each call has names of its own, also when there is nothing in it.
+    #[test]
+    fn scopes_count_as_work() {
+        let page = |blocks: usize, calls: usize| {
+            format!("const f = () => {{ {} }};\nexport function X() {{ {} return <div>a</div>; }}", "try {} catch {} ".repeat(blocks), (0..calls).map(|i| format!("const a{i} = f(); ")).collect::<String>())
+        };
+        assert!(is_shown("few-scopes", &page(50, 50)));
+        assert!(!is_shown("many-scopes", &page(2_000, 2_000)));
+    }
+
+    #[test]
+    fn a_component_leaves_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("ponte-eval-left-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.tsx"), "const f = () => 'a';\nexport function X() { const a = f(); return <div>{a}</div>; }").unwrap();
+        let project = Project::read(&root, &Themes::new(&DesignSystemWorkspace::new())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let eval = Eval::new(&project);
+        assert!(eval.component(0, "X").is_some());
+        let left = eval.scopes.borrow().len();
+        assert!(eval.component(0, "X").is_some());
+        assert_eq!((eval.scopes.borrow().len(), eval.of_component.borrow().len()), (left, 0));
     }
 
     /// Thousands of elements that all have the same thousands of classes.

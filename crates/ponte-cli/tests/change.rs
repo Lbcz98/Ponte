@@ -40,7 +40,7 @@ impl Demo {
             }).text(words)
         };
         let card = Node::new(3, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL");
-        let card = card.float("cornerRadius", 16.0).float("stackHorizontalPadding", 32.0).float("stackVerticalPadding", 24.0);
+        let card = card.grey(0.0).float("cornerRadius", 16.0).float("stackHorizontalPadding", 32.0).float("stackVerticalPadding", 24.0);
         let nodes = vec![
             Node::new(1, None, "DOCUMENT"),
             Node::new(2, Some(1), "CANVAS"),
@@ -99,4 +99,16 @@ fn a_change_is_suggested_and_nothing_is_written() {
     }
     assert!(!demo.run(&["undo", "--repo", "repo"]).0);
     assert_eq!(demo.code(), [CARD, PAGE]);
+}
+
+#[test]
+fn a_colour_for_dark_mode_is_named() {
+    let demo = Demo::new("dark");
+    fs::write(demo.0.join("repo/src/Card.jsx"), CARD.replace("rounded-lg", "bg-white dark:bg-gray-900 rounded-lg")).unwrap();
+    let (is_ok, text) = demo.change(&["--only", "--value", "fill"]);
+    assert!(is_ok && text.contains("`bg-white` -> `bg-black`"), "{text}");
+    assert!(text.contains("only the light colour changes: `dark:bg-gray-900` stays for dark mode"), "{text}");
+    let (_, json) = demo.change(&["--only", "--value", "fill", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["plan"]["changes"][0]["dark"], "dark:bg-gray-900", "{json}");
 }

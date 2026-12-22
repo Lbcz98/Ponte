@@ -2,7 +2,7 @@
 //! place of every value in the file.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use oxc_allocator::Allocator;
@@ -13,6 +13,7 @@ use oxc_ast::ast::{
     JSXMemberExpressionObject, ModuleExportName, ObjectPropertyKind, PropertyKey, Statement,
     VariableDeclarationKind,
 };
+use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
@@ -83,6 +84,8 @@ pub enum Key {
 pub struct Function {
     pub params: Vec<(Pattern, Option<Expr>)>,
     pub body: Vec<Step>,
+    /// It has `defaultProps`, so a missing prop still has a value.
+    pub has_defaults: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +104,8 @@ pub enum Step {
     If(Expr, Vec<Step>, Vec<Step>),
     /// May or may not run, such as a loop.
     Maybe(Vec<Step>),
+    /// Ends the function without showing anything.
+    Throw,
 }
 
 /// A JSX element.
@@ -136,7 +141,15 @@ pub struct Module {
     pub passed_on: HashMap<String, (String, Taken)>,
     /// Modules of `export * from`.
     pub passes_all: Vec<String>,
+    /// All that it imports in any way, with stylesheets and `import()`.
+    pub loads: Vec<String>,
 }
+
+/// Cases of a `switch` that are read.
+const MAX_CASES: usize = 200;
+/// Statements read for the cases of a `switch`. A case without an end repeats all that follow, and
+/// those can have a `switch` as well.
+const MAX_IN_CASES: usize = 20_000;
 
 impl Module {
     /// `None` if the file cannot be read as JavaScript or TypeScript.
@@ -146,8 +159,32 @@ impl Module {
             let parsed = Parser::new(&allocator, src, source_type).parse();
             (!parsed.program.body.is_empty() || parsed.diagnostics.is_empty()).then(|| {
                 let mut module = Module::default();
-                for statement in &parsed.program.body {
-                    module.read(statement, &Reader { src, depth: Cell::new(0) });
+                let record = &parsed.module_record;
+                module.loads = record.requested_modules.keys().map(|name| name.as_str().to_string()).collect();
+                for import in &record.dynamic_imports {
+                    let name = src.get(import.module_request.start as usize..import.module_request.end as usize);
+                    module.loads.extend(name.map(|name| name.trim_matches(['"', '\'', '`']).to_string()));
+                }
+                module.loads.sort();
+                // Values that change while the page runs, in the whole file and in each statement.
+                let changed: Vec<Changed> = parsed.program.body.iter().map(Changed::of).collect();
+                let tables: HashSet<&String> = changed.iter().flat_map(|c| &c.tables).collect();
+                let extended = changed.iter().flat_map(|c| &c.extended).filter(|name| tables.contains(name));
+                let all: HashSet<&String> = changed.iter().flat_map(|c| &c.names).chain(extended).collect();
+                let own: HashSet<String> = parsed.program.body.iter().flat_map(declared_names).collect();
+                let everywhere = own.iter().filter(|name| all.contains(name));
+                let everywhere: HashSet<String> = everywhere.cloned().collect();
+                let with_defaults: HashSet<String> = changed.iter().flat_map(|c| &c.with_defaults).cloned().collect();
+                for (statement, mut changed) in parsed.program.body.iter().zip(changed) {
+                    module.loads.append(&mut changed.required);
+                    module.read(statement, &Reader {
+                        src,
+                        changed: changed.names.into_iter().chain(changed.extended.intersection(&changed.tables).cloned()).collect(),
+                        changed_everywhere: &everywhere,
+                        with_defaults: &with_defaults,
+                        depth: Cell::new(0),
+                        in_cases: Cell::new(0),
+                    });
                 }
                 module
             })
@@ -216,7 +253,8 @@ impl Module {
             Statement::ExportDefaultDeclaration(export) => {
                 let value = match &export.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        let value = reader.function(f);
+                        let mut value = reader.function(f);
+                        reader.mark_defaults(f.id.as_ref().map_or("", |id| id.name.as_str()), &mut value);
                         if let Some(id) = &f.id {
                             self.values.insert(id.name.to_string(), Arc::new(value));
                             self.exports.insert(DEFAULT.into(), id.name.to_string());
@@ -255,6 +293,18 @@ impl Module {
     }
 }
 
+/// Statements with those of plain `{ }` blocks among them.
+fn flat<'a, 'b>(statements: &'a [Statement<'b>]) -> Vec<&'a Statement<'b>> {
+    let mut all = Vec::new();
+    for statement in statements {
+        match statement {
+            Statement::BlockStatement(block) => all.extend(block.body.iter()),
+            other => all.push(other),
+        }
+    }
+    all
+}
+
 fn export_name(name: &ModuleExportName<'_>) -> Option<String> {
     match name {
         ModuleExportName::IdentifierName(id) => Some(id.name.to_string()),
@@ -263,10 +313,163 @@ fn export_name(name: &ModuleExportName<'_>) -> Option<String> {
     }
 }
 
+/// The names that a statement declares at the top of a file.
+fn declared_names(statement: &Statement<'_>) -> Vec<String> {
+    let of = |declaration: &Declaration<'_>| match declaration {
+        Declaration::VariableDeclaration(variables) => {
+            let ids = variables.declarations.iter().flat_map(|d| d.id.get_binding_identifiers());
+            ids.map(|id| id.name.to_string()).collect()
+        }
+        Declaration::FunctionDeclaration(f) => f.id.iter().map(|id| id.name.to_string()).collect(),
+        _ => Vec::new(),
+    };
+    match statement {
+        Statement::ExportDeclaration(export) => of(&export.declaration),
+        other => other.as_declaration().map(of).unwrap_or_default(),
+    }
+}
+
+/// What a piece of code changes after it was made: `classes.push(…)`, `style.width = …`.
+#[derive(Default)]
+struct Changed {
+    names: HashSet<String>,
+    /// Components that get something of their own: `Card.Item = …`. That changes a table with such
+    /// a name, but not what a component shows.
+    extended: HashSet<String>,
+    /// Names for `{ … }` and `[ … ]`.
+    tables: HashSet<String>,
+    with_defaults: HashSet<String>,
+    /// `require('./a.css')`
+    required: Vec<String>,
+}
+
+/// The name that `a.b[c].d` starts with, and the name after it if there are only these two.
+fn root_name<'a>(mut expression: &'a Expression<'_>) -> Option<&'a str> {
+    loop {
+        expression = match expression {
+            Expression::Identifier(id) => return Some(id.name.as_str()),
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            Expression::TSNonNullExpression(e) => &e.expression,
+            Expression::TSAsExpression(e) => &e.expression,
+            other => other.as_member_expression()?.object(),
+        };
+    }
+}
+
+/// `Card`, or `_Card`.
+fn is_component_name(name: &str) -> bool {
+    name.trim_start_matches(['_', '$']).starts_with(char::is_uppercase)
+}
+
+/// Whether these are props of a component by their name: `{ Item, displayName: "Card" }`, but not
+/// `{ defaultProps }` or something that is not written there.
+fn has_no_default_props(value: &ast::Argument<'_>) -> bool {
+    let Some(Expression::ObjectExpression(object)) = value.as_expression() else {
+        return false;
+    };
+    object.properties.iter().all(|property| match property {
+        ast::ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().is_some_and(|name| name != "defaultProps"),
+        _ => false,
+    })
+}
+
+impl Changed {
+    fn of(statement: &Statement<'_>) -> Self {
+        let mut changed = Self::default();
+        changed.visit_statement(statement);
+        changed
+    }
+
+    fn add(&mut self, target: &Expression<'_>) {
+        self.names.extend(root_name(target).map(str::to_string));
+    }
+
+    fn add_member(&mut self, member: &ast::MemberExpression<'_>) {
+        // `Card.displayName = "Card"` says nothing about what the card shows.
+        if let (Expression::Identifier(object), Some(name)) = (member.object(), member.static_property_name())
+            && is_component_name(&object.name)
+        {
+            self.extended.insert(object.name.to_string());
+            if name.as_str() == Some("defaultProps") {
+                self.with_defaults.insert(object.name.to_string());
+            }
+            return;
+        }
+        self.add(member.object());
+    }
+}
+
+impl<'a> Visit<'a> for Changed {
+    fn visit_simple_assignment_target(&mut self, target: &ast::SimpleAssignmentTarget<'a>) {
+        if let ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+            self.names.insert(id.name.to_string());
+        } else if let Some(member) = target.as_member_expression() {
+            self.add_member(member);
+        }
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    // `({ a } = b)`
+    fn visit_assignment_target_property_identifier(&mut self, target: &ast::AssignmentTargetPropertyIdentifier<'a>) {
+        self.names.insert(target.binding.name.to_string());
+        walk::walk_assignment_target_property_identifier(self, target);
+    }
+
+    fn visit_unary_expression(&mut self, e: &ast::UnaryExpression<'a>) {
+        if let ("delete", Some(member)) = (e.operator.as_str(), e.argument.as_member_expression()) {
+            self.add_member(member);
+        }
+        walk::walk_unary_expression(self, e);
+    }
+
+    fn visit_variable_declarator(&mut self, variable: &ast::VariableDeclarator<'a>) {
+        let init = variable.init.as_ref().map(|init| init.get_inner_expression());
+        if let (Some(id), Some(Expression::ObjectExpression(_) | Expression::ArrayExpression(_))) = (variable.id.get_binding_identifier(), init) {
+            self.tables.insert(id.name.to_string());
+        }
+        walk::walk_variable_declarator(self, variable);
+    }
+
+    fn visit_call_expression(&mut self, call: &ast::CallExpression<'a>) {
+        let first = call.arguments.first().and_then(|a| a.as_expression());
+        if let Some(member) = call.callee.as_member_expression() {
+            let is_object = matches!(member.object(), Expression::Identifier(id) if id.name == "Object" || id.name == "Reflect");
+            match member.static_property_name().and_then(|name| name.as_str()).unwrap_or("") {
+                // `Object.assign(Card, { Item })`
+                "assign" if is_object && matches!(first, Some(Expression::Identifier(id)) if is_component_name(&id.name)) => {
+                    let name = first.and_then(root_name).unwrap_or("").to_string();
+                    if !call.arguments.iter().skip(1).all(has_no_default_props) {
+                        self.with_defaults.insert(name.clone());
+                    }
+                    self.extended.insert(name);
+                }
+                "assign" | "defineProperty" | "defineProperties" | "set" if is_object => {
+                    first.into_iter().for_each(|target| self.add(target));
+                }
+                "push" | "unshift" | "splice" | "pop" | "shift" | "sort" | "reverse" | "fill" | "copyWithin" | "add"
+                | "set" | "delete" | "clear" | "setProperty" => self.add(member.object()),
+                _ => {}
+            }
+        }
+        if let (Expression::Identifier(id), Some(Expression::StringLiteral(name))) = (&call.callee, first)
+            && id.name == "require"
+        {
+            self.required.extend(name.value.as_str().map(str::to_string));
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
 struct Reader<'s> {
     src: &'s str,
+    /// Names whose value changes while the page runs.
+    changed: HashSet<String>,
+    /// The same for those of the whole file.
+    changed_everywhere: &'s HashSet<String>,
+    with_defaults: &'s HashSet<String>,
     /// How many elements, expressions and statements are around the one that is read.
     depth: Cell<usize>,
+    in_cases: Cell<usize>,
 }
 
 /// What is deeper than this is unknown. A chain such as `a.b().c` has a level for every link.
@@ -284,6 +487,29 @@ impl Reader<'_> {
         Some(found)
     }
 
+    fn is_changed(&self, name: &str) -> bool {
+        self.changed.contains(name) || self.changed_everywhere.contains(name)
+    }
+
+    /// Remembers that a component has `defaultProps`, also inside `memo(…)`.
+    fn mark_defaults(&self, name: &str, value: &mut Expr) {
+        if !self.with_defaults.contains(name) {
+            return;
+        }
+        let mut open = vec![value];
+        while let Some(value) = open.pop() {
+            match &mut value.kind {
+                Kind::Function(function) => {
+                    if let Some(function) = Arc::get_mut(function) {
+                        function.has_defaults = true;
+                    }
+                }
+                Kind::Call(_, arguments) => open.extend(arguments),
+                _ => {}
+            }
+        }
+    }
+
     fn declaration(&self, declaration: &Declaration<'_>) -> Vec<Step> {
         match declaration {
             Declaration::VariableDeclaration(variables) => variables
@@ -292,12 +518,20 @@ impl Reader<'_> {
                 .map(|d| {
                     // What a `let` holds in the end depends on what runs.
                     let is_fixed = variables.kind == VariableDeclarationKind::Const;
-                    let value = d.init.as_ref().filter(|_| is_fixed).map(|init| self.expr(init));
-                    Step::Let(self.pattern(&d.id), value)
+                    let mut value = d.init.as_ref().filter(|_| is_fixed).map(|init| self.expr(init));
+                    let pattern = self.pattern(&d.id);
+                    if let (Pattern::Name(name), Some(value)) = (&pattern, &mut value) {
+                        self.mark_defaults(name, value);
+                    }
+                    Step::Let(pattern, value)
                 })
                 .collect(),
             Declaration::FunctionDeclaration(f) => match &f.id {
-                Some(id) => vec![Step::Let(Pattern::Name(id.name.to_string()), Some(self.function(f)))],
+                Some(id) => {
+                    let mut value = self.function(f);
+                    self.mark_defaults(id.name.as_str(), &mut value);
+                    vec![Step::Let(Pattern::Name(id.name.to_string()), Some(value))]
+                }
                 None => Vec::new(),
             },
             Declaration::ClassDeclaration(class) => match &class.id {
@@ -348,7 +582,7 @@ impl Reader<'_> {
 
     fn function(&self, f: &ast::Function<'_>) -> Expr {
         let body = f.body.as_ref().map(|b| self.steps(&b.statements)).unwrap_or_default();
-        let function = Function { params: self.params(&f.params), body };
+        let function = Function { params: self.params(&f.params), body, has_defaults: false };
         Expr { at: f.span.into(), kind: Kind::Function(Arc::new(function)) }
     }
 
@@ -370,24 +604,8 @@ impl Reader<'_> {
                 let otherwise = s.alternate.as_ref().map(|a| self.step(a)).unwrap_or_default();
                 vec![Step::If(self.expr(&s.test), self.step(&s.consequent), otherwise)]
             }
-            // Each case on its own, as code that falls through is rare.
-            Statement::SwitchStatement(s) => {
-                let mut steps = Vec::new();
-                let mut last = Vec::new();
-                for case in &s.cases {
-                    let body = self.steps(&case.consequent);
-                    match &case.test {
-                        Some(test) => {
-                            let sides = Box::new([self.expr(&s.discriminant), self.expr(test)]);
-                            let test = Expr { at: case.span.into(), kind: Kind::Equal(sides, true) };
-                            steps.push(Step::If(test, body, Vec::new()));
-                        }
-                        None => last = body,
-                    }
-                }
-                steps.extend(last);
-                steps
-            }
+            Statement::SwitchStatement(s) => self.switch(s),
+            Statement::ThrowStatement(_) => vec![Step::Throw],
             Statement::TryStatement(s) => vec![Step::Maybe(self.steps(&s.block.body))],
             Statement::ForStatement(s) => vec![Step::Maybe(self.step(&s.body))],
             Statement::ForOfStatement(s) => vec![Step::Maybe(self.step(&s.body))],
@@ -395,6 +613,38 @@ impl Reader<'_> {
             Statement::WhileStatement(s) => vec![Step::Maybe(self.step(&s.body))],
             other => other.as_declaration().map(|d| self.declaration(d)).unwrap_or_default(),
         }
+    }
+
+    /// One `if` inside the `else` of another. A case without an end goes on with the next one.
+    fn switch(&self, s: &ast::SwitchStatement<'_>) -> Vec<Step> {
+        let unknown = || vec![Step::Return(Some(Expr { at: s.span.into(), kind: Kind::Other }))];
+        if s.cases.len() > MAX_CASES {
+            return unknown();
+        }
+        let body = |from: usize| {
+            let mut steps = Vec::new();
+            for statement in s.cases[from..].iter().flat_map(|case| flat(&case.consequent)) {
+                if self.in_cases.get() >= MAX_IN_CASES {
+                    return unknown();
+                }
+                self.in_cases.set(self.in_cases.get() + 1);
+                match statement {
+                    Statement::BreakStatement(_) => break,
+                    other => steps.extend(self.step(other)),
+                }
+                if matches!(statement, Statement::ReturnStatement(_) | Statement::ThrowStatement(_) | Statement::ContinueStatement(_)) {
+                    break;
+                }
+            }
+            steps
+        };
+        let otherwise = s.cases.iter().position(|case| case.test.is_none()).map(body).unwrap_or_default();
+        let tests = s.cases.iter().enumerate().rev().filter_map(|(i, case)| case.test.as_ref().map(|test| (i, case, test)));
+        tests.fold(otherwise, |otherwise, (i, case, test)| {
+            let sides = Box::new([self.expr(&s.discriminant), self.expr(test)]);
+            let test = Expr { at: case.span.into(), kind: Kind::Equal(sides, true) };
+            vec![Step::If(test, body(i), otherwise)]
+        })
     }
 
     fn key(&self, key: &PropertyKey<'_>) -> Key {
@@ -446,6 +696,7 @@ impl Reader<'_> {
             Expression::BooleanLiteral(b) => Kind::Bool(b.value),
             Expression::NullLiteral(_) => Kind::Nothing,
             Expression::Identifier(id) if id.name == "undefined" => Kind::Nothing,
+            Expression::Identifier(id) if self.is_changed(id.name.as_str()) => Kind::Other,
             Expression::Identifier(id) => Kind::Name(id.name.to_string()),
             Expression::TemplateLiteral(t) => {
                 let mut parts = Vec::new();
@@ -514,7 +765,7 @@ impl Reader<'_> {
                     ArrowFunctionBody::FunctionBody(body) => self.steps(&body.statements),
                     other => vec![Step::Return(other.as_expression().map(|e| self.expr(e)))],
                 };
-                Kind::Function(Arc::new(Function { params: self.params(&f.params), body }))
+                Kind::Function(Arc::new(Function { params: self.params(&f.params), body, has_defaults: false }))
             }
             Expression::FunctionExpression(f) => return self.function(f),
             Expression::ParenthesizedExpression(e) => return self.expr(&e.expression),
@@ -688,6 +939,16 @@ mod tests {
                 assert!(Module::parse(&src, SourceType::tsx()).is_some() || is_refused, "{link}: {}", &src[..60]);
             }
         }
+    }
+
+    #[test]
+    fn a_file_with_many_values_that_change_is_read_quickly() {
+        let lines: String = (0..20_000).map(|i| format!("let a{i} = 1; a{i} = 2;\n")).collect();
+        let started = std::time::Instant::now();
+        let module = Module::parse(&format!("{lines}const b = 1; const c = [a1, b];"), SourceType::tsx()).unwrap();
+        assert!(matches!(&module.values["c"].kind, Kind::List(items) if matches!(items[..], [Expr { kind: Kind::Other, .. }, Expr { kind: Kind::Name(_), .. }])));
+        // Before, it took minutes.
+        assert!(started.elapsed().as_secs() < 20);
     }
 
     #[test]

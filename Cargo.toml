@@ -34,6 +34,7 @@ oxc_allocator = "0.163"
 oxc_parser = "0.163"
 oxc_span = "0.163"
 oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-std", "net", "signal"] }
 axum = "0.8"
 data-encoding = "2"
