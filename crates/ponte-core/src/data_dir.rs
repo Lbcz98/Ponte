@@ -2,6 +2,16 @@ use std::path::PathBuf;
 
 use crate::error::{PonteError, Result};
 
+/// `text` as one line that is safe to print: no control characters, which a terminal would obey,
+/// and none that change the direction of the writing around them.
+pub fn printable(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    words.join(" ").chars().filter(|c| !hidden(*c)).collect()
+}
+
 /// Where Ponte keeps its own files: `PONTE_DATA_DIR`, or the user's folder for app data.
 pub fn data_dir() -> Result<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);

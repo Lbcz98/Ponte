@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 axum.workspace = true
+getrandom = "0.4"
 
 [lints]
 workspace = true

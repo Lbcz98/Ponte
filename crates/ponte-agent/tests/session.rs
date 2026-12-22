@@ -126,12 +126,12 @@ fn a_proposal_changes_nothing_until_it_is_applied() {
 
     let id = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
     s.session.apply(&mut s.doc, &id).unwrap();
-    assert_eq!(s.session.undo(&mut s.doc).unwrap().remaining, 1);
+    assert_eq!(s.session.undo(&mut s.doc, None).unwrap().remaining, 1);
     assert_eq!(state(&s.doc), changed);
     assert_eq!(state(&open(&s.dir)), changed);
-    s.session.undo(&mut s.doc).unwrap();
+    s.session.undo(&mut s.doc, None).unwrap();
     assert_eq!(state(&open(&s.dir)), original);
-    assert!(s.session.undo(&mut s.doc).is_err());
+    assert!(s.session.undo(&mut s.doc, None).is_err());
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn a_proposal_is_only_valid_for_the_design_it_was_checked_on() {
     app.save(&s.file()).unwrap();
     assert!(s.session.apply(&mut s.doc, &third).is_err());
     assert_eq!(state(&s.doc), state(&app));
-    let e = s.session.undo(&mut s.doc).unwrap_err().to_string();
+    let e = s.session.undo(&mut s.doc, None).unwrap_err().to_string();
     assert!(e.contains("cannot undo"), "{e}");
     assert_eq!(state(&open(&s.dir)), state(&app));
 
@@ -280,7 +280,7 @@ fn a_removed_file_is_written_again_with_every_edit() {
 
     // The history is still there, also after another removal.
     fs::remove_file(setup.file()).unwrap();
-    let undone = setup.session.undo(&mut setup.doc).unwrap();
+    let undone = setup.session.undo(&mut setup.doc, None).unwrap();
     assert!(undone.restored_missing_file && undone.remaining == 1);
     assert_eq!(open(&setup.dir).get_node(&id(3)).unwrap().width, 70.0);
 }

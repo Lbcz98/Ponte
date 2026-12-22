@@ -156,8 +156,10 @@ A checkpoint saves the current state of named files before something changes the
 - **Read:** `ponte_get_design_system` gives the rules, semantic tokens and components on one page of at most about 25,000 characters. The same design system always gives the same text, so prompt caches keep it.
 - **Propose:** `ponte_propose_edits` tries up to 100 edits in order, checks each one and the finished layout, and takes them back. The answer has the problems per edit, the layout problems that are not there now, and the layers that would change. Only a proposal without errors gets an id. Warnings do not block it.
 - **Apply:** `ponte_apply_edits` saves a checkpoint of the `.ponte` file, makes the edits, and saves. It refuses a proposal if the design changed since the check. If anything fails, the document and the file stay as they were.
-- **Undo:** `ponte_undo_edits` takes back the latest applied proposal, unless someone else changed the file since. Earlier states are in `ponte checkpoint --root <folder> list`.
+- **Undo:** `ponte_undo_edits` takes back the latest applied proposal, or only the one named, unless someone else changed the file since. Earlier states are in `ponte checkpoint --root <folder> list`.
 - **Together with the app:** the server and `ponte-app` can have the same `.ponte` file open. Each follows what the other saves; the app only while it has no unsaved edits. Text or a color typed in the app but not yet applied stays, unless the other program changed that same property.
+- If the `.fig` is exported again while the server runs, it refuses further edits until restarted. If the `.ponte` file cannot be read, edits are refused and reading goes on with a warning.
+- Over HTTP, a server with `--edits` asks for a key, which it prints at startup: any program on the machine could otherwise edit. `PONTE_HTTP_KEY` keeps it the same between runs.
 - The `.fig` is never written. Edits only change existing layers: they cannot add or delete any.
 
 ## Native Desktop Application (`ponte-app`)

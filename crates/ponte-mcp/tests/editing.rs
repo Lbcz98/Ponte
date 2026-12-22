@@ -144,3 +144,19 @@ fn files(dir: &Path) -> Vec<String> {
     names.sort();
     names
 }
+
+#[test]
+fn a_new_export_stops_edits_and_a_broken_file_does_not_stop_reading() {
+    let folder = Folder::new("guards");
+    let state = folder.serve("design.fig", Some("design.ponte"));
+    let edits = json!({ "edits": [{ "op": "resize", "guid": "1:2", "width": 80, "height": 40 }], "reason": "r" });
+
+    fs::write(folder.0.join("design.ponte"), "{").unwrap();
+    assert!(call(&state, "ponte_propose_edits", edits.clone()).is_err());
+    assert_eq!(width(&state), 100.0);
+    fs::remove_file(folder.0.join("design.ponte")).unwrap();
+
+    write_fig(&folder.0.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
+    let refused = call(&state, "ponte_propose_edits", edits).unwrap_err();
+    assert!(refused.contains("exported again"), "{refused}");
+}

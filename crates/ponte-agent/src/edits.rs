@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 
 use crate::session::MAX_EDITS;
 
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_FILLS: usize = 64;
+
 /// Read a list of edits. Besides the fields of [`Edit`], `fills` accepts a `color` such as
 /// `#1e1e1e` in place of a list of paints, and `corner_radius` one `radius` for all corners.
 pub fn parse_edits(value: &Value) -> Result<Vec<Edit>> {
@@ -49,7 +52,16 @@ fn parse_edit(item: &Value) -> Result<Edit> {
             _ => {}
         }
     }
-    Ok(serde_json::from_value(item)?)
+    let edit = serde_json::from_value(item)?;
+    match &edit {
+        Edit::Text { text, .. } if text.len() > MAX_TEXT_BYTES => Err(PonteError::LimitExceeded(format!(
+            "a text has at most {MAX_TEXT_BYTES} bytes"
+        ))),
+        Edit::Fills { fills, .. } if fills.len() > MAX_FILLS => Err(PonteError::LimitExceeded(format!(
+            "a layer has at most {MAX_FILLS} fills"
+        ))),
+        _ => Ok(edit),
+    }
 }
 
 /// Figma keeps transparency in the paint, not in its color.

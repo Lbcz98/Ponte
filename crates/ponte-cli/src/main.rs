@@ -407,7 +407,7 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
                 println!("No checkpoints.");
             }
             for c in list.iter().filter(|_| !json) {
-                let title = c.message.lines().next().unwrap_or("");
+                let title = ponte_core::printable(c.message.lines().next().unwrap_or(""));
                 println!("{}  {}  {title}", &c.id[..10], ago(c.time));
             }
             json!({ "checkpoints": list })
