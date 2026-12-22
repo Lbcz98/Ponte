@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use ponte_code::source::{Answer, How, Placed, Places, Refusal, Source, Spot};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace};
-use ponte_core::{Color, DesignNode, Guid, PonteError, Rect, Result};
+use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::FigDocument;
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
 use serde_json::json;
@@ -36,6 +36,9 @@ pub enum CodeCommands {
 
 pub fn run(action: CodeCommands) -> Result<()> {
     let CodeCommands::Places { file, repo, nodes, code_connect, out, json } = action;
+    if let Some(out) = &out {
+        check_png_output(out, [Some(&file), code_connect.as_ref()].into_iter().flatten().map(PathBuf::as_path))?;
+    }
     let mut ws = DesignSystemWorkspace::new();
     load_generic_repo(&repo, &mut ws)?;
     if let Some(path) = &code_connect {

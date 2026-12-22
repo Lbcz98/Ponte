@@ -1,0 +1,86 @@
+use std::fs;
+use std::path::Path;
+
+use crate::{PonteError, Result};
+
+/// Fails if writing to `out` would destroy something: one of the files that were read, under this or
+/// another name, or any other design.
+pub fn check_output<'a>(out: &Path, inputs: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let refuse = |why: String| Err(PonteError::InvalidArgument(format!("{}: {why}", out.display())));
+    if let Some(input) = inputs.into_iter().find(|input| is_same_file(input, out)) {
+        return refuse(format!("the output would replace the input {}", input.display()));
+    }
+    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("fig") || e.eq_ignore_ascii_case("ponte")) {
+        return refuse("the output must not have the name of a design".into());
+    }
+    Ok(())
+}
+
+/// The same for a picture. A file that is there already is only replaced if it is a picture, too.
+pub fn check_png_output<'a>(out: &Path, inputs: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    use std::io::Read;
+
+    check_output(out, inputs)?;
+    let mut start = Vec::new();
+    // What cannot be opened is not there, or fails when it is written.
+    if let Ok(file) = fs::File::open(out) {
+        let _ = file.take(8).read_to_end(&mut start);
+    }
+    if !start.is_empty() && start != b"\x89PNG\r\n\x1a\n" {
+        return Err(PonteError::InvalidArgument(format!("{}: this file is not a PNG picture, so it is not replaced", out.display())));
+    }
+    Ok(())
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        || matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if is_same_inode(&a, &b))
+}
+
+#[cfg(unix)]
+fn is_same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn is_same_inode(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_never_replaces_a_design_or_something_else() {
+        let dir = std::env::temp_dir().join(format!("ponte-output-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let input = dir.join("design.bin");
+        fs::write(&input, "design").unwrap();
+        fs::hard_link(&input, dir.join("hard.svg")).unwrap();
+        let mut outputs = vec![input.clone(), dir.join("sub/../design.bin"), dir.join("hard.svg")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&input, dir.join("soft.svg")).unwrap();
+            outputs.push(dir.join("soft.svg"));
+        }
+        outputs.extend(["other.fig", "work.PONTE"].map(|name| dir.join(name)));
+        let inputs = [Path::new("other"), input.as_path()];
+        for out in outputs {
+            assert!(check_output(&out, inputs).is_err(), "{}", out.display());
+            assert!(check_png_output(&out, inputs).is_err(), "{}", out.display());
+        }
+
+        let out = dir.join("new.png");
+        assert!(check_png_output(&out, inputs).is_ok());
+        for (content, is_fine) in [(&b""[..], true), (b"\x89PNG\r\n\x1a\nabc", true), (b"\x89PNG", false), (b"export {}", false)] {
+            fs::write(&out, content).unwrap();
+            assert_eq!(check_png_output(&out, inputs).is_ok(), is_fine);
+            assert!(check_output(&out, inputs).is_ok());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

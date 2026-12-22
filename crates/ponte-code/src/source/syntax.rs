@@ -630,6 +630,21 @@ mod tests {
         &src[at.start as usize..at.end as usize]
     }
 
+    /// Every link of a chain holds the ones before it, so reading it goes as deep as it is long.
+    #[test]
+    fn the_longest_chains_are_safe_to_read() {
+        for link in [".b", "()", "[0]", "!", " as any", " satisfies A", "?.b", "`a`"] {
+            let chain = format!("a{}", link.repeat(if matches!(link, "!" | "?.b") { 600 } else { 6_000 }));
+            for src in [
+                format!("export const x = {chain};"),
+                format!("export function X() {{ {chain}; return <a b={{{chain}}}>{{{chain}}}</a>; }}"),
+                format!("{chain};"),
+            ] {
+                assert!(Module::parse(&src, SourceType::tsx()).is_some(), "{link}");
+            }
+        }
+    }
+
     #[test]
     fn values_know_their_place() {
         let src = "export const sizes = { small: \"w-60\" };\nconst t = (a: string) => `p-2 ${a} m-1`;\n\
