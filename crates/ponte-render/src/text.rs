@@ -16,17 +16,22 @@ use crate::shape::Shaped;
 /// Cache decoded glyph outline paths across draws to keep frames fast.
 #[derive(Default)]
 pub struct GlyphPathCache {
-    map: HashMap<u32, Option<Path>>,
+    /// The blob each path was decoded from: one cache serves every open document,
+    /// and blob indices repeat between them.
+    map: HashMap<u32, (Vec<u8>, Option<Path>)>,
 }
 
 impl GlyphPathCache {
     pub fn get_or_decode(&mut self, doc: &FigDocument, blob_index: u32) -> Option<&Path> {
-        let entry = self.map.entry(blob_index).or_insert_with(|| {
-            doc.blobs
-                .get(blob_index as usize)
-                .and_then(|b| commands_blob_to_path(b))
-        });
-        entry.as_ref()
+        let blob = doc.blobs.get(blob_index as usize)?;
+        let entry = self
+            .map
+            .entry(blob_index)
+            .or_insert_with(|| (blob.clone(), commands_blob_to_path(blob)));
+        if entry.0 != *blob {
+            *entry = (blob.clone(), commands_blob_to_path(blob));
+        }
+        entry.1.as_ref()
     }
 }
 
@@ -227,6 +232,11 @@ struct TextBox<'a> {
 
 impl TextBox<'_> {
     fn draw(&self, canvas: &Canvas, paint: &skia_safe::Paint) {
+        self.each_line(|shaped, range, origin| shaped.draw(canvas, range, origin, paint));
+    }
+
+    /// Calls `line` with each line's text and the point where its baseline starts.
+    fn each_line(&self, mut line_at: impl FnMut(&Shaped, Range<usize>, (f32, f32))) {
         let Self {
             text,
             font,
@@ -250,7 +260,7 @@ impl TextBox<'_> {
                 Some("RIGHT") => w - line.width,
                 _ => 0.0,
             };
-            paragraphs[line.paragraph].draw(canvas, line.range, (x, y), paint);
+            line_at(&paragraphs[line.paragraph], line.range, (x, y));
             y += line_h;
             if h > 0.0 && y > h + line_h {
                 break;
@@ -296,6 +306,50 @@ fn is_paint_visible(p: &PontePaint) -> bool {
     }
 }
 
+/// A stored glyph's outline in node space.
+fn glyph_path(doc: &FigDocument, g: &GlyphRun, cache: &mut GlyphPathCache) -> Option<Path> {
+    let path = cache.get_or_decode(doc, g.blob_index)?;
+    let fs = g.font_size.max(0.5);
+    let mut m = skia_safe::Matrix::translate((g.x, g.y));
+    if g.rotation.abs() > 1e-4 {
+        m.pre_rotate(g.rotation.to_degrees(), None);
+    }
+    // Figma glyph blobs are Y-up in em space; transform path so node-space shaders stay intact.
+    m.pre_scale((fs, -fs), None);
+    Some(path.make_transform(&m))
+}
+
+/// The letter shapes of a TEXT layer, for use as a mask.
+pub(crate) fn text_outlines(
+    doc: &FigDocument,
+    node: &DesignNode,
+    size: (f32, f32),
+    text: Option<&str>,
+    glyphs: &[GlyphRun],
+    cache: &mut GlyphPathCache,
+) -> Vec<Path> {
+    if !glyphs.is_empty() {
+        return glyphs
+            .iter()
+            .filter_map(|g| glyph_path(doc, g, cache))
+            .collect();
+    }
+    let default_style = TextStyle::default();
+    let style = node.text_style.as_ref().unwrap_or(&default_style);
+    let (Some(text), Some(font)) = (text, resolve_font(style)) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let text_box = TextBox {
+        text,
+        font: &font,
+        style,
+        size,
+    };
+    text_box.each_line(|shaped, range, origin| shaped.outlines(range, origin, &mut paths));
+    paths
+}
+
 /// Draw a TEXT node using pre-shaped Figma glyph outlines when available (0 px font drift!),
 /// falling back to system font rendering if text was edited or glyphs are absent.
 /// Returns `(paint_failures, glyph_failures)`.
@@ -328,16 +382,8 @@ pub fn draw_text_node(
 
     if !glyphs.is_empty() {
         for g in glyphs {
-            if let Some(path) = glyph_cache.get_or_decode(doc, g.blob_index) {
-                let fs = g.font_size.max(0.5);
-                let mut m = skia_safe::Matrix::translate((g.x, g.y));
-                if g.rotation.abs() > 1e-4 {
-                    m.pre_rotate(g.rotation.to_degrees(), None);
-                }
-                // Figma glyph blobs are Y-up in em space; transform path so node-space shaders stay intact.
-                m.pre_scale((fs, -fs), None);
-                let transformed = path.make_transform(&m);
-                canvas.draw_path(&transformed, &paint);
+            if let Some(path) = glyph_path(doc, g, glyph_cache) {
+                canvas.draw_path(&path, &paint);
             } else {
                 glyph_failures += 1;
             }
@@ -483,6 +529,15 @@ mod tests {
         let wrapped = m.measure("\u{e9}t\u{e9} \u{4f60}\u{597d} \u{1f600}", &style(), Some(0.0));
         assert_eq!(wrapped.height, 90.0);
         assert_eq!(m.measure("  ", &style(), Some(0.0)).height, 30.0);
+    }
+
+    #[test]
+    fn long_runs_of_spaces_wrap_quickly() {
+        let text = format!("a{}b", " ".repeat(200_000));
+        let start = std::time::Instant::now();
+        let size = SkiaTextMeasurer.measure(&text, &style(), Some(100.0));
+        assert_eq!(size.height, 60.0);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     /// Columns and rows `[left, right, top, bottom]` that text without glyphs paints in a

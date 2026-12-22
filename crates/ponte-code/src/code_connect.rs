@@ -5,6 +5,7 @@ use std::path::Path;
 use ponte_core::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::guard::is_inside;
 use crate::workspace::DesignSystemWorkspace;
 
 /// Explicit mapping rule from a Figma component/set name to a codebase component.
@@ -87,28 +88,21 @@ pub fn try_load_default_code_connect(
 ) -> Result<()> {
     let root = root.as_ref();
     let candidate = root.join(".ponte/code-connect.json");
-    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+    if fs::symlink_metadata(&candidate).is_err() {
         return Ok(());
-    };
-    if meta.file_type().is_symlink() {
-        let root_canon = fs::canonicalize(root).map_err(|e| {
-            ponte_core::PonteError::DesignSystem(format!(
-                "Failed to resolve root {}: {e}",
-                root.display()
-            ))
-        })?;
-        let cand_canon = fs::canonicalize(&candidate).map_err(|e| {
-            ponte_core::PonteError::DesignSystem(format!(
-                "Broken code-connect symlink {}: {e}",
-                candidate.display()
-            ))
-        })?;
-        if !cand_canon.starts_with(&root_canon) {
-            return Err(ponte_core::PonteError::DesignSystem(format!(
-                "Refusing code-connect symlink escaping repo root: {}",
-                candidate.display()
-            )));
-        }
+    }
+    // The file or any folder above it may be a link.
+    let root_canon = fs::canonicalize(root).map_err(|e| {
+        ponte_core::PonteError::DesignSystem(format!(
+            "Failed to resolve root {}: {e}",
+            root.display()
+        ))
+    })?;
+    if !is_inside(&root_canon, &candidate) {
+        return Err(ponte_core::PonteError::DesignSystem(format!(
+            "Refusing code-connect link that is broken or escapes the repo root: {}",
+            candidate.display()
+        )));
     }
     if candidate.is_file() {
         load_code_connect(candidate, workspace)?;

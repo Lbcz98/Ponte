@@ -49,6 +49,11 @@ const MAX_NODES: usize = 500_000;
 const MAX_BLOBS: usize = 500_000;
 const MAX_GLYPHS: usize = 200_000;
 const MAX_PER_NODE_ITEMS: usize = 16_384;
+// Figma's own schema has several hundred definitions in well under 1 MiB.
+const MAX_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SCHEMA_DEFS: usize = 10_000;
+const MAX_DEF_FIELDS: usize = 4_096;
+const MAX_SCHEMA_FIELDS: usize = 100_000;
 
 #[inline]
 fn bounded_cap(count: usize, remaining: usize) -> usize {
@@ -58,8 +63,6 @@ fn bounded_cap(count: usize, remaining: usize) -> usize {
 #[inline]
 fn check_array_limit(
     r: &ByteReader<'_>,
-    schema: &KiwiSchema,
-    type_id: i32,
     count: usize,
     max: usize,
     label: &str,
@@ -69,7 +72,9 @@ fn check_array_limit(
             "{label} count {count} exceeds limit {max}"
         )));
     }
-    if !is_zero_sized_struct(schema, type_id) && count > r.remaining() {
+    // Every decoded element must take input: zero-byte elements would let a few
+    // bytes allocate hundreds of thousands of values.
+    if count > r.remaining() {
         return Err(PonteError::KiwiDecode(format!(
             "{label} count {count} exceeds remaining {} bytes",
             r.remaining()
@@ -193,6 +198,12 @@ impl KiwiSchema {
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = ByteReader::new(data);
         let num_defs = r.read_varuint()? as usize;
+        if num_defs > MAX_SCHEMA_DEFS {
+            return Err(PonteError::LimitExceeded(format!(
+                "Kiwi schema definition count {num_defs} exceeds limit {MAX_SCHEMA_DEFS}"
+            )));
+        }
+        let mut total_fields = 0usize;
         let def_cap = bounded_cap(num_defs, r.remaining());
         let mut defs = Vec::with_capacity(def_cap);
         let mut def_by_name = HashMap::with_capacity(def_cap);
@@ -212,6 +223,12 @@ impl KiwiSchema {
                 }
             };
             let num_fields = r.read_varuint()? as usize;
+            total_fields = total_fields.saturating_add(num_fields);
+            if num_fields > MAX_DEF_FIELDS || total_fields > MAX_SCHEMA_FIELDS {
+                return Err(PonteError::LimitExceeded(format!(
+                    "Kiwi definition '{name}' exceeds the schema field limit"
+                )));
+            }
             let field_cap = bounded_cap(num_fields, r.remaining());
             let mut fields = Vec::with_capacity(field_cap);
             let mut emap = HashMap::new();
@@ -470,6 +487,10 @@ impl<'a> ByteReader<'a> {
                 self.read_varuint()?;
             }
             KiwiDefKind::Struct => {
+                // Nothing to read, and walking it can take 2^depth steps.
+                if is_zero_sized_struct(schema, type_id) {
+                    return Ok(());
+                }
                 for field in &def.fields {
                     self.skip_field_depth(schema, field, depth + 1)?;
                 }
@@ -562,17 +583,21 @@ fn read_limited(reader: impl Read, limit: u64, label: &str) -> Result<Vec<u8>> {
 
 /// Auto-detect Zstd (`28 b5 2f fd`), raw DEFLATE, or zlib compression.
 pub fn decompress_chunk(bytes: &[u8]) -> Result<Vec<u8>> {
+    decompress_limited(bytes, MAX_DECOMPRESSED_BYTES)
+}
+
+fn decompress_limited(bytes: &[u8], limit: u64) -> Result<Vec<u8>> {
     if bytes.starts_with(&ZSTD_MAGIC) {
         let dec = zstd::stream::Decoder::new(bytes)
             .map_err(|e| PonteError::KiwiDecode(format!("Zstd init failed: {e}")))?;
-        return read_limited(dec, MAX_DECOMPRESSED_BYTES, "Zstd");
+        return read_limited(dec, limit, "Zstd");
     }
-    match read_limited(DeflateDecoder::new(bytes), MAX_DECOMPRESSED_BYTES, "DEFLATE") {
+    match read_limited(DeflateDecoder::new(bytes), limit, "DEFLATE") {
         Ok(out) if !out.is_empty() => return Ok(out),
         Err(e @ PonteError::LimitExceeded(_)) => return Err(e),
         _ => {}
     }
-    read_limited(ZlibDecoder::new(bytes), MAX_DECOMPRESSED_BYTES, "zlib")
+    read_limited(ZlibDecoder::new(bytes), limit, "zlib")
 }
 
 #[derive(Debug, Clone)]
@@ -666,7 +691,7 @@ pub fn decode_kiwi_buffer(data: &[u8]) -> Result<(RawFigMessage, DecodeTimings)>
     }
 
     let t_dec = std::time::Instant::now();
-    let schema_bytes = decompress_chunk(chunks[0])?;
+    let schema_bytes = decompress_limited(chunks[0], MAX_SCHEMA_BYTES)?;
     let msg_bytes = decompress_chunk(chunks[1])?;
     let decompress_ms = t_dec.elapsed().as_millis() as u64;
 
@@ -728,7 +753,7 @@ fn decode_message(
             }
             "nodeChanges" if field.is_array && field.type_id >= 0 => {
                 let count = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, count, MAX_NODES, "nodeChanges")?;
+                check_array_limit(r, count, MAX_NODES, "nodeChanges")?;
                 nodes.reserve(bounded_cap(count, r.remaining()));
                 for _ in 0..count {
                     let (node, var_set, var_def) =
@@ -744,7 +769,7 @@ fn decode_message(
             }
             "blobs" if field.is_array && field.type_id >= 0 => {
                 let count = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, count, MAX_BLOBS, "blobs")?;
+                check_array_limit(r, count, MAX_BLOBS, "blobs")?;
                 blobs.reserve(bounded_cap(count, r.remaining()));
                 for _ in 0..count {
                     blobs.push(decode_blob(r, schema, field.type_id as usize)?);
@@ -1121,7 +1146,7 @@ fn decode_paint(r: &mut ByteReader<'_>, schema: &KiwiSchema, def_idx: usize) -> 
             }
             "stops" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "stops")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "stops")?;
                 stops.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     stops.push(decode_color_stop(r, schema, field.type_id as usize)?);
@@ -1309,7 +1334,7 @@ fn decode_guid_path(
         let field = &def.fields[fidx];
         if field.name == "guids" && field.is_array && field.type_id >= 0 {
             let n = r.read_varuint()? as usize;
-            check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "guids")?;
+            check_array_limit(r, n, MAX_PER_NODE_ITEMS, "guids")?;
             guids.reserve(bounded_cap(n, r.remaining()));
             for _ in 0..n {
                 guids.push(decode_guid_struct(r, schema, field.type_id as usize)?);
@@ -1382,7 +1407,7 @@ fn decode_derived_text_glyphs(
         let field = &def.fields[fidx];
         if field.name == "glyphs" && field.is_array && field.type_id >= 0 {
             let n = r.read_varuint()? as usize;
-            check_array_limit(r, schema, field.type_id, n, MAX_GLYPHS, "glyphs")?;
+            check_array_limit(r, n, MAX_GLYPHS, "glyphs")?;
             glyphs.reserve(bounded_cap(n, r.remaining()));
             for _ in 0..n {
                 if let Some(g) = decode_glyph(r, schema, field.type_id as usize)? {
@@ -1474,7 +1499,7 @@ fn decode_symbol_override(
             }
             "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "fillPaints")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "fillPaints")?;
                 let mut paints = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     paints.push(decode_paint(r, schema, field.type_id as usize)?);
@@ -1486,8 +1511,6 @@ fn decode_symbol_override(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "strokePaints",
@@ -1526,7 +1549,7 @@ fn decode_symbol_override(
             }
             "fillGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "fillGeometry")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "fillGeometry")?;
                 let mut geos = Vec::with_capacity(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
@@ -1540,8 +1563,6 @@ fn decode_symbol_override(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "strokeGeometry",
@@ -1566,8 +1587,6 @@ fn decode_symbol_override(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "componentPropAssignments",
@@ -2152,7 +2171,7 @@ fn decode_node_change(
             }
             "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "fillPaints")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "fillPaints")?;
                 fill_paints.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     fill_paints.push(decode_paint(r, schema, field.type_id as usize)?);
@@ -2162,8 +2181,6 @@ fn decode_node_change(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "backgroundPaints",
@@ -2177,8 +2194,6 @@ fn decode_node_change(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "strokePaints",
@@ -2201,7 +2216,7 @@ fn decode_node_change(
             "rectangleBottomRightCornerRadius" => corner_br = r.read_varfloat()?,
             "effects" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "effects")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "effects")?;
                 node.effects.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     node.effects
@@ -2482,7 +2497,7 @@ fn decode_node_change(
             }
             "fillGeometry" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
-                check_array_limit(r, schema, field.type_id, n, MAX_PER_NODE_ITEMS, "fillGeometry")?;
+                check_array_limit(r, n, MAX_PER_NODE_ITEMS, "fillGeometry")?;
                 node.fill_geometry.reserve(bounded_cap(n, r.remaining()));
                 for _ in 0..n {
                     if let Some(g) = decode_path_ref(r, schema, field.type_id as usize)? {
@@ -2494,8 +2509,6 @@ fn decode_node_change(
                 let n = r.read_varuint()? as usize;
                 check_array_limit(
                     r,
-                    schema,
-                    field.type_id,
                     n,
                     MAX_PER_NODE_ITEMS,
                     "strokeGeometry",

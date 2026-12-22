@@ -1,3 +1,4 @@
+use crate::guard::is_inside;
 use std::fs;
 use std::path::Path;
 
@@ -94,6 +95,21 @@ fn read_json_with_path(path: &Path) -> Result<Value> {
 /// Load a structured design-system studio (Chroma-compatible layout) into `workspace`.
 pub fn load_chroma(root: impl AsRef<Path>, workspace: &mut DesignSystemWorkspace) -> Result<()> {
     let root = root.as_ref();
+    let real_root = fs::canonicalize(root).ok();
+    for rel in [
+        "brand/chroma.config.json",
+        "packages/tokens/dist/manifest.json",
+        "packages/tokens/dist/registry.json",
+        "packages/tokens/dist/DESIGN.md",
+    ] {
+        let path = root.join(rel);
+        if path.exists() && !real_root.as_ref().is_some_and(|r| is_inside(r, &path)) {
+            return Err(PonteError::DesignSystem(format!(
+                "Refusing to read outside the repo root: {}",
+                path.display()
+            )));
+        }
+    }
     let config_path = root.join("brand/chroma.config.json");
     if !config_path.exists() {
         return Err(PonteError::DesignSystem(format!(

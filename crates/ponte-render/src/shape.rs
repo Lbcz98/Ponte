@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use skia_safe::shaper::run_handler::{Buffer, RunHandler, RunInfo};
-use skia_safe::{Canvas, Font, GlyphId, Paint, Point, Shaper};
+use skia_safe::{Canvas, Font, GlyphId, Matrix, Paint, Path, Point, Shaper};
 
 #[derive(Debug, Clone, Copy)]
 struct Glyph {
@@ -64,8 +64,8 @@ impl Shaped {
             .unwrap_or(range.start)
     }
 
-    /// Draws part of the paragraph with its first baseline point at `origin`.
-    pub fn draw(&self, canvas: &Canvas, range: Range<usize>, origin: (f32, f32), paint: &Paint) {
+    /// Positioned glyphs of part of the paragraph, grouped by font.
+    fn placed(&self, range: Range<usize>, mut run_at: impl FnMut(&Font, &[GlyphId], &[Point])) {
         let glyphs: Vec<&Glyph> = self
             .glyphs
             .iter()
@@ -82,8 +82,27 @@ impl Shaped {
                 }
             }
             let ids: Vec<GlyphId> = run.iter().map(|g| g.id).collect();
-            canvas.draw_glyphs_at(&ids, points.as_slice(), origin, &self.fonts[run[0].font], paint);
+            run_at(&self.fonts[run[0].font], &ids, &points);
         }
+    }
+
+    /// Draws part of the paragraph with its first baseline point at `origin`.
+    pub fn draw(&self, canvas: &Canvas, range: Range<usize>, origin: (f32, f32), paint: &Paint) {
+        self.placed(range, |font, ids, points| {
+            canvas.draw_glyphs_at(ids, points, origin, font, paint);
+        });
+    }
+
+    /// Adds the glyph shapes of part of the paragraph to `out`.
+    pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) {
+        self.placed(range, |font, ids, points| {
+            for (&id, point) in ids.iter().zip(points) {
+                if let Some(path) = font.get_path(id) {
+                    let m = Matrix::translate((origin.0 + point.x, origin.1 + point.y));
+                    out.push(path.make_transform(&m));
+                }
+            }
+        });
     }
 }
 

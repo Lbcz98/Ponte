@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use oxc_span::SourceType;
 use ponte_core::{DesignToken, Result, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
+use crate::guard::{is_inside, parse_bounded};
 use crate::workspace::DesignSystemWorkspace;
 
 fn key_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -199,6 +200,15 @@ fn extract_tw_entries(
 }
 
 fn parse_tailwind_src(src: &str, path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+    let parsed = parse_bounded(src, || {
+        extract_tailwind(src, path, root, workspace);
+    });
+    if parsed.is_none() {
+        eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
+    }
+}
+
+fn extract_tailwind(src: &str, path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
     let alloc = Allocator::default();
     let st = SourceType::from_path(path).unwrap_or_default();
     let parsed = Parser::new(&alloc, src, st).parse();
@@ -319,7 +329,8 @@ fn classify_css_var(name: &str, value: &str) -> TokenCategory {
     TokenCategory::Other
 }
 
-fn split_css_decls(src: &str) -> Vec<&str> {
+/// Splits CSS at `{`, `}` and `;`, each piece with the character that ended it.
+fn split_css_decls(src: &str) -> Vec<(&str, u8)> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
     let mut start = 0usize;
@@ -342,7 +353,7 @@ fn split_css_decls(src: &str) -> Vec<&str> {
                 b'(' => paren_depth += 1,
                 b')' => paren_depth = paren_depth.saturating_sub(1),
                 b'{' | b'}' | b';' if paren_depth == 0 => {
-                    out.push(&src[start..i]);
+                    out.push((&src[start..i], b));
                     start = i + 1;
                 }
                 _ => {}
@@ -351,45 +362,92 @@ fn split_css_decls(src: &str) -> Vec<&str> {
         i += 1;
     }
     if start < src.len() {
-        out.push(&src[start..]);
+        out.push((&src[start..], b';'));
     }
     out
 }
 
-fn scan_css_src(src: &str, rel: &str, workspace: &mut DesignSystemWorkspace) {
+/// A custom property and whether it applies everywhere or only under some theme or selector.
+struct CssVar {
+    name: String,
+    value: String,
+    rel: String,
+    global: bool,
+    dark: bool,
+}
+
+/// Whether declarations inside this rule apply to the whole page in its default theme.
+fn is_global_rule(selector: &str) -> bool {
+    ["@layer", "@theme", "@supports"]
+        .iter()
+        .any(|at| selector.starts_with(at))
+        || selector
+            .split(',')
+            .any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host" | "*"))
+}
+
+fn scan_css_src(src: &str, rel: &str, vars: &mut Vec<CssVar>) {
     let cleaned = strip_css_comments(src);
-    for decl in split_css_decls(&cleaned) {
-        let trimmed = decl.trim();
+    let mut rules: Vec<&str> = Vec::new();
+    for (piece, end) in split_css_decls(&cleaned) {
+        let trimmed = piece.trim();
+        if end == b'{' {
+            rules.push(trimmed);
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("--")
             && let Some((name, val_part)) = rest.split_once(':')
         {
             let name = name.trim();
             let value = val_part.trim();
-            if name.is_empty()
+            if !(name.is_empty()
                 || value.is_empty()
                 || value.starts_with("theme(")
-                || value.starts_with("var(")
+                || value.starts_with("var("))
             {
-                continue;
+                vars.push(CssVar {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    rel: rel.to_string(),
+                    global: rules.iter().all(|r| is_global_rule(r)),
+                    dark: rules.iter().any(|r| r.to_ascii_lowercase().contains("dark")),
+                });
             }
-            let cat = classify_css_var(name, value);
-            let var_name = format!("--{name}");
-            workspace.tokens.push(DesignToken {
-                path: format!("css.{name}"),
-                css_var: Some(var_name),
-                tailwind_class: None,
-                tier: TokenTier::Semantic,
-                category: cat,
-                value: value.to_string(),
-                description: Some(format!("CSS var from {rel}")),
-                usage: None,
-                source: "css".to_string(),
-            });
+        }
+        if end == b'}' {
+            rules.pop();
         }
     }
 }
 
-fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemWorkspace) {
+/// Code that uses `var(--x)` gets the value of the default theme, so that is the only value a
+/// token may stand for. A property defined only under a selector keeps that definition.
+fn add_css_tokens(vars: Vec<CssVar>, workspace: &mut DesignSystemWorkspace) {
+    let global: HashSet<String> = vars
+        .iter()
+        .filter(|v| v.global)
+        .map(|v| v.name.clone())
+        .collect();
+    for var in vars {
+        if !var.global && (var.dark || global.contains(&var.name)) {
+            continue;
+        }
+        let CssVar { name, value, rel, .. } = var;
+        workspace.tokens.push(DesignToken {
+            path: format!("css.{name}"),
+            css_var: Some(format!("--{name}")),
+            tailwind_class: None,
+            tier: TokenTier::Semantic,
+            category: classify_css_var(&name, &value),
+            value,
+            description: Some(format!("CSS var from {rel}")),
+            usage: None,
+            source: "css".to_string(),
+        });
+    }
+}
+
+fn scan_css_custom_props(path: &Path, root: &Path, vars: &mut Vec<CssVar>) {
     let Ok(src) = fs::read_to_string(path) else {
         return;
     };
@@ -398,7 +456,7 @@ fn scan_css_custom_props(path: &Path, root: &Path, workspace: &mut DesignSystemW
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    scan_css_src(&src, &rel, workspace);
+    scan_css_src(&src, &rel, vars);
 }
 
 /// Generic repository scanner extracting Tailwind v2/v3 theme tokens and CSS custom properties.
@@ -411,6 +469,8 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         )));
     }
     workspace.sources.push(format!("repo:{}", root.display()));
+    let real_root = fs::canonicalize(root)?;
+    let mut css = Vec::new();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -419,6 +479,10 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
+            }
+            // Links that leave the repository are not followed.
+            if e.path_is_symlink() && !is_inside(&real_root, e.path()) {
+                return false;
             }
             let name = e.file_name().to_string_lossy();
             !matches!(
@@ -442,9 +506,10 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         {
             parse_tailwind_config(path, root, workspace);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {
-            scan_css_custom_props(path, root, workspace);
+            scan_css_custom_props(path, root, &mut css);
         }
     }
+    add_css_tokens(css, workspace);
     crate::code_connect::try_load_default_code_connect(root, workspace)?;
     Ok(())
 }
@@ -499,7 +564,9 @@ export default config;
     fn scans_single_line_and_multi_decl_css_custom_props_with_categories() {
         let css = r#":root { --radius-md: 8px; --space-sm: 4px; /* comment */ --font-size-lg: 20px; }"#;
         let mut ws = DesignSystemWorkspace::new();
-        scan_css_src(css, "tokens.css", &mut ws);
+        let mut vars = Vec::new();
+        scan_css_src(css, "tokens.css", &mut vars);
+        add_css_tokens(vars, &mut ws);
         assert!(ws.tokens.iter().any(|t| {
             t.css_var.as_deref() == Some("--radius-md") && t.category == TokenCategory::Radius
         }));
@@ -509,5 +576,32 @@ export default config;
         assert!(ws.tokens.iter().any(|t| {
             t.css_var.as_deref() == Some("--font-size-lg") && t.category == TokenCategory::FontSize
         }));
+    }
+
+    #[test]
+    fn tokens_take_the_value_of_the_default_theme() {
+        let mut vars = Vec::new();
+        scan_css_src(
+            ".dark { --bg: #000000; --only-dark: #111111; }\n\
+             @media (min-width: 40em) { :root { --gap: 24px; } }",
+            "theme.css",
+            &mut vars,
+        );
+        scan_css_src(
+            "@layer base { :root { --bg: #ffffff; --gap: 8px } } .card { --card: 4px; }",
+            "base.css",
+            &mut vars,
+        );
+        let mut ws = DesignSystemWorkspace::new();
+        add_css_tokens(vars, &mut ws);
+        let found: Vec<_> = ws
+            .tokens
+            .iter()
+            .map(|t| (t.path.as_str(), t.value.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [("css.bg", "#ffffff"), ("css.gap", "8px"), ("css.card", "4px")]
+        );
     }
 }

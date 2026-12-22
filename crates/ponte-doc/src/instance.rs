@@ -19,6 +19,8 @@ use crate::derive::{self, Outline};
 
 /// Larger expansions are left as Figma stored them.
 const MAX_EXPANDED_NODES: usize = 20_000;
+/// Bounds the recursion, which a component whose layers contain themselves would never end.
+const MAX_EXPANDED_DEPTH: usize = 128;
 
 /// The component an instance shows, taking a swap on the instance itself into account.
 pub(crate) fn main_component<'a>(fig: &'a FigDocument, inst: &DesignNode) -> Option<&'a DesignNode> {
@@ -131,6 +133,7 @@ struct Expansion<'a> {
     nodes: HashMap<Guid, DesignNode>,
     paths: HashMap<Guid, Vec<Guid>>,
     symbols: Vec<Guid>,
+    depth: usize,
 }
 
 impl Expansion<'_> {
@@ -164,6 +167,23 @@ impl Expansion<'_> {
     }
 
     fn children(
+        &mut self,
+        children: &[Guid],
+        parent: Guid,
+        parent_path: &[Guid],
+        chain: &OverrideChain<'_>,
+        props: &ComponentPropMap,
+    ) -> Option<Vec<Guid>> {
+        if self.depth >= MAX_EXPANDED_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = self.layers(children, parent, parent_path, chain, props);
+        self.depth -= 1;
+        out
+    }
+
+    fn layers(
         &mut self,
         children: &[Guid],
         parent: Guid,
@@ -241,6 +261,7 @@ pub(crate) fn fit(
         nodes: HashMap::new(),
         paths: HashMap::new(),
         symbols: Vec::new(),
+        depth: 0,
     };
     let sym = main_component(fig, base);
     let set = sym

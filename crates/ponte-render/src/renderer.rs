@@ -16,11 +16,16 @@ use crate::paint::{
     backdrop_blur_filter, build_sk_paint, node_effects_filter, to_sk_blend_mode, to_sk_color,
     to_sk_matrix,
 };
-use crate::path::{commands_blob_to_path, node_fill_paths, node_rrect};
-use crate::text::{draw_text_node, GlyphPathCache};
+use crate::path::{node_fill_paths, node_rrect, GeometryCache};
+use crate::text::{draw_text_node, text_outlines, GlyphPathCache};
 
 const MAX_TREE_DEPTH: usize = 64;
 const MAX_TOTAL_NODES: usize = 250_000;
+/// Pixels that nested layers may hold at once: 1 GiB at 4 bytes each.
+const MAX_LAYER_PIXELS: u64 = 256 * 1024 * 1024;
+/// Path work in one render: the verbs of every path drawn, plus `PATH_DRAW_COST` each.
+const MAX_PATH_WORK: u64 = 50_000_000;
+const PATH_DRAW_COST: u64 = 16;
 
 #[inline]
 fn is_matrix_finite(m: Matrix2D) -> bool {
@@ -103,6 +108,9 @@ struct DrawCtx<'a> {
     archive: Option<&'a mut FigArchive>,
     image_cache: &'a mut ImageCache,
     glyph_cache: &'a mut GlyphPathCache,
+    geometry: GeometryCache,
+    layer_pixels: u64,
+    path_work: u64,
     expanding_symbols: Vec<Guid>,
     nodes_visited: usize,
     nodes_drawn: usize,
@@ -113,8 +121,20 @@ struct DrawCtx<'a> {
     dropped_vectors: usize,
 }
 
+/// Count one path draw against the render's limit.
+fn charge(ctx: &mut DrawCtx<'_>, path: &skia_safe::Path) -> bool {
+    let cost = path.count_verbs() as u64 + PATH_DRAW_COST;
+    if ctx.path_work + cost > MAX_PATH_WORK {
+        ctx.dropped_vectors += 1;
+        return false;
+    }
+    ctx.path_work += cost;
+    true
+}
+
 fn draw_inner_shadows(
     canvas: &Canvas,
+    ctx: &mut DrawCtx<'_>,
     paths: &[skia_safe::Path],
     effects: &[Effect],
 ) {
@@ -159,6 +179,9 @@ fn draw_inner_shadows(
             };
 
             for p in paths {
+                if !charge(ctx, p) {
+                    return;
+                }
                 let mut inv = p.clone();
                 let inv_ft = match p.fill_type() {
                     PathFillType::EvenOdd | PathFillType::InverseEvenOdd => {
@@ -253,7 +276,18 @@ fn draw_node_recursive(
         layer_paint.set_image_filter(filter);
         need_layer = true;
     }
+    // A layer is as large as the current clip, however small its content is.
+    let mut layer_pixels = 0;
     if need_layer {
+        layer_pixels = canvas
+            .device_clip_bounds()
+            .map_or(0, |r| r.width().max(0) as u64 * r.height().max(0) as u64);
+        if ctx.layer_pixels + layer_pixels > MAX_LAYER_PIXELS {
+            ctx.nodes_skipped_depth += 1;
+            canvas.restore();
+            return;
+        }
+        ctx.layer_pixels += layer_pixels;
         canvas.save_layer(&SaveLayerRec::default().paint(&layer_paint));
     }
 
@@ -283,7 +317,8 @@ fn draw_node_recursive(
         ctx.glyph_failures += gf;
         cached_fill_paths = Vec::new();
     } else if !node.is_mask {
-        cached_fill_paths = node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry);
+        cached_fill_paths =
+            node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry, &mut ctx.geometry);
         if cached_fill_paths.is_empty()
             && !is_container
             && (!eff.fill_geometry.is_empty() || node.vector_network.is_some())
@@ -302,13 +337,15 @@ fn draw_node_recursive(
                 0.0,
             ) {
                 for p in &cached_fill_paths {
-                    canvas.draw_path(p, &sk_paint);
+                    if charge(ctx, p) {
+                        canvas.draw_path(p, &sk_paint);
+                    }
                 }
             } else if is_paint_visible(fill) {
                 ctx.paint_failures += 1;
             }
         }
-        draw_inner_shadows(canvas, &cached_fill_paths, &node.effects);
+        draw_inner_shadows(canvas, ctx, &cached_fill_paths, &node.effects);
 
         // Draw strokes when not a container (containers draw strokes after children).
         if !is_container && node.stroke_weight > 0.0 {
@@ -384,6 +421,7 @@ fn draw_node_recursive(
                     true,
                     tree_depth + 1,
                     instance_depth + 1,
+                    None,
                 );
                 ctx.expanding_symbols.pop();
             } else {
@@ -401,6 +439,7 @@ fn draw_node_recursive(
             in_instance,
             tree_depth + 1,
             instance_depth,
+            None,
         );
     }
 
@@ -424,6 +463,7 @@ fn draw_node_recursive(
 
     if need_layer {
         canvas.restore();
+        ctx.layer_pixels -= layer_pixels;
     }
     canvas.restore();
 }
@@ -440,19 +480,8 @@ fn draw_strokes(
     stroke_geo: &[ponte_core::GeometryRef],
 ) {
     if !stroke_geo.is_empty() {
-        let mut decoded_paths = Vec::with_capacity(stroke_geo.len());
-        for g in stroke_geo {
-            if let Some(p) = ctx
-                .doc
-                .blobs
-                .get(g.blob_index as usize)
-                .and_then(|blob| commands_blob_to_path(blob))
-            {
-                decoded_paths.push(p);
-            } else {
-                ctx.dropped_vectors += 1;
-            }
-        }
+        let (decoded_paths, unreadable) = ctx.geometry.paths(ctx.doc, stroke_geo);
+        ctx.dropped_vectors += unreadable;
         for stroke in strokes {
             if let Some(sp) = build_sk_paint(
                 stroke,
@@ -464,7 +493,9 @@ fn draw_strokes(
                 0.0,
             ) {
                 for p in &decoded_paths {
-                    canvas.draw_path(p, &sp);
+                    if charge(ctx, p) {
+                        canvas.draw_path(p, &sp);
+                    }
                 }
             } else if is_paint_visible(stroke) {
                 ctx.paint_failures += 1;
@@ -484,7 +515,9 @@ fn draw_strokes(
             node.stroke_weight,
         ) {
             for p in fill_paths {
-                canvas.draw_path(p, &sp);
+                if charge(ctx, p) {
+                    canvas.draw_path(p, &sp);
+                }
             }
         } else if is_paint_visible(stroke) {
             ctx.paint_failures += 1;
@@ -503,6 +536,8 @@ fn draw_children_with_masks(
     in_instance: bool,
     tree_depth: usize,
     instance_depth: usize,
+    // Set for a page's own layers, to skip those entirely outside the view.
+    cull: Option<SkRect>,
 ) {
     let mut active_mask_saves = 0usize;
     for cg in children {
@@ -525,7 +560,25 @@ fn draw_children_with_masks(
                 && eff.width.is_finite()
                 && eff.height.is_finite()
             {
-                let paths = node_fill_paths(ctx.doc, child, eff.width, eff.height, eff.fill_geometry);
+                let paths = if child.node_type == "TEXT" {
+                    text_outlines(
+                        ctx.doc,
+                        child,
+                        (eff.width, eff.height),
+                        eff.text,
+                        eff.derived_glyphs,
+                        ctx.glyph_cache,
+                    )
+                } else {
+                    node_fill_paths(
+                        ctx.doc,
+                        child,
+                        eff.width,
+                        eff.height,
+                        eff.fill_geometry,
+                        &mut ctx.geometry,
+                    )
+                };
                 if !paths.is_empty() {
                     let mut pb = PathBuilder::new();
                     for mp in &paths {
@@ -542,6 +595,9 @@ fn draw_children_with_masks(
             continue;
         }
 
+        if cull.is_some_and(|view| !reaches_view(ctx.doc, child, view)) {
+            continue;
+        }
         draw_node_recursive(
             canvas,
             ctx,
@@ -606,6 +662,9 @@ pub fn render_node_to_png(
         archive: archive.take(),
         image_cache,
         glyph_cache,
+        geometry: GeometryCache::default(),
+        layer_pixels: 0,
+        path_work: 0,
         expanding_symbols: Vec::new(),
         nodes_visited: 0,
         nodes_drawn: 0,
@@ -702,6 +761,9 @@ pub fn render_viewport_rgba(
         archive: archive.take(),
         image_cache,
         glyph_cache,
+        geometry: GeometryCache::default(),
+        layer_pixels: 0,
+        path_work: 0,
         expanding_symbols: Vec::new(),
         nodes_visited: 0,
         nodes_drawn: 0,
@@ -713,28 +775,18 @@ pub fn render_viewport_rgba(
     };
     let empty_ov = OverrideChain::default();
     let empty_props = ComponentPropMap::new();
-    for cg in &page.children {
-        if let Some(child) = doc.get_node(cg) {
-            let b = child.abs_bounds;
-            let nr = SkRect::from_xywh(b.x, b.y, b.width.max(1.0), b.height.max(1.0));
-            if !SkRect::intersects(&nr, view_rect) {
-                continue;
-            }
-            draw_node_recursive(
-                canvas,
-                &mut ctx,
-                child,
-                &[],
-                &[],
-                &empty_ov,
-                &empty_props,
-                false,
-                false,
-                0,
-                0,
-            );
-        }
-    }
+    draw_children_with_masks(
+        canvas,
+        &mut ctx,
+        &page.children,
+        &[],
+        &empty_ov,
+        &empty_props,
+        false,
+        0,
+        0,
+        Some(view_rect),
+    );
 
     let info = ImageInfo::new(
         (w, h),
@@ -763,6 +815,53 @@ pub fn render_viewport_rgba(
             dropped_vectors: ctx.dropped_vectors,
         },
     ))
+}
+
+fn intersects_view(b: Rect, view: SkRect) -> bool {
+    let rect = SkRect::from_xywh(b.x, b.y, b.width.max(1.0), b.height.max(1.0));
+    SkRect::intersects(&rect, view)
+}
+
+/// Whether a top-level layer may paint inside `view`: itself, or, unless it
+/// clips, anything inside it.
+fn reaches_view(doc: &FigDocument, node: &DesignNode, view: SkRect) -> bool {
+    if intersects_view(node.abs_bounds, view) {
+        return true;
+    }
+    let mut budget = MAX_TOTAL_NODES;
+    let mut stack = vec![(node, node.transform, 0usize)];
+    while let Some((node, world, depth)) = stack.pop() {
+        let clips =
+            node.clips_content && !matches!(node.node_type.as_str(), "GROUP" | "SECTION");
+        if clips || depth >= MAX_TREE_DEPTH {
+            continue;
+        }
+        // An instance shows its main component's layers, in its own space.
+        let source = match node.node_type.as_str() {
+            "INSTANCE" => node
+                .overridden_symbol_id
+                .or(node.symbol_id)
+                .and_then(|id| doc.get_node(&id))
+                .unwrap_or(node),
+            _ => node,
+        };
+        for child in source.children.iter().filter_map(|c| doc.get_node(c)) {
+            if budget == 0 {
+                // Too much to search: draw it and let the render limits apply.
+                return true;
+            }
+            budget -= 1;
+            if !child.visible {
+                continue;
+            }
+            let child_world = world.multiply(child.transform);
+            if intersects_view(child_world.transform_rect(child.width, child.height), view) {
+                return true;
+            }
+            stack.push((child, child_world, depth + 1));
+        }
+    }
+    false
 }
 
 /// Top-most hit test in reverse paint order (`deep = false` selects top-level frame on the page).
@@ -1798,5 +1897,157 @@ mod tests {
         .expect("branching cyclic render must terminate cleanly");
         assert!(png.starts_with(b"\x89PNG"));
         assert!(stats.nodes_skipped_depth > 0);
+    }
+
+    const WHITE: PontePaint = PontePaint::Solid {
+        color: Color::new(1.0, 1.0, 1.0, 1.0),
+        opacity: 1.0,
+        visible: true,
+        blend_mode: None,
+        variable_ref: None,
+    };
+
+    fn shape(id: u32, parent: u32, kind: &str, x: f32, size: f32) -> DesignNode {
+        let mut n = DesignNode::empty(Guid::new(1, id), kind);
+        n.parent = Some(Guid::new(1, parent));
+        n.width = size;
+        n.height = size;
+        n.transform.m02 = x;
+        n.abs_bounds = Rect::new(x, 0.0, size, size);
+        n
+    }
+
+    /// Renders a 40 x 40 view of a page whose layers are `nodes`, on black.
+    fn view(mut nodes: Vec<DesignNode>, blobs: Vec<Vec<u8>>) -> (Vec<u8>, RenderStats) {
+        let page_id = Guid::new(1, 0);
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        let links: Vec<(Guid, Option<Guid>)> = nodes.iter().map(|n| (n.guid, n.parent)).collect();
+        page.children = links.iter().filter(|l| l.1 == Some(page_id)).map(|l| l.0).collect();
+        for n in &mut nodes {
+            n.children = links.iter().filter(|l| l.1 == Some(n.guid)).map(|l| l.0).collect();
+        }
+        nodes.insert(0, page);
+        let mut doc = make_doc(nodes, 0);
+        doc.blobs = blobs;
+        render_viewport_rgba(
+            &doc,
+            None,
+            &mut ImageCache::new(),
+            &mut GlyphPathCache::default(),
+            page_id,
+            Camera2D::default(),
+            40,
+            40,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap()
+    }
+
+    fn square_blob(size: f32) -> Vec<u8> {
+        let mut blob = Vec::new();
+        for (op, x, y) in [(1, 0.0, 0.0), (2, size, 0.0), (2, size, size), (2, 0.0, size)] {
+            blob.push(op);
+            blob.extend_from_slice(&f32::to_le_bytes(x));
+            blob.extend_from_slice(&f32::to_le_bytes(y));
+        }
+        blob.push(0);
+        blob
+    }
+
+    fn red(pixels: &[u8], x: usize, y: usize) -> u8 {
+        pixels[(y * 40 + x) * 4]
+    }
+
+    #[test]
+    fn nested_layers_stop_at_the_pixel_limit() {
+        let mut doc_nodes = Vec::new();
+        for i in 1..=20 {
+            let parent = if i == 1 { 0 } else { i - 1 };
+            let mut frame = shape(i, parent, "FRAME", 0.0, 8192.0);
+            frame.transform.m02 = 0.0;
+            frame.opacity = 0.5;
+            doc_nodes.push(frame);
+        }
+        let page_id = Guid::new(1, 0);
+        let mut page = DesignNode::empty(page_id, "CANVAS");
+        page.children = vec![Guid::new(1, 1)];
+        for (i, node) in doc_nodes.iter_mut().enumerate().take(19) {
+            node.children = vec![Guid::new(1, i as u32 + 2)];
+        }
+        doc_nodes.push(page);
+        let doc = make_doc(doc_nodes, 20);
+        let (_, stats) = render_node_to_png(
+            &doc,
+            None,
+            &mut ImageCache::new(),
+            &mut GlyphPathCache::default(),
+            Guid::new(1, 1),
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        assert_eq!(stats.nodes_drawn as u64, MAX_LAYER_PIXELS / (8192 * 8192));
+        assert_eq!(stats.nodes_skipped_depth, 1);
+    }
+
+    #[test]
+    fn repeated_geometry_references_are_drawn_once() {
+        let mut node = shape(1, 0, "VECTOR", 0.0, 40.0);
+        node.fills = vec![WHITE; 1];
+        node.fill_geometry = vec![
+            ponte_core::GeometryRef {
+                blob_index: 0,
+                winding_nonzero: true,
+            };
+            16_000
+        ];
+        let mut cache = GeometryCache::default();
+        let mut doc = make_doc(vec![node.clone()], 0);
+        doc.blobs = vec![square_blob(40.0)];
+        assert_eq!(cache.paths(&doc, &node.fill_geometry).0.len(), 1);
+        let (pixels, stats) = view(vec![node], vec![square_blob(40.0)]);
+        assert_eq!(red(&pixels, 20, 20), 255);
+        assert_eq!(stats.dropped_vectors, 0);
+    }
+
+    #[test]
+    fn text_layers_work_as_masks() {
+        let mut mask = shape(1, 0, "TEXT", 0.0, 40.0);
+        mask.is_mask = true;
+        // One stored glyph: a unit square, so a 10 px block with its baseline at y = 10.
+        mask.derived_glyphs = vec![ponte_core::GlyphRun {
+            blob_index: 0,
+            x: 0.0,
+            y: 10.0,
+            font_size: 10.0,
+            rotation: 0.0,
+        }];
+        let mut fill = shape(2, 0, "RECTANGLE", 0.0, 40.0);
+        fill.fills.push(WHITE);
+        let (pixels, _) = view(vec![mask, fill], vec![square_blob(1.0)]);
+        assert_eq!(red(&pixels, 5, 5), 255, "inside the letter");
+        assert_eq!(red(&pixels, 30, 30), 0, "outside the letter");
+    }
+
+    #[test]
+    fn visible_children_of_an_off_screen_group_are_drawn() {
+        let group = shape(1, 0, "GROUP", 100.0, 10.0);
+        let mut child = shape(2, 1, "RECTANGLE", -100.0, 20.0);
+        child.abs_bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        child.fills.push(WHITE);
+        let (pixels, _) = view(vec![group, child], Vec::new());
+        assert_eq!(red(&pixels, 10, 10), 255);
+    }
+
+    #[test]
+    fn one_glyph_cache_serves_two_documents() {
+        let mut cache = GlyphPathCache::default();
+        for size in [1.0, 7.0] {
+            let mut doc = make_doc(Vec::new(), 0);
+            doc.blobs = vec![square_blob(size)];
+            let path = cache.get_or_decode(&doc, 0).unwrap();
+            assert_eq!(path.bounds().width(), size);
+        }
     }
 }

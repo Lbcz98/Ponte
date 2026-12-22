@@ -126,7 +126,10 @@ impl LibraryIndex {
         if inst.node_type != "INSTANCE" {
             return None;
         }
-        let local_sym = inst.symbol_id.and_then(|sid| doc.get_node(&sid));
+        let local_sym = inst
+            .overridden_symbol_id
+            .or(inst.symbol_id)
+            .and_then(|sid| doc.get_node(&sid));
         let mut out = ResolvedInstance {
             instance_guid: inst.guid,
             instance_name: inst.name.clone(),
@@ -265,5 +268,23 @@ mod tests {
         let resolved = idx.resolve_instance(&app_doc, &Guid::new(5, 2)).unwrap();
         assert_eq!(resolved.library_name.as_deref(), Some("LibA"));
         assert_eq!(resolved.match_method.as_deref(), Some("publishID->guid"));
+    }
+
+    #[test]
+    fn swapped_instance_names_the_component_it_shows() {
+        let nodes = [(1, "Old"), (2, "New")].map(|(id, name)| {
+            let mut symbol = DesignNode::empty(Guid::new(1, id), "SYMBOL");
+            symbol.name = name.into();
+            symbol
+        });
+        let mut inst = DesignNode::empty(Guid::new(1, 3), "INSTANCE");
+        inst.symbol_id = Some(Guid::new(1, 1));
+        inst.overridden_symbol_id = Some(Guid::new(1, 2));
+        let [old, new] = nodes;
+        let doc = make_doc("App", vec![old, new, inst]);
+        let resolved = LibraryIndex::new()
+            .resolve_instance(&doc, &Guid::new(1, 3))
+            .unwrap();
+        assert_eq!(resolved.symbol_name.as_deref(), Some("New"));
     }
 }

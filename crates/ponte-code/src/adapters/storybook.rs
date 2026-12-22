@@ -12,6 +12,7 @@ use oxc_span::SourceType;
 use ponte_core::{CodeComponent, Guid, Result, StoryRef};
 use walkdir::WalkDir;
 
+use crate::guard::{is_inside, parse_bounded};
 use crate::workspace::DesignSystemWorkspace;
 
 /// Figma node links with an optional display name.
@@ -205,6 +206,7 @@ pub fn load_storybook(root: impl AsRef<Path>, workspace: &mut DesignSystemWorksp
         .sources
         .push(format!("storybook:{}", root.display()));
 
+    let real_root = fs::canonicalize(root)?;
     let mut scanned = 0usize;
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -213,6 +215,10 @@ pub fn load_storybook(root: impl AsRef<Path>, workspace: &mut DesignSystemWorksp
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
+            }
+            // Links that leave the repository are not followed.
+            if e.path_is_symlink() && !is_inside(&real_root, e.path()) {
+                return false;
             }
             let name = e.file_name().to_string_lossy();
             !matches!(
@@ -246,7 +252,12 @@ pub fn load_storybook(root: impl AsRef<Path>, workspace: &mut DesignSystemWorksp
             .to_string_lossy()
             .replace('\\', "/");
 
-        parse_story_file(&src, &rel_file, path, workspace);
+        let parsed = parse_bounded(&src, || {
+            parse_story_file(&src, &rel_file, path, workspace);
+        });
+        if parsed.is_none() {
+            eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
+        }
     }
     workspace.storybook_files_scanned += scanned;
     crate::code_connect::try_load_default_code_connect(root, workspace)?;

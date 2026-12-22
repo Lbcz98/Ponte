@@ -59,12 +59,15 @@ impl VariableTable {
                 set_default_modes.insert(rs.guid, first.name.clone());
             }
             let mut modes = Vec::with_capacity(rs.modes.len());
+            // Values are keyed by mode name, so two modes of one set must not share one.
+            let mut taken = HashSet::new();
             for m in rs.modes {
-                mode_names.insert(m.id, m.name.clone());
-                modes.push(VariableMode {
-                    id: m.id,
-                    name: m.name,
-                });
+                let mut name = m.name;
+                while !taken.insert(name.clone()) {
+                    name = format!("{name} ({})", m.id);
+                }
+                mode_names.insert(m.id, name.clone());
+                modes.push(VariableMode { id: m.id, name });
             }
             sets.push(VariableSet {
                 guid: rs.guid,
@@ -117,12 +120,10 @@ impl VariableTable {
     pub fn resolve(&self, guid: &Guid, mode: Option<&str>) -> Option<VariableValue> {
         let mut current = *guid;
         let mut visited = HashSet::new();
-        for hop in 0..16 {
-            if !visited.insert(current) {
-                return None;
-            }
+        // Every hop visits a new variable, so the chain ends within the table.
+        while visited.insert(current) {
             let def = self.by_guid.get(&current)?;
-            let val = if hop == 0 && mode.is_some() {
+            let val = if visited.len() == 1 && mode.is_some() {
                 def.values_by_mode.get(mode?)?
             } else {
                 mode.and_then(|m| def.values_by_mode.get(m))
@@ -295,6 +296,51 @@ mod tests {
         match table.resolve(&v, Some("Light")) {
             Some(VariableValue::Color { value }) => assert_eq!(value.r, 1.0),
             other => panic!("expected white from cross-collection alias, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keeps_same_named_modes_and_follows_long_chains() {
+        let set = Guid::new(3, 100);
+        let modes = [Guid::new(3, 101), Guid::new(3, 102)];
+        let raw_sets = vec![RawVariableSetDef {
+            guid: set,
+            name: "Theme".into(),
+            modes: modes
+                .map(|id| crate::kiwi::RawVariableMode {
+                    id,
+                    name: "Mode".into(),
+                })
+                .to_vec(),
+        }];
+        let raw_vars = (0..40u32)
+            .map(|i| RawVariableDef {
+                guid: Guid::new(3, i),
+                name: format!("v{i}"),
+                set_id: Some(set),
+                resolved_type: None,
+                values_by_mode: modes
+                    .iter()
+                    .enumerate()
+                    .map(|(m, id)| {
+                        let value = if i == 39 {
+                            RawVarValue::Float(m as f32)
+                        } else {
+                            RawVarValue::Alias(Guid::new(3, i + 1))
+                        };
+                        (*id, value)
+                    })
+                    .collect(),
+            })
+            .collect();
+        let table = VariableTable::from_raw(raw_sets, raw_vars);
+        let names: Vec<&str> = table.sets[0].modes.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Mode", "Mode (3:102)"]);
+        for (value, name) in [0.0, 1.0].into_iter().zip(names) {
+            match table.resolve(&Guid::new(3, 0), Some(name)) {
+                Some(VariableValue::Float { value: v }) => assert_eq!(v, value),
+                other => panic!("expected {value}, got {other:?}"),
+            }
         }
     }
 }

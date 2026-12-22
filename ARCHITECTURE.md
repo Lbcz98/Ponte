@@ -64,6 +64,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
   - Implements exact Kiwi primitives including 1-byte zero / 4-byte rotated `varfloat` and **9-byte `varuint64` / `varint64`** (the 9th byte at bit shift 56 carries 8 full bits without a continuation flag).
   - Forward-tolerant enum decoding maps unrecognized tags to `UNKNOWN_<id>` rather than aborting.
   - Decodes rendering metadata (`Paint::Image.transform`, `mask`, `overrideKey`, `vectorData`, `derivedTextData.glyphs`, `symbolData.symbolOverrides`, `derivedSymbolData`, and Component Properties `componentPropRefs`/`componentPropAssignments`/`componentPropDefs` including modern `varValue` `VariableData`) while consuming 100% of message bytes.
+  - Treats files as untrusted: caps on the schema and the decompressed sizes, one node per GUID, and no recursion that a file's nesting or cycles control.
 - **Offline Instance Expansion & Override Resolution:**
   - Resolves `INSTANCE -> SYMBOL` offline within the file (including cached `Internal Only Canvas` definitions).
   - `InstanceOverrideMap` merges `derivedSymbolData` and explicit `symbolOverrides` keyed by `guidPath` using `overrideKey` (falling back to `guid`), scoping nested instance overrides cleanly so non-instance containers never pollute override paths; `layer_component_props` evaluates Component Properties (visibility, text, and instance swaps) in Figma precedence order (component-set/symbol defaults -> enclosing instance props -> instance assignments -> outer overrides).
@@ -71,8 +72,14 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **Variables, Modes & Vector Export:**
   - Resolves `VARIABLE_SET` modes and `VARIABLE` alias chains with cycle detection.
   - Decodes both binary `commandsBlob` paths and `vectorNetworkBlob` vertex/segment/region/loop graphs into clean standalone SVG paths and Skia paths.
+  - SVG output is capped at 32 MiB, and the renderer caps layer memory and path work per frame.
 - **Evidence Export:**
   - `ponte fig export-evidence` emits deterministic `schemaVersion: 1` `Evidence` JSON so structured design-system drift pipelines can consume full `.fig` files offline instead of manual samples.
+
+## Untrusted Inputs and Outputs
+
+- **Code scanning** follows no link that leaves the repository root, and refuses sources that are too large or too deeply nested before parsing them.
+- **Exports** never replace the design they come from. Through MCP they cannot write a `.fig` or `.ponte` file.
 
 ## Native Rendering Pipeline (`ponte-render`)
 
@@ -102,7 +109,7 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Undo:** a step is a list of property values that are swapped with the document's, so undo and redo are the same operation. A drag or slider movement (`edit_live`) becomes one step. History holds 500 steps.
 - **Glyphs and outlines:** Figma's precomputed glyphs and shapes are always derived again from the original layer, never from an earlier edit. Editing a value back restores exactly what Figma drew.
 - **Instances:** a resized instance is expanded into ordinary layers, solved, and written back as overrides. Editing a main component updates the instances that showed the old value. An instance with its own text or size keeps those, and its content is not laid out again until the instance itself is resized.
-- **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file, and never writes the `.fig`.
+- **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file or one that changed since it was read, and never writes the `.fig`. A number too large for its field is refused.
 
 ## Checks (`ponte-lint`)
 

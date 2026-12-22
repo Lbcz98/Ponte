@@ -364,6 +364,17 @@ fn instances_follow_their_component() {
 }
 
 #[test]
+fn resizing_an_instance_of_a_cyclic_component_terminates() {
+    let mut d = component();
+    d.add(13, Some(10), "FRAME", [0.0, 0.0, 10.0, 10.0]);
+    d.add(14, Some(13), "FRAME", [0.0, 0.0, 10.0, 10.0]);
+    d.at(14).children.push(id(13));
+    let mut doc = d.open();
+    doc.edit(&resize(21, 130.0, 20.0)).unwrap();
+    assert_rect(rect(&doc, 21), [0.0, 0.0, 130.0, 20.0]);
+}
+
+#[test]
 fn an_instance_with_its_own_text_keeps_it() {
     let mut d = component();
     let own = &mut d.at(21).derived_symbol_data[0];

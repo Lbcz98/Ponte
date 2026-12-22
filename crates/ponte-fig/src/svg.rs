@@ -1,12 +1,28 @@
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write;
 
-use ponte_core::{DesignNode, Guid, Paint, PonteError, Result};
+use ponte_core::{CornerRadii, DesignNode, GeometryRef, Guid, Matrix2D, Paint, PonteError, Result};
 
 use crate::scene::FigDocument;
+use crate::vector_network::{
+    decode_vector_network_blob, vector_network_to_svg_paths, VectorNetwork,
+};
+
+/// Largest SVG that an export writes. Layers can share path blobs, so output
+/// size is not bounded by input size.
+const MAX_SVG_BYTES: usize = 32 * 1024 * 1024;
 
 /// Decode Figma binary `commandsBlob` path commands into an SVG `d` path string.
 /// Opcodes: 0=Z, 1=M x y, 2=L x y, 3=Q cx cy x y, 4=C c1x c1y c2x c2y x y (LE f32 coords).
 pub fn decode_commands_blob(blob: &[u8]) -> Result<String> {
+    decode_commands_limited(blob, MAX_SVG_BYTES)
+}
+
+fn too_large() -> PonteError {
+    PonteError::LimitExceeded(format!("SVG export exceeds {MAX_SVG_BYTES} bytes"))
+}
+
+fn decode_commands_limited(blob: &[u8], limit: usize) -> Result<String> {
     let mut d = String::new();
     let mut i = 0usize;
     let read_f32 = |data: &[u8], pos: &mut usize| -> Result<f32> {
@@ -25,6 +41,9 @@ pub fn decode_commands_blob(blob: &[u8]) -> Result<String> {
     };
 
     while i < blob.len() {
+        if d.len() > limit {
+            return Err(too_large());
+        }
         let op = blob[i];
         i += 1;
         if !d.is_empty() {
@@ -84,139 +103,239 @@ fn first_visible_solid(paints: &[Paint]) -> Option<String> {
     })
 }
 
-fn render_node_svg(
-    doc: &FigDocument,
-    node: &DesignNode,
-    origin_x: f32,
-    origin_y: f32,
-    out: &mut String,
-    visiting: &mut Vec<Guid>,
-    depth: usize,
-) {
-    if !node.visible || depth > 256 || visiting.contains(&node.guid) {
-        return;
-    }
-    visiting.push(node.guid);
-    let ox = node.abs_bounds.x - origin_x;
-    let oy = node.abs_bounds.y - origin_y;
-    let fill = first_visible_solid(&node.fills).unwrap_or_else(|| "none".to_string());
-    let stroke = first_visible_solid(&node.strokes);
+struct SvgWriter<'a> {
+    doc: &'a FigDocument,
+    out: String,
+    /// Decoded blobs, `None` for unreadable ones, so shared blobs are read once.
+    paths: HashMap<u32, Option<String>>,
+    networks: HashMap<u32, Option<VectorNetwork>>,
+}
 
-    if !node.fill_geometry.is_empty() || !node.stroke_geometry.is_empty() {
-        let _ = writeln!(out, "  <g transform=\"translate({ox:.2} {oy:.2})\">");
-        for g in &node.fill_geometry {
-            if let Some(blob) = doc.blobs.get(g.blob_index as usize)
-                && let Ok(d) = decode_commands_blob(blob)
-                && !d.is_empty()
-            {
-                let rule = if g.winding_nonzero { "nonzero" } else { "evenodd" };
-                let _ = writeln!(
-                    out,
-                    "    <path d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\" />"
-                );
-            }
+impl SvgWriter<'_> {
+    fn push(&mut self, parts: std::fmt::Arguments<'_>) -> Result<()> {
+        let _ = self.out.write_fmt(parts);
+        if self.out.len() > MAX_SVG_BYTES {
+            return Err(too_large());
         }
-        if let Some(ref sc) = stroke {
-            for g in &node.stroke_geometry {
-                if let Some(blob) = doc.blobs.get(g.blob_index as usize)
-                    && let Ok(d) = decode_commands_blob(blob)
-                    && !d.is_empty()
-                {
-                    let _ = writeln!(out, "    <path d=\"{d}\" fill=\"{sc}\" />");
+        Ok(())
+    }
+
+    fn geometry(&mut self, refs: &[GeometryRef], fill: &str, rule: bool) -> Result<()> {
+        let doc = self.doc;
+        for g in refs {
+            if let Entry::Vacant(slot) = self.paths.entry(g.blob_index) {
+                let d = match doc.blobs.get(g.blob_index as usize) {
+                    Some(blob) => match decode_commands_limited(blob, MAX_SVG_BYTES) {
+                        Ok(d) => Some(d),
+                        Err(e @ PonteError::LimitExceeded(_)) => return Err(e),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                slot.insert(d);
+            }
+            let Some(d) = self.paths[&g.blob_index].as_deref().filter(|d| !d.is_empty()) else {
+                continue;
+            };
+            if self.out.len().saturating_add(d.len()) > MAX_SVG_BYTES {
+                return Err(too_large());
+            }
+            let rule = match (rule, g.winding_nonzero) {
+                (false, _) => "",
+                (true, true) => " fill-rule=\"nonzero\"",
+                (true, false) => " fill-rule=\"evenodd\"",
+            };
+            let _ = writeln!(self.out, "    <path d=\"{d}\" fill=\"{fill}\"{rule} />");
+        }
+        Ok(())
+    }
+
+    /// Draw one layer, without its children. `m` maps the layer into the SVG.
+    fn node(&mut self, node: &DesignNode, m: Matrix2D) -> Result<()> {
+        let fill = first_visible_solid(&node.fills).unwrap_or_else(|| "none".to_string());
+        let stroke = first_visible_solid(&node.strokes);
+        let s_attr = stroke
+            .as_deref()
+            .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{:.2}\"", node.stroke_weight))
+            .unwrap_or_default();
+
+        // A layer that is only moved keeps plain coordinates.
+        let moved_only = m.m00 == 1.0 && m.m01 == 0.0 && m.m10 == 0.0 && m.m11 == 1.0;
+        let group = if moved_only {
+            format!("translate({:.2} {:.2})", m.m02, m.m12)
+        } else {
+            format!(
+                "matrix({:.6} {:.6} {:.6} {:.6} {:.2} {:.2})",
+                m.m00, m.m10, m.m01, m.m11, m.m02, m.m12
+            )
+        };
+        let (x, y, t_attr) = if moved_only {
+            (m.m02, m.m12, String::new())
+        } else {
+            (0.0, 0.0, format!(" transform=\"{group}\""))
+        };
+
+        if !node.fill_geometry.is_empty() || !node.stroke_geometry.is_empty() {
+            self.push(format_args!("  <g transform=\"{group}\">\n"))?;
+            self.geometry(&node.fill_geometry, &fill, true)?;
+            if let Some(ref sc) = stroke {
+                self.geometry(&node.stroke_geometry, sc, false)?;
+            }
+            return self.push(format_args!("  </g>\n"));
+        }
+
+        if let Some(vn) = node.vector_network {
+            let doc = self.doc;
+            let net = self.networks.entry(vn.blob_index).or_insert_with(|| {
+                doc.blobs
+                    .get(vn.blob_index as usize)
+                    .and_then(|blob| decode_vector_network_blob(blob).ok())
+            });
+            if let Some(net) = net {
+                let paths = vector_network_to_svg_paths(
+                    net,
+                    vn.normalized_width,
+                    vn.normalized_height,
+                    node.width,
+                    node.height,
+                );
+                if !paths.is_empty() {
+                    self.push(format_args!("  <g transform=\"{group}\">\n"))?;
+                    for (d, even_odd) in paths {
+                        let rule = if even_odd { "evenodd" } else { "nonzero" };
+                        self.push(format_args!(
+                            "    <path d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{s_attr} />\n"
+                        ))?;
+                    }
+                    self.push(format_args!("  </g>\n"))?;
                 }
+                return Ok(());
             }
         }
-        let _ = writeln!(out, "  </g>");
-    } else if let Some(vn) = node.vector_network
-        && let Some(blob) = doc.blobs.get(vn.blob_index as usize)
-        && let Ok(net) = crate::vector_network::decode_vector_network_blob(blob)
-    {
-        let paths = crate::vector_network::vector_network_to_svg_paths(
-            &net,
-            vn.normalized_width,
-            vn.normalized_height,
-            node.width,
-            node.height,
-        );
-        if !paths.is_empty() {
-            let s_attr = stroke
-                .as_deref()
-                .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{:.2}\"", node.stroke_weight))
-                .unwrap_or_default();
-            let _ = writeln!(out, "  <g transform=\"translate({ox:.2} {oy:.2})\">");
-            for (d, even_odd) in paths {
-                let rule = if even_odd { "evenodd" } else { "nonzero" };
-                let _ = writeln!(
-                    out,
-                    "    <path d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{s_attr} />"
-                );
-            }
-            let _ = writeln!(out, "  </g>");
-        }
-    } else if node.node_type == "ELLIPSE" && (fill != "none" || stroke.is_some()) {
-        let cx = ox + node.width * 0.5;
-        let cy = oy + node.height * 0.5;
-        let rx = node.width * 0.5;
-        let ry = node.height * 0.5;
-        let s_attr = stroke
-            .as_deref()
-            .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{:.2}\"", node.stroke_weight))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "  <ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\"{s_attr} />"
-        );
-    } else if matches!(
-        node.node_type.as_str(),
-        "RECTANGLE" | "ROUNDED_RECTANGLE" | "FRAME"
-    ) && (fill != "none" || stroke.is_some())
-    {
-        let r_attr = node
-            .corner_radii
-            .uniform_value()
-            .filter(|&r| r > 0.0)
-            .map(|r| format!(" rx=\"{r:.2}\""))
-            .unwrap_or_default();
-        let s_attr = stroke
-            .as_deref()
-            .map(|c| format!(" stroke=\"{c}\" stroke-width=\"{:.2}\"", node.stroke_weight))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "  <rect x=\"{ox:.2}\" y=\"{oy:.2}\" width=\"{:.2}\" height=\"{:.2}\"{r_attr} fill=\"{fill}\"{s_attr} />",
-            node.width, node.height
-        );
-    }
 
-    for cg in &node.children {
-        if let Some(child) = doc.get_node(cg) {
-            render_node_svg(doc, child, origin_x, origin_y, out, visiting, depth + 1);
+        if fill == "none" && stroke.is_none() {
+            return Ok(());
+        }
+        let (w, h) = (node.width, node.height);
+        match node.node_type.as_str() {
+            "ELLIPSE" => self.push(format_args!(
+                "  <ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" fill=\"{fill}\"{s_attr}{t_attr} />\n",
+                x + w * 0.5,
+                y + h * 0.5,
+                w * 0.5,
+                h * 0.5
+            )),
+            "RECTANGLE" | "ROUNDED_RECTANGLE" | "FRAME" => match node.corner_radii.uniform_value() {
+                Some(r) => {
+                    let r_attr = if r > 0.0 {
+                        format!(" rx=\"{r:.2}\"")
+                    } else {
+                        String::new()
+                    };
+                    self.push(format_args!(
+                        "  <rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\"{r_attr} fill=\"{fill}\"{s_attr}{t_attr} />\n"
+                    ))
+                }
+                None => {
+                    let d = rounded_path(x, y, w, h, node.corner_radii);
+                    self.push(format_args!(
+                        "  <path d=\"{d}\" fill=\"{fill}\"{s_attr}{t_attr} />\n"
+                    ))
+                }
+            },
+            _ => Ok(()),
         }
     }
-    visiting.pop();
+}
+
+/// A rectangle with its own radius at each corner, scaled down like CSS when
+/// two radii do not fit on a side.
+fn rounded_path(x: f32, y: f32, w: f32, h: f32, radii: CornerRadii) -> String {
+    let CornerRadii {
+        top_left: tl,
+        top_right: tr,
+        bottom_right: br,
+        bottom_left: bl,
+    } = radii;
+    let fit = |side: f32, sum: f32| if sum > side { side / sum } else { 1.0 };
+    let k = fit(w, tl + tr)
+        .min(fit(w, bl + br))
+        .min(fit(h, tl + bl))
+        .min(fit(h, tr + br));
+    let (tl, tr, br, bl) = (tl * k, tr * k, br * k, bl * k);
+    let (right, bottom) = (x + w, y + h);
+    format!(
+        "M {:.2} {y:.2} H {:.2} A {tr:.2} {tr:.2} 0 0 1 {right:.2} {:.2} \
+         V {:.2} A {br:.2} {br:.2} 0 0 1 {:.2} {bottom:.2} \
+         H {:.2} A {bl:.2} {bl:.2} 0 0 1 {x:.2} {:.2} \
+         V {:.2} A {tl:.2} {tl:.2} 0 0 1 {:.2} {y:.2} Z",
+        x + tl,
+        right - tr,
+        y + tr,
+        bottom - br,
+        right - br,
+        x + bl,
+        bottom - bl,
+        y + tl,
+        x + tl,
+    )
+}
+
+enum Step {
+    Draw(Guid, Matrix2D),
+    Close,
 }
 
 pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
     let node = doc
         .get_node(guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
-    let w = node.width.max(1.0);
-    let h = node.height.max(1.0);
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.2} {h:.2}\">\n"
-    );
-    let mut visiting = Vec::new();
-    render_node_svg(
+    let world_of = |node: &DesignNode, parent: Matrix2D| match node.node_type.as_str() {
+        "CANVAS" | "DOCUMENT" => Matrix2D::identity(),
+        _ => parent.multiply(node.transform),
+    };
+    let parent = doc.parent_world_transform(guid);
+    let bounds = world_of(node, parent).transform_rect(node.width, node.height);
+    let w = bounds.width.max(1.0);
+    let h = bounds.height.max(1.0);
+    let mut writer = SvgWriter {
         doc,
-        node,
-        node.abs_bounds.x,
-        node.abs_bounds.y,
-        &mut svg,
-        &mut visiting,
-        0,
-    );
-    svg.push_str("</svg>\n");
-    Ok(svg)
+        out: format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.2} {h:.2}\">\n"
+        ),
+        paths: HashMap::new(),
+        networks: HashMap::new(),
+    };
+    let to_svg = Matrix2D {
+        m02: -bounds.x,
+        m12: -bounds.y,
+        ..Matrix2D::identity()
+    };
+
+    // An explicit stack: layers may be nested deeper than the call stack allows.
+    let mut visited = HashSet::new();
+    let mut stack = vec![Step::Draw(*guid, parent)];
+    while let Some(step) = stack.pop() {
+        let Step::Draw(guid, parent) = step else {
+            writer.push(format_args!("  </g>\n"))?;
+            continue;
+        };
+        let Some(node) = doc.get_node(&guid) else {
+            continue;
+        };
+        if !node.visible || !visited.insert(guid) {
+            continue;
+        }
+        let world = world_of(node, parent);
+        if node.opacity < 1.0 {
+            writer.push(format_args!("  <g opacity=\"{:.3}\">\n", node.opacity))?;
+            stack.push(Step::Close);
+        }
+        writer.node(node, to_svg.multiply(world))?;
+        stack.extend(node.children.iter().rev().map(|c| Step::Draw(*c, world)));
+    }
+    writer.push(format_args!("</svg>\n"))?;
+    Ok(writer.out)
 }
 
 #[cfg(test)]

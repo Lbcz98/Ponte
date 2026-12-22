@@ -10,8 +10,8 @@
 use std::fmt::Write;
 
 use ponte_core::{
-    AutoLayout, AutoLayoutDirection, CssBaseline, DesignNode, Guid, LayoutConstraint, Paint,
-    TextSizing, TokenCategory,
+    AutoLayout, AutoLayoutDirection, Color, CssBaseline, DesignNode, Guid, LayoutConstraint,
+    Paint, TextSizing, TokenCategory,
 };
 
 use crate::codegen::{css_dim_or_var, fmt_dim, trim_number, Snippet};
@@ -127,6 +127,8 @@ pub(crate) fn write_box(node: &DesignNode, get: NodeLookup<'_, '_>, out: &mut Sn
     let border = node.stroke_inset();
     if border > 0.0 {
         write_border(node, border, out);
+    } else {
+        write_outline(node, out);
     }
     if let Some(al) = flex {
         // Outside a flex container, `display: flex` would fill the available width.
@@ -438,8 +440,8 @@ fn write_padding(padding: [f32; 4], out: &mut Snippet<'_>) {
     }
 }
 
-fn write_border(node: &DesignNode, width: f32, out: &mut Snippet<'_>) {
-    let color = node.strokes.iter().rev().find_map(|p| match p {
+fn stroke_color(node: &DesignNode) -> Option<Color> {
+    node.strokes.iter().rev().find_map(|p| match p {
         Paint::Solid {
             color,
             opacity,
@@ -447,7 +449,40 @@ fn write_border(node: &DesignNode, width: f32, out: &mut Snippet<'_>) {
             ..
         } => Some(color.with_opacity(*opacity)),
         _ => None,
-    });
+    })
+}
+
+/// A stroke that takes no space is a shadow without blur, inside or outside the box.
+fn write_outline(node: &DesignNode, out: &mut Snippet<'_>) {
+    let boxed = matches!(
+        node.node_type.as_str(),
+        "FRAME" | "RECTANGLE" | "ROUNDED_RECTANGLE" | "ELLIPSE" | "SYMBOL" | "INSTANCE"
+    );
+    let width = node.stroke_weight;
+    let Some(color) = stroke_color(node).filter(|_| boxed && width > 0.0) else {
+        return;
+    };
+    let (css_color, hex) = (color.to_css_rgba(), color.to_hex_rgba());
+    let ring = |inset: bool, px: f32| {
+        let inset = if inset { "inset " } else { "" };
+        format!("{inset}0 0 0 {}", fmt_dim(px, out.ws))
+    };
+    let rings = match node.stroke_align.as_deref() {
+        Some("OUTSIDE") => vec![ring(false, width)],
+        Some("CENTER") => vec![ring(true, width * 0.5), ring(false, width * 0.5)],
+        _ => vec![ring(true, width)],
+    };
+    let shadow = |color: &str| {
+        let parts: Vec<String> = rings.iter().map(|r| format!("{r} {color}")).collect();
+        parts.join(", ")
+    };
+    let class = shadow(&hex).replace(", ", ",").replace(' ', "_");
+    let css = format!("box-shadow: {}", shadow(&css_color));
+    out.rule(css, format!("shadow-[{class}]"));
+}
+
+fn write_border(node: &DesignNode, width: f32, out: &mut Snippet<'_>) {
+    let color = stroke_color(node);
     // An invisible or unsupported stroke still takes its space.
     let css = color.map_or("transparent".into(), |c| c.to_css_rgba());
     let class = color.map_or("transparent".into(), |c| format!("[{}]", c.to_hex_rgba()));
@@ -765,6 +800,27 @@ mod tests {
         has(&sn.css, &["position: relative;"]);
         assert!(!sn.css.contains("flex"), "{}", sn.css);
         assert_eq!(sn.layout_notes.len(), 1);
+    }
+
+    #[test]
+    fn strokes_that_take_no_space_are_still_written() {
+        let mut frame = node(1, "RECTANGLE", [0.0, 0.0, 40.0, 40.0]);
+        frame.stroke_weight = 2.0;
+        frame.strokes = vec![Paint::Solid {
+            color: ponte_core::Color::new(1.0, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        }];
+        let sn = snippets(vec![frame.clone()], 0, CssBaseline::Legacy);
+        has(&sn.css, &["box-shadow: inset 0 0 0 2px #ff0000;"]);
+        has(&sn.tailwind, &["shadow-[inset_0_0_0_2px_#ff0000]"]);
+        assert!(!sn.css.contains("border:"), "{}", sn.css);
+
+        frame.stroke_align = Some("CENTER".into());
+        let sn = snippets(vec![frame], 0, CssBaseline::Legacy);
+        has(&sn.css, &["box-shadow: inset 0 0 0 1px #ff0000, 0 0 0 1px #ff0000;"]);
     }
 
     #[test]
