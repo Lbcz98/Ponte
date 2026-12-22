@@ -812,3 +812,52 @@ fn an_element_that_is_only_sometimes_transparent_does_not_change_its_color() {
         assert_eq!(change, ["Page.jsx:2 text-white -> text-white-30"], "{opacity}");
     }
 }
+
+#[test]
+fn a_text_with_other_words_is_not_taken_for_an_unrelated_one() {
+    let find = |name: &str, body: &str, words: &[&str]| {
+        let page = format!("export const Page = ({{ error, items }}) => (\n  <main className=\"p-4\">\n    {body}\n  </main>\n);\n");
+        let files = [("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#), ("src/Page.jsx", page.as_str())];
+        let source = read(name, &files, Vec::new());
+        let mut design = Design(Vec::new());
+        design.add(None, "FRAME", "Page", (400.0, 300.0)).auto_layout = column(0.0, 16.0);
+        words.iter().for_each(|words| design.text(1, words, 16.0, "#FFFFFF"));
+        let other = words.iter().position(|w| *w == "New: weekly report").unwrap() as u32 + 2;
+        let places = places(&source, &design);
+        answer(&places, other, Value::Text)
+    };
+    let (new, first, last) = ("New: weekly report", "Welcome to the page", "Another line of it");
+    let (one, two) = ("<h1>Welcome to the page</h1>", "<p>Another line of it</p>");
+    let found = find("same-place", &format!("{one}<p>Weekly report</p>{two}"), &[first, new, last]);
+    assert!(found.contains("Page.jsx:3") && found.contains("Weekly report"), "{found}");
+    for (name, body, words) in [
+        ("condition", format!("{one}{{error && <p>Something went wrong, try again</p>}}{two}"), [first, new, last]),
+        ("button", format!("{one}<button>Delete account</button>{two}"), [first, new, last]),
+        ("inside-button", format!("{one}<button><p>Delete account</p></button>{two}"), [first, new, last]),
+        ("repeated", format!("{one}{{items.map((i) => <p key={{i}}>Read more</p>)}}{two}"), [first, new, last]),
+        ("other-side", format!("<p>Last updated today</p>{one}{two}"), [first, new, last]),
+        ("far-away", format!("{one}{two}<p>Last updated today</p>"), [first, new, last]),
+        ("nothing-near", "<p>Last updated today</p>".to_string(), [new, "", ""]),
+    ] {
+        let words: Vec<&str> = words.into_iter().filter(|w| !w.is_empty()).collect();
+        let found = find(name, &body, &words);
+        assert!(!found.contains("Page.jsx:"), "{name}: {found}");
+    }
+}
+
+#[test]
+fn an_element_that_is_transparent_in_every_state_has_no_single_color() {
+    let page = "export const Page = ({ off }) => (\n  <main><p className={`text-white ${off ? 'opacity-50' : 'opacity-70'}`}>Paid for by others</p><p>Nothing else here</p></main>\n);\n";
+    let files = [
+        ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+        ("tailwind.config.js", r##"module.exports = { theme: { extend: { colors: { "white-30": "rgba(255, 255, 255, 0.3)" } } } };"##),
+        ("src/Page.jsx", page),
+    ];
+    let source = read("always-transparent", &files, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0));
+    design.text(1, "Paid for by others", 16.0, "#FFFFFF");
+    design.text(1, "Nothing else here", 16.0, "#FFFFFF");
+    let change = planned(&source, &design, &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#FFFFFF4D")]).0;
+    assert_eq!(change, ["no: the opacity of the whole element depends on its state"]);
+}

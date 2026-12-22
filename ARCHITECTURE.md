@@ -263,7 +263,9 @@ Known mistakes, and why it does not write yet:
 - What overrides a value can be missed, such as `md:p-6`, `!p-2`, or a style calculated from a prop.
 - CSS is matched by the name of a class in the whole project, also in `.module.css` files.
 - The default colors are always those of Tailwind 2. Presets are not read, and configs of several packages are read as one.
-- A shared constant can recolor another component without a warning, and a text can be matched with an unrelated one.
+- A shared constant can recolor another component without a warning.
+- An option of a prop can be suggested for one value, such as the padding, although it also changes others, such as the shadow.
+- A text with other words is only matched if it stands alone between the same texts, but it can still be an unrelated one.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 

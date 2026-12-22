@@ -319,6 +319,9 @@ impl Source {
             if parts.is_set_to(hit.part, set, wanted) {
                 continue;
             }
+            if parts.has_unclear_opacity(hit.part) {
+                return Err("the opacity of the whole element depends on its state".into());
+            }
             match parts.seen_through(hit.part, *color, to.opacity).as_slice() {
                 [] => {}
                 [color] if color.a <= 1.005 => *wanted = Setting::Color(*color),
