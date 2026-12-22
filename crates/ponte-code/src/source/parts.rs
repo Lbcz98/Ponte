@@ -15,6 +15,8 @@ const MAX_PARTS: usize = 6_000;
 const MAX_LISTS: usize = 10 * MAX_PARTS;
 /// Values looked at in the classes or props of one element.
 const MAX_VALUES: usize = 5_000;
+/// Classes and what they set, for all parts together.
+const MAX_SETS: usize = 200_000;
 
 /// Where a value stands. A style wins over the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +108,8 @@ pub enum Item {
 pub struct Parts {
     pub parts: Vec<Part>,
     pub lists: Vec<Vec<Item>>,
+    /// How many classes and values there are in all of them.
+    sets_seen: usize,
 }
 
 /// The pieces of a text, or `None` if there is something else in it, or more than are `left`.
@@ -182,7 +186,7 @@ impl Builder<'_> {
     fn items(&self, nodes: &[Node], parent: Option<usize>, is_certain: bool, parts: &mut Parts) -> Option<Vec<Item>> {
         let mut items = Vec::new();
         for node in nodes {
-            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS {
+            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS || parts.sets_seen >= MAX_SETS {
                 return None;
             }
             let index = parts.parts.len();
@@ -193,6 +197,7 @@ impl Builder<'_> {
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
                     let Looks { sets, tokens, is_open } = self.looks(tag, *place, props);
+                    parts.sets_seen += sets.len() + tokens.len();
                     // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
                     let has = |property| sets.iter().any(|s| s.property == property);
                     let is_loaded = !children.is_empty() && children.iter().all(|c| matches!(c, Node::Data));
