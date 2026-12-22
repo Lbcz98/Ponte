@@ -18,7 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # GitHub often has no free macOS machine, so pull requests do not wait for one: run the
+        # checks on a Mac before merging. They still run here after each merge.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
         task: [test, clippy]
     runs-on: ${{ matrix.os }}
     steps:
