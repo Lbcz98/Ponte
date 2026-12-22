@@ -2276,6 +2276,15 @@ fn decode_node_change(
                     Some(schema.enum_name(field.type_id as usize, r.read_varuint()?));
                 has_text_style = true;
             }
+            "textTruncation" if field.type_id >= 0 => {
+                text_style.truncate =
+                    schema.enum_name(field.type_id as usize, r.read_varuint()?) == "ENDING";
+                has_text_style = true;
+            }
+            "maxLines" if field.type_id == -3 && !field.is_array => {
+                text_style.max_lines = u32::try_from(r.read_varint()?).ok().filter(|n| *n > 0);
+                has_text_style = true;
+            }
             "textData" if field.type_id >= 0 => {
                 let tdef = &schema.defs[field.type_id as usize];
                 let tfmap = &schema.field_maps[field.type_id as usize];

@@ -108,6 +108,8 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Before an edit (`lint_edit`):** the layer exists and can take the edit, values are in range, and the edit would change something. It warns when a resize stops an axis from hugging or filling, and when a spacing, padding, radius or color is not a semantic token. `Edit` lives in `ponte-core` so that this crate does not depend on `ponte-doc`.
 - **After layout (`lint_geometry`):** collapsed layers, flow children and text that do not fit, content cut off by a clipping layer, layers that cover each other, and WCAG 2 AA contrast. It takes the result of either layout mode, so it can check what a browser would show.
 - **Contrast** is computed against the color really behind the text, with translucent layers mixed in. Text over an image, a gradient, an instance, a special blend mode or the edge of a surface is skipped rather than guessed.
+- **Truncated text** ("truncate text" in Figma) is cut to its number of lines with an ellipsis when it is measured and drawn, becomes `text-overflow` or `-webkit-line-clamp` in CSS, and is not reported as too large.
+- **Small differences** are not reported: text that is less than half a line too high, or that loses only the empty edge of its box. The command line lists findings that say the same once, with a count.
 - **Not covered:** the contents of instances (their main component is checked instead), and text whose font is not installed, for size only.
 - **Command line:** `ponte fig lint <file> [--node <guid>] [--css-native]`, or `--edit '<json>'` to check proposed edits.
 

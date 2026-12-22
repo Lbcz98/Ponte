@@ -55,6 +55,15 @@ impl Shaped {
         to.0 - from.0 + self.letter_spacing * (to.1 - from.1).saturating_sub(1) as f32
     }
 
+    /// End of the longest run of whole letters in `range` that is at most `limit` wide.
+    pub fn fitting(&self, range: Range<usize>, limit: f32) -> usize {
+        let starts_letter = |i: &usize| self.before[i + 1].1 > self.before[*i].1;
+        std::iter::once(range.end)
+            .chain((range.start + 1..range.end).rev().filter(starts_letter))
+            .find(|end| self.width(range.start..*end) <= limit)
+            .unwrap_or(range.start)
+    }
+
     /// Draws part of the paragraph with its first baseline point at `origin`.
     pub fn draw(&self, canvas: &Canvas, range: Range<usize>, origin: (f32, f32), paint: &Paint) {
         let glyphs: Vec<&Glyph> = self

@@ -40,7 +40,10 @@ fn auto_layout_child_fields_decode() {
                 .name("stackPositioning", "ABSOLUTE")
                 .name("horizontalConstraint", "FIXED_MAX")
                 .name("verticalConstraint", "SCALE")
-                .name("textAutoResize", "HEIGHT"),
+                .name("textAutoResize", "HEIGHT")
+                .name("textTruncation", "ENDING")
+                // Signed, so 3 is stored as 6.
+                .raw("maxLines", |o| o.push(6)),
         ],
     );
     assert_eq!(doc.bytes_consumed, doc.total_msg_bytes);
@@ -68,4 +71,5 @@ fn auto_layout_child_fields_decode() {
     assert_eq!(text.layout_child.vertical, LayoutConstraint::Scale);
     let style = text.text_style.as_ref().unwrap();
     assert_eq!(style.auto_resize.as_deref(), Some("HEIGHT"));
+    assert_eq!((style.truncate, style.max_lines), (true, Some(3)));
 }

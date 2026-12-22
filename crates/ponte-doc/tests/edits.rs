@@ -285,6 +285,23 @@ fn stored_outlines_follow_the_size() {
 }
 
 #[test]
+fn an_ellipsis_moves_with_the_width() {
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 400.0, 100.0]);
+    // 60 px wide, so it needs an ellipsis at 50 px.
+    let label = d.text(2, 1, "Hi you", "NONE", [0.0, 0.0, 100.0, 20.0]);
+    let style = label.text_style.as_mut().unwrap();
+    style.truncate = true;
+    style.max_lines = Some(1);
+    label.derived_glyphs = vec![glyph(0.0)];
+    let mut doc = d.open();
+    doc.edit(&resize(2, 50.0, 20.0)).unwrap();
+    assert!(doc.get_node(&id(2)).unwrap().derived_glyphs.is_empty());
+    doc.edit(&resize(2, 70.0, 20.0)).unwrap();
+    assert_eq!(doc.get_node(&id(2)).unwrap().derived_glyphs, [glyph(0.0)]);
+}
+
+#[test]
 fn aligned_glyphs_shift_with_the_box() {
     let mut d = Doc::default();
     d.add(1, None, "FRAME", [0.0, 0.0, 400.0, 100.0]);
