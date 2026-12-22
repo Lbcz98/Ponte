@@ -28,7 +28,11 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-core", &[][..]),
         ("ponte-fig", &["ponte-core"][..]),
         ("ponte-code", &["ponte-core"][..]),
-        ("ponte-render", &["ponte-core", "ponte-fig"][..]),
+        ("ponte-layout", &["ponte-core"][..]),
+        (
+            "ponte-render",
+            &["ponte-core", "ponte-fig", "ponte-layout"][..],
+        ),
         (
             "ponte-mcp",
             &["ponte-code", "ponte-core", "ponte-fig", "ponte-render"][..],
@@ -39,6 +43,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-code",
                 "ponte-core",
                 "ponte-fig",
+                "ponte-layout",
                 "ponte-mcp",
                 "ponte-render",
             ][..],
@@ -122,6 +127,12 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                     "{dep_name} is only allowed in ponte-code, found in {name}"
                 );
             }
+            if dep_name == "taffy" {
+                assert_eq!(
+                    name, "ponte-layout",
+                    "taffy is only allowed in ponte-layout, found in {name}"
+                );
+            }
             if dep_name == "zip" {
                 assert_eq!(
                     name, "ponte-fig",
@@ -144,6 +155,6 @@ fn crate_dependency_dag_and_third_party_boundaries() {
     let expected_ws_crates: BTreeSet<&str> = allowed_workspace_deps.keys().copied().collect();
     assert_eq!(
         actual_ws_crates, expected_ws_crates,
-        "workspace crate set must match the exact 7 registered crates"
+        "workspace crate set must match the registered crates exactly"
     );
 }

@@ -362,6 +362,9 @@ pub struct TextStyle {
     pub align_horizontal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_vertical: Option<String>,
+    /// `WIDTH_AND_HEIGHT`, `HEIGHT`, or `NONE` (`None` when the file does not say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resize: Option<String>,
 }
 
 impl TextStyle {
@@ -402,15 +405,16 @@ impl TextStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoLayoutDirection {
+    #[default]
     Horizontal,
     Vertical,
     Grid,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoLayout {
     pub direction: AutoLayoutDirection,
     pub spacing: f32,
@@ -426,6 +430,58 @@ pub struct AutoLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter_sizing: Option<String>,
     pub wrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_align_content: Option<String>,
+    /// The container's own strokes take up space, like CSS `border-box` borders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strokes_take_space: bool,
+}
+
+/// How a layer edge follows its parent when the parent is resized (outside auto-layout flow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutConstraint {
+    #[default]
+    Min,
+    Center,
+    Max,
+    Stretch,
+    Scale,
+}
+
+/// Layout properties a node carries as a child of its parent.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutChild {
+    /// Greater than zero when the node fills the parent's primary axis.
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub grow: f32,
+    /// `STRETCH` fills the parent's counter axis; `None` and `AUTO` follow the parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_self: Option<String>,
+    /// Positioned by constraints instead of the auto-layout flow.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub absolute: bool,
+    pub horizontal: LayoutConstraint,
+    pub vertical: LayoutConstraint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<f32>,
+}
+
+impl LayoutChild {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 /// `[top_left, top_right, bottom_right, bottom_left]`.
@@ -596,6 +652,11 @@ pub struct DesignNode {
     pub effects: Vec<Effect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_layout: Option<AutoLayout>,
+    #[serde(default, skip_serializing_if = "LayoutChild::is_default")]
+    pub layout_child: LayoutChild,
+    /// Figma stores groups as frames that always fit their children.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resize_to_fit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,6 +730,8 @@ impl DesignNode {
             corner_radii: CornerRadii::default(),
             effects: Vec::new(),
             auto_layout: None,
+            layout_child: LayoutChild::default(),
+            resize_to_fit: false,
             text: None,
             text_style: None,
             symbol_id: None,

@@ -576,6 +576,28 @@ fn sanitize_node(node: &mut DesignNode) {
     {
         node.transform = Matrix2D::identity();
     }
+    if let Some(ref mut al) = node.auto_layout {
+        // Spacing may legitimately be negative (overlapping children).
+        for v in [&mut al.spacing, &mut al.counter_spacing] {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        for p in &mut al.padding {
+            *p = nonneg(*p);
+        }
+    }
+    let lc = &mut node.layout_child;
+    lc.grow = nonneg(lc.grow);
+    // Figma writes 0 (min) or an infinite/zero value (max) on an axis that has no limit.
+    for v in [
+        &mut lc.min_width,
+        &mut lc.min_height,
+        &mut lc.max_width,
+        &mut lc.max_height,
+    ] {
+        *v = v.filter(|x| x.is_finite() && *x > 0.0);
+    }
     sanitize_paints(&mut node.fills);
     sanitize_paints(&mut node.strokes);
 }

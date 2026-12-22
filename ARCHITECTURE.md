@@ -15,12 +15,15 @@ ponte-cli  (binary: `ponte`)
   ├── ponte-mcp     (MCP JSON-RPC 2.0 server: stdio + loopback HTTP)
   │     ├── ponte-render (skia-safe raster renderer, glyph outlines, vector networks, instance overrides)
   │     │     ├── ponte-fig
+  │     │     ├── ponte-layout (Figma-Exact and CSS-Native auto-layout solvers, text measuring trait)
+  │     │     │     └── ponte-core
   │     │     └── ponte-core
   │     ├── ponte-fig    (streaming .fig ZIP, Kiwi decoder, overrides, vector networks, library linker, SVG, evidence, diff)
   │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
   ├── ponte-render
+  ├── ponte-layout
   ├── ponte-fig
   ├── ponte-code
   └── ponte-core    (zero workspace dependencies: IR types, errors, GUIDs, colors, evidence schema)
@@ -34,10 +37,11 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-layout` — dual-mode layout engine (`Figma-Exact` for faithful `.fig` inspection vs `CSS-Native` flex/grid authoring)
+- `ponte-doc` — edit commands, undo history, `.ponte` save/load, reflow after each edit
 - `ponte-lint` — pre-apply schema linter + post-layout geometry linter (collapse, overflow, clipping, contrast, overlap)
 - `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
-- `ponte-agent` — prompt-cached design-system agent host (ACP + BYOK)
+- `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
+- `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
 
 Dependency boundaries are enforced automatically by `crates/ponte-core/tests/architecture_gates.rs`.
 
@@ -69,6 +73,16 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.
 - **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, broadcast placeholders for embedded video paints, drop/inner shadows, layer blur, and backdrop blur.
 - **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
+
+## Auto-Layout Reflow (`ponte-layout`)
+
+`ponte-layout` depends only on `ponte-core`. A `LayoutTree` borrows a document subtree, `reflow` turns a list of `LayoutEdit`s into the geometry that changed, and nothing is written back to the document. Fonts stay behind the `TextMeasurer` trait; `ponte-render` implements it with the same line breaking its fallback text renderer uses.
+
+- **`Figma-Exact`:** starts at each edited node and climbs only while an ancestor's geometry depends on the result. Everything else keeps its stored geometry, and text is measured again only when its content or available width changed. Covers hugging, filling, min/max limits, wrapping, baseline and "Auto" spacing, out-of-flow children, constraints, rotated children, groups and strokes that take space.
+- **`CSS-Native`:** solves the whole tree as nested flexboxes with `taffy`. The mapping in `css.rs` is the one generated code is expected to follow.
+- **Known differences:** CSS keeps a filling child at least as large as its content, limits a hugging row that wraps to its parent's width, counts the natural width of filling text in a hugging column, collapses a hugging axis when every child fills it, and handles negative spacing next to an empty filling child differently. Outside these cases seeded random documents must agree within 0.5 px.
+- **Not covered yet:** grid containers are reported as unsupported and left as stored. Instances are sized from outside; reflowing their expanded content comes with `ponte-doc`. Per-side border weights are not decoded.
+- **Checking real files:** `ponte fig layout-check <file>` re-solves every visible container and compares it with the stored geometry. It prints GUIDs, layout settings and numbers only, never names or text. When a container has no sizing mode, its main axis hugs and its cross axis is fixed. A real file confirmed this: every such main axis fit its content exactly, and many cross axes did not. The report keeps counting both, so other files can be checked too.
 
 ## Native Desktop Application (`ponte-app`)
 

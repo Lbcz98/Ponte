@@ -717,6 +717,7 @@ fn call_tool_inner(
                 "clips_content": node.clips_content,
                 "corner_radii": node.corner_radii,
                 "auto_layout": node.auto_layout,
+                "layout_child": node.layout_child,
                 "fills": node.fills,
                 "effects": node.effects,
                 "text": node.text,

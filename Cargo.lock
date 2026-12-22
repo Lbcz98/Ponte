@@ -2621,6 +2621,7 @@ dependencies = [
  "ponte-code",
  "ponte-core",
  "ponte-fig",
+ "ponte-layout",
  "ponte-mcp",
  "ponte-render",
  "serde_json",
@@ -2665,6 +2666,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ponte-layout"
+version = "0.1.0"
+dependencies = [
+ "ponte-core",
+ "serde",
+ "taffy",
+]
+
+[[package]]
 name = "ponte-mcp"
 version = "0.1.0"
 dependencies = [
@@ -2685,6 +2695,7 @@ version = "0.1.0"
 dependencies = [
  "ponte-core",
  "ponte-fig",
+ "ponte-layout",
  "serde",
  "serde_json",
  "skia-safe",
@@ -3284,6 +3295,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "taffy"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
+dependencies = [
+ "rustc-hash 2.1.5",
+ "serde",
+ "slotmap",
 ]
 
 [[package]]

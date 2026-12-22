@@ -5,7 +5,7 @@ use flate2::read::{DeflateDecoder, ZlibDecoder};
 use ponte_core::{
     AutoLayout, AutoLayoutDirection, Color, ColorStop, ComponentPropAssignment, ComponentPropField,
     ComponentPropRef, ComponentPropVal, CornerRadii, DesignNode, Effect, GeometryRef, GlyphRun,
-    Guid, Matrix2D, Paint, PonteError, Result, SymbolOverride, TextStyle, VectorNetworkRef,
+    Guid, LayoutConstraint, Matrix2D, Paint, PonteError, Result, SymbolOverride, TextStyle, VectorNetworkRef,
 };
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -824,6 +824,43 @@ fn decode_vector_struct(
         }
     }
     Ok((x, y))
+}
+
+/// Decode an `OptionalVector { value: Vector }` message (or a bare `Vector` struct).
+fn decode_optional_vector(
+    r: &mut ByteReader<'_>,
+    schema: &KiwiSchema,
+    def_idx: usize,
+) -> Result<Option<(f32, f32)>> {
+    if schema.defs[def_idx].kind != KiwiDefKind::Message {
+        return decode_vector_struct(r, schema, def_idx).map(Some);
+    }
+    let mut out = None;
+    loop {
+        let fid = r.read_varuint()?;
+        if fid == 0 {
+            return Ok(out);
+        }
+        let &fidx = schema.field_maps[def_idx].get(&fid).ok_or_else(|| {
+            PonteError::KiwiDecode(format!("Unknown OptionalVector field id {fid}"))
+        })?;
+        let field = &schema.defs[def_idx].fields[fidx];
+        if field.name == "value" && field.type_id >= 0 && !field.is_array {
+            out = Some(decode_vector_struct(r, schema, field.type_id as usize)?);
+        } else {
+            r.skip_field(schema, field)?;
+        }
+    }
+}
+
+fn decode_constraint(name: &str) -> LayoutConstraint {
+    match name {
+        "CENTER" => LayoutConstraint::Center,
+        "MAX" | "FIXED_MAX" => LayoutConstraint::Max,
+        "STRETCH" => LayoutConstraint::Stretch,
+        "SCALE" => LayoutConstraint::Scale,
+        _ => LayoutConstraint::Min,
+    }
 }
 
 fn decode_matrix_struct(
@@ -2047,6 +2084,8 @@ fn decode_node_change(
     let mut stack_primary_sizing = None;
     let mut stack_counter_sizing = None;
     let mut stack_wrap = false;
+    let mut stack_counter_align_content = None;
+    let mut strokes_take_space = false;
 
     let mut text_style = TextStyle::default();
     let mut has_text_style = false;
@@ -2196,6 +2235,46 @@ fn decode_node_change(
             "stackWrap" if field.type_id >= 0 => {
                 let w = schema.enum_name(field.type_id as usize, r.read_varuint()?);
                 stack_wrap = w == "WRAP";
+            }
+            "stackCounterAlignContent" if field.type_id >= 0 => {
+                stack_counter_align_content =
+                    Some(schema.enum_name(field.type_id as usize, r.read_varuint()?));
+            }
+            "bordersTakeSpace" => strokes_take_space = r.read_bool()?,
+            "stackChildPrimaryGrow" => node.layout_child.grow = r.read_varfloat()?,
+            "stackChildAlignSelf" if field.type_id >= 0 => {
+                node.layout_child.align_self =
+                    Some(schema.enum_name(field.type_id as usize, r.read_varuint()?));
+            }
+            "stackPositioning" if field.type_id >= 0 => {
+                let p = schema.enum_name(field.type_id as usize, r.read_varuint()?);
+                node.layout_child.absolute = p == "ABSOLUTE";
+            }
+            "horizontalConstraint" if field.type_id >= 0 => {
+                node.layout_child.horizontal =
+                    decode_constraint(&schema.enum_name(field.type_id as usize, r.read_varuint()?));
+            }
+            "verticalConstraint" if field.type_id >= 0 => {
+                node.layout_child.vertical =
+                    decode_constraint(&schema.enum_name(field.type_id as usize, r.read_varuint()?));
+            }
+            "minSize" if field.type_id >= 0 && !field.is_array => {
+                if let Some((w, h)) = decode_optional_vector(r, schema, field.type_id as usize)? {
+                    node.layout_child.min_width = Some(w);
+                    node.layout_child.min_height = Some(h);
+                }
+            }
+            "maxSize" if field.type_id >= 0 && !field.is_array => {
+                if let Some((w, h)) = decode_optional_vector(r, schema, field.type_id as usize)? {
+                    node.layout_child.max_width = Some(w);
+                    node.layout_child.max_height = Some(h);
+                }
+            }
+            "resizeToFit" => node.resize_to_fit = r.read_bool()?,
+            "textAutoResize" if field.type_id >= 0 => {
+                text_style.auto_resize =
+                    Some(schema.enum_name(field.type_id as usize, r.read_varuint()?));
+                has_text_style = true;
             }
             "textData" if field.type_id >= 0 => {
                 let tdef = &schema.defs[field.type_id as usize];
@@ -2465,6 +2544,8 @@ fn decode_node_change(
             primary_sizing: stack_primary_sizing,
             counter_sizing: stack_counter_sizing,
             wrap: stack_wrap,
+            counter_align_content: stack_counter_align_content,
+            strokes_take_space,
         });
     }
 

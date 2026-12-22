@@ -214,6 +214,15 @@ fn diff_pair(old: &DesignNode, new: &DesignNode, out: &mut Vec<NodeFieldDiff>) {
             after: al_new,
         });
     }
+    if old.layout_child != new.layout_child {
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "layout_child".into(),
+            before: serde_json::to_string(&old.layout_child).unwrap_or_default(),
+            after: serde_json::to_string(&new.layout_child).unwrap_or_default(),
+        });
+    }
     let ov_old = serde_json::to_string(&old.symbol_overrides).unwrap_or_default();
     let ov_new = serde_json::to_string(&new.symbol_overrides).unwrap_or_default();
     if ov_old != ov_new {
