@@ -12,7 +12,10 @@ use ponte_live::{
     by_component, design_options, is_shown, link_report, suggested_config, variant_title, Catalog,
     DesignComponent, Differences, Link, LinkStatus, Location, PictureOptions, Sizes, Storybook, VariantSet,
 };
-use ponte_render::{render_node_to_png, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, Sheet, SheetCell};
+use ponte_render::{
+    looks_different, render_node_with_margin, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, Sheet,
+    SheetCell,
+};
 use ponte_verify::{Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
 
@@ -184,15 +187,21 @@ pub fn run(command: LiveCommands) -> Result<()> {
             catalog.load(&doc, &set.variants, &storybook, &mut browser, &mut ws)?;
             let links = catalog.links(&doc, &set.variants, &mut ws);
             let differences = Differences::new(&links, &catalog);
+            let mut archive = FigArchive::open(&file)?;
+            let pictures = picture_variants(&doc, &mut archive, &set, &links, &storybook, &mut browser)?;
             if json {
-                let answer = json!({ "component": set.name, "variants": links, "differences": differences });
+                let mut variants = serde_json::to_value(&links)?;
+                for (variant, shown) in variants.as_array_mut().into_iter().flatten().zip(&pictures) {
+                    variant["differing_share"] = json!(shown.difference);
+                    variant["looks_different"] = json!(shown.difference.map(|d| looks_different(d).is_some()));
+                }
+                let answer = json!({ "component": set.name, "variants": variants, "differences": differences });
                 println!("{}", serde_json::to_string_pretty(&answer)?);
             } else {
-                print_variants(&set, &links, &differences);
+                print_variants(&set, &links, &pictures, &differences);
             }
             if let Some(out) = out {
-                let mut archive = FigArchive::open(&file)?;
-                let sheet = draw_variants(&doc, &mut archive, &set, &links, &storybook, &mut browser)?;
+                let sheet = draw_variants(&set, &links, &pictures)?;
                 fs::write(&out, sheet.png()?)?;
                 eprintln!("{}", out.display());
             }
@@ -266,53 +275,77 @@ fn find_set(doc: &FigDocument, libs: &LibraryIndex, node: &str) -> Result<Varian
     })
 }
 
-fn draw_variants(
+/// Pixels per point in pictures of variants.
+const SHARP: f32 = 2.0;
+
+struct VariantPictures {
+    design: Option<LivePicture>,
+    live: Option<LivePicture>,
+    /// Why there is no live picture.
+    missing: String,
+    difference: Option<f32>,
+}
+
+fn picture_variants(
     doc: &FigDocument,
     archive: &mut FigArchive,
     set: &VariantSet,
     links: &[Link],
     storybook: &Storybook,
     browser: &mut Browser,
-) -> Result<Sheet> {
-    const SCALE: f32 = 2.0;
+) -> Result<Vec<VariantPictures>> {
     let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
-    let mut pictures: Vec<(Option<LivePicture>, Option<LivePicture>, String)> = Vec::new();
+    let mut pictures = Vec::new();
     for (variant, link) in set.variants.iter().zip(links) {
         let node = find(doc, &variant.uses[0].guid.to_string())?;
         let clear = Color::new(0.0, 0.0, 0.0, 0.0);
-        let sharp = SCALE * set.scale;
-        let (png, _) =
-            render_node_to_png(doc, Some(&mut *archive), &mut images, &mut glyphs, node.guid, sharp, clear)?;
-        let design = LivePicture::of_layer(&png, (node.width * set.scale, node.height * set.scale));
+        let margin = PictureOptions::default().margin;
+        let (png, _) = render_node_with_margin(
+            doc,
+            Some(&mut *archive),
+            &mut images,
+            &mut glyphs,
+            node.guid,
+            SHARP * set.scale,
+            margin / set.scale,
+            clear,
+        )?;
+        let design = LivePicture::of_layer(&png, (node.width * set.scale, node.height * set.scale), margin);
         let (live, missing) = match link.picks.first().zip(set.options(doc, node.guid)) {
             None => (None, link.problem()),
             Some((pick, options)) => {
-                let options = PictureOptions { scale: SCALE, ..options };
+                let options = PictureOptions { scale: SHARP, ..options };
                 match storybook.picture(browser, &pick.choice.story, &pick.choice.args, &options) {
-                    Ok(p) => (DecodedPicture::new(&p.png, p.component, SCALE).map(LivePicture::from), String::new()),
+                    Ok(p) => (DecodedPicture::new(&p.png, p.component, SHARP).map(LivePicture::from), String::new()),
                     Err(e) => (None, e.to_string()),
                 }
             }
         };
-        pictures.push((design, live, missing));
+        let difference = design.as_ref().zip(live.as_ref()).map(|(design, live)| design.difference(live));
+        pictures.push(VariantPictures { design, live, missing, difference });
     }
+    Ok(pictures)
+}
+
+fn draw_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures]) -> Result<Sheet> {
     let cells: Vec<SheetCell> = pictures
         .iter()
         .zip(set.variants.iter().zip(links))
-        .map(|((design, live, missing), (variant, link))| SheetCell {
+        .map(|(shown, (variant, link))| SheetCell {
             title: variant_title(&variant.uses[0].variants),
-            note: link.picks.first().and_then(|p| p.choice.missing()),
-            design: design.as_ref(),
-            live: live.as_ref(),
-            missing: missing.clone(),
+            notes: link.picks.first().and_then(|p| p.choice.missing()).into_iter().collect(),
+            difference: shown.difference,
+            design: shown.design.as_ref(),
+            live: shown.live.as_ref(),
+            missing: shown.missing.clone(),
         })
         .collect();
-    Sheet::draw(&cells, 1600.0, SCALE)
+    Sheet::draw(&cells, 1600.0, SHARP)
 }
 
-fn print_variants(set: &VariantSet, links: &[Link], differences: &Differences) {
+fn print_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures], differences: &Differences) {
     println!("{}: {} variants", set.name, set.variants.len());
-    for (variant, link) in set.variants.iter().zip(links) {
+    for ((variant, link), shown) in set.variants.iter().zip(links).zip(pictures) {
         println!("\n{}", variant_title(&variant.uses[0].variants));
         match link.picks.first() {
             None => println!("  {}", link.problem()),
@@ -320,6 +353,12 @@ fn print_variants(set: &VariantSet, links: &[Link], differences: &Differences) {
                 println!("  {}", describe(&pick.choice.story, &pick.choice.args));
                 if let Some(missing) = pick.choice.missing() {
                     println!("  {missing}");
+                }
+                if let Some(note) = shown.difference.and_then(looks_different) {
+                    println!("  {note}");
+                }
+                if shown.live.is_none() {
+                    println!("  no picture: {}", shown.missing);
                 }
             }
         }
