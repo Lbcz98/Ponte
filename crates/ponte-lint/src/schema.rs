@@ -47,6 +47,19 @@ pub fn lint_edit<'a>(
     check.findings
 }
 
+/// A number that does not fit becomes infinity, which a saved file cannot hold.
+fn finite_transform(paint: &Paint) -> bool {
+    let transform = match paint {
+        Paint::GradientLinear { transform, .. }
+        | Paint::GradientRadial { transform, .. }
+        | Paint::GradientAngular { transform, .. }
+        | Paint::Image { transform, .. }
+        | Paint::Video { transform, .. } => transform,
+        Paint::Solid { .. } | Paint::Other { .. } => return true,
+    };
+    transform.is_none_or(|m| [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12].iter().all(|v| v.is_finite()))
+}
+
 fn valid_numbers(edit: &Edit) -> bool {
     let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
     match edit {
@@ -263,6 +276,9 @@ impl<'a> Check<'a, '_> {
                 .all(|v| (0.0..=1.0).contains(v))
         };
         let mut invalid = false;
+        if !fills.iter().all(finite_transform) {
+            self.error(Rule::InvalidValue, "Numbers must be finite.");
+        }
         for paint in fills {
             match paint {
                 Paint::Solid { color, opacity, visible, variable_ref, .. } => {

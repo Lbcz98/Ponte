@@ -657,6 +657,7 @@ pub fn render_node_to_png(
     canvas.scale((w as f32 / nw, h as f32 / nh));
 
     let before_imgs = image_cache.decoded_count;
+    image_cache.begin_pass();
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
@@ -690,6 +691,7 @@ pub fn render_node_to_png(
         0,
         0,
     );
+    ctx.image_cache.end_pass();
 
     let img = surface.image_snapshot();
     let data = img
@@ -756,6 +758,7 @@ pub fn render_viewport_rgba(
     let view_rect = SkRect::from_ltrb(vx0, vy0, vx1, vy1);
 
     let before_imgs = image_cache.decoded_count;
+    image_cache.begin_pass();
     let mut ctx = DrawCtx {
         doc,
         archive: archive.take(),
@@ -787,6 +790,7 @@ pub fn render_viewport_rgba(
         0,
         Some(view_rect),
     );
+    ctx.image_cache.end_pass();
 
     let info = ImageInfo::new(
         (w, h),

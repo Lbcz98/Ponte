@@ -31,6 +31,8 @@ pub struct McpOptions {
     pub fig: PathBuf,
     /// Where the agent's edits go. Without it, the design is read-only.
     pub edits: Option<PathBuf>,
+    /// Use `edits` although they were saved for another export of the design.
+    pub accept_new_export: bool,
     pub libs: LibraryIndex,
     pub ds: DesignSystemWorkspace,
     pub export_dir: Option<PathBuf>,
@@ -53,10 +55,14 @@ impl McpState {
                     Some(store) => store,
                     None => ponte_agent::default_store()?,
                 };
-                let opened = Document::open_with_edits(&options.fig, &file, measurer)?;
+                let accept = options.accept_new_export;
+                let opened = Document::open_with_edits(&options.fig, &file, accept, measurer)?;
                 (opened, Some(Session::new(&file, &store)?))
             }
         };
+        if opened.new_export {
+            eprintln!("ponte-mcp: the edits were saved for another export of this design");
+        }
         if !opened.missing.is_empty() {
             eprintln!(
                 "ponte-mcp: {} edited layers are not in this design; their edits are kept",

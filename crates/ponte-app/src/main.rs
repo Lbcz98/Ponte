@@ -87,6 +87,7 @@ fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result
         document: doc,
         archive,
         missing,
+        ..
     } = Document::open(file, fig, Box::new(SkiaTextMeasurer))?;
     let (lib_idx, ws) = system.load()?;
     let title = format!("Ponte — {}", doc.meta.file_name.as_deref().unwrap_or(&doc.path));

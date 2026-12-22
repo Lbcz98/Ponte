@@ -79,7 +79,7 @@ impl Drop for Setup {
 
 fn open(dir: &std::path::Path) -> Document {
     let (fig, file) = (dir.join("design.fig"), dir.join("design.ponte"));
-    Document::open_with_edits(&fig, &file, Box::new(Mono)).unwrap().document
+    Document::open_with_edits(&fig, &file, false, Box::new(Mono)).unwrap().document
 }
 
 fn token(path: &str, px: f32) -> DesignToken {
@@ -246,4 +246,19 @@ fn the_manifest_is_stable_and_bounded() {
     assert!(text.len() < 16_000, "{}", text.len());
     ws.tokens.reverse();
     assert_eq!(manifest(&ws), text);
+}
+
+#[test]
+fn a_number_that_does_not_fit_cannot_ruin_the_file() {
+    let mut setup = Setup::new("infinite");
+    let paint = json!({"kind": "image", "opacity": 1.0, "visible": true,
+        "transform": {"m00": 1e39, "m01": 0.0, "m02": 0.0, "m10": 0.0, "m11": 1.0, "m12": 0.0}});
+    let edits = parse_edits(&json!([{"op": "fills", "guid": "1:3", "fills": [paint]}])).unwrap();
+    let review = setup.propose(&edits);
+    assert!(!review.can_apply && review.proposal_id.is_none(), "{review:?}");
+    // The document drops the number itself, too, so what it saves can be opened.
+    setup.doc.edit(&edits[0]).unwrap();
+    let file = setup.file();
+    setup.doc.save(&file).unwrap();
+    open(&setup.dir);
 }

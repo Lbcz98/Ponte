@@ -34,6 +34,7 @@ impl Folder {
         McpState::open(McpOptions {
             fig: self.0.join(fig),
             edits: edits.map(|e| self.0.join(e)),
+            accept_new_export: false,
             libs: LibraryIndex::new(),
             ds: DesignSystemWorkspace::new(),
             export_dir: Some(self.0.join("exports")),

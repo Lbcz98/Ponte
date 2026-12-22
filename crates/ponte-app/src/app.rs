@@ -101,6 +101,9 @@ pub struct PonteApp {
     edit_node_guid: Option<Guid>,
     edit_text_buf: String,
     edit_fill_buf: String,
+    /// What the two fields were filled with. A field that differs holds typing that was not applied.
+    edit_text_from: String,
+    edit_fill_from: String,
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
@@ -164,6 +167,8 @@ impl PonteApp {
             edit_node_guid: None,
             edit_text_buf: String::new(),
             edit_fill_buf: String::new(),
+            edit_text_from: String::new(),
+            edit_fill_from: String::new(),
             status_msg,
             confirm_close: false,
             close_anyway: false,
@@ -178,11 +183,18 @@ impl PonteApp {
 
     /// Whether another design can take the place of this one. Says why if not.
     pub fn can_be_replaced(&mut self) -> bool {
-        let ok = !self.doc.has_unsaved_changes();
-        if !ok {
+        if self.doc.has_unsaved_changes() {
             self.status_msg = Some("Save your edits before opening another design".into());
+            return false;
         }
-        ok
+        if self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from {
+            self.status_msg = Some(
+                "Apply what you typed, or select another layer to drop it, before opening another design"
+                    .into(),
+            );
+            return false;
+        }
+        true
     }
 
     pub fn show_message(&mut self, message: String) {
@@ -199,6 +211,9 @@ impl PonteApp {
         }
         if self.image_cache.needs_ffmpeg() && self.status_msg.is_none() {
             self.status_msg = Some("Install ffmpeg to see videos (brew install ffmpeg)".into());
+        }
+        if self.image_cache.out_of_room() && self.status_msg.is_none() {
+            self.status_msg = Some("Too many videos to show at once: zoom in to see the others".into());
         }
     }
 
@@ -320,9 +335,12 @@ impl PonteApp {
                     Ok(_) => {
                         self.history_gen = self.history_gen.wrapping_add(1);
                         self.dirty = true;
-                        self.edit_node_guid = None;
-                        self.sync_edit_buffers(self.selected);
-                        self.status_msg = Some("Updated: another program changed the file".into());
+                        let replaced = self.reload_edit_buffers();
+                        self.status_msg = Some(if replaced {
+                            "Another program changed what you were typing over: the field shows its value".into()
+                        } else {
+                            "Updated: another program changed the file".into()
+                        });
                     }
                     Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
                 }
@@ -476,16 +494,31 @@ impl PonteApp {
             return;
         }
         self.edit_node_guid = guid;
-        self.edit_text_buf.clear();
-        self.edit_fill_buf.clear();
-        if let Some(g) = guid
-            && let Some(node) = self.doc.get_node(&g)
-        {
-            self.edit_text_buf = node.text.clone().unwrap_or_default();
-            if let Some(Paint::Solid { color, .. }) = node.fills.first() {
-                self.edit_fill_buf = color.to_hex_rgba();
-            }
-        }
+        let (text, fill) = self.field_values(guid);
+        self.edit_text_buf.clone_from(&text);
+        self.edit_fill_buf.clone_from(&fill);
+        (self.edit_text_from, self.edit_fill_from) = (text, fill);
+    }
+
+    /// The text and fill color of a layer, as the edit fields show them.
+    fn field_values(&self, guid: Option<Guid>) -> (String, String) {
+        let Some(node) = guid.and_then(|g| self.doc.get_node(&g)) else {
+            return Default::default();
+        };
+        let fill = match node.fills.first() {
+            Some(Paint::Solid { color, .. }) => color.to_hex_rgba(),
+            _ => String::new(),
+        };
+        (node.text.clone().unwrap_or_default(), fill)
+    }
+
+    /// Follow a reloaded document without losing what was typed. Returns whether typing had to
+    /// make way, because the same property changed.
+    fn reload_edit_buffers(&mut self) -> bool {
+        let (text, fill) = self.field_values(self.edit_node_guid);
+        let text_lost = follow_field(&mut self.edit_text_buf, &mut self.edit_text_from, text);
+        let fill_lost = follow_field(&mut self.edit_fill_buf, &mut self.edit_fill_from, fill);
+        text_lost || fill_lost
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1503,6 +1536,9 @@ impl PonteApp {
             if ui.button("Apply Text").clicked() {
                 let text = self.edit_text_buf.clone();
                 let result = self.doc.edit(&Edit::Text { guid, text });
+                if result.is_ok() {
+                    self.edit_text_from.clone_from(&self.edit_text_buf);
+                }
                 self.edited(result, Some("Updated text"));
             }
         }
@@ -1537,6 +1573,9 @@ impl PonteApp {
                         guid,
                         fills: new_fills,
                     });
+                    if result.is_ok() {
+                        self.edit_fill_from.clone_from(&self.edit_fill_buf);
+                    }
                     self.edited(result, Some("Updated fill"));
                 } else {
                     self.status_msg =
@@ -1610,6 +1649,19 @@ fn trim_rem(rem: f32) -> String {
     format!("{}rem", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// Give an edit field the layer's new value, unless it holds typing and the value did not change.
+/// Returns whether typing was replaced.
+fn follow_field(typed: &mut String, from: &mut String, now: String) -> bool {
+    let typing = typed != from;
+    if typing && *from == now {
+        return false;
+    }
+    let lost = typing && *typed != now;
+    typed.clone_from(&now);
+    *from = now;
+    lost
+}
+
 fn export_path(guid: Guid, ext: &str) -> PathBuf {
     let safe = format!("{}-{}-{}", std::process::id(), guid.session_id, guid.local_id);
     std::env::temp_dir().join(format!("ponte-export-{safe}.{ext}"))
@@ -1639,5 +1691,25 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "RECTANGLE" => "[R]",
         "SECTION" => "[S]",
         _ => "[-]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follow_field;
+
+    fn follow(typed: &str, from: &str, now: &str) -> (String, bool) {
+        let (mut typed, mut from) = (typed.to_string(), from.to_string());
+        let lost = follow_field(&mut typed, &mut from, now.to_string());
+        assert!(from == now);
+        (typed, lost)
+    }
+
+    #[test]
+    fn typing_stays_until_the_same_property_changes() {
+        assert_eq!(follow("mine", "old", "old"), ("mine".into(), false));
+        assert_eq!(follow("old", "old", "theirs"), ("theirs".into(), false));
+        assert_eq!(follow("mine", "old", "theirs"), ("theirs".into(), true));
+        assert_eq!(follow("same", "old", "same"), ("same".into(), false));
     }
 }

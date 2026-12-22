@@ -198,7 +198,7 @@ fn damaged_files_are_refused() {
 fn edits_start_in_a_file_that_does_not_exist_yet() {
     let dir = Folder::new("with-edits");
     let (fig, path) = (dir.path("design.fig"), dir.path("edits/new.ponte"));
-    let open = || Document::open_with_edits(&fig, &path, Box::new(Mono));
+    let open = || Document::open_with_edits(&fig, &path, false, Box::new(Mono));
     let mut first = open().unwrap().document;
     assert_eq!(first.path(), Some(path.as_path()));
     assert!(!path.exists());
@@ -206,14 +206,14 @@ fn edits_start_in_a_file_that_does_not_exist_yet() {
     first.save(&path).unwrap();
     assert_same(&state(&open().unwrap().document), &state(&first));
 
-    assert!(Document::open_with_edits(&path, &fig, Box::new(Mono)).is_err());
+    assert!(Document::open_with_edits(&path, &fig, false, Box::new(Mono)).is_err());
 }
 
 #[test]
 fn reloading_follows_the_file() {
     let dir = Folder::new("reload");
     let (fig, path) = (dir.path("design.fig"), dir.path("edits/a.ponte"));
-    let open = || Document::open_with_edits(&fig, &path, Box::new(Mono)).unwrap().document;
+    let open = || Document::open_with_edits(&fig, &path, false, Box::new(Mono)).unwrap().document;
     let mut ours = open();
     let original = state(&ours);
     assert!(!ours.changed_on_disk().unwrap());
@@ -245,4 +245,49 @@ fn reloading_follows_the_file() {
     assert_eq!(ours.changed_layers(1).into_iter().collect::<Vec<_>>(), [id(2), id(4)]);
     ours.save(&path).unwrap();
     assert_same(&state(&open()), &state(&ours));
+}
+
+#[test]
+fn edits_of_another_design_are_refused() {
+    let (ours, theirs) = (Folder::new("ours"), Folder::new("theirs"));
+    let path = ours.path("a.ponte");
+    let open = |fig: &std::path::Path, accept| {
+        Document::open_with_edits(fig, &path, accept, Box::new(Mono))
+    };
+    let mut first = open(&ours.path("design.fig"), false).unwrap().document;
+    first.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
+    first.save(&path).unwrap();
+    // Say that the edits were saved for other design data.
+    let text = fs::read_to_string(&path).unwrap();
+    let at = text.find("canvas_crc32").unwrap() + "canvas_crc32\": \"".len();
+    let mut changed = text.clone();
+    changed.replace_range(at..at + 8, if &text[at..at + 8] == "00000000" { "11111111" } else { "00000000" });
+    fs::write(&path, changed).unwrap();
+
+    let fig = theirs.path("design.fig");
+    let refused = open(&fig, false).err().unwrap().to_string();
+    assert!(refused.contains("changed since"), "{refused}");
+    assert!(open(&fig, true).unwrap().new_export);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_waits_for_whoever_is_saving() {
+    let dir = Folder::new("locked");
+    let path = dir.path("a.ponte");
+    let mut doc = Document::open_with_edits(&dir.path("design.fig"), &path, false, Box::new(Mono))
+        .unwrap()
+        .document;
+    doc.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
+    let other = fs::File::open(path.parent().unwrap()).unwrap();
+    other.lock().unwrap();
+    let saving = std::thread::spawn({
+        let path = path.clone();
+        move || doc.save(&path)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!saving.is_finished() && !path.exists());
+    drop(other);
+    saving.join().unwrap().unwrap();
+    assert!(path.exists());
 }
