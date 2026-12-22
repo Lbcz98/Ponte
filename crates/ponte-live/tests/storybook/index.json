@@ -6,6 +6,7 @@
     "components-button--broken": { "id": "components-button--broken", "title": "Components/Button", "name": "Broken", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
     "components-button--dot": { "id": "components-button--dot", "title": "Components/Button", "name": "Dot", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
     "components-button--moving": { "id": "components-button--moving", "title": "Components/Button", "name": "Moving", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
+    "components-icon--default": { "id": "components-icon--default", "title": "Components/Icon", "name": "Default", "importPath": "./src/Icon.stories.tsx", "type": "story" },
     "components-card-list--default": { "id": "components-card-list--default", "title": "Components/Card List", "name": "Default", "importPath": "./src/CardList.stories.tsx", "type": "story" }
   }
 }

@@ -61,6 +61,9 @@
           props[name] = {
             kind: type.type?.name ?? "",
             options: Array.isArray(options) ? options.filter(plain) : [],
+            default: type.table?.defaultValue?.summary?.toString(),
+            source: [type.type?.raw, type.type?.value, type.table?.type?.summary]
+              .find((text) => typeof text === "string"),
           };
         }
         return {

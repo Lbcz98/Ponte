@@ -7,9 +7,12 @@ use ponte_code::DesignSystemWorkspace;
 use ponte_core::{Guid, Rect};
 use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_verify::LaunchOptions;
+use serde_json::{Map, Value};
 
 use crate::links::{design_options, Catalog, DesignComponent, Link, Sizes};
+use crate::matching::StoryDetails;
 use crate::storybook::{Location, Picture, PictureOptions, Shot};
+use crate::variants::{Differences, VariantSet};
 use crate::worker::{Event, Worker};
 
 /// Memory for pictures that are not on screen.
@@ -18,6 +21,8 @@ const MAX_BYTES: usize = 512 << 20;
 const MAX_SIDE: f32 = 4096.0;
 /// Layers that are searched for copies of components.
 const MAX_LAYERS: usize = 1_000_000;
+/// Picture pixels per CSS pixel for variants, which are not zoomed.
+const VARIANT_SCALE: f32 = 2.0;
 
 /// What the page shows for a copy of a component.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +36,7 @@ pub enum CopyState {
     Failed(String),
 }
 
-/// A copy of a component on the page.
+/// A copy of a component on the page, or a variant of one.
 pub struct LiveCopy {
     pub guid: Guid,
     /// `None` until the stories are known.
@@ -39,6 +44,31 @@ pub struct LiveCopy {
     shot: Option<(String, Shot)>,
     /// The picture that was shown last, until the one for `shot` is there.
     shown: Option<String>,
+    /// How much larger than the design it is shown.
+    scale: f32,
+}
+
+impl LiveCopy {
+    /// The story and the props that it shows now, chosen from the design or by hand.
+    pub fn choice(&self) -> Option<(&str, &Map<String, Value>)> {
+        self.shot.as_ref().map(|(_, shot)| (shot.story.as_str(), &shot.args))
+    }
+
+    /// The last picture stays until there is one for `shot`.
+    fn aim(&mut self, shot: Option<Shot>, taken: &HashMap<String, Taken>) {
+        let last = self.shot.take().map(|(key, _)| key);
+        let last = last.filter(|key| taken.get(key).is_some_and(|t| t.picture.is_some()));
+        self.shown = last.or_else(|| self.shown.take()).filter(|_| shot.is_some());
+        self.shot = shot.map(|shot| (key(&shot), shot));
+    }
+}
+
+/// Every variant of a component, next to its stories.
+pub struct LiveVariants {
+    pub set: VariantSet,
+    /// One for each variant.
+    pub copies: Vec<LiveCopy>,
+    pub differences: Differences,
 }
 
 struct Taken {
@@ -77,6 +107,11 @@ pub struct LivePage {
     matched: bool,
     copies: Vec<LiveCopy>,
     places: HashMap<Guid, usize>,
+    /// Stories and props that were chosen by hand.
+    changes: HashMap<Guid, (String, Map<String, Value>)>,
+    /// The copy whose component is shown with all its variants.
+    variants_of: Option<Guid>,
+    variants: Option<LiveVariants>,
     taken: HashMap<String, Taken>,
     /// The pictures that were asked for, with their scale.
     asked: Vec<(String, f32)>,
@@ -98,6 +133,9 @@ impl LivePage {
             matched: false,
             copies: Vec::new(),
             places: HashMap::new(),
+            changes: HashMap::new(),
+            variants_of: None,
+            variants: None,
             taken: HashMap::new(),
             asked: Vec::new(),
             waits_for_details: false,
@@ -165,11 +203,14 @@ impl LivePage {
         if self.matched || self.waits_for_details {
             return false;
         }
-        let Some(catalog) = &self.catalog else {
+        let Some(catalog) = &mut self.catalog else {
             return false;
         };
-        let components: Vec<DesignComponent> =
+        let set = self.variants_of.and_then(|copy| VariantSet::of(doc, libs, copy));
+        let mut components: Vec<DesignComponent> =
             copies_on(doc, page).into_iter().filter_map(|g| DesignComponent::of(doc, libs, g)).collect();
+        let on_page = components.len();
+        components.extend(set.iter().flat_map(|s| s.variants.clone()));
         let unknown = catalog.unknown(doc, &components, ws);
         if !unknown.is_empty() {
             self.worker.load_details(unknown);
@@ -177,26 +218,81 @@ impl LivePage {
             return false;
         }
         self.matched = true;
+        // What was chosen by hand stays while the code still has it.
+        self.changes.retain(|_, (story, _)| catalog.details(story).is_some());
         let links = catalog.links(doc, &components, ws);
-        let mut before: HashMap<Guid, LiveCopy> =
-            std::mem::take(&mut self.copies).into_iter().map(|c| (c.guid, c)).collect();
-        for (component, link) in components.iter().zip(links) {
+        let variants_before = self.variants.take().map(|v| v.copies).unwrap_or_default();
+        let before = std::mem::take(&mut self.copies).into_iter().chain(variants_before);
+        let mut before: HashMap<Guid, LiveCopy> = before.map(|c| (c.guid, c)).collect();
+        let mut copies: Vec<LiveCopy> = Vec::with_capacity(components.len());
+        for (i, (component, link)) in components.iter().zip(links).enumerate() {
             let guid = component.uses[0].guid;
-            let shot = link.picks.first().and_then(|pick| {
-                let options = PictureOptions { scale: 1.0, ..design_options(doc, doc.get_node(&guid)?) };
-                let (story, args) = (pick.choice.story.clone(), pick.choice.args.clone());
-                let shot = Shot { story, args, options };
-                Some((key(&shot), shot))
+            let set = set.as_ref().filter(|_| i >= on_page);
+            let options = match set {
+                Some(set) => set.options(doc, guid),
+                None => doc.get_node(&guid).map(|node| design_options(doc, node)),
+            };
+            let designed = link.picks.first().map(|p| (p.choice.story.clone(), p.choice.args.clone()));
+            let choice = designed.map(|designed| self.changes.get(&guid).cloned().unwrap_or(designed));
+            let shot = choice.zip(options).map(|((story, args), options)| {
+                Shot { story, args, options: PictureOptions { scale: 1.0, ..options } }
             });
-            let shown = before.remove(&guid).and_then(|c| match c.shot {
-                Some((key, _)) if self.taken.get(&key).is_some_and(|t| t.picture.is_some()) => Some(key),
-                _ => c.shown,
-            });
-            let shown = shown.filter(|_| shot.is_some());
-            self.copies.push(LiveCopy { guid, link: Some(link), shot, shown });
+            let mut copy = before
+                .remove(&guid)
+                .unwrap_or(LiveCopy { guid, link: None, shot: None, shown: None, scale: 1.0 });
+            copy.aim(shot, &self.taken);
+            (copy.link, copy.scale) = (Some(link), set.map_or(1.0, |s| s.scale));
+            copies.push(copy);
         }
+        self.variants = set.map(|set| {
+            let copies = copies.split_off(on_page);
+            let links: Vec<Link> = copies.iter().filter_map(|c| c.link.clone()).collect();
+            LiveVariants { set, differences: Differences::new(&links, catalog), copies }
+        });
+        self.copies = copies;
         self.places = self.copies.iter().enumerate().map(|(i, c)| (c.guid, i)).collect();
         true
+    }
+
+    /// Shows a copy with another story or other props than the design has, or with `None` as the
+    /// design has it. Only the picture changes, never the design or the code.
+    pub fn change(&mut self, guid: Guid, choice: Option<(String, Map<String, Value>)>) {
+        let Some(copy) = self.places.get(&guid).and_then(|i| self.copies.get_mut(*i)) else {
+            return;
+        };
+        let designed = copy.link.as_ref().and_then(|l| l.picks.first()).map(|p| &p.choice);
+        let designed = designed.map(|c| (c.story.clone(), c.args.clone()));
+        let choice = choice.filter(|c| Some(c) != designed.as_ref());
+        match &choice {
+            Some(choice) => _ = self.changes.insert(guid, choice.clone()),
+            None => _ = self.changes.remove(&guid),
+        }
+        let options = copy.shot.as_ref().map(|(_, shot)| shot.options.clone());
+        let shot = choice.or(designed).zip(options);
+        copy.aim(shot.map(|((story, args), options)| Shot { story, args, options }), &self.taken);
+    }
+
+    /// Whether the story or the props were chosen by hand.
+    pub fn is_changed(&self, copy: &LiveCopy) -> bool {
+        self.changes.contains_key(&copy.guid)
+    }
+
+    /// What is known of a story.
+    pub fn story(&self, id: &str) -> Option<&StoryDetails> {
+        self.catalog.as_ref()?.details(id)
+    }
+
+    /// Shows all variants of the component that `copy` is a copy of, or none.
+    pub fn show_variants(&mut self, copy: Option<Guid>) {
+        if self.variants_of != copy {
+            self.variants_of = copy;
+            self.matched = false;
+        }
+    }
+
+    /// The variants of [`LivePage::show_variants`], once the stories are known.
+    pub fn variants(&self) -> Option<&LiveVariants> {
+        self.variants.as_ref().filter(|v| Some(v.set.copy) == self.variants_of)
     }
 
     /// Asks for the pictures of `view`, a part of the page, that are missing or out of date.
@@ -207,15 +303,19 @@ impl LivePage {
         }
         self.now += 1;
         let mut wanted: Vec<(f32, String, Shot)> = Vec::new();
-        for copy in &self.copies {
+        // The variants cover the page, so they come first.
+        let variants = self.variants.iter().flat_map(|v| &v.copies).enumerate();
+        let variants = variants.map(|(i, copy)| (copy, Some(i as f32 - MAX_LAYERS as f32)));
+        for (copy, place) in variants.chain(self.copies.iter().map(|copy| (copy, None))) {
             let (Some((key, shot)), Some(node)) = (&copy.shot, doc.get_node(&copy.guid)) else {
                 continue;
             };
             let b = node.abs_bounds;
             let is_near = b.right() >= view.x && b.x <= view.right() && b.bottom() >= view.y && b.y <= view.bottom();
-            if !is_near {
+            if place.is_none() && !is_near {
                 continue;
             }
+            let scale = if place.is_some() { VARIANT_SCALE } else { scale };
             let fits = MAX_SIDE / node.width.max(node.height).max(1.0);
             let scale = if scale <= 1.0 || fits < 2.0 {
                 1.0
@@ -234,6 +334,7 @@ impl LivePage {
                 continue;
             }
             let away = (b.center_x() - view.center_x()).hypot(b.center_y() - view.center_y());
+            let away = place.unwrap_or(away);
             let mut shot = shot.clone();
             shot.options.scale = scale;
             match wanted.iter_mut().find(|(_, k, _)| k == key) {
@@ -301,7 +402,7 @@ impl LivePage {
         let node = doc.get_node(&copy.guid)?;
         let (picture, _) = self.picture(copy)?;
         let code = [picture.component.width, picture.component.height];
-        Some(Sizes { design: [node.width, node.height], code })
+        Some(Sizes { design: [node.width * copy.scale, node.height * copy.scale], code })
     }
 }
 

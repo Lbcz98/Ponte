@@ -450,25 +450,37 @@ pub fn apply_override_chain_with_props<'a>(
     }
 }
 
-/// Larger components are not searched further for text.
-const MAX_TEXT_LAYERS: usize = 200;
+/// Larger components are not searched further.
+const MAX_CONTENTS: usize = 200;
 
-/// Name and content of every visible text layer inside an instance, in layer order.
-pub fn instance_texts(doc: &FigDocument, inst: &DesignNode) -> Vec<(String, String)> {
-    let mut search = TextSearch { doc, symbols: Vec::new(), found: Vec::new(), visited: 0 };
-    let chain = OverrideChain::root(InstanceOverrideMap::from_instance(inst));
-    search.instance(inst, inst.overridden_symbol_id, &[], &chain, &ComponentPropMap::new(), &[]);
+/// What a copy of a component shows, in layer order and without hidden layers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InstanceContents {
+    /// Name and content of each text layer.
+    pub texts: Vec<(String, String)>,
+    /// The components inside, such as `Navigation / Back` for an icon. Exchanged ones have the
+    /// name of what they were exchanged for.
+    pub components: Vec<String>,
+}
+
+/// What an instance shows, or a component itself.
+pub fn instance_contents(doc: &FigDocument, node: &DesignNode) -> InstanceContents {
+    let mut search =
+        ContentSearch { doc, symbols: Vec::new(), found: InstanceContents::default(), visited: 0 };
+    let chain = OverrideChain::root(InstanceOverrideMap::from_instance(node));
+    let symbol = if node.node_type == "SYMBOL" { Some(node.guid) } else { node.overridden_symbol_id };
+    search.instance(node, symbol, &[], &chain, &ComponentPropMap::new(), &[]);
     search.found
 }
 
-struct TextSearch<'d> {
+struct ContentSearch<'d> {
     doc: &'d FigDocument,
     symbols: Vec<Guid>,
-    found: Vec<(String, String)>,
+    found: InstanceContents,
     visited: usize,
 }
 
-impl TextSearch<'_> {
+impl ContentSearch<'_> {
     fn instance(
         &mut self,
         inst: &DesignNode,
@@ -503,8 +515,8 @@ impl TextSearch<'_> {
         let doc = self.doc;
         for layer in layers.iter().filter_map(|l| doc.get_node(l)) {
             self.visited += 1;
-            if self.visited > MAX_TEXT_LAYERS * 100
-                || self.found.len() >= MAX_TEXT_LAYERS
+            if self.visited > MAX_CONTENTS * 100
+                || self.found.texts.len() + self.found.components.len() >= MAX_CONTENTS
                 || depth > MAX_INSTANCE_DEPTH * 4
             {
                 return;
@@ -517,10 +529,14 @@ impl TextSearch<'_> {
                 continue;
             }
             if let Some(text) = shown.text.filter(|t| layer.node_type == "TEXT" && !t.trim().is_empty()) {
-                self.found.push((layer.name.clone(), text.to_string()));
+                self.found.texts.push((layer.name.clone(), text.to_string()));
             } else if layer.node_type == "INSTANCE" {
                 let nested = chain.push_nested(layer, path.len());
                 let assignments = shown.component_prop_assignments.to_vec();
+                let symbol = shown.overridden_symbol_id.or(layer.symbol_id);
+                if let Some(symbol) = symbol.and_then(|s| doc.get_node(&s)) {
+                    self.found.components.push(symbol.name.clone());
+                }
                 self.instance(layer, shown.overridden_symbol_id, &path, &nested, props, &assignments);
             } else {
                 self.layers(&layer.children, parent_path, chain, props, depth + 1);

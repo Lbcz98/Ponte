@@ -8,12 +8,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use egui::{Color32, CornerRadius, Painter, Rect as EguiRect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Color32, ColorImage, CornerRadius, Painter, Rect as EguiRect, Sense, Stroke, StrokeKind, Vec2};
 use ponte_code::{read_code_connect, CodeConnectConfig, DesignSystemWorkspace};
-use ponte_core::{Guid, Rect};
+use ponte_core::{Guid, Rect, Result};
 use ponte_fig::{FigDocument, LibraryIndex};
-use ponte_live::{CopyState, LiveCopy, LivePage, Picture};
-use ponte_render::{DecodedPicture, LivePicture, LivePictures};
+use ponte_live::{
+    variant_title, CopyState, LiveCopy, LivePage, LiveVariants, Picture, Prop, StoryDetails,
+};
+use ponte_render::{DecodedPicture, LivePicture, LivePictures, Sheet, SheetCell};
+use serde_json::{Map, Value};
 
 use crate::app::draw_pill;
 
@@ -82,6 +85,19 @@ pub struct LiveView {
     /// Where the line of [`View::Compare`] is, from 0 to 1.
     split: f32,
     marks: bool,
+    variants: Option<VariantsWindow>,
+}
+
+/// All variants of the component that `copy` is a copy of.
+struct VariantsWindow {
+    copy: Guid,
+    /// The variants as designed, and the edits that they show.
+    designs: HashMap<Guid, Option<LivePicture>>,
+    designs_from: u64,
+    live: HashMap<Guid, Rc<LivePicture>>,
+    /// The sheet with its size in points, and the width that it was drawn for.
+    sheet: Option<(egui::TextureHandle, [f32; 2])>,
+    drawn_for: f32,
 }
 
 /// Decodes pictures beside the app, so that large ones do not hold up the canvas.
@@ -161,6 +177,7 @@ impl LiveView {
             outdated: false,
             split: 0.5,
             marks: true,
+            variants: None,
         }
     }
 
@@ -228,6 +245,7 @@ impl LiveView {
             self.outdated = changes.redraw;
             return changes;
         };
+        page.show_variants(self.variants.as_ref().map(|v| v.copy));
         let now = Some((shown.page, shown.edits));
         if links || (self.found_for != now && !shown.is_moving) {
             self.found_for = now;
@@ -256,6 +274,16 @@ impl LiveView {
             if let Some(picture) = decoder.get(source, scale).or_else(|| before.remove(&copy.guid)) {
                 self.pictures.pictures.insert(copy.guid, picture);
             }
+        }
+        if let (Some(window), Some(variants)) = (&mut self.variants, page.variants()) {
+            let mut before = std::mem::take(&mut window.live);
+            for copy in &variants.copies {
+                let picture = page.picture(copy).and_then(|(source, scale)| decoder.get(source, scale));
+                if let Some(picture) = picture.or_else(|| before.remove(&copy.guid)) {
+                    window.live.insert(copy.guid, picture);
+                }
+            }
+            window.sheet = None;
         }
         decoder.forget_unused();
     }
@@ -292,7 +320,7 @@ impl LiveView {
     }
 
     /// The bar under the toolbar while live components are shown.
-    pub fn bar(&mut self, ui: &mut egui::Ui) {
+    pub fn bar(&mut self, ui: &mut egui::Ui, doc: &FigDocument) {
         if self.view == View::Design {
             return;
         }
@@ -336,7 +364,7 @@ impl LiveView {
                 ui.separator();
                 match (&self.error, &self.page) {
                     (Some(why), _) => ui.colored_label(RED, why),
-                    (None, Some(page)) if page.is_connected() => ui.label(summary(page)),
+                    (None, Some(page)) if page.is_connected() => ui.label(summary(page, doc)),
                     _ => ui.label("Connecting…"),
                 };
                 if let Some(why) = &self.links_error {
@@ -417,18 +445,24 @@ impl LiveView {
         }
     }
 
-    /// What is known of the selected layer, for the inspector.
-    pub fn inspect(&self, ui: &mut egui::Ui, doc: &FigDocument, guid: Guid) {
-        let Some(page) = self.page.as_ref().filter(|_| self.view != View::Design) else {
+    /// The selected copy: how it fits the design, and its props to try out.
+    pub fn inspect(&mut self, ui: &mut egui::Ui, doc: &FigDocument, guid: Guid) {
+        let Some(page) = self.page.as_mut().filter(|_| self.view != View::Design) else {
             return;
         };
         let Some(copy) = page.copy(guid) else {
             return;
         };
-        ui.label(egui::RichText::new("Live component").strong());
-        match page.state(copy) {
-            CopyState::Live => {}
-            CopyState::Loading => _ = ui.label("Loading…"),
+        let state = page.state(copy);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Live component").strong());
+            // On a line of its own, it would move the fields below while someone clicks on them.
+            if state == CopyState::Loading {
+                ui.small("Loading…");
+            }
+        });
+        match state {
+            CopyState::Live | CopyState::Loading => {}
             CopyState::Unlinked(why) => _ = ui.colored_label(AMBER, format!("Not linked: {why}")),
             CopyState::Failed(why) => _ = ui.colored_label(RED, why),
         }
@@ -439,16 +473,245 @@ impl LiveView {
                 ui.small(sizes.to_string());
             }
         }
-        if let Some(pick) = pick(copy) {
-            ui.small(format!("Story: {}", pick.story));
-            for (name, value) in &pick.args {
-                ui.small(format!("{name} = {value}"));
+        if let Some(missing) = pick(copy).and_then(|pick| pick.missing()) {
+            ui.colored_label(AMBER, missing);
+        }
+        let is_changed = page.is_changed(copy);
+        let edited = edit_props(ui, page, copy);
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            if ui.button("All variants…").clicked() && self.variants.as_ref().is_none_or(|v| v.copy != guid) {
+                self.variants = Some(VariantsWindow {
+                    copy: guid,
+                    designs: HashMap::new(),
+                    designs_from: 0,
+                    live: HashMap::new(),
+                    sheet: None,
+                    drawn_for: 0.0,
+                });
+                ui.ctx().request_repaint();
             }
-            for (name, value) in &pick.unmatched {
-                ui.colored_label(AMBER, format!("Not in the code: {name} = {value}"));
-            }
+            reset = is_changed && ui.button("Reset to the design").clicked();
+        });
+        if is_changed {
+            ui.small("Only this picture is changed, not the design or the code.");
+        }
+        if reset || edited.is_some() {
+            page.change(guid, edited.filter(|_| !reset));
+            self.outdated = true;
+            ui.ctx().request_repaint();
         }
         ui.separator();
+    }
+
+    /// The window with all variants. `draw` gives a layer of the design at a scale.
+    pub fn variants_window(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &FigDocument,
+        edits: u64,
+        mut draw: impl FnMut(Guid, f32) -> Option<Vec<u8>>,
+    ) {
+        let Some(page) = self.page.as_ref().filter(|_| self.view != View::Design) else {
+            return;
+        };
+        let Some(window) = &mut self.variants else {
+            return;
+        };
+        if window.designs_from != edits {
+            window.designs.clear();
+            (window.designs_from, window.sheet) = (edits, None);
+        }
+        let name = page.variants().map_or("Variants".into(), |v| format!("Variants of {}", v.set.name));
+        let mut open = true;
+        let frame = egui::Window::new(name)
+            .id(egui::Id::unique("ponte_variants"))
+            .open(&mut open)
+            .default_pos(ctx.content_rect().min + Vec2::new(256.0, 80.0))
+            .default_size([860.0, 560.0])
+            .collapsible(false);
+        frame.show(ctx, |ui| {
+            let Some(variants) = page.variants() else {
+                ui.label(if page.copy(window.copy).is_some() { "Loading…" } else { "This copy is gone." });
+                return;
+            };
+            let fits = |c: &&LiveCopy| pick(c).is_some_and(|p| p.unmatched.is_empty());
+            let found = variants.copies.iter().filter(fits).count();
+            ui.label(format!("{found} of {} variants are in the code", variants.copies.len()));
+            for (what, which) in variants.differences.lines() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(AMBER, format!("{what}:"));
+                    ui.label(which);
+                });
+            }
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                let width = ui.available_width();
+                if window.sheet.is_none() || (width - window.drawn_for).abs() > 8.0 {
+                    window.drawn_for = width;
+                    let dpr = ctx.pixels_per_point();
+                    for copy in &variants.copies {
+                        window.designs.entry(copy.guid).or_insert_with(|| {
+                            let (node, scale) = (doc.get_node(&copy.guid)?, variants.set.scale);
+                            let png = draw(copy.guid, scale * dpr)?;
+                            LivePicture::of_layer(&png, (node.width * scale, node.height * scale))
+                        });
+                    }
+                    match window.draw(page, doc, variants, width, dpr) {
+                        Ok((image, size)) => {
+                            let texture = ctx.load_texture("ponte_variants", image, egui::TextureOptions::LINEAR);
+                            window.sheet = Some((texture, size));
+                        }
+                        Err(e) => _ = ui.colored_label(RED, e.to_string()),
+                    }
+                }
+                if let Some((texture, size)) = &window.sheet {
+                    ui.image((texture.id(), Vec2::from(*size)));
+                }
+            });
+        });
+        if !open {
+            self.variants = None;
+        }
+    }
+}
+
+impl VariantsWindow {
+    fn draw(
+        &self,
+        page: &LivePage,
+        doc: &FigDocument,
+        variants: &LiveVariants,
+        width: f32,
+        dpr: f32,
+    ) -> Result<(ColorImage, [f32; 2])> {
+        let cells: Vec<SheetCell> = variants
+            .copies
+            .iter()
+            .zip(&variants.set.variants)
+            .map(|(copy, variant)| {
+                let size = page.sizes(doc, copy).filter(|s| s.differ()).map(|s| format!("Other size: {s}"));
+                SheetCell {
+                    title: variant_title(&variant.uses[0].variants),
+                    note: pick(copy).and_then(|p| p.missing()).or(size),
+                    design: self.designs.get(&copy.guid).and_then(Option::as_ref),
+                    live: self.live.get(&copy.guid).map(Rc::as_ref),
+                    missing: match page.state(copy) {
+                        CopyState::Live | CopyState::Loading => "Loading…".into(),
+                        CopyState::Unlinked(why) | CopyState::Failed(why) => why,
+                    },
+                }
+            })
+            .collect();
+        let sheet = Sheet::draw(&cells, width, dpr)?;
+        let (pixels, rgba) = sheet.rgba()?;
+        Ok((ColorImage::from_rgba_unmultiplied(pixels, &rgba), sheet.size))
+    }
+}
+
+/// Fields for the story of a copy and its props. Returns what was chosen.
+fn edit_props(ui: &mut egui::Ui, page: &LivePage, copy: &LiveCopy) -> Option<(String, Map<String, Value>)> {
+    let (id, args) = copy.choice()?;
+    let story = page.story(id)?;
+    let mut chosen = None;
+    egui::Grid::new(("ponte_props", copy.guid)).num_columns(2).show(ui, |ui| {
+        ui.label("Story");
+        egui::ComboBox::from_id_salt("story").selected_text(&story.name).show_ui(ui, |ui| {
+            for other in copy.link.iter().flat_map(|l| &l.stories) {
+                let name = page.story(other).map_or(other.as_str(), |s| &s.name);
+                if ui.selectable_label(other == id, name).clicked() && other != id {
+                    chosen = Some((other.clone(), Map::new()));
+                }
+            }
+        });
+        ui.end_row();
+        for (name, prop) in &story.props {
+            let own = story.args.get(name);
+            let Some(field) = Field::of(prop, own) else {
+                continue;
+            };
+            ui.label(name);
+            if let Some(value) = field.show(ui, name, prop, args.get(name).or(own)) {
+                chosen = Some((id.to_string(), with_prop(story, args, name, value)));
+            }
+            ui.end_row();
+        }
+    });
+    chosen
+}
+
+/// `args` with another value. The story's own values are not repeated.
+fn with_prop(story: &StoryDetails, args: &Map<String, Value>, name: &str, value: Value) -> Map<String, Value> {
+    let mut args = args.clone();
+    if story.args.get(name) == Some(&value) {
+        args.remove(name);
+    } else {
+        args.insert(name.into(), value);
+    }
+    args
+}
+
+/// How a prop is edited.
+#[derive(Debug, PartialEq)]
+enum Field {
+    Switch,
+    Choice,
+    Number,
+    Text,
+}
+
+impl Field {
+    /// `None` for functions, objects and others that have no simple value.
+    fn of(prop: &Prop, own: Option<&Value>) -> Option<Self> {
+        if !prop.options.is_empty() {
+            return Some(Self::Choice);
+        }
+        if prop.is_switch(own) {
+            return Some(Self::Switch);
+        }
+        match (prop.kind.as_str(), own) {
+            ("number", _) | (_, Some(Value::Number(_))) => Some(Self::Number),
+            ("string", _) | (_, Some(Value::String(_))) => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    /// Returns the new value when it was changed.
+    fn show(&self, ui: &mut egui::Ui, name: &str, prop: &Prop, value: Option<&Value>) -> Option<Value> {
+        let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        match self {
+            Self::Switch => {
+                let default = prop.default.as_deref() == Some("true");
+                let mut on = value.and_then(Value::as_bool).unwrap_or(default);
+                ui.checkbox(&mut on, "").changed().then_some(Value::Bool(on))
+            }
+            Self::Choice => {
+                let default = prop.default.as_deref().map(|d| d.trim_matches(['"', '\'']).to_string());
+                let shown = value.map(text).or(default).unwrap_or_else(|| "Not set".into());
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt(name).selected_text(shown).show_ui(ui, |ui| {
+                    for option in &prop.options {
+                        if ui.selectable_label(value == Some(option), text(option)).clicked() {
+                            chosen = Some(option.clone());
+                        }
+                    }
+                });
+                chosen
+            }
+            Self::Number => {
+                let before = value.and_then(Value::as_f64).unwrap_or(0.0);
+                let mut number = before;
+                ui.add(egui::DragValue::new(&mut number).speed(0.1));
+                // Whole numbers stay whole in the code.
+                let whole = number.fract() == 0.0 && number.abs() < 1e15;
+                (number != before).then(|| if whole { (number as i64).into() } else { number.into() })
+            }
+            Self::Text => {
+                let mut typed = value.map(text).unwrap_or_default();
+                let field = egui::TextEdit::singleline(&mut typed).desired_width(150.0);
+                ui.add(field).changed().then_some(Value::String(typed))
+            }
+        }
     }
 }
 
@@ -456,18 +719,32 @@ fn pick(copy: &LiveCopy) -> Option<&ponte_live::Choice> {
     Some(&copy.link.as_ref()?.picks.first()?.choice)
 }
 
-fn summary(page: &LivePage) -> String {
-    let [mut live, mut loading, mut unlinked, mut failed] = [0; 4];
+/// Whether a copy shows a component of the code that is likely the right one.
+fn is_live(page: &LivePage, doc: &FigDocument, copy: &LiveCopy) -> bool {
+    page.state(copy) == CopyState::Live && page.sizes(doc, copy).is_none_or(|s| !s.differ())
+}
+
+fn summary(page: &LivePage, doc: &FigDocument) -> String {
+    let [mut live, mut other, mut loading, mut unlinked, mut failed, mut changed] = [0; 6];
     for copy in page.copies() {
+        changed += usize::from(page.is_changed(copy));
         match page.state(copy) {
-            CopyState::Live => live += 1,
+            CopyState::Live if is_live(page, doc, copy) => live += 1,
+            CopyState::Live => other += 1,
             CopyState::Loading => loading += 1,
             CopyState::Unlinked(_) => unlinked += 1,
             CopyState::Failed(_) => failed += 1,
         }
     }
     let mut parts = vec![format!("{live} of {} components live", page.copies().len())];
-    for (count, what) in [(unlinked, "not linked"), (failed, "with an error"), (loading, "loading")] {
+    let rest = [
+        (other, "with another size"),
+        (unlinked, "not linked"),
+        (failed, "with an error"),
+        (loading, "loading"),
+        (changed, "changed by hand"),
+    ];
+    for (count, what) in rest {
         if count > 0 {
             parts.push(format!("{count} {what}"));
         }
@@ -478,6 +755,27 @@ fn summary(page: &LivePage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn props_are_edited_by_their_kind() {
+        let field = |prop: Value, own: Value| {
+            Field::of(&serde_json::from_value(prop).unwrap(), Some(&own).filter(|v| !v.is_null()))
+        };
+        assert_eq!(field(json!({ "kind": "boolean" }), json!(null)), Some(Field::Switch));
+        assert_eq!(field(json!({ "kind": "enum", "options": ["a"] }), json!(null)), Some(Field::Choice));
+        assert_eq!(field(json!({ "kind": "" }), json!(3)), Some(Field::Number));
+        assert_eq!(field(json!({ "kind": "string" }), json!(null)), Some(Field::Text));
+        assert_eq!(field(json!({ "kind": "function" }), json!(null)), None);
+
+        let story: StoryDetails = serde_json::from_value(json!({
+            "id": "a", "args": { "title": "A" }, "props": {}, "own_render": false, "uses_args": true,
+        }))
+        .unwrap();
+        let args = with_prop(&story, &Map::new(), "title", json!("B"));
+        assert_eq!(Value::Object(args.clone()), json!({ "title": "B" }));
+        assert!(with_prop(&story, &args, "title", json!("A")).is_empty(), "the story's own value");
+    }
 
     #[test]
     fn links_are_used_as_soon_as_they_are_saved() {

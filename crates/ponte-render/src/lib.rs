@@ -4,6 +4,7 @@ pub mod paint;
 pub mod path;
 pub mod renderer;
 mod shape;
+mod sheet;
 pub mod text;
 mod video;
 
@@ -13,5 +14,6 @@ pub use renderer::{
     hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png, render_viewport_rgba,
     Camera2D, RenderStats,
 };
+pub use sheet::{Sheet, SheetCell};
 pub use video::find_ffmpeg;
 pub use text::{font_installed, text_fit, GlyphPathCache, SkiaTextMeasurer};

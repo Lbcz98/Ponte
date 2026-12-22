@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{DesignNode, Guid, PonteError, Result};
-use ponte_fig::{FigDocument, LibraryIndex};
+use ponte_core::{Color, DesignNode, Guid, PonteError, Result};
+use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
 use ponte_live::{
-    by_component, design_options, is_shown, link_report, suggested_config, DesignComponent, Link,
-    LinkStatus, Location, PictureOptions, Sizes, Storybook,
+    by_component, design_options, is_shown, link_report, suggested_config, variant_title, Catalog,
+    DesignComponent, Differences, Link, LinkStatus, Location, PictureOptions, Sizes, Storybook, VariantSet,
 };
+use ponte_render::{render_node_to_png, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, Sheet, SheetCell};
 use ponte_verify::{Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
 
@@ -69,6 +70,24 @@ pub enum LiveCommands {
         /// Write the suggested links to a new file, to correct and then use with --code-connect
         #[arg(long = "write-links", value_name = "FILE.json")]
         write_links: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare all variants of a component with its stories, and list what only one side has
+    Variants {
+        file: PathBuf,
+        /// A copy of the component in the design
+        #[arg(long)]
+        node: String,
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        /// Save a picture with every variant, the design next to the real component
+        #[arg(long, short, value_name = "FILE.png")]
+        out: Option<PathBuf>,
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        ds: crate::DsArgs,
         #[arg(long)]
         json: bool,
     },
@@ -156,6 +175,29 @@ pub fn run(command: LiveCommands) -> Result<()> {
             }
             Ok(())
         }
+        LiveCommands::Variants { file, node, libs, out, source, ds, json } => {
+            let doc = FigDocument::open(&file)?;
+            let set = find_set(&doc, &load_libs(&libs)?, &node)?;
+            let mut ws = crate::load_ds(&ds)?;
+            let (mut browser, storybook) = source.open()?;
+            let mut catalog = Catalog::new(storybook.stories.clone());
+            catalog.load(&doc, &set.variants, &storybook, &mut browser, &mut ws)?;
+            let links = catalog.links(&doc, &set.variants, &mut ws);
+            let differences = Differences::new(&links, &catalog);
+            if json {
+                let answer = json!({ "component": set.name, "variants": links, "differences": differences });
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                print_variants(&set, &links, &differences);
+            }
+            if let Some(out) = out {
+                let mut archive = FigArchive::open(&file)?;
+                let sheet = draw_variants(&doc, &mut archive, &set, &links, &storybook, &mut browser)?;
+                fs::write(&out, sheet.png()?)?;
+                eprintln!("{}", out.display());
+            }
+            Ok(())
+        }
         LiveCommands::Picture {
             file,
             node,
@@ -215,6 +257,77 @@ pub fn run(command: LiveCommands) -> Result<()> {
 fn find<'a>(doc: &'a FigDocument, node: &str) -> Result<&'a DesignNode> {
     let guid: Guid = node.parse()?;
     doc.get_node(&guid).ok_or_else(|| PonteError::NodeNotFound(node.into()))
+}
+
+fn find_set(doc: &FigDocument, libs: &LibraryIndex, node: &str) -> Result<VariantSet> {
+    let node = find(doc, node)?;
+    VariantSet::of(doc, libs, node.guid).ok_or_else(|| {
+        PonteError::InvalidArgument(format!("{} is not a copy of a component", node.guid))
+    })
+}
+
+fn draw_variants(
+    doc: &FigDocument,
+    archive: &mut FigArchive,
+    set: &VariantSet,
+    links: &[Link],
+    storybook: &Storybook,
+    browser: &mut Browser,
+) -> Result<Sheet> {
+    const SCALE: f32 = 2.0;
+    let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+    let mut pictures: Vec<(Option<LivePicture>, Option<LivePicture>, String)> = Vec::new();
+    for (variant, link) in set.variants.iter().zip(links) {
+        let node = find(doc, &variant.uses[0].guid.to_string())?;
+        let clear = Color::new(0.0, 0.0, 0.0, 0.0);
+        let sharp = SCALE * set.scale;
+        let (png, _) =
+            render_node_to_png(doc, Some(&mut *archive), &mut images, &mut glyphs, node.guid, sharp, clear)?;
+        let design = LivePicture::of_layer(&png, (node.width * set.scale, node.height * set.scale));
+        let (live, missing) = match link.picks.first().zip(set.options(doc, node.guid)) {
+            None => (None, link.problem()),
+            Some((pick, options)) => {
+                let options = PictureOptions { scale: SCALE, ..options };
+                match storybook.picture(browser, &pick.choice.story, &pick.choice.args, &options) {
+                    Ok(p) => (DecodedPicture::new(&p.png, p.component, SCALE).map(LivePicture::from), String::new()),
+                    Err(e) => (None, e.to_string()),
+                }
+            }
+        };
+        pictures.push((design, live, missing));
+    }
+    let cells: Vec<SheetCell> = pictures
+        .iter()
+        .zip(set.variants.iter().zip(links))
+        .map(|((design, live, missing), (variant, link))| SheetCell {
+            title: variant_title(&variant.uses[0].variants),
+            note: link.picks.first().and_then(|p| p.choice.missing()),
+            design: design.as_ref(),
+            live: live.as_ref(),
+            missing: missing.clone(),
+        })
+        .collect();
+    Sheet::draw(&cells, 1600.0, SCALE)
+}
+
+fn print_variants(set: &VariantSet, links: &[Link], differences: &Differences) {
+    println!("{}: {} variants", set.name, set.variants.len());
+    for (variant, link) in set.variants.iter().zip(links) {
+        println!("\n{}", variant_title(&variant.uses[0].variants));
+        match link.picks.first() {
+            None => println!("  {}", link.problem()),
+            Some(pick) => {
+                println!("  {}", describe(&pick.choice.story, &pick.choice.args));
+                if let Some(missing) = pick.choice.missing() {
+                    println!("  {missing}");
+                }
+            }
+        }
+    }
+    println!();
+    for (what, which) in differences.lines() {
+        println!("{what}: {which}");
+    }
 }
 
 fn is_inside(doc: &FigDocument, node: &DesignNode, root: Guid) -> bool {

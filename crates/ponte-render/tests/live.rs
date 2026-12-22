@@ -10,6 +10,7 @@ use ponte_core::{Color, Guid, Paint, Rect};
 use ponte_fig::FigDocument;
 use ponte_render::{
     render_live_viewport_rgba, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
+    Sheet, SheetCell,
 };
 use skia_safe::{surfaces, Color as SkColor, EncodedImageFormat, Paint as SkPaint, Rect as SkRect};
 
@@ -148,4 +149,28 @@ fn a_picture_of_the_same_shape_goes_in_the_middle() {
     };
     assert_eq!(corner(&mut doc, (90.0, 60.0)), (15, 10));
     assert_eq!(corner(&mut doc, (90.0, 40.0)), (0, 0));
+}
+
+#[test]
+fn a_sheet_shows_design_and_code_at_the_same_scale() {
+    let cell = |live| SheetCell {
+        title: "State=Default".into(),
+        note: None,
+        design: Some(live),
+        live: None,
+        missing: "Loading…".into(),
+    };
+    let picture = green();
+    let cells = [cell(&picture), cell(&picture), cell(&picture)];
+    let size = |width| Sheet::draw(&cells, width, 1.0).unwrap().size;
+    let (wide, narrow) = (size(2000.0), size(100.0));
+    assert!(wide[0] > 2.5 * narrow[0] && wide[1] < 0.5 * narrow[1], "{wide:?} {narrow:?}");
+
+    let sheet = Sheet::draw(&cells[..1], 500.0, 2.0).unwrap();
+    let ([w, h], pixels) = sheet.rgba().unwrap();
+    assert_eq!([w as f32, h as f32], sheet.size.map(|side| (side * 2.0).ceil()));
+    let green = pixels.as_chunks::<4>().0.iter().filter(|p| p[1] > 200 && p[0] < 50 && p[2] < 50).count();
+    // 60 by 40, with its margin, at two pixels per point.
+    assert!((60 * 40 * 4..=80 * 60 * 4).contains(&green), "{green}");
+    assert!(Sheet::draw(&[], 500.0, 1.0).is_ok());
 }

@@ -14,6 +14,42 @@ pub struct Prop {
     /// The values that the prop accepts, if it is limited to some.
     #[serde(default)]
     pub options: Vec<Value>,
+    /// The value without the prop, as Storybook writes it.
+    #[serde(default)]
+    pub default: Option<String>,
+    /// The type as the code names it, if Storybook does not know its values.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl Prop {
+    pub fn is_switch(&self, own: Option<&Value>) -> bool {
+        self.kind == "boolean" || own.is_some_and(Value::is_boolean)
+    }
+
+    /// The component and the prop that this one takes its values from, as `IconProps["name"]`
+    /// does. `None` when the values are known, or the type is something else.
+    pub(crate) fn same_as(&self, name: &str) -> Option<(&str, &str)> {
+        if !self.options.is_empty() {
+            return None;
+        }
+        let by_type = self.source.as_deref().and_then(Self::member);
+        // Storybook often does not know the type. The name still says what it is.
+        let is_text = matches!(self.kind.as_str(), "" | "string" | "other" | "union");
+        by_type.or_else(|| (is_text && is_icon_name(name)).then_some(("Icon", "name")))
+    }
+
+    /// `IconProps["name"]` or `ComponentProps<typeof Icon>["name"]` as component and prop.
+    fn member(source: &str) -> Option<(&str, &str)> {
+        let (owner, prop) = source.trim().strip_suffix(']')?.split_once('[')?;
+        let component = match owner.split_once("typeof ") {
+            Some((_, component)) => component.strip_suffix('>')?,
+            None => owner.strip_suffix("Props")?,
+        };
+        let is_name = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let prop = prop.trim_matches(['"', '\'']);
+        (is_name(component) && is_name(prop)).then_some((component, prop))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -39,6 +75,8 @@ pub struct Wanted {
     pub props: BTreeMap<String, String>,
     /// Name and content of each visible text layer.
     pub texts: Vec<(String, String)>,
+    /// Names of the components inside, such as `Navigation / Back`.
+    pub components: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -48,6 +86,14 @@ pub struct Choice {
     pub args: Map<String, Value>,
     /// Variant properties without a counterpart in the code.
     pub unmatched: BTreeMap<String, String>,
+}
+
+impl Choice {
+    /// What the design shows and the code does not have, in one line.
+    pub fn missing(&self) -> Option<String> {
+        let parts: Vec<String> = self.unmatched.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        (!parts.is_empty()).then(|| format!("Not in the code: {}", parts.join(", ")))
+    }
 }
 
 /// Props that hold the text of a component.
@@ -156,6 +202,33 @@ fn is_named_after(story: &StoryDetails, value: &str) -> bool {
         || !wanted.is_empty() && wanted.iter().all(|word| name.contains(word))
 }
 
+/// Whether a prop names the icon of a component.
+pub(crate) fn is_icon(name: &str, prop: &Prop) -> bool {
+    is_icon_name(name) && prop.options.iter().any(Value::is_string)
+}
+
+fn is_icon_name(name: &str) -> bool {
+    let name = key(name);
+    name.ends_with("icon") || name.ends_with("iconname")
+}
+
+/// The prop for the icon, among those for icons of a special case.
+fn icon_prop(story: &StoryDetails) -> Option<(&String, &Prop)> {
+    let icons: Vec<_> = story.props.iter().filter(|(name, prop)| is_icon(name, prop)).collect();
+    let only = |keep: &dyn Fn(&str) -> bool| {
+        let mut found = icons.iter().filter(|(name, _)| keep(name));
+        found.next().filter(|_| found.next().is_none()).copied()
+    };
+    only(&|name| matches!(key(name).as_str(), "icon" | "iconname"))
+        .or_else(|| only(&|name| story.args.contains_key(name)))
+        .or_else(|| only(&|_| true))
+}
+
+/// The last part of a name: `Back` in `Navigation / Back`.
+fn last_part(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name).trim()
+}
+
 struct Attempt {
     choice: Choice,
     rank: (bool, usize, bool, usize),
@@ -172,9 +245,7 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
             args.insert(name.clone(), value);
         }
     }
-    let is_switch = |name: &str| {
-        story.props[name].kind == "boolean" || own(name).is_some_and(Value::is_boolean)
-    };
+    let is_switch = |name: &str| story.props[name].is_switch(own(name));
 
     let mut state = None;
     for (property, value) in &wanted.variants {
@@ -243,10 +314,25 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
     args.retain(|name, value| story.args.get(name) != Some(value));
     // Fewer switches than words to set, because every story has other words.
     let changes = args.values().filter(|v| !v.is_string()).count();
-    Attempt {
-        rank: (!story.uses_args && !args.is_empty(), unmatched.len(), story.own_render, changes),
-        choice: Choice { story: story.id.clone(), args, unmatched },
+    let rank = (!story.uses_args && !args.is_empty(), unmatched.len(), story.own_render, changes);
+
+    // Any story can show any icon, so the icon does not decide which one it is.
+    if let Some((name, prop)) = icon_prop(story).filter(|(name, _)| !args.contains_key(*name)) {
+        let parts = || wanted.components.iter().map(|c| last_part(c));
+        let known = |part: &str| {
+            prop.options.iter().find(|o| o.as_str().is_some_and(|o| key(o) == key(part)))
+        };
+        // Only names in groups are sure to be icons.
+        let grouped = wanted.components.iter().rev().find(|c| c.contains('/'));
+        if let Some(icon) = parts().find_map(known) {
+            if own(name) != Some(icon) {
+                args.insert(name.clone(), icon.clone());
+            }
+        } else if let (Some(icon), true) = (grouped, story.args.contains_key(name)) {
+            unmatched.insert("Icon".into(), last_part(icon).into());
+        }
     }
+    Attempt { rank, choice: Choice { story: story.id.clone(), args, unmatched } }
 }
 
 /// The story that needs the fewest changes to show what the design shows. Earlier stories win
@@ -346,6 +432,51 @@ mod tests {
         assert_eq!(pick(&[("Style", "Picture"), ("Focus", "on")]).story, "b--focused-picture");
         let other = pick(&[("Style", "Pictures Only"), ("Focus", "off")]);
         assert_eq!((other.story.as_str(), other.unmatched.len()), ("b--default", 1));
+    }
+
+    #[test]
+    fn the_design_provides_the_icon() {
+        let mut stories = [
+            story("b--default", "Default", json!({ "title": "A" })),
+            story("b--with-icon", "With Icon", json!({ "title": "A", "iconName": "back" })),
+        ];
+        let icon = |options: Value| -> Prop {
+            serde_json::from_value(json!({ "kind": "other", "options": options })).unwrap()
+        };
+        for story in &mut stories {
+            story.props.remove("hasIcon");
+            story.props.insert("iconName".into(), icon(json!(["back", "wifi-off"])));
+            story.props.insert("fallbackIconName".into(), icon(json!(["back", "wifi-off"])));
+        }
+        let pick = |components: &[&str]| {
+            let components = components.iter().map(|c| c.to_string()).collect();
+            choose(&Wanted { components, ..wanted(&[("Style", "Icon")]) }, &stories).unwrap()
+        };
+        let other = pick(&["Base", "Alert / Wi-fi Off"]);
+        assert_eq!((other.story.as_str(), args(&other)), ("b--with-icon", json!({ "iconName": "wifi-off" })));
+        assert_eq!(args(&pick(&["Navigation / Back"])), json!({}));
+        // The story's own icon stays, and the design's is named.
+        let unknown = pick(&["Base", "Basic / Heart"]);
+        assert_eq!((unknown.story.as_str(), args(&unknown)), ("b--with-icon", json!({})));
+        assert_eq!(unknown.unmatched, BTreeMap::from([("Icon".into(), "Heart".into())]));
+        assert!(pick(&["Base"]).unmatched.is_empty());
+    }
+
+    #[test]
+    fn a_prop_can_take_its_values_from_another_component() {
+        let same_as = |source: &str| {
+            let prop = Prop { source: Some(source.into()), ..Prop::default() };
+            prop.same_as("glyph").map(|(component, prop)| format!("{component}.{prop}"))
+        };
+        assert_eq!(same_as(r#"IconProps["name"]"#).as_deref(), Some("Icon.name"));
+        assert_eq!(same_as("React.ComponentProps<typeof Icon>['name']").as_deref(), Some("Icon.name"));
+        for other in ["string", "Props[]", "IconProps[keyof X]", "ReturnType<A[keyof A]>[\"name\"]"] {
+            assert_eq!(same_as(other), None, "{other}");
+        }
+        let untyped = Prop { kind: "string".into(), ..Prop::default() };
+        assert_eq!(untyped.same_as("iconName"), Some(("Icon", "name")));
+        assert_eq!(untyped.same_as("title"), None);
+        assert_eq!(Prop { kind: "boolean".into(), ..untyped }.same_as("hasIcon"), None);
     }
 
     #[test]
