@@ -2,7 +2,7 @@ use ponte_core::{Color, ColorStop, Effect, Matrix2D, Paint as PontePaint};
 use ponte_fig::FigArchive;
 use skia_safe::gradient::{self, Colors, Gradient, Interpolation};
 use skia_safe::{
-    image_filters, BlendMode, Color as SkColor, Color4f, FilterMode, ImageFilter, Matrix,
+    image_filters, BlendMode, Color as SkColor, Color4f, FilterMode, Image, ImageFilter, Matrix,
     MipmapMode, Paint, PaintStyle, Point, SamplingOptions, TileMode,
 };
 
@@ -246,61 +246,20 @@ pub fn build_sk_paint(
             transform,
         } => {
             let img = image_cache.get_or_load(hash, archive)?;
-            let iw = img.width() as f32;
-            let ih = img.height() as f32;
-            if iw <= 0.0 || ih <= 0.0 || w <= 0.0 || h <= 0.0 {
-                return None;
-            }
-            let mode = scale_mode.as_deref().unwrap_or("FILL");
-            let (tile_mode, local) = match mode {
-                "FIT" => {
-                    let s = (w / iw).min(h / ih);
-                    let tx = (w - iw * s) * 0.5;
-                    let ty = (h - ih * s) * 0.5;
-                    (
-                        (TileMode::Clamp, TileMode::Clamp),
-                        Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
-                    )
-                }
-                "CROP" | "STRETCH" => {
-                    let m = if let Some(xf) = *transform {
-                        image_transform_matrix(xf, iw, ih, w, h)
-                    } else {
-                        Matrix::from_affine(&[w / iw, 0.0, 0.0, h / ih, 0.0, 0.0])
-                    };
-                    ((TileMode::Clamp, TileMode::Clamp), m)
-                }
-                "TILE" => {
-                    let m = transform
-                        .map(|xf| image_transform_matrix(xf, iw, ih, w, h))
-                        .unwrap_or_else(Matrix::new_identity);
-                    ((TileMode::Repeat, TileMode::Repeat), m)
-                }
-                _ => {
-                    let s = (w / iw).max(h / ih);
-                    let tx = (w - iw * s) * 0.5;
-                    let ty = (h - ih * s) * 0.5;
-                    (
-                        (TileMode::Clamp, TileMode::Clamp),
-                        Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
-                    )
-                }
-            };
-            let shader = img.to_shader(
-                tile_mode,
-                SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear),
-                &local,
-            )?;
-            paint.set_shader(shader);
-            paint.set_alpha_f(opacity.clamp(0.0, 1.0));
-            Some(paint)
+            image_paint(paint, &img, scale_mode.as_deref(), *transform, *opacity, w, h)
         }
         PontePaint::Video {
+            hash,
             opacity,
             visible: true,
-            ..
+            scale_mode,
+            transform,
         } => {
-            // Broadcast video frame placeholder until AVFoundation frame-0 decode is added on macOS.
+            let frame = hash.as_ref().and_then(|h| image_cache.video_frame(h, archive));
+            if let Some(img) = frame {
+                return image_paint(paint, &img, scale_mode.as_deref(), *transform, *opacity, w, h);
+            }
+            // A stand-in until the first frame is there, or when it cannot be read.
             let c1 = to_sk_color4f(Color::new(0.06, 0.08, 0.11, 1.0), *opacity);
             let c2 = to_sk_color4f(Color::new(0.11, 0.14, 0.20, 1.0), *opacity);
             let colors = [c1, c2];
@@ -318,6 +277,65 @@ pub fn build_sk_paint(
         }
         _ => None,
     }
+}
+
+fn image_paint(
+    mut paint: Paint,
+    img: &Image,
+    scale_mode: Option<&str>,
+    transform: Option<Matrix2D>,
+    opacity: f32,
+    w: f32,
+    h: f32,
+) -> Option<Paint> {
+    let iw = img.width() as f32;
+    let ih = img.height() as f32;
+    if iw <= 0.0 || ih <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let mode = scale_mode.unwrap_or("FILL");
+    let (tile_mode, local) = match mode {
+        "FIT" => {
+            let s = (w / iw).min(h / ih);
+            let tx = (w - iw * s) * 0.5;
+            let ty = (h - ih * s) * 0.5;
+            (
+                (TileMode::Clamp, TileMode::Clamp),
+                Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
+            )
+        }
+        "CROP" | "STRETCH" => {
+            let m = if let Some(xf) = transform {
+                image_transform_matrix(xf, iw, ih, w, h)
+            } else {
+                Matrix::from_affine(&[w / iw, 0.0, 0.0, h / ih, 0.0, 0.0])
+            };
+            ((TileMode::Clamp, TileMode::Clamp), m)
+        }
+        "TILE" => {
+            let m = transform
+                .map(|xf| image_transform_matrix(xf, iw, ih, w, h))
+                .unwrap_or_else(Matrix::new_identity);
+            ((TileMode::Repeat, TileMode::Repeat), m)
+        }
+        _ => {
+            let s = (w / iw).max(h / ih);
+            let tx = (w - iw * s) * 0.5;
+            let ty = (h - ih * s) * 0.5;
+            (
+                (TileMode::Clamp, TileMode::Clamp),
+                Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
+            )
+        }
+    };
+    let shader = img.to_shader(
+        tile_mode,
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear),
+        &local,
+    )?;
+    paint.set_shader(shader);
+    paint.set_alpha_f(opacity.clamp(0.0, 1.0));
+    Some(paint)
 }
 
 pub fn layer_blur_filter(effects: &[Effect]) -> Option<ImageFilter> {

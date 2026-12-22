@@ -39,7 +39,10 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libgl1-mesa-dev
+            libgl1-mesa-dev \
+            ffmpeg
+          # Tests that need ffmpeg fail rather than being skipped.
+          echo PONTE_TEST_FFMPEG=1 >> "$GITHUB_ENV"
       - name: Install the Rust toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
