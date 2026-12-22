@@ -1,14 +1,17 @@
-//! `ponte code`: where the source code sets what a design shows.
+//! `ponte code`: where the source code sets what a design shows, and how it could change there.
+//! Nothing is written.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use ponte_code::source::{Answer, How, Placed, Places, Refusal, Source, Spot};
+use ponte_code::source::{
+    Answer, How, Named, NewFile, Placed, Places, Plan, Refusal, Shared, Source, Spot, Value, Wish,
+};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace};
 use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
-use ponte_fig::FigDocument;
+use ponte_fig::{FigArchive, FigDocument};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
 use serde_json::json;
 
@@ -32,30 +35,189 @@ pub enum CodeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Suggest how the code could change to look like the design: texts, colours, corners and padding.
+    /// Nothing is written. Check the suggestion before you use it
+    Change {
+        file: PathBuf,
+        /// The folder with the source code
+        #[arg(long, value_name = "FOLDER")]
+        repo: PathBuf,
+        /// This layer and what is in it. Can be given more than once
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        /// Only the layers themselves, not what is in them
+        #[arg(long)]
+        only: bool,
+        /// Only values of this kind. Can be given more than once
+        #[arg(long = "value", value_enum)]
+        values: Vec<Writable>,
+        /// Links between components of the design and of the code
+        #[arg(long = "code-connect")]
+        code_connect: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// What to do with the result of `ponte code change`.
+const SUGGESTION: &str = "This is a suggestion, and nothing was written. Check it first: \
+    what overrides a value elsewhere, such as `md:p-6` or `!p-2`, can be missed, a text can be matched with an unrelated one, and \
+    a constant that components share can change others without being named here.";
+
+/// The values that can change.
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum Writable {
+    Text,
+    TextColor,
+    Fill,
+    CornerRadius,
+    Padding,
+}
+
+impl Writable {
+    const ALL: [Self; 5] = [Self::Text, Self::TextColor, Self::Fill, Self::CornerRadius, Self::Padding];
+
+    fn value(self) -> Value {
+        match self {
+            Self::Text => Value::Text,
+            Self::TextColor => Value::TextColor,
+            Self::Fill => Value::Fill,
+            Self::CornerRadius => Value::CornerRadius,
+            Self::Padding => Value::Padding,
+        }
+    }
 }
 
 pub fn run(action: CodeCommands) -> Result<()> {
-    let CodeCommands::Places { file, repo, nodes, code_connect, out, json } = action;
-    if let Some(out) = &out {
-        check_png_output(out, [Some(&file), code_connect.as_ref()].into_iter().flatten().map(PathBuf::as_path))?;
+    match action {
+        CodeCommands::Places { file, repo, nodes, code_connect, out, json } => {
+            if let Some(out) = &out {
+                check_png_output(out, [Some(&file), code_connect.as_ref()].into_iter().flatten().map(PathBuf::as_path))?;
+            }
+            print_places(file, repo, nodes, code_connect, out, json)
+        }
+        CodeCommands::Change { file, repo, nodes, only, values, code_connect, json } => {
+            let values = if values.is_empty() { Vec::from(Writable::ALL) } else { values };
+            change(Read::new(&file, &repo, code_connect.as_deref())?, &nodes, only, &values, json)
+        }
     }
-    let mut ws = DesignSystemWorkspace::new();
-    load_generic_repo(&repo, &mut ws)?;
-    if let Some(path) = &code_connect {
-        load_code_connect(path, &mut ws)?;
+}
+
+/// The design and the source code.
+struct Read {
+    doc: FigDocument,
+    archive: FigArchive,
+    source: Source,
+}
+
+impl Read {
+    fn new(file: &Path, repo: &Path, code_connect: Option<&Path>) -> Result<Self> {
+        let mut ws = DesignSystemWorkspace::new();
+        load_generic_repo(repo, &mut ws)?;
+        if let Some(path) = code_connect {
+            load_code_connect(path, &mut ws)?;
+        }
+        let (doc, archive) = FigDocument::open_with_archive(file)?;
+        Ok(Self { doc, archive, source: Source::read(repo, &ws)? })
     }
-    let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
-    let chosen = nodes.iter().map(|n| n.parse()).collect::<Result<Vec<Guid>>>()?;
-    if let Some(missing) = chosen.iter().find(|g| doc.get_node(g).is_none()) {
-        return Err(PonteError::NodeNotFound(missing.to_string()));
+
+    fn nodes(&self, nodes: &[String]) -> Result<Vec<Guid>> {
+        let nodes = nodes.iter().map(|n| n.parse()).collect::<Result<Vec<Guid>>>()?;
+        match nodes.iter().find(|g| self.doc.get_node(g).is_none()) {
+            Some(missing) => Err(PonteError::NodeNotFound(missing.to_string())),
+            None => Ok(nodes),
+        }
     }
-    let frames = if chosen.is_empty() {
-        doc.visible_pages().iter().flat_map(|page| frames(&doc, page)).collect()
+
+    /// All frames of the design, and the components used in them.
+    fn roots(&self) -> (Vec<Guid>, Vec<Guid>) {
+        let frames: Vec<Guid> = self.doc.visible_pages().iter().flat_map(|page| frames(&self.doc, page)).collect();
+        let components = used_components(&self.doc, &frames);
+        (frames, components)
+    }
+}
+
+fn change(read: Read, nodes: &[String], only: bool, values: &[Writable], json: bool) -> Result<()> {
+    let nodes = read.nodes(nodes)?;
+    // The whole design is compared, to tell what else would no longer be like it.
+    let (mut roots, components) = read.roots();
+    roots.extend(components);
+    let Read { doc, source, .. } = read;
+    let get = |guid: &Guid| doc.get_node(guid);
+    roots.extend(nodes.iter().filter(|n| !around(&doc, **n).any(|g| roots.contains(&g))).copied().collect::<Vec<_>>());
+    let places = source.places(&roots, &get)?;
+    let is_chosen = |guid: Guid| if only { nodes.contains(&guid) } else { around(&doc, guid).any(|g| nodes.contains(&g)) };
+    let chosen: Vec<&Placed> = places
+        .values
+        .iter()
+        .filter(|p| is_chosen(p.guid) && values.iter().any(|v| v.value() == p.value))
+        .collect();
+    let wishes: Vec<Wish> =
+        chosen.iter().filter_map(|p| Some(Wish { guid: p.guid, value: p.value, to: doc.get_node(&p.guid)? })).collect();
+    let plan = source.plan(&places, &wishes)?;
+
+    if json {
+        let diffs: Vec<String> = plan.files.iter().map(NewFile::diff).collect();
+        println!("{}", serde_json::to_string_pretty(&json!({ "note": SUGGESTION, "plan": plan, "diffs": diffs }))?);
     } else {
-        chosen.clone()
-    };
-    let components = if chosen.is_empty() { used_components(&doc, &frames) } else { Vec::new() };
-    let source = Source::read(&repo, &ws)?;
+        print_plan(&plan);
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &Plan) {
+    plan.files.iter().for_each(|file| println!("{}", file.diff()));
+    // Rows of a list are the same change.
+    let mut shown: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for change in &plan.changes {
+        let mut line = format!("{}:{} `{}` -> `{}`", change.file, change.line, change.before, change.after);
+        if let Some(shared) = &change.shared {
+            line += &format!("\n    changes {}", all_uses(shared));
+        }
+        if change.is_conditional {
+            line += "\n    only counts in some states of the component";
+        }
+        if !change.same_value.is_empty() {
+            line += &format!("\n    the same value: {}", change.same_value.join(", "));
+        }
+        shown.entry(line).or_default().push(format!("{} {} ({:?})", change.guid, change.layer, change.value));
+    }
+    for (line, layers) in shown {
+        println!("{line}\n    for {}", layers.join(", "));
+    }
+    let name = |n: &Named| format!("{} {} ({:?})", n.guid, n.layer, n.value);
+    if !plan.no_longer_same.is_empty() {
+        println!("\nLike the design now, but not after this:");
+        plan.no_longer_same.iter().for_each(|n| println!("  {}", name(n)));
+    }
+    if !plan.refused.is_empty() {
+        println!("\nNot changed:");
+        plan.refused.iter().for_each(|r| println!("  {}: {}", name(&r.what), r.why));
+    }
+    let count = |n: usize, what: &str| format!("{n} {what}");
+    println!("\n{}, {}, {}", count(plan.changes.len(), "to change"), count(plan.same.len(), "the same already"), count(plan.refused.len(), "not possible"));
+    if !plan.files.is_empty() {
+        println!("{SUGGESTION}");
+    }
+}
+
+/// A layer and those around it.
+fn around(doc: &FigDocument, guid: Guid) -> impl Iterator<Item = Guid> + '_ {
+    std::iter::successors(doc.get_node(&guid), |n| n.parent.and_then(|p| doc.get_node(&p))).map(|n| n.guid).take(1000)
+}
+
+fn print_places(
+    file: PathBuf,
+    repo: PathBuf,
+    nodes: Vec<String>,
+    code_connect: Option<PathBuf>,
+    out: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let read = Read::new(&file, &repo, code_connect.as_deref())?;
+    let chosen = read.nodes(&nodes)?;
+    let (frames, components) = if chosen.is_empty() { read.roots() } else { (chosen.clone(), Vec::new()) };
+    let Read { doc, mut archive, source } = read;
     let get = |guid: &Guid| doc.get_node(guid);
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
     let places = source.places(&roots, &get)?;
@@ -154,15 +316,7 @@ fn used_components(doc: &FigDocument, frames: &[Guid]) -> Vec<Guid> {
             open.push(component);
         }
     }
-    let is_in_frame = |guid: &Guid| {
-        let mut node = doc.get_node(guid);
-        std::iter::from_fn(|| {
-            let guid = node?.guid;
-            node = node?.parent.and_then(|p| doc.get_node(&p));
-            Some(guid)
-        })
-        .any(|g| frames.contains(&g))
-    };
+    let is_in_frame = |guid: &Guid| around(doc, *guid).any(|g| frames.contains(&g));
     used.into_iter().filter(|c| !is_in_frame(c)).collect()
 }
 
@@ -240,8 +394,13 @@ fn spot(spot: &Spot) -> String {
         }
         How::NewProp { prop, default } => format!("add {prop}, now `{default}` by default"),
     };
-    let shared = spot.shared.as_ref().map(|s| format!(", changes all {} uses of {}", s.uses, s.component));
+    let shared = spot.shared.as_ref().map(|s| format!(", changes {}", all_uses(s)));
     format!("{}:{}:{} {what}{}", spot.file, spot.line, spot.column, shared.unwrap_or_default())
+}
+
+fn all_uses(shared: &Shared) -> String {
+    let places = if shared.places > shared.uses { format!(", {} places in all", shared.places) } else { String::new() };
+    format!("all {} uses of {}{places}", shared.uses, shared.component)
 }
 
 /// A box for each layer with values: green where all were found, amber for some, red for none.

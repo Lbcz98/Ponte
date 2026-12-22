@@ -109,7 +109,12 @@ pub struct Object {
     pub is_open: bool,
     /// For props: the element that has them.
     element: Option<Place>,
+    /// Props that were passed on without a value, and where one is missing.
+    missing: Vec<(String, Origin)>,
 }
+
+/// An element, and the prop that it does not have.
+type Origin = (Place, String);
 
 #[derive(Debug)]
 pub struct Closure {
@@ -120,6 +125,8 @@ pub struct Closure {
 #[derive(Debug)]
 struct Scope {
     names: RefCell<HashMap<String, Value>>,
+    /// Names without a value because an element does not have a prop.
+    missing: RefCell<HashMap<String, Origin>>,
     parent: Option<Rc<Scope>>,
     file: usize,
 }
@@ -146,6 +153,16 @@ impl Object {
             None if self.is_open => Value::Unknown,
             None => Value::Nothing,
         }
+    }
+
+    /// Where a prop without a value would have to be written. `None` if its element has it, such as
+    /// `size={undefined}`.
+    fn origin(&self, prop: &str) -> Option<Origin> {
+        if let Some((_, origin)) = self.missing.iter().rev().find(|(name, _)| name == prop) {
+            return Some(origin.clone());
+        }
+        let has_prop = self.fields.iter().any(|(name, _)| name == prop);
+        self.element.filter(|_| !has_prop).map(|element| (element, prop.to_string()))
     }
 }
 
@@ -322,7 +339,7 @@ impl<'p> Eval<'p> {
     }
 
     fn scope(&self, file: usize, parent: Option<Rc<Scope>>) -> Rc<Scope> {
-        let scope = Rc::new(Scope { names: RefCell::default(), parent, file });
+        let scope = Rc::new(Scope { names: RefCell::default(), missing: RefCell::default(), parent, file });
         self.scopes.borrow_mut().push(scope.clone());
         scope
     }
@@ -373,6 +390,13 @@ impl<'p> Eval<'p> {
             next = scope.parent.as_ref();
         }
         self.global(scope.file, name)
+    }
+
+    /// Where a name without a value would have got one.
+    fn origin(&self, scope: &Rc<Scope>, name: &str) -> Option<Origin> {
+        let mut scopes = std::iter::successors(Some(scope), |s| s.parent.as_ref());
+        let scope = scopes.find(|s| s.names.borrow().contains_key(name))?;
+        scope.missing.borrow().get(name).cloned()
     }
 
     fn member(&self, object: &Value, name: &str) -> Value {
@@ -665,6 +689,11 @@ impl<'p> Eval<'p> {
                         }),
                         None => own,
                     };
+                    if let (Pattern::Name(local), Value::Nothing, Value::Object(object)) = (pattern, &own, value)
+                        && let Some(origin) = object.origin(name)
+                    {
+                        scope.missing.borrow_mut().insert(local.clone(), origin);
+                    }
                     self.bind(pattern, &own, scope);
                 }
                 if let Some(rest) = rest {
@@ -672,7 +701,11 @@ impl<'p> Eval<'p> {
                         Value::Object(object) => {
                             let is_taken = |name: &str| fields.iter().any(|(field, ..)| field == name);
                             let others = object.fields.iter().filter(|(name, _)| !is_taken(name)).cloned();
-                            Value::Object(Rc::new(Object { fields: others.collect(), ..**object }))
+                            Value::Object(Rc::new(Object {
+                                fields: others.collect(),
+                                missing: object.missing.clone(),
+                                ..**object
+                            }))
                         }
                         _ => Value::Unknown,
                     });
@@ -741,9 +774,16 @@ impl<'p> Eval<'p> {
         let place = Place { file: scope.file, at: element.at };
         let mut props = Object { element: Some(place), ..Object::default() };
         for (prop, value) in &element.props {
+            let written = value;
             let value = self.eval(value, scope);
             match prop {
-                Some(prop) => props.fields.push((prop.clone(), value)),
+                Some(prop) => {
+                    // `<Inner size={size} />` where nobody gave this component a size.
+                    if let (Value::Nothing, Kind::Name(name)) = (&value, &written.kind) {
+                        props.missing.extend(self.origin(scope, name).map(|origin| (prop.clone(), origin)));
+                    }
+                    props.fields.push((prop.clone(), value));
+                }
                 None => props.spread(&value),
             }
         }
@@ -789,6 +829,7 @@ impl Object {
         match value {
             Value::Object(other) => {
                 self.fields.extend(other.fields.iter().cloned());
+                self.missing.extend(other.missing.iter().cloned());
                 self.is_open |= other.is_open;
                 // `<Inner {...props} />`: a missing prop belongs on the element that has `props`.
                 self.element = other.element.or(self.element);
@@ -802,9 +843,9 @@ impl Object {
 /// Remembers that a value is the default of a prop which its element does not have.
 fn mark_default(value: Value, prop: &str, props: &Value) -> Value {
     match (value, props) {
-        (Value::Text(text), Value::Object(object)) if object.element.is_some() && text.default_of.is_none() => {
-            let default = |element| DefaultOf { prop: prop.into(), element, text: text.text.clone() };
-            let default_of = object.element.map(|element| Arc::new(default(element)));
+        (Value::Text(text), Value::Object(object)) if text.default_of.is_none() => {
+            let default = |(element, prop)| Arc::new(DefaultOf { prop, element, text: text.text.clone() });
+            let default_of = object.origin(prop).map(default);
             Value::Text(Text { default_of, ..text })
         }
         (value, _) => value,

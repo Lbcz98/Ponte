@@ -52,6 +52,8 @@ pub struct Part {
     pub place: Place,
     pub parent: Option<usize>,
     pub sets: Vec<Set>,
+    /// It is always there once, as far as the element around it is.
+    pub is_certain: bool,
     /// Some of its classes or styles are calculated.
     pub is_open: bool,
     /// For texts: what it may say. A missing piece is calculated or loaded.
@@ -120,18 +122,18 @@ impl Builder<'_> {
     pub fn build(&self, nodes: &[Node]) -> Option<Parts> {
         let mut parts = Parts::default();
         parts.lists.push(Vec::new());
-        let items = self.items(nodes, None, &mut parts)?;
+        let items = self.items(nodes, None, true, &mut parts)?;
         parts.lists[0] = items;
         Some(parts)
     }
 
-    fn list(&self, nodes: &[Node], parent: Option<usize>, parts: &mut Parts) -> Option<usize> {
-        let items = self.items(nodes, parent, parts)?;
+    fn list(&self, nodes: &[Node], parent: Option<usize>, is_certain: bool, parts: &mut Parts) -> Option<usize> {
+        let items = self.items(nodes, parent, is_certain, parts)?;
         parts.lists.push(items);
         Some(parts.lists.len() - 1)
     }
 
-    fn items(&self, nodes: &[Node], parent: Option<usize>, parts: &mut Parts) -> Option<Vec<Item>> {
+    fn items(&self, nodes: &[Node], parent: Option<usize>, is_certain: bool, parts: &mut Parts) -> Option<Vec<Item>> {
         let mut items = Vec::new();
         for node in nodes {
             if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS {
@@ -163,11 +165,12 @@ impl Builder<'_> {
                         place: *place,
                         parent,
                         sets,
+                        is_certain,
                         is_open,
                         texts: texts.unwrap_or_default(),
                         children: 0,
                     });
-                    parts.parts[index].children = self.list(inner, Some(index), parts)?;
+                    parts.parts[index].children = self.list(inner, Some(index), true, parts)?;
                     items.push(Item::Part(index));
                 }
                 Node::Component { name, place, inner } => {
@@ -177,11 +180,12 @@ impl Builder<'_> {
                         place: *place,
                         parent,
                         sets: Vec::new(),
+                        is_certain,
                         is_open: false,
                         texts: Vec::new(),
                         children: 0,
                     });
-                    parts.parts[index].children = self.list(inner, Some(index), parts)?;
+                    parts.parts[index].children = self.list(inner, Some(index), true, parts)?;
                     items.push(Item::Part(index));
                 }
                 // Text next to elements.
@@ -197,18 +201,19 @@ impl Builder<'_> {
                         place,
                         parent,
                         sets: Vec::new(),
+                        is_certain,
                         is_open: false,
                         texts: vec![vec![piece]],
                         children: 0,
                     });
-                    parts.parts[index].children = self.list(&[], Some(index), parts)?;
+                    parts.parts[index].children = self.list(&[], Some(index), true, parts)?;
                     items.push(Item::Part(index));
                 }
                 Node::OneOf(choices) => {
-                    let lists = choices.iter().filter(|c| !c.is_empty()).map(|c| self.list(c, parent, parts));
+                    let lists = choices.iter().filter(|c| !c.is_empty()).map(|c| self.list(c, parent, false, parts));
                     items.push(Item::OneOf(lists.collect::<Option<_>>()?));
                 }
-                Node::Repeat(nodes) => items.push(Item::Repeat(self.list(nodes, parent, parts)?)),
+                Node::Repeat(nodes) => items.push(Item::Repeat(self.list(nodes, parent, false, parts)?)),
             }
         }
         Some(items)
@@ -394,6 +399,29 @@ impl Parts {
             }),
             _ => is_same(&set.setting, wanted),
         }
+    }
+
+    /// The colors that look like `wanted` in a layer with `opacity`, because the element of the code
+    /// is more or less transparent as a whole. Empty if both are the same, or if the element is only
+    /// transparent in some states.
+    pub fn seen_through(&self, part: usize, wanted: Color, opacity: f32) -> Vec<Color> {
+        let own = self.sets(part, Property::Opacity).into_iter().filter(|s| s.is_sure).filter_map(|s| match s.setting {
+            Setting::Number(own) => Some(own),
+            _ => None,
+        });
+        let mut own: Vec<f32> = own.collect();
+        own.dedup();
+        if own.iter().any(|own| (own - opacity).abs() <= 0.011) {
+            return Vec::new();
+        }
+        own.into_iter().filter(|own| *own > 0.01).map(|own| Color { a: wanted.a * opacity / own, ..wanted }).collect()
+    }
+
+    /// Whether an element is transparent in every state, but not equally.
+    pub fn has_unclear_opacity(&self, part: usize) -> bool {
+        let own = self.sets(part, Property::Opacity);
+        let is_clear = |s: &&Set| s.is_sure || !matches!(s.setting, Setting::Number(opacity) if opacity < 0.995);
+        own.len() > 1 && !own.iter().any(is_clear)
     }
 
     /// What may set a property of a part. Text properties come from around it if it has none.
