@@ -54,6 +54,7 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
   │     ├── ponte-fig
   │     ├── ponte-layout
   │     └── ponte-core
+  ├── ponte-live    (the real components on the canvas)
   ├── ponte-render
   ├── ponte-fig
   ├── ponte-code
@@ -170,9 +171,9 @@ A checkpoint saves the current state of named files before something changes the
 
 ## Native Desktop Application (`ponte-app`)
 
-`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
+`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
 
-- **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), Save (`Cmd/Ctrl+S`, asks before closing with unsaved edits), DS `cssBaseline` pill, and live render timing badge.
+- **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, `Design | Live | Compare` (see *Live on the Canvas*), Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), Save (`Cmd/Ctrl+S`, asks before closing with unsaved edits), DS `cssBaseline` pill, and live render timing badge.
 - **Layers Sidebar:** Searchable collapsible hierarchy tree with click-to-select and double-click zoom-to-fit.
 - **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag to move or reorder in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
 - **Right Inspector / Editor Panel:**
@@ -200,6 +201,16 @@ A checkpoint saves the current state of named files before something changes the
 - **`ponte live picture design.fig --node 12:34 -o button.png`** takes the picture, with the window as large as the design's screen, so breakpoints and `rem` match, and the component as wide as in the design. `--story`, `--prop`, `--window` and `--width` override this.
 - **Still pictures:** endless animations stop at their start and others at their end, intervals of a second or more never run, and fonts and images are loaded first. The background is transparent, and a margin leaves room for shadows and focus rings.
 - **Limits:** a component that draws outside Storybook's root, such as a dialog, is reported as empty. Props that are objects or functions keep the story's values.
+
+### Live on the Canvas
+
+In `ponte-app`, **Live** draws the real components in place of their copies in the design, and **Compare** shows the design and the real components on two sides of a line that can be dragged. `--live <URL or folder>` starts with it; otherwise the bar under the toolbar has the address, the folder of a built Storybook, and the links file.
+
+- **In place:** a picture is drawn where its copy is in the layer order, clipped by the same frames, at the size it has in the code. The design is never stretched to hide a difference.
+- **Marks:** every copy that is not live has an outline and a label: *Not linked*, *Error*, *Other size* (probably not the same component), or *Loading*. The bar counts them, and the inspector says why, and which story and props are shown.
+- **Refresh:** a running Storybook tells its pages about each saved file, and one page of Ponte's browser listens. A built folder is read again once `index.json` and `iframe.html` are complete. The last picture stays until the next one is ready, also when the code has a mistake. The links file is read again when it is saved.
+- **Smooth canvas:** the browser and the decoding of pictures each have a thread of their own. Only what is on or near the screen is asked for, nearest to the middle first, four stories at a time. Copies that look the same share a picture, and zooming in asks for sharper ones.
+- **Limits:** the pictures cannot be clicked. A component inside an unlinked one is not shown live, because a design file keeps only the outer copy on the page. If the app is killed rather than closed, its browser has to be closed by hand.
 
 ## Pluggable Design System Providers (`ponte-code`)
 
@@ -247,5 +258,5 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas.
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

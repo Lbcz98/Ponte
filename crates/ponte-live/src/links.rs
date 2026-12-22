@@ -12,7 +12,7 @@ use ponte_verify::Browser;
 use serde::Serialize;
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
-use crate::storybook::{BrokenStory, PictureOptions, Story, Storybook};
+use crate::storybook::{by_component, BrokenStory, PictureOptions, Story, Storybook};
 
 /// Suggestions per component.
 const MAX_SUGGESTIONS: usize = 3;
@@ -132,40 +132,97 @@ impl Sizes {
     }
 }
 
-/// Finds the code for every component, most used first.
-pub fn link_report(
-    doc: &FigDocument,
-    components: Vec<DesignComponent>,
-    storybook: &Storybook,
-    browser: &mut Browser,
-    ws: &mut DesignSystemWorkspace,
-) -> Result<Vec<Link>> {
-    let stories = storybook.by_component(ws);
-    let matches: Vec<Option<ComponentMatch>> =
-        components.iter().map(|c| find_code(doc, c, ws)).collect();
-    let ids: BTreeSet<String> = matches
-        .iter()
-        .flatten()
-        .filter_map(|m| stories.get(&m.component_name))
-        .flat_map(|list| list.iter().map(|s| s.id.clone()))
-        .collect();
-    let (details, broken) = storybook.details(browser, &Vec::from_iter(ids))?;
-    let details: BTreeMap<&str, &StoryDetails> = details.iter().map(|d| (d.id.as_str(), d)).collect();
+impl std::fmt::Display for Sizes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ([dw, dh], [cw, ch]) = (self.design, self.code);
+        write!(f, "{dw:.0} × {dh:.0} in the design, {cw:.0} × {ch:.0} in the code")
+    }
+}
 
-    let mut links = Vec::new();
-    for (component, found) in components.into_iter().zip(matches) {
-        let count = component.uses.len();
-        let (status, picks) = match found {
+impl Link {
+    /// Why the component has no story, or none that fits.
+    pub fn problem(&self) -> String {
+        match &self.status {
+            LinkStatus::Linked { .. } => "no story fits".into(),
+            LinkStatus::NoStory { component } => {
+                format!("{component} is in the code, but has no story here")
+            }
+            LinkStatus::Broken { component, reason } => {
+                format!("the stories of {component} do not load: {reason}")
+            }
+            LinkStatus::NoCode if self.suggestions.is_empty() => "nothing similar in the code".into(),
+            LinkStatus::NoCode => {
+                let names: Vec<&str> = self.suggestions.iter().map(|s| s.component.as_str()).collect();
+                format!("no component of this name in the code, maybe {}", names.join(" or "))
+            }
+        }
+    }
+}
+
+/// What is known of the stories without asking the browser again.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    stories: Vec<Story>,
+    details: BTreeMap<String, StoryDetails>,
+    /// Stories that do not load, and why.
+    broken: BTreeMap<String, String>,
+}
+
+impl Catalog {
+    pub fn new(stories: Vec<Story>) -> Self {
+        Self { stories, ..Self::default() }
+    }
+
+    pub fn add(&mut self, details: Vec<StoryDetails>, broken: Vec<BrokenStory>) {
+        self.details.extend(details.into_iter().map(|d| (d.id.clone(), d)));
+        self.broken.extend(broken.into_iter().map(|b| (b.id, b.reason)));
+    }
+
+    /// The stories whose details [`Catalog::links`] needs and does not have yet.
+    pub fn unknown(
+        &self,
+        doc: &FigDocument,
+        components: &[DesignComponent],
+        ws: &mut DesignSystemWorkspace,
+    ) -> Vec<String> {
+        let stories = by_component(&self.stories, ws);
+        let found: BTreeSet<String> =
+            components.iter().filter_map(|c| find_code(doc, c, ws)).map(|m| m.component_name).collect();
+        let ids = found.iter().filter_map(|name| stories.get(name)).flatten().map(|s| &s.id);
+        ids.filter(|id| !self.details.contains_key(*id) && !self.broken.contains_key(*id)).cloned().collect()
+    }
+
+    /// The code for every component, in the same order.
+    pub fn links(
+        &self,
+        doc: &FigDocument,
+        components: &[DesignComponent],
+        ws: &mut DesignSystemWorkspace,
+    ) -> Vec<Link> {
+        let stories = by_component(&self.stories, ws);
+        components.iter().map(|c| self.link(doc, c, &stories, ws)).collect()
+    }
+
+    fn link(
+        &self,
+        doc: &FigDocument,
+        component: &DesignComponent,
+        stories: &BTreeMap<String, Vec<&Story>>,
+        ws: &DesignSystemWorkspace,
+    ) -> Link {
+        let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
                 None => (LinkStatus::NoStory { component: m.component_name }, Vec::new()),
                 Some(list) => {
-                    let loaded: Vec<StoryDetails> =
-                        list.iter().filter_map(|s| details.get(s.id.as_str())).map(|d| (*d).clone()).collect();
+                    let loaded: Vec<&StoryDetails> =
+                        list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
-                        (LinkStatus::Broken { reason: why_broken(list, &broken), component: m.component_name }, Vec::new())
+                        let why = list.iter().find_map(|s| self.broken.get(&s.id)).cloned();
+                        let reason = why.unwrap_or_else(|| "its stories did not load".into());
+                        (LinkStatus::Broken { component: m.component_name, reason }, Vec::new())
                     } else {
-                        let picks = pick_stories(doc, &component, &m, &loaded, ws);
+                        let picks = pick_stories(doc, component, &m, &loaded, ws);
                         (LinkStatus::Linked { component: m.component_name, reason: m.match_reason }, picks)
                     }
                 }
@@ -175,23 +232,41 @@ pub fn link_report(
             LinkStatus::NoCode => suggest(&component.name, stories.keys()),
             _ => Vec::new(),
         };
-        let first = picks.first().and_then(|p: &Pick| Some((doc.get_node(&p.node)?, &p.choice)));
+        Link {
+            design: component.name.clone(),
+            count: component.uses.len(),
+            status,
+            picks,
+            sizes: None,
+            suggestions,
+        }
+    }
+}
+
+/// Finds the code for every component, most used first.
+pub fn link_report(
+    doc: &FigDocument,
+    components: &[DesignComponent],
+    storybook: &Storybook,
+    browser: &mut Browser,
+    ws: &mut DesignSystemWorkspace,
+) -> Result<Vec<Link>> {
+    let mut catalog = Catalog::new(storybook.stories.clone());
+    let (details, broken) = storybook.details(browser, &catalog.unknown(doc, components, ws))?;
+    catalog.add(details, broken);
+    let mut links = catalog.links(doc, components, ws);
+    for link in &mut links {
+        let first = link.picks.first().and_then(|p| Some((doc.get_node(&p.node)?, &p.choice)));
         // A story that cannot be shown says so when its picture is taken.
-        let sizes = first.and_then(|(node, choice)| {
+        link.sizes = first.and_then(|(node, choice)| {
             let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
             let picture = storybook.picture(browser, &choice.story, &choice.args, &options).ok()?;
             let code = [picture.component.width, picture.component.height];
             Some(Sizes { design: [node.width, node.height], code })
         });
-        links.push(Link { design: component.name, count, status, picks, sizes, suggestions });
     }
     links.sort_by_key(|l| std::cmp::Reverse(l.count));
     Ok(links)
-}
-
-fn why_broken(stories: &[&Story], broken: &[BrokenStory]) -> String {
-    let of_this = broken.iter().find(|b| stories.iter().any(|s| s.id == b.id));
-    of_this.map_or_else(|| "its stories did not load".into(), |b| b.reason.clone())
 }
 
 fn find_code(
@@ -217,7 +292,7 @@ fn pick_stories(
     doc: &FigDocument,
     component: &DesignComponent,
     found: &ComponentMatch,
-    stories: &[StoryDetails],
+    stories: &[&StoryDetails],
     ws: &DesignSystemWorkspace,
 ) -> Vec<Pick> {
     let mut groups: BTreeMap<&BTreeMap<String, String>, Vec<&DesignUse>> = BTreeMap::new();
@@ -252,7 +327,7 @@ fn pick_stories(
                 node: first.guid,
                 variants: variants.clone(),
                 count: uses.len(),
-                choice: choose(&wanted, stories)?,
+                choice: choose(&wanted, stories.iter().copied())?,
             })
         })
         .collect();

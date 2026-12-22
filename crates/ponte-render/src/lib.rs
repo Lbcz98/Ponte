@@ -1,4 +1,5 @@
 pub mod image_cache;
+mod live;
 pub mod paint;
 pub mod path;
 pub mod renderer;
@@ -7,8 +8,10 @@ pub mod text;
 mod video;
 
 pub use image_cache::ImageCache;
+pub use live::{DecodedPicture, LivePicture, LivePictures};
 pub use renderer::{
-    hit_test, hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, RenderStats,
+    hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png, render_viewport_rgba,
+    Camera2D, RenderStats,
 };
 pub use video::find_ffmpeg;
 pub use text::{font_installed, text_fit, GlyphPathCache, SkiaTextMeasurer};

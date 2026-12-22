@@ -85,6 +85,9 @@ impl Window {
         if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
             return;
         }
+        if let Some(design) = &self.design {
+            self.system.live = design.live_settings();
+        }
         match open_design(path, fig, &self.system) {
             Ok((mut design, title)) => {
                 if fig.is_some() {
@@ -192,6 +195,11 @@ impl Window {
 }
 
 impl eframe::App for Window {
+    /// The browser behind live components must not outlive the window.
+    fn on_exit(&mut self) {
+        self.design = None;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut chosen = self.dropped_file(&ctx).map(Some);

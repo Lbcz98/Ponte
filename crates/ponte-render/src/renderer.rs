@@ -12,6 +12,7 @@ use skia_safe::{
 };
 
 use crate::image_cache::ImageCache;
+use crate::live::LivePictures;
 use crate::paint::{
     backdrop_blur_filter, build_sk_paint, node_effects_filter, to_sk_blend_mode, to_sk_color,
     to_sk_matrix,
@@ -110,6 +111,9 @@ struct DrawCtx<'a> {
     archive: Option<&'a mut FigArchive>,
     image_cache: &'a mut ImageCache,
     glyph_cache: &'a mut GlyphPathCache,
+    live: Option<&'a LivePictures>,
+    /// Device pixels per logical pixel.
+    dpr: f32,
     geometry: GeometryCache,
     layer_pixels: u64,
     path_work: u64,
@@ -206,6 +210,16 @@ fn draw_inner_shadows(
     }
 }
 
+/// Only draw between two distances from the left edge of the picture.
+fn clip_device(canvas: &Canvas, left: f32, right: f32) {
+    let matrix = canvas.local_to_device();
+    canvas.reset_matrix();
+    // Skia ignores rectangles with an infinite area.
+    let [left, right] = [left, right].map(|x| x.clamp(-1e6, 1e6));
+    canvas.clip_rect(SkRect::from_ltrb(left, -1e6, right, 1e6), None, false);
+    canvas.set_matrix(&matrix);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_node_recursive(
     canvas: &Canvas,
@@ -241,6 +255,28 @@ fn draw_node_recursive(
     canvas.save();
     if !is_root {
         canvas.concat(&to_sk_matrix(eff.transform));
+    }
+
+    // The ids inside an instance belong to its main component.
+    if !in_instance
+        && let Some(live) = ctx.live
+        && let Some(picture) = live.pictures.get(&node.guid)
+    {
+        let mut paint = Paint::default();
+        paint.set_alpha_f(eff.opacity.clamp(0.0, 1.0));
+        paint.set_blend_mode(to_sk_blend_mode(node.blend_mode.as_deref()));
+        ctx.nodes_drawn += 1;
+        let Some(edge) = live.right_of.map(|x| x * ctx.dpr) else {
+            picture.draw(canvas, &paint);
+            canvas.restore();
+            return;
+        };
+        canvas.save();
+        clip_device(canvas, edge, f32::MAX);
+        picture.draw(canvas, &paint);
+        canvas.restore();
+        // The rest of this function draws the design.
+        clip_device(canvas, f32::MIN, edge);
     }
 
     // Backdrop blur must execute BEFORE opening the node's own save_layer,
@@ -665,6 +701,8 @@ pub fn render_node_to_png(
         archive: archive.take(),
         image_cache,
         glyph_cache,
+        live: None,
+        dpr: 1.0,
         geometry: GeometryCache::default(),
         layer_pixels: 0,
         path_work: 0,
@@ -720,6 +758,25 @@ pub fn render_node_to_png(
 #[allow(clippy::too_many_arguments)]
 pub fn render_viewport_rgba(
     doc: &FigDocument,
+    archive: Option<&mut FigArchive>,
+    image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
+    page_guid: Guid,
+    camera: Camera2D,
+    width: u32,
+    height: u32,
+    dpr: f32,
+    background: Color,
+) -> Result<(Vec<u8>, RenderStats)> {
+    render_live_viewport_rgba(
+        doc, archive, image_cache, glyph_cache, page_guid, camera, width, height, dpr, background, None,
+    )
+}
+
+/// Like [`render_viewport_rgba`], with pictures of real components in place of their copies.
+#[allow(clippy::too_many_arguments)]
+pub fn render_live_viewport_rgba(
+    doc: &FigDocument,
     mut archive: Option<&mut FigArchive>,
     image_cache: &mut ImageCache,
     glyph_cache: &mut GlyphPathCache,
@@ -729,6 +786,7 @@ pub fn render_viewport_rgba(
     height: u32,
     dpr: f32,
     background: Color,
+    live: Option<&LivePictures>,
 ) -> Result<(Vec<u8>, RenderStats)> {
     let t0 = Instant::now();
     let logical_w = width.max(1) as f32;
@@ -767,6 +825,8 @@ pub fn render_viewport_rgba(
         archive: archive.take(),
         image_cache,
         glyph_cache,
+        live,
+        dpr: w as f32 / logical_w,
         geometry: GeometryCache::default(),
         layer_pixels: 0,
         path_work: 0,

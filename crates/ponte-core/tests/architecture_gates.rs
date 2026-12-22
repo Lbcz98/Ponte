@@ -102,7 +102,14 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ),
         (
             "ponte-app",
-            &["ponte-code", "ponte-core", "ponte-doc", "ponte-fig", "ponte-render"][..],
+            &[
+                "ponte-code",
+                "ponte-core",
+                "ponte-doc",
+                "ponte-fig",
+                "ponte-live",
+                "ponte-render",
+            ][..],
         ),
     ]);
 

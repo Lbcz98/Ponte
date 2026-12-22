@@ -9,6 +9,25 @@
   window.setInterval = (f, ms, ...args) => setInterval(ms >= 1000 ? () => {} : hold(f), ms, ...args);
   window.requestAnimationFrame = (f) => requestAnimationFrame(hold(f));
 
+  // Development servers tell their pages about every saved file.
+  let saves = 0;
+  const listen = (Socket) => class extends Socket {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener("message", ({ data }) => {
+        try {
+          const { type, action } = JSON.parse(data);
+          const saved = ["update", "full-reload", "prune", "storyIndexInvalidated"].includes(type);
+          if (saved || action === "built") saves += 1;
+        } catch {}
+      });
+    }
+  };
+  window.WebSocket = listen(window.WebSocket);
+  window.EventSource = listen(window.EventSource);
+  // Differs after every change of the code. The page itself may have been loaded again.
+  const version = () => `${performance.timeOrigin} ${saves}`;
+
   const wait = (ms) => new Promise((done) => setTimeout(done, ms));
   const frame = () => new Promise((done) => requestAnimationFrame(done));
   const root = () => document.querySelector("#storybook-root") ?? document.querySelector("#root");
@@ -117,5 +136,5 @@
     return [left + scrollX, top + scrollY, edge(2, Math.max) - left, edge(3, Math.max) - top];
   };
 
-  window.__ponte = { problem, details, setProps, settle };
+  window.__ponte = { problem, details, setProps, settle, version };
 })();

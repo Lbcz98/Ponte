@@ -1,4 +1,5 @@
 mod app;
+mod live;
 mod recent;
 mod redline;
 mod window;
@@ -8,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use ponte_code::{
-    load_chroma, load_code_connect, load_generic_repo, load_storybook, DesignSystemWorkspace,
+    load_chroma, load_generic_repo, load_storybook, read_code_connect, DesignSystemWorkspace,
 };
 use ponte_core::Result;
 use ponte_doc::{Document, Opened};
@@ -16,6 +17,7 @@ use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_render::SkiaTextMeasurer;
 
 use app::PonteApp;
+use live::LiveSettings;
 use recent::Recent;
 use window::Window;
 
@@ -47,6 +49,10 @@ struct Args {
     /// Optional Open Code Connect mapping JSON file
     #[arg(long = "code-connect")]
     code_connect: Option<PathBuf>,
+    /// Show the real components from this Storybook: a running one on this machine, such as
+    /// http://localhost:6006, or the folder that `storybook build` makes
+    #[arg(long, value_name = "URL or FOLDER")]
+    live: Option<String>,
 }
 
 /// What the options say besides the design. It stays the same when another design is opened.
@@ -55,7 +61,7 @@ struct DesignSystem {
     chroma: Option<PathBuf>,
     repo: Option<PathBuf>,
     storybook: Option<PathBuf>,
-    code_connect: Option<PathBuf>,
+    live: LiveSettings,
 }
 
 impl DesignSystem {
@@ -73,9 +79,6 @@ impl DesignSystem {
         }
         if let Some(ref s) = self.storybook {
             load_storybook(s, &mut ws)?;
-        }
-        if let Some(ref cc) = self.code_connect {
-            load_code_connect(cc, &mut ws)?;
         }
         Ok((lib_idx, ws))
     }
@@ -97,17 +100,25 @@ fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result
             missing.len()
         )
     });
-    Ok((PonteApp::new(doc, archive, lib_idx, ws, notice), title))
+    Ok((PonteApp::new(doc, archive, lib_idx, ws, system.live.clone(), notice), title))
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if let Some(Err(err)) = args.code_connect.as_deref().map(read_code_connect) {
+        eprintln!("error [{}]: {err}", err.code());
+        return ExitCode::FAILURE;
+    }
     let system = DesignSystem {
         libs: args.libs,
         chroma: args.chroma,
         repo: args.repo,
         storybook: args.storybook,
-        code_connect: args.code_connect,
+        live: LiveSettings {
+            start: args.live.is_some(),
+            from: args.live.unwrap_or_else(|| "http://localhost:6006".into()),
+            links: args.code_connect,
+        },
     };
     let mut recent = Recent::load();
     let mut title = "Ponte".to_string();
