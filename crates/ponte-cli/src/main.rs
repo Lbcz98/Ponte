@@ -11,8 +11,9 @@ use ponte_core::{Guid, PonteError, Result, TokenCategory};
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
+use ponte_layout::{audit, AuditReport, LayoutTree};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
-use ponte_render::{render_node_to_png, GlyphPathCache, ImageCache};
+use ponte_render::{render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -130,6 +131,20 @@ enum FigCommands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Re-solve every auto-layout container and compare the result with the geometry stored in the file
+    ///
+    /// Output contains only node GUIDs, layout settings and numbers, never names or text.
+    LayoutCheck {
+        file: PathBuf,
+        /// Largest accepted difference in pixels
+        #[arg(long, default_value_t = 0.5)]
+        tolerance: f32,
+        /// Number of mismatches to list, worst first
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Diff two revisions of a .fig file
     Diff {
         old_file: PathBuf,
@@ -186,6 +201,55 @@ fn load_libs(paths: &[PathBuf]) -> Result<LibraryIndex> {
 
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1_000_000.0
+}
+
+fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: bool) -> Result<()> {
+    let mut report = AuditReport {
+        tolerance,
+        ..AuditReport::default()
+    };
+    for page in doc.visible_pages() {
+        let tree = LayoutTree::new(page.guid, |g| doc.get_node(g));
+        report.merge(audit(&tree, tolerance, &mut SkiaTextMeasurer));
+    }
+    let total_mismatches = report.mismatches.len();
+    report.mismatches.truncate(limit);
+
+    if json {
+        let mut out = serde_json::to_value(&report)?;
+        out["mismatches_total"] = json!(total_mismatches);
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let percent = if report.containers > 0 {
+        report.matched as f64 / report.containers as f64 * 100.0
+    } else {
+        100.0
+    };
+    println!("Figma-Exact layout check (tolerance {tolerance} px)");
+    println!(
+        "  Containers:  {} / {} match ({percent:.1}%)",
+        report.matched, report.containers
+    );
+    println!("  Unsupported: {} grid containers", report.unsupported.len());
+    println!(
+        "  Sizing:      {} container axes without a sizing mode, {} of them fit their content exactly",
+        report.unspecified_axes, report.unspecified_axes_fitting_content
+    );
+    if total_mismatches > 0 {
+        println!("  Mismatches:  {total_mismatches} (worst {} shown)", report.mismatches.len());
+    }
+    for m in &report.mismatches {
+        let layout = doc.get_node(&m.guid).and_then(|n| n.auto_layout.as_ref());
+        println!(
+            "    {}  size {:.2} px, children {:.2} px  {}",
+            m.guid,
+            m.size_delta,
+            m.child_delta,
+            serde_json::to_string(&layout)?
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -441,6 +505,20 @@ async fn run() -> Result<()> {
                 } else {
                     println!("{text}");
                 }
+            }
+            FigCommands::LayoutCheck {
+                file,
+                tolerance,
+                limit,
+                json,
+            } => {
+                if !tolerance.is_finite() || tolerance < 0.0 {
+                    return Err(PonteError::InvalidArgument(format!(
+                        "Invalid --tolerance {tolerance}: must be a finite number of pixels"
+                    )));
+                }
+                let doc = FigDocument::open(&file)?;
+                print_layout_check(&doc, tolerance, limit, json)?;
             }
             FigCommands::Diff {
                 old_file,

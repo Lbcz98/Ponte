@@ -443,11 +443,7 @@ mod tests {
             spacing: 12.0,
             counter_spacing: 0.0,
             padding: [8.0, 16.0, 8.0, 16.0],
-            primary_align: None,
-            counter_align: None,
-            primary_sizing: None,
-            counter_sizing: None,
-            wrap: false,
+            ..AutoLayout::default()
         });
 
         let sn = generate_node_snippets(&node, None, &ws);
