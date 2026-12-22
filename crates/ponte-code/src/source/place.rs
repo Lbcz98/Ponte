@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use ponte_core::{AutoLayoutDirection, Color, DesignNode, Guid, Result, TextSizing};
+use ponte_core::{AutoLayoutDirection, DesignNode, Guid, Result, TextSizing};
 use serde::Serialize;
 
-use super::classes::{Property, Setting, Theme};
+use super::classes::{color_name, Property, Setting, Theme};
 use super::eval::{Eval, Place, Text};
 use super::fit::{fit, plain_fill, plain_text, Layers};
 use super::parts::{Builder, Kind, Parts, Set, Shape};
@@ -61,7 +61,10 @@ pub struct Spot {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Shared {
     pub component: String,
+    /// Where it is used directly.
     pub uses: usize,
+    /// Where it shows up in the end, with everything that uses its users.
+    pub places: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -132,6 +135,27 @@ pub struct Placed {
     pub component: Option<String>,
     #[serde(flatten)]
     pub answer: Answer,
+    /// What sets it, to write another value there.
+    #[serde(skip)]
+    pub(super) set_by: Vec<Hit>,
+}
+
+/// What sets one property of a layer.
+#[derive(Debug, Clone)]
+pub(super) struct Hit {
+    /// The component and the part of it that shows the layer.
+    pub component: usize,
+    pub part: usize,
+    pub property: Property,
+    /// What the design has.
+    pub wanted: Setting,
+    pub agrees: bool,
+    /// `None` for a text.
+    pub set: Option<Set>,
+    pub text: Text,
+    pub spot: Spot,
+    /// Set on an element around the layer, so that others have it too.
+    pub is_inherited: bool,
 }
 
 /// Which component shows a part of the design.
@@ -153,16 +177,17 @@ pub struct Places {
     pub values: Vec<Placed>,
 }
 
-struct Component {
-    name: String,
-    file: usize,
-    parts: Parts,
+pub(super) struct Component {
+    pub name: String,
+    pub file: usize,
+    pub parts: Parts,
 }
 
 /// The components of a project, read once.
 pub struct Source {
-    project: Project,
-    components: Vec<Component>,
+    pub(super) project: Project,
+    pub(super) theme: Theme,
+    pub(super) components: Vec<Component>,
     /// Text that is written in the code, and components that others use, to the ones with it.
     by_text: HashMap<String, BTreeSet<usize>>,
     by_name: HashMap<String, BTreeSet<usize>>,
@@ -195,7 +220,7 @@ impl Source {
         let links = links.map(|(a, b)| (normalize_component_key(a), normalize_component_key(b))).collect();
         let components = with_stack(|| components(&project, &theme))?;
         let mut source =
-            Self { project, components, by_text: HashMap::new(), by_name: HashMap::new(), links };
+            Self { project, theme, components, by_text: HashMap::new(), by_name: HashMap::new(), links };
         for (i, component) in source.components.iter().enumerate() {
             source.by_name.entry(normalize_component_key(&component.name)).or_default().insert(i);
             for part in &component.parts.parts {
@@ -212,6 +237,14 @@ impl Source {
             }
         }
         Ok(source)
+    }
+
+    /// The same project with other text in some files. It is only good for looking at its components.
+    pub(super) fn with(&self, changed: &BTreeMap<usize, String>) -> Result<Self> {
+        let project = self.project.with(changed, &self.theme);
+        let components = with_stack(|| components(&project, &self.theme))?;
+        let (by_text, by_name, links) = Default::default();
+        Ok(Self { project, theme: self.theme.clone(), components, by_text, by_name, links })
     }
 
     pub fn components(&self) -> usize {
@@ -261,6 +294,7 @@ impl Source {
         }
         for (i, layer) in layers.all.iter().enumerate() {
             for (value, wanted) in values(layer.node, layer.parent.map(|p| layers.all[p].node), &layer.children, &layers) {
+                let mut set_by = Vec::new();
                 let answer = match owner[i] {
                     _ if wanted.is_empty() => Answer::Refused { why: Refusal::NotPlain },
                     None => Answer::Refused { why: Refusal::NoComponent },
@@ -274,16 +308,19 @@ impl Source {
                         let one = &found[index];
                         let parts = &self.components[one.component].parts;
                         let stack = Stack::new(parts, part, i, &one.pairs, &layers);
-                        self.answer(parts, &stack, &children, value, layer.node, &wanted)
+                        self.answer(parts, &stack, &children, value, layer.node, &wanted, &mut set_by)
                     }
                 };
+                let component = owner[i].map(|(f, _)| found[f].component);
+                set_by.iter_mut().for_each(|hit| hit.component = component.unwrap_or_default());
                 places.values.push(Placed {
                     guid: layer.node.guid,
                     layer: layer.node.name.clone(),
                     value,
                     design: describe(value, layer.node, &wanted),
-                    component: owner[i].map(|(f, _)| self.components[found[f].component].name.clone()),
+                    component: component.map(|c| self.components[c].name.clone()),
                     answer,
+                    set_by,
                 });
             }
         }
@@ -372,6 +409,7 @@ impl Source {
         Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer(
         &self,
         parts: &Parts,
@@ -380,42 +418,44 @@ impl Source {
         value: Value,
         node: &DesignNode,
         wanted: &[(Property, Setting)],
+        set_by: &mut Vec<Hit>,
     ) -> Answer {
         if value == Value::Text {
-            return self.text(parts, stack.sure[0], node);
+            return match self.text(parts, stack.sure[0], node) {
+                Ok(hit) => found(vec![hit], set_by),
+                Err(why) => Answer::Refused { why },
+            };
         }
-        let mut spots: Vec<Spot> = Vec::new();
-        let mut agrees = true;
+        let mut hits: Vec<Hit> = Vec::new();
         let is_row = node.auto_layout.as_ref().is_some_and(|al| al.direction == AutoLayoutDirection::Horizontal);
         for (property, setting) in wanted {
-            let (spot, is_same) = match self.set_in(parts, stack, *property, setting) {
-                Ok(Some(found)) => found,
+            let hit = match self.set_in(parts, stack, *property, setting) {
+                Ok(Some(hit)) => hit,
                 Ok(None) if value == Value::Spacing => {
-                    return self.margins(parts, stack, children, *property, setting).unwrap_or_else(|| self.not_set(parts, stack));
+                    return match self.margins(parts, stack, children, *property, setting) {
+                        Some(hits) => found(hits, set_by),
+                        None => self.not_set(parts, stack),
+                    };
                 }
                 Ok(None) => match self.edge(parts, stack, children, is_row, *property, setting) {
-                    Some(found) => found,
+                    Some(hit) => hit,
                     None => return self.not_set(parts, stack),
                 },
                 Err(why) => return Answer::Refused { why },
             };
-            agrees &= is_same;
-            if !spots.contains(&spot) {
-                spots.push(spot);
-            }
             // `bg-white bg-opacity-10` are one color.
-            let opacity = match property {
-                Property::Background => Property::BackgroundOpacity,
-                Property::TextColor => Property::TextOpacity,
-                _ => continue,
+            let opacity = match (opacity_of(*property), setting) {
+                (Some(opacity), Setting::Color(color)) => {
+                    self.set_in(parts, stack, opacity, &Setting::Number(color.a)).ok().flatten()
+                }
+                _ => None,
             };
-            if let Setting::Color(color) = setting
-                && let Ok(Some((spot, _))) = self.set_in(parts, stack, opacity, &Setting::Number(color.a))
-            {
-                spots.push(spot);
-            }
+            // The color already counts with its opacity.
+            let opacity = opacity.map(|opacity| Hit { agrees: hit.agrees, ..opacity });
+            hits.push(hit);
+            hits.extend(opacity);
         }
-        Answer::Found { spots, agrees }
+        found(hits, set_by)
     }
 
     /// Like [`Self::set`] for a layer that is several elements inside each other.
@@ -423,7 +463,7 @@ impl Source {
         let mut best = Ok(None);
         for part in &stack.sure {
             match self.set(parts, *part, property, wanted) {
-                Ok(Some((spot, true))) => return Ok(Some((spot, true))),
+                Ok(Some(hit)) if hit.agrees => return Ok(Some(hit)),
                 Ok(None) => {}
                 found @ Ok(Some(_)) if !matches!(best, Ok(Some(_))) => best = found,
                 Err(why) if matches!(best, Ok(None)) => best = Err(why),
@@ -431,7 +471,7 @@ impl Source {
             }
         }
         let inner = stack.maybe.iter().filter_map(|p| self.set(parts, *p, property, wanted).ok().flatten());
-        inner.into_iter().find(|(_, agrees)| *agrees).map_or(best, |found| Ok(Some(found)))
+        inner.into_iter().find(|hit| hit.agrees).map_or(best, |hit| Ok(Some(hit)))
     }
 
     /// Children can keep the distance to the edge instead of their parent: the first or last one,
@@ -444,7 +484,7 @@ impl Source {
         is_row: bool,
         side: Property,
         wanted: &Setting,
-    ) -> Option<(Spot, bool)> {
+    ) -> Option<Hit> {
         use Property::{MarginBottom, MarginLeft, MarginRight, MarginTop, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop};
         let (is_first, is_along, properties) = match side {
             PaddingTop => (true, !is_row, [PaddingTop, MarginTop]),
@@ -460,7 +500,7 @@ impl Source {
         };
         let around = at_edge.iter().flatten().flat_map(|c| parts.around(*c).take_while(|p| !stack.sure.contains(p)));
         let mut found = around.flat_map(|p| properties.map(|property| self.set(parts, p, property, wanted)));
-        found.find_map(|found| found.ok().flatten().filter(|(_, agrees)| *agrees))
+        found.find_map(|found| found.ok().flatten().filter(|hit| hit.agrees))
     }
 
     fn not_set(&self, parts: &Parts, stack: &Stack) -> Answer {
@@ -472,7 +512,7 @@ impl Source {
     }
 
     /// The one place that sets a property of a part, and whether it sets it as the design does.
-    fn set(&self, parts: &Parts, part: usize, property: Property, wanted: &Setting) -> SetBy {
+    pub(super) fn set(&self, parts: &Parts, part: usize, property: Property, wanted: &Setting) -> SetBy {
         let mut sets = parts.sets(part, property);
         let Some(strongest) = sets.iter().filter(|s| s.is_sure).map(|s| s.kind).max().or(sets.iter().map(|s| s.kind).max())
         else {
@@ -491,7 +531,17 @@ impl Source {
             [one] => match &one.setting {
                 Setting::Percent(_) | Setting::Word(_) => Err(Refusal::Follows),
                 _ => match self.spot_of(parts, part, one) {
-                    Some(spot) => Ok(Some((spot, agrees))),
+                    Some(spot) => Ok(Some(Hit {
+                        component: 0,
+                        part,
+                        property,
+                        wanted: wanted.clone(),
+                        agrees,
+                        set: Some((*one).clone()),
+                        text: one.text.clone(),
+                        spot,
+                        is_inherited: !parts.parts[part].sets.iter().any(|s| s.property == property),
+                    })),
                     None => Err(Refusal::Calculated),
                 },
             },
@@ -507,15 +557,14 @@ impl Source {
         children: &[Option<usize>],
         gap: Property,
         wanted: &Setting,
-    ) -> Option<Answer> {
+    ) -> Option<Vec<Hit>> {
         use Property::{MarginBottom, MarginLeft, MarginRight, MarginTop, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop};
         let (after, before) = if gap == Property::GapY {
             ([MarginBottom, PaddingBottom], [MarginTop, PaddingTop])
         } else {
             ([MarginRight, PaddingRight], [MarginLeft, PaddingLeft])
         };
-        let mut spots = Vec::new();
-        let mut agrees = true;
+        let mut hits = Vec::new();
         for pair in children.windows(2) {
             let [Some(first), Some(second)] = pair else {
                 return None;
@@ -527,16 +576,12 @@ impl Source {
                     self.set(parts, p, property, wanted).ok().flatten()
                 })
             };
-            let (spot, is_same) = find(*first, after).or_else(|| find(*second, before))?;
-            agrees &= is_same;
-            if !spots.contains(&spot) {
-                spots.push(spot);
-            }
+            hits.push(find(*first, after).or_else(|| find(*second, before))?);
         }
-        (!spots.is_empty()).then_some(Answer::Found { spots, agrees })
+        (!hits.is_empty()).then_some(hits)
     }
 
-    fn text(&self, parts: &Parts, part: usize, node: &DesignNode) -> Answer {
+    fn text(&self, parts: &Parts, part: usize, node: &DesignNode) -> std::result::Result<Hit, Refusal> {
         let wanted = plain_text(node.text.as_deref().unwrap_or(""));
         let mut written = Vec::new();
         let mut has_other = false;
@@ -550,12 +595,22 @@ impl Source {
         let same: Vec<&Text> = written.iter().copied().filter(is_wanted).collect();
         let (choice, agrees) = if same.is_empty() { (written, false) } else { (same, true) };
         match choice.as_slice() {
-            [one] if agrees || !has_other => match self.spot_of_text(parts, part, one, How::Written) {
-                Some(spot) => Answer::Found { spots: vec![spot], agrees },
-                None => Answer::Refused { why: Refusal::Calculated },
-            },
-            [] | [_] => Answer::Refused { why: Refusal::Calculated },
-            _ => Answer::Refused { why: Refusal::Ambiguous },
+            [one] if agrees || !has_other => {
+                let spot = self.spot_of_text(parts, part, one, How::Written).ok_or(Refusal::Calculated)?;
+                Ok(Hit {
+                    component: 0,
+                    part,
+                    property: Property::Display,
+                    wanted: Setting::Word(node.text.clone().unwrap_or_default()),
+                    agrees,
+                    set: None,
+                    text: (*one).clone(),
+                    spot,
+                    is_inherited: false,
+                })
+            }
+            [] | [_] => Err(Refusal::Calculated),
+            _ => Err(Refusal::Ambiguous),
         }
     }
 
@@ -594,7 +649,7 @@ impl Source {
             end,
             code: file.src.get(start..end).unwrap_or("").to_string(),
             how,
-            shared: shared.map(|(component, uses)| Shared { component, uses }),
+            shared: shared.map(|(component, uses, places)| Shared { component, uses, places }),
         }
     }
 }
@@ -670,8 +725,29 @@ impl Stack {
     }
 }
 
-/// A place and whether it has the value of the design. `None` if nothing sets it.
-type SetBy = std::result::Result<Option<(Spot, bool)>, Refusal>;
+/// `None` if nothing sets it.
+type SetBy = std::result::Result<Option<Hit>, Refusal>;
+
+/// The class that makes a color transparent, such as `bg-opacity-10`.
+pub(super) fn opacity_of(color: Property) -> Option<Property> {
+    match color {
+        Property::Background => Some(Property::BackgroundOpacity),
+        Property::TextColor => Some(Property::TextOpacity),
+        _ => None,
+    }
+}
+
+fn found(hits: Vec<Hit>, set_by: &mut Vec<Hit>) -> Answer {
+    let mut spots: Vec<Spot> = Vec::new();
+    for hit in &hits {
+        if !spots.contains(&hit.spot) {
+            spots.push(hit.spot.clone());
+        }
+    }
+    let agrees = hits.iter().all(|hit| hit.agrees);
+    *set_by = hits;
+    Answer::Found { spots, agrees }
+}
 
 struct OneFit {
     layer: usize,
@@ -778,21 +854,41 @@ fn values(
     values
 }
 
+/// Like [`values`] for one value, with the sides that are 0.
+pub(super) fn full_values(value: Value, node: &DesignNode) -> Vec<(Property, Setting)> {
+    let four = |properties: [Property; 4], sides: [f32; 4]| {
+        properties.into_iter().zip(sides).map(|(property, side)| (property, Setting::Px(side))).collect()
+    };
+    let color = |property| plain_fill(node).map(|c| (property, Setting::Color(c))).into_iter().collect();
+    match value {
+        Value::Fill => color(Property::Background),
+        Value::TextColor => color(Property::TextColor),
+        Value::Padding => {
+            let sides = [Property::PaddingTop, Property::PaddingRight, Property::PaddingBottom, Property::PaddingLeft];
+            four(sides, node.auto_layout.as_ref().map_or([0.0; 4], |al| al.padding))
+        }
+        Value::CornerRadius => {
+            let r = node.corner_radii;
+            let half = node.width.min(node.height) * 0.5;
+            // A radius of half the side or more is a full circle.
+            let radii = [r.top_left, r.top_right, r.bottom_right, r.bottom_left];
+            let radii = radii.map(|r| if r > 0.0 && r >= half - 0.5 { 9999.0 } else { r });
+            four([Property::RadiusTopLeft, Property::RadiusTopRight, Property::RadiusBottomRight, Property::RadiusBottomLeft], radii)
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn describe(value: Value, node: &DesignNode, wanted: &[(Property, Setting)]) -> String {
     if value == Value::Text {
         return node.text.clone().unwrap_or_default();
     }
-    let color = |c: &Color| {
-        let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
-        let hex = format!("#{r:02X}{g:02X}{b:02X}");
-        if c.a < 0.995 { format!("{hex} at {:.0}%", c.a * 100.0) } else { hex }
-    };
     let mut texts: Vec<String> = wanted
         .iter()
         .map(|(_, setting)| match setting {
             Setting::Px(px) if *px >= 9999.0 => "round".into(),
             Setting::Px(px) => format!("{} px", (px * 10.0).round() / 10.0),
-            Setting::Color(c) => color(c),
+            Setting::Color(c) => color_name(*c),
             Setting::Number(n) => format!("{:.0}%", n * 100.0),
             _ => String::new(),
         })

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ponte_code::source::{Answer, How, Places, Refusal, Source, Value};
+use ponte_code::source::{Answer, How, Places, Plan, Refusal, Source, Value, Wish};
 use ponte_code::{load_generic_repo, CodeConnectRule, DesignSystemWorkspace};
 use ponte_core::{
     AutoLayout, AutoLayoutDirection, Color, CornerRadii, DesignNode, Guid, Paint, TextStyle,
@@ -234,16 +234,16 @@ fn choices_list_their_options_and_shared_components_are_named() {
     let color = spots(2, Value::TextColor);
     let How::Option { options } = &color.how else { panic!("{color:?}") };
     assert_eq!(options["soft"], "text-ink-soft");
-    let shared = |id, value| spots(id, value).shared.map(|s| (s.component, s.uses));
+    let shared = |id, value| spots(id, value).shared.map(|s| (s.component, s.uses, s.places));
     // Written where it is used, in a component that nothing else uses.
     assert_eq!(shared(2, Value::TextColor), None);
     assert_eq!(shared(1, Value::Width), None);
     // Inside the card, whose code is only reached through a wrapper.
-    assert_eq!(shared(1, Value::Padding), Some(("Card".into(), 2)));
-    assert_eq!(shared(1, Value::Fill), Some(("Card".into(), 2)));
+    assert_eq!(shared(1, Value::Padding), Some(("Card".into(), 2, 2)));
+    assert_eq!(shared(1, Value::Fill), Some(("Card".into(), 2, 2)));
     // In a component of the same file, and in the CSS of one.
-    assert_eq!(shared(3, Value::Spacing), Some(("Row".into(), 2)));
-    assert_eq!(shared(4, Value::Height), Some(("Row".into(), 2)));
+    assert_eq!(shared(3, Value::Spacing), Some(("Row".into(), 2, 2)));
+    assert_eq!(shared(4, Value::Height), Some(("Row".into(), 2, 2)));
 }
 
 #[test]
@@ -517,4 +517,246 @@ fn a_page_with_several_copies_of_a_card_is_not_the_card() {
         assert_eq!(answer(&places, first + 6, Value::TextColor), "= Rates.tsx:6 white");
     }
     assert_eq!(answer(&places, cards[1] + 1, Value::Fill), "≠ Card.tsx:6 bg-panel");
+}
+
+/// Applies a change to a design and writes the plan for it as `file:line before -> after` lines.
+fn planned(source: &Source, design: &Design, wishes: &[(u32, Value)], edit: impl FnOnce(&mut Design)) -> (Vec<String>, Plan) {
+    let places = places(source, design);
+    let mut edited = Design(design.0.clone());
+    edit(&mut edited);
+    let wish = |(id, value): &(u32, Value)| Wish { guid: Guid::new(1, *id), value: *value, to: &edited.0[*id as usize - 1] };
+    let plan = source.plan(&places, &wishes.iter().map(wish).collect::<Vec<_>>()).unwrap();
+    let name = |file: &str| file.rsplit('/').next().unwrap().to_string();
+    let changes = plan.changes.iter().map(|c| format!("{}:{} {} -> {}", name(&c.file), c.line, c.before, c.after));
+    let refused = plan.refused.iter().map(|r| format!("no: {}", r.why));
+    let same = plan.same.iter().map(|s| format!("same: {:?}", s.value));
+    (changes.chain(refused).chain(same).collect(), plan)
+}
+
+/// The lines that a plan changes in a file.
+fn new_lines(plan: &Plan, file: &str) -> Vec<String> {
+    let file = plan.files.iter().find(|f| f.path.ends_with(file)).unwrap();
+    let old: Vec<&str> = file.before.lines().collect();
+    file.after.lines().filter(|l| !old.contains(l)).map(|l| l.trim().to_string()).collect()
+}
+
+fn padding(design: &mut Design, id: usize, padding: [f32; 4]) {
+    design.0[id - 1].auto_layout.as_mut().unwrap().padding = padding;
+}
+
+#[test]
+fn classes_are_replaced_by_others_of_the_design_system() {
+    let source = read("classes", FILES, Vec::new());
+    let design = design();
+    let (lines, plan) = planned(&source, &design, &[(1, Value::Padding)], |d| padding(d, 1, [32.0; 4]));
+    assert_eq!(lines, ["Card.tsx:7 p-7 -> p-8"]);
+    assert_eq!(new_lines(&plan, "Card.tsx"), ["<div className={`${widths[size]} p-8`}>{children}</div>"]);
+    assert_eq!(plan.changes[0].shared.as_ref().unwrap().component, "Card");
+    let diff = "--- a/ui/src/Card.tsx
++++ b/ui/src/Card.tsx
+@@ -4,7 +4,7 @@
+   const widths = { small: \"w-60\", medium: \"w-72\" };
+   return (
+     <div className={`${isFocused ? \"ring\" : \"plain-border\"} rounded-card bg-panel`}>
+-      <div className={`${widths[size]} p-7`}>{children}</div>
++      <div className={`${widths[size]} p-8`}>{children}</div>
+     </div>
+   );
+ }
+";
+    assert_eq!(plan.files[0].diff(), diff);
+
+    let sides = |sides| planned(&source, &design, &[(1, Value::Padding)], |d| padding(d, 1, sides)).0;
+    assert_eq!(sides([24.0, 32.0, 24.0, 32.0]), ["Card.tsx:7 p-7 -> px-8 py-6"]);
+    assert_eq!(sides([24.0, 32.0, 16.0, 32.0]), ["Card.tsx:7 p-7 -> px-8 pt-6 pb-4"]);
+    assert_eq!(sides([0.0, 32.0, 0.0, 32.0]), ["Card.tsx:7 p-7 -> px-8"]);
+    assert_eq!(sides([28.0; 4]), ["same: Padding"]);
+    // No step of the design system.
+    let nearest = "the design system has nothing with 30 px. The nearest are `p-7` with 28 px and `p-8` with 32 px";
+    assert_eq!(sides([30.0; 4]), [format!("no: {nearest}")]);
+
+    let radius = |r| planned(&source, &design, &[(1, Value::CornerRadius)], |d| d.0[0].corner_radii = CornerRadii::uniform(r)).0;
+    assert_eq!(radius(16.0), ["Card.tsx:6 rounded-card -> rounded-2xl"]);
+    assert_eq!(radius(200.0), ["Card.tsx:6 rounded-card -> rounded-full"]);
+    let fill = |hex: &str| planned(&source, &design, &[(1, Value::Fill)], |d| d.0[0].fills = vec![solid(hex)]).0;
+    assert_eq!(fill("#C0C8D0"), ["Card.tsx:6 bg-panel -> bg-ink-soft"]);
+    assert_eq!(fill("#FFFFFF80"), ["Card.tsx:6 bg-panel -> bg-white bg-opacity-50"]);
+    assert!(fill("#123456")[0].starts_with("no: the design system has nothing with #123456. The nearest are "), "{:?}", fill("#123456"));
+}
+
+#[test]
+fn options_defaults_and_texts_are_written() {
+    let source = read("write-options", FILES, Vec::new());
+    let design = design();
+    let last = design.0.len() as u32;
+    let color = |id: u32, hex: &str| {
+        planned(&source, &design, &[(id, Value::TextColor)], |d| d.0[id as usize - 1].fills = vec![solid(hex)])
+    };
+    assert_eq!(color(2, "#C0C8D0").0, ["Rates.tsx:15 white -> soft"]);
+    // A default: the prop is added where it is missing.
+    let (lines, plan) = color(5, "#FFFFFF");
+    assert_eq!(lines, ["Rates.tsx:5 `soft` by default -> color=\"white\""]);
+    assert_eq!(new_lines(&plan, "Rates.tsx"), ["<Text color=\"white\" level=\"small\">{item.name}</Text>"]);
+    assert_eq!(color(2, "#FF0000").0, ["no: no option changes only this to #FF0000. There are white, soft"]);
+
+    let text = |id: u32, text: &str| {
+        planned(&source, &design, &[(id, Value::Text)], |d| d.0[id as usize - 1].text = Some(text.into()))
+    };
+    let (lines, plan) = text(2, "Rates of today & tomorrow");
+    assert_eq!(lines, ["Rates.tsx:15 Exchange rates -> Rates of today & tomorrow"]);
+    assert_eq!(new_lines(&plan, "Rates.tsx"), ["<Text level=\"title\" color=\"white\">Rates of today & tomorrow</Text>"]);
+    assert_eq!(text(last, "SOURCE: THE BANK").0, ["same: Text"]);
+    assert_eq!(text(5, "Yen").0, ["no: it is calculated or loaded while the page runs"]);
+    for strange in ["a < b", "{price}", "say \"hi\"", "two\nlines", "&nbsp;", ""] {
+        assert!(text(2, strange).0[0].starts_with("no: "), "{strange}");
+    }
+}
+
+#[test]
+fn rows_of_a_list_are_one_change_and_must_agree() {
+    let source = read("rows", FILES, Vec::new());
+    let design = design();
+    // The prices of the three rows.
+    let wishes = [(6, Value::TextColor), (9, Value::TextColor), (12, Value::TextColor)];
+    let (_, plan) = planned(&source, &design, &wishes, |d| {
+        [5, 8, 11].into_iter().for_each(|i| d.0[i].fills = vec![solid("#C0C8D0")]);
+    });
+    assert_eq!((plan.changes.len(), plan.files.len(), plan.no_longer_same.len()), (3, 1, 0));
+    assert_eq!(new_lines(&plan, "Rates.tsx"), ["<Text level=\"small\" color=\"soft\">{item.price}</Text>"]);
+
+    // Only one of them is asked for: the others change, too, and that is told.
+    let (_, plan) = planned(&source, &design, &wishes[..1], |d| d.0[5].fills = vec![solid("#C0C8D0")]);
+    let others: Vec<u32> = plan.no_longer_same.iter().map(|n| n.guid.local_id).collect();
+    assert_eq!(others, [9, 12]);
+}
+
+#[test]
+fn css_files_and_props_that_are_passed_on() {
+    let files = [
+        ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+        ("src/Box.css", ":root { --ink: #112233; --paper: #FFFFFF; }\n.box {\n  padding: 0.5rem 16px;\n  background: var(--ink);\n  border-radius: 8px; /* soft */\n}\n.note { color: #112233; }\n"),
+        ("src/Box.jsx", r##"import "./Box.css";
+const pads = { small: "p-1", large: "p-4" };
+const Inner = ({ children, pad = "small" }) => <section className={pads[pad]}>{children}</section>;
+export const Outer = ({ children, pad }) => <Inner pad={pad}>{children}</Inner>;
+export const Page = () => (
+  <div className="box">
+    <Outer><p className="note">Welcome to the page</p></Outer>
+    <p style={{ color: "#112233", padding: 4 }}>Another text here</p>
+  </div>
+);
+"##),
+    ];
+    let source = read("css", &files, Vec::new());
+    let mut design = Design(Vec::new());
+    let page = design.add(None, "FRAME", "Page", (400.0, 300.0));
+    page.auto_layout = column(0.0, 0.0);
+    page.auto_layout.as_mut().unwrap().padding = [8.0, 16.0, 8.0, 16.0];
+    page.corner_radii = CornerRadii::uniform(8.0);
+    page.fills = vec![solid("#112233")];
+    design.add(Some(1), "FRAME", "Section", (368.0, 60.0)).auto_layout = column(0.0, 4.0);
+    design.text(2, "Welcome to the page", 16.0, "#112233");
+    design.text(1, "Another text here", 16.0, "#112233");
+    let change = |id: u32, value: Value, edit: &dyn Fn(&mut DesignNode)| {
+        planned(&source, &design, &[(id, value)], |d| edit(&mut d.0[id as usize - 1])).0
+    };
+    let pad = |sides: [f32; 4]| move |n: &mut DesignNode| n.auto_layout.as_mut().unwrap().padding = sides;
+    assert_eq!(change(1, Value::Padding, &pad([8.0, 24.0, 8.0, 24.0])), ["Box.css:3 0.5rem 16px -> 0.5rem 1.5rem"]);
+    assert_eq!(change(1, Value::Fill, &|n| n.fills = vec![solid("#FFFFFF")]), ["Box.css:4 var(--ink) -> var(--paper)"]);
+    assert_eq!(change(1, Value::Fill, &|n| n.fills = vec![solid("#FF0000")]), ["no: the design system has no variable with #FF0000"]);
+    assert_eq!(change(1, Value::CornerRadius, &|n| n.corner_radii = CornerRadii::uniform(12.0)), ["Box.css:5 8px -> 12px"]);
+    // Old browsers do not know `#rrggbbaa`.
+    assert_eq!(change(3, Value::TextColor, &|n| n.fills = vec![solid("#FF000080")]), ["Box.css:7 #112233 -> rgba(255, 0, 0, 0.502)"]);
+    assert_eq!(change(4, Value::TextColor, &|n| n.fills = vec![solid("#FF0000")]), ["Box.jsx:8 #112233 -> #ff0000"]);
+    // `Inner` already has the prop, so it belongs on `Outer`.
+    assert_eq!(change(2, Value::Padding, &pad([16.0; 4])), ["Box.jsx:7 `small` by default -> pad=\"large\""]);
+}
+
+#[test]
+fn a_change_of_anything_else_is_refused() {
+    let files = [
+        ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+        ("src/Badge.jsx", r#"const pads = { small: "p-1", large: "p-4" };
+const corners = { small: "rounded", large: "rounded-lg" };
+const looks = { calm: "bg-black text-white", loud: "bg-white text-black" };
+const Badge = ({ size = "small", look = "calm", children }) => (
+  <div className={`${pads[size]} ${corners[size]} ${looks[look]}`}><b>{children}</b><i>new</i></div>
+);
+export const Page = () => <main><Badge>Only for members</Badge></main>;
+"#),
+    ];
+    let source = read("others", &files, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0));
+    let badge = design.add(Some(1), "FRAME", "Badge", (100.0, 24.0));
+    badge.auto_layout = column(0.0, 4.0);
+    badge.corner_radii = CornerRadii::uniform(4.0);
+    badge.fills = vec![solid("#000000")];
+    design.text(2, "Only for members", 16.0, "#FFFFFF");
+    // `size` sets the corners, too, and `look` the color of the text.
+    let (lines, plan) = planned(&source, &design, &[(2, Value::Padding)], |d| padding(d, 2, [16.0; 4]));
+    assert_eq!(lines, ["no: it would also change the corner radius of Page"]);
+    assert!(plan.files.is_empty());
+    let (lines, _) = planned(&source, &design, &[(2, Value::Fill)], |d| d.0[1].fills = vec![solid("#FFFFFF")]);
+    assert_eq!(lines, ["no: no option changes only this to #FFFFFF. There are calm, loud"]);
+    // The color of the text comes from the badge, for all that is in it.
+    let (lines, _) = planned(&source, &design, &[(3, Value::TextColor)], |d| d.0[2].fills = vec![solid("#000000")]);
+    assert!(lines[0].starts_with("no: it is set on an element around this one"), "{lines:?}");
+}
+
+#[test]
+fn a_text_with_other_words_is_found_by_its_place() {
+    let source = read("words", FILES, Vec::new());
+    let mut design = design();
+    design.0[1].text = Some("Currencies".into());
+    let change = |design: &Design| planned(&source, design, &[(2, Value::Text)], |_| ()).0;
+    assert_eq!(change(&design), ["Rates.tsx:15 Exchange rates -> Currencies"]);
+
+    // A smaller text is something else.
+    design.0[1].text_style.as_mut().unwrap().font_size = Some(9.0);
+    assert!(change(&design)[0].starts_with("no: "), "{:?}", change(&design));
+    design.0[1].text_style.as_mut().unwrap().font_size = Some(20.0);
+    // With two of them it is not clear which one it is.
+    design.text(1, "Another line", 20.0, "#FFFFFF");
+    assert!(change(&design)[0].starts_with("no: "), "{:?}", change(&design));
+}
+
+#[test]
+fn several_changes_in_one_place_go_together_or_are_refused() {
+    let files = [
+        ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+        ("src/Badge.jsx", r#"const pads = { small: "p-1", large: "p-4" };
+const looks = { calm: "bg-black", loud: "bg-white" };
+const Badge = ({ size = "small", look = "calm", children }) => (
+  <div className={`${pads[size]} ${looks[look]}`}><b>{children}</b><i>new</i></div>
+);
+export const Page = () => <main><Badge>Only for members</Badge></main>;
+"#),
+    ];
+    let source = read("together", &files, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0));
+    let badge = design.add(Some(1), "FRAME", "Badge", (100.0, 24.0));
+    badge.auto_layout = column(0.0, 4.0);
+    badge.fills = vec![solid("#000000")];
+    design.text(2, "Only for members", 16.0, "#FFFFFF");
+    // Two props for the same element.
+    let (lines, plan) = planned(&source, &design, &[(2, Value::Padding), (2, Value::Fill)], |d| {
+        padding(d, 2, [16.0; 4]);
+        d.0[1].fills = vec![solid("#FFFFFF")];
+    });
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let line = &new_lines(&plan, "Badge.jsx")[0];
+    assert!(line.contains("size=\"large\"") && line.contains("look=\"loud\""), "{line}");
+}
+
+#[test]
+fn rows_that_want_different_values_are_not_written_twice() {
+    let source = read("clash", FILES, Vec::new());
+    let (lines, plan) = planned(&source, &design(), &[(6, Value::TextColor), (5, Value::TextColor), (8, Value::TextColor)], |d| {
+        d.0[4].fills = vec![solid("#FFFFFF")];
+        d.0[7].fills = vec![solid("#FFFFFF80")];
+    });
+    assert_eq!(plan.changes.len(), 1, "{lines:?}");
+    assert_eq!(new_lines(&plan, "Rates.tsx"), ["<Text color=\"white\" level=\"small\">{item.name}</Text>"]);
 }

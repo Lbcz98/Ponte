@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use oxc_span::SourceType;
 use ponte_core::{PonteError, Result};
@@ -18,13 +19,15 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// How many modules may pass on an export before it is given up.
 const MAX_STEPS: usize = 32;
 
+#[derive(Clone)]
 pub struct SourceFile {
     /// Relative to the project, with `/`.
     pub path: String,
-    pub src: String,
-    pub module: Option<Module>,
+    pub src: Arc<str>,
+    pub module: Option<Arc<Module>>,
 }
 
+#[derive(Default)]
 pub struct Project {
     pub files: Vec<SourceFile>,
     by_path: HashMap<String, usize>,
@@ -58,14 +61,7 @@ impl Project {
     pub fn read(root: &Path, theme: &Theme) -> Result<Self> {
         let failed = |e: std::io::Error| PonteError::DesignSystem(format!("Cannot read {}: {e}", root.display()));
         let real_root = fs::canonicalize(root).map_err(failed)?;
-        let mut project = Self {
-            files: Vec::new(),
-            by_path: HashMap::new(),
-            packages: BTreeMap::new(),
-            css: HashMap::new(),
-            uses: HashMap::new(),
-            made_from: HashMap::new(),
-        };
+        let mut project = Self::default();
         let walk = WalkDir::new(&real_root).sort_by_file_name().into_iter().filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             let is_skipped = name.starts_with('.')
@@ -93,23 +89,43 @@ impl Project {
                 project.add_package(&path, &src);
                 continue;
             }
-            let index = project.files.len();
-            if index == MAX_FILES {
+            if project.files.len() == MAX_FILES {
                 break;
             }
-            let module = if is_css {
-                for rule in css_rules(&src, theme) {
-                    project.css.entry(rule.class.clone()).or_default().push((index, rule));
-                }
-                None
-            } else {
-                Module::parse(&src, SourceType::from_path(entry.path()).unwrap_or_default())
-            };
-            project.by_path.insert(path.clone(), index);
-            project.files.push(SourceFile { path, src, module });
+            project.add(path, src, theme);
         }
         project.count_uses();
         Ok(project)
+    }
+
+    /// The same project with other text in some files.
+    pub fn with(&self, changed: &BTreeMap<usize, String>, theme: &Theme) -> Self {
+        let mut project = Self { packages: self.packages.clone(), ..Self::default() };
+        for (index, file) in self.files.iter().enumerate() {
+            match changed.get(&index) {
+                Some(src) => project.add(file.path.clone(), src.clone(), theme),
+                None => project.add_file(file.clone(), theme),
+            }
+        }
+        project.count_uses();
+        project
+    }
+
+    fn add(&mut self, path: String, src: String, theme: &Theme) {
+        let source_type = SourceType::from_path(Path::new(&path)).unwrap_or_default();
+        let module = if path.ends_with(".css") { None } else { Module::parse(&src, source_type).map(Arc::new) };
+        self.add_file(SourceFile { path, src: src.into(), module }, theme);
+    }
+
+    fn add_file(&mut self, file: SourceFile, theme: &Theme) {
+        let index = self.files.len();
+        if file.path.ends_with(".css") {
+            for rule in css_rules(&file.src, theme) {
+                self.css.entry(rule.class.clone()).or_default().push((index, rule));
+            }
+        }
+        self.by_path.insert(file.path.clone(), index);
+        self.files.push(file);
     }
 
     fn count_uses(&mut self) {
@@ -153,34 +169,71 @@ impl Project {
         })
     }
 
-    /// The component that shows this place of the code in more than one place, and how often.
-    pub fn shared(&self, file: usize, at: Span) -> Option<(String, usize)> {
+    /// The component that shows this place of the code in more than one place, how often it is used
+    /// there, and how many places that makes with those that use its users.
+    pub fn shared(&self, file: usize, at: Span) -> Option<(String, usize, usize)> {
         let (mut file, mut at) = (file, at);
         let mut seen = HashSet::new();
         loop {
-            let values = &self.files[file].module.as_ref()?.values;
-            let mut holders = values.iter().filter(|(_, v)| v.at.start <= at.start && at.end <= v.at.end);
+            let holder = self.holder(file, at)?;
             // The same component again, or going round in circles.
-            let holder = holders.find(|(name, _)| seen.insert((file, name.to_string())))?;
-            let (mut open, mut sites, mut best) = (vec![(file, holder.0.clone())], Vec::new(), (0, String::new()));
-            let mut names = HashSet::new();
-            while let Some(named) = open.pop() {
-                if !names.insert(named.clone()) {
-                    continue;
-                }
-                open.extend(self.made_from.get(&named).into_iter().flatten().cloned());
-                let own = self.uses.get(&named).map_or(&[][..], Vec::as_slice);
-                if own.len() > best.0 {
-                    best = (own.len(), self.shown_name(&named));
-                }
-                sites.extend(own);
+            if !seen.insert(holder.clone()) {
+                return None;
             }
+            let (sites, name) = self.sites(&holder);
             match sites.as_slice() {
                 [] => return None,
                 [site] => (file, at) = *site,
-                _ => return Some((best.1, sites.len())),
+                _ => {
+                    let mut known = HashMap::from([(holder, 0)]);
+                    let all = sites.iter().map(|(file, at)| self.reach(*file, *at, &mut known)).sum();
+                    return Some((name, sites.len(), all));
+                }
             }
         }
+    }
+
+    /// The value at the top of a file that has this place in it.
+    fn holder(&self, file: usize, at: Span) -> Option<Named> {
+        let values = self.files[file].module.as_ref()?.values.iter();
+        let around = values.filter(|(_, v)| v.at.start <= at.start && at.end <= v.at.end);
+        around.map(|(name, _)| name).min().map(|name| (file, name.clone()))
+    }
+
+    /// Where a component is used, also through wrappers, and the name that is used most.
+    fn sites(&self, holder: &Named) -> (Vec<(usize, Span)>, String) {
+        let (mut open, mut sites, mut best) = (vec![holder.clone()], Vec::new(), (0, String::new()));
+        let mut names = HashSet::new();
+        while let Some(named) = open.pop() {
+            if !names.insert(named.clone()) {
+                continue;
+            }
+            open.extend(self.made_from.get(&named).into_iter().flatten().cloned());
+            let own = self.uses.get(&named).map_or(&[][..], Vec::as_slice);
+            if own.len() > best.0 {
+                best = (own.len(), self.shown_name(&named));
+            }
+            sites.extend(own);
+        }
+        (sites, best.1)
+    }
+
+    /// In how many places of the project something shows up in the end. A component that nothing
+    /// uses, such as a page, is one place.
+    fn reach(&self, file: usize, at: Span, known: &mut HashMap<Named, usize>) -> usize {
+        let Some(holder) = self.holder(file, at) else {
+            return 1;
+        };
+        if let Some(reach) = known.get(&holder) {
+            return *reach;
+        }
+        // In case a component shows itself.
+        known.insert(holder.clone(), 0);
+        let (sites, _) = self.sites(&holder);
+        let all = sites.iter().fold(0usize, |all, (file, at)| all.saturating_add(self.reach(*file, *at, known)));
+        let all = if sites.is_empty() { 1 } else { all };
+        known.insert(holder, all);
+        all
     }
 
     /// The name, or that of the file for a value without one.
@@ -206,7 +259,7 @@ impl Project {
     }
 
     pub fn module(&self, index: usize) -> Option<&Module> {
-        self.files.get(index)?.module.as_ref()
+        self.files.get(index)?.module.as_deref()
     }
 
     /// The file that an import in the file `from` names.

@@ -4,6 +4,7 @@
 //! git commands on that repository are used, and none of them knows the project folder, so the
 //! user's repository, index, branches, hooks and settings are neither read nor changed.
 
+mod changes;
 mod files;
 mod git;
 
@@ -18,12 +19,13 @@ use serde::Serialize;
 use files::Content;
 use git::{first_line, Git};
 
+pub use changes::{NewText, Undone};
 pub use files::MAX_FILE_BYTES;
 
 const REF: &str = "refs/heads/checkpoints";
-/// Names the project folder inside the store.
 /// How often to try again when another process gets there first.
 const MAX_ATTEMPTS: u64 = 20;
+/// Names the project folder inside the store.
 const ROOT_FILE: &str = "ponte-root";
 
 /// A saved state of some files.

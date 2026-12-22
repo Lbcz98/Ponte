@@ -197,8 +197,109 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
         *best = best.max(pair.score);
     }
     let shown = shown.values().sum();
-    let (pairs, has_proof) = pairs.sure(layers_of_design, layer);
+    let (mut pairs, has_proof) = pairs.sure(layers_of_design, layer);
+    if has_proof {
+        pairs.extend(boxes_left(layers_of_design, parts, layer, &pairs));
+        pairs.extend(texts_left(layers_of_design, parts, layer, &pairs));
+    }
     Some(Found { score, own, shown, pairs, has_proof })
+}
+
+/// Everything visible in a layer, and the layer itself.
+fn inside_of(layers: &Layers<'_>, layer: usize) -> Vec<usize> {
+    let mut all = vec![layer];
+    let mut next = 0;
+    while next < all.len() {
+        all.extend(&layers.all[all[next]].children);
+        next += 1;
+    }
+    all
+}
+
+/// Whether a text of the design can be a part, as far as its size says.
+fn has_size_of(layers: &Layers<'_>, parts: &Parts, layer: usize, part: usize) -> bool {
+    let size = layers.all[layer].node.text_style.as_ref().and_then(|s| s.font_size);
+    size.is_none_or(|size| compare(parts, part, Property::FontSize, &Setting::Px(size), 1.0) >= 0.0)
+}
+
+/// Boxes that look so different in the design and in the code that nothing speaks for them, but
+/// that hold the same texts and nothing else.
+fn boxes_left(layers: &Layers<'_>, parts: &Parts, root: usize, pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let part_of: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let used: HashSet<usize> = pairs.iter().map(|p| p.1).collect();
+    let is_text = |layer: usize| layers.all[layer].node.node_type == "TEXT";
+    let mut found: HashMap<usize, Vec<usize>> = HashMap::new();
+    for layer in inside_of(layers, root) {
+        let children = &layers.all[layer].children;
+        // A frame around only one card is not the card.
+        if part_of.contains_key(&layer) || children.is_empty() || (children.len() == 1 && !is_text(children[0])) {
+            continue;
+        }
+        let inside: HashSet<usize> = inside_of(layers, layer).into_iter().collect();
+        let own: Vec<usize> = pairs.iter().filter(|(l, _)| inside.contains(l)).map(|p| p.1).collect();
+        let is_proven = pairs.iter().any(|(l, p)| {
+            inside.contains(l) && is_text(*l) && is_written(layers.all[*l].node, &parts.parts[*p])
+        });
+        let Some(first) = own.first().filter(|_| is_proven) else {
+            continue;
+        };
+        let holds = |outer: usize, inner: usize| parts.around(inner).any(|p| p == outer);
+        let is_free = |p: &usize| parts.parts[*p].shape == Shape::Box && !used.contains(p);
+        let mut around = parts.around(*first).skip(1).filter(is_free);
+        let Some(part) = around.find(|p| own.iter().all(|inner| holds(*p, *inner))) else {
+            continue;
+        };
+        let is_shared = pairs.iter().any(|(l, p)| !inside.contains(l) && holds(part, *p));
+        // At most one text that says something else, if the code has another one, too.
+        let strange: Vec<usize> =
+            children.iter().copied().filter(|c| !inside_of(layers, *c).iter().any(|l| part_of.contains_key(l))).collect();
+        let is_other_text = |layer: usize| {
+            let is_open = |p: usize| parts.parts[p].shape == Shape::Text && !used.contains(&p) && holds(part, p);
+            is_text(layer) && (0..parts.parts.len()).any(|p| is_open(p) && has_size_of(layers, parts, layer, p))
+        };
+        let fits = match strange.as_slice() {
+            [] => true,
+            [only] => is_other_text(*only),
+            _ => false,
+        };
+        if fits && !is_shared {
+            found.entry(part).or_default().push(layer);
+        }
+    }
+    found.into_iter().filter(|(_, layers)| layers.len() == 1).map(|(part, layers)| (layers[0], part)).collect()
+}
+
+/// Texts that say something else in the design than in the code. One belongs together with a part
+/// if both are the only ones left at the same place, and it does not look different.
+fn texts_left(layers: &Layers<'_>, parts: &Parts, root: usize, pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let part_of: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let used: HashSet<usize> = pairs.iter().map(|p| p.1).collect();
+    let mut texts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for layer in inside_of(layers, root) {
+        if layers.all[layer].node.node_type == "TEXT" && !part_of.contains_key(&layer)
+            && let Some(around) = layers.around(layer).find(|l| part_of.contains_key(l))
+        {
+            texts.entry(around).or_default().push(layer);
+        }
+    }
+    let mut found = Vec::new();
+    for (around, left) in texts {
+        let [layer] = left.as_slice() else {
+            continue;
+        };
+        let mut parts_left = (0..parts.parts.len()).filter(|part| {
+            let is_open = parts.parts[*part].shape == Shape::Text && !used.contains(part);
+            is_open
+                && parts.around(*part).find(|p| used.contains(p)) == Some(part_of[&around])
+                && has_size_of(layers, parts, *layer, *part)
+        });
+        if let (Some(part), None) = (parts_left.next(), parts_left.next())
+            && matches!(parts.parts[part].texts.as_slice(), [text] if text.iter().all(Option::is_some))
+        {
+            found.push((*layer, part));
+        }
+    }
+    found
 }
 
 impl Fit<'_> {

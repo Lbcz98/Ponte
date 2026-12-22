@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use ponte_code::DesignSystemWorkspace;
@@ -35,7 +36,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn open(&self) -> Result<(Browser, Storybook)> {
+    pub fn open(&self) -> Result<(Browser, Storybook)> {
         let location: Location = self.from.parse()?;
         let mut browser = Browser::launch(&LaunchOptions {
             executable: self.browser.clone(),
@@ -260,6 +261,67 @@ pub fn run(command: LiveCommands) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// A story before and after a change of its code.
+pub struct Check {
+    browser: Browser,
+    storybook: Storybook,
+    story: String,
+    options: PictureOptions,
+    before: LivePicture,
+}
+
+/// Share of the picture that a change of code changes at least.
+const VISIBLE: f32 = 0.0002;
+
+impl Check {
+    pub fn start(source: &Source, story: &str, doc: &FigDocument, node: &DesignNode) -> Result<Self> {
+        let (mut browser, storybook) = source.open()?;
+        let options = PictureOptions { scale: SHARP, ..design_options(doc, node) };
+        let before = Self::picture(&storybook, &mut browser, story, &options)?;
+        Ok(Self { browser, storybook, story: story.into(), options, before })
+    }
+
+    fn picture(storybook: &Storybook, browser: &mut Browser, story: &str, options: &PictureOptions) -> Result<LivePicture> {
+        let picture = storybook.picture(browser, story, &Map::new(), options)?;
+        let decoded = DecodedPicture::new(&picture.png, picture.component, options.scale);
+        decoded.map(LivePicture::from).ok_or_else(|| PonteError::Browser(format!("{story}: the picture is empty")))
+    }
+
+    /// Waits until the story looks different, for as long as a Storybook may take to build the
+    /// changed code. `None` if it stays the same, which a finished build of a Storybook does. Fails
+    /// if the story does not work any more.
+    pub fn after(&mut self, wait: Duration) -> Result<Option<LivePicture>> {
+        let since = Instant::now();
+        loop {
+            let picture = Self::picture(&self.storybook, &mut self.browser, &self.story, &self.options);
+            match picture {
+                Ok(picture) if picture.difference(&self.before) > VISIBLE => return Ok(Some(picture)),
+                // It may fail while the code is being built.
+                Err(e) if since.elapsed() > wait => return Err(e),
+                Ok(_) if since.elapsed() > wait => return Ok(None),
+                _ => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    }
+
+    /// The story before and after, each next to the design.
+    pub fn sheet(&self, doc: &FigDocument, archive: &mut FigArchive, node: &DesignNode, after: &LivePicture) -> Result<Vec<u8>> {
+        let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+        let (clear, margin) = (Color::new(0.0, 0.0, 0.0, 0.0), self.options.margin);
+        let (png, _) = render_node_with_margin(doc, Some(archive), &mut images, &mut glyphs, node.guid, SHARP, margin, clear)?;
+        let design = LivePicture::of_layer(&png, (node.width, node.height), margin);
+        let cell = |title: &str, live| SheetCell {
+            title: title.into(),
+            notes: Vec::new(),
+            difference: design.as_ref().map(|d| d.difference(live)),
+            design: design.as_ref(),
+            live: Some(live),
+            missing: String::new(),
+        };
+        Sheet::draw(&[cell("Before", &self.before), cell("After", after)], 1600.0, SHARP)?.png()
     }
 }
 
