@@ -68,9 +68,7 @@ fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
         ));
     }
     // Notifications carry no `id` and expect no response frame.
-    let Some(id) = id_opt.cloned() else {
-        return None;
-    };
+    let id = id_opt.cloned()?;
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return Some(invalid_request(id, "Invalid Request: missing method"));
     };

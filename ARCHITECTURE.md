@@ -1,6 +1,6 @@
 # Ponte Architecture
 
-Ponte is a native desktop design-to-code application built in Rust (macOS first; Skia software rasterization in Milestone 1, with `metal` feature wired on macOS for Milestone 2 GPU acceleration). It connects design files, design systems, and developer AI coding tools into one fast, local-first workflow.
+Ponte is a native desktop design-to-code application built in Rust (macOS first, with Skia software rasterization on every platform). It connects design files, design systems, and developer AI coding tools into one fast, local-first workflow.
 
 ## Product Pillars
 
@@ -13,7 +13,7 @@ Ponte is a native desktop design-to-code application built in Rust (macOS first;
 ```text
 ponte-cli  (binary: `ponte`)
   ├── ponte-mcp     (MCP JSON-RPC 2.0 server: stdio + loopback HTTP)
-  │     ├── ponte-render (skia-safe Metal/raster renderer, glyph outlines, vector networks, instance overrides)
+  │     ├── ponte-render (skia-safe raster renderer, glyph outlines, vector networks, instance overrides)
   │     │     ├── ponte-fig
   │     │     └── ponte-core
   │     ├── ponte-fig    (streaming .fig ZIP, Kiwi decoder, overrides, vector networks, library linker, SVG, evidence, diff)
@@ -63,7 +63,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 ## Native Rendering Pipeline (`ponte-render`)
 
-`ponte-render` uses `skia-safe` (`0.159`, headless software rasterization in Milestone 1, with the `metal` feature wired on macOS for Milestone 2 GPU acceleration):
+`ponte-render` uses `skia-safe` (`0.159`, software rasterization only; Metal is deferred because its setup calls are `unsafe` and will need a small dedicated crate):
 
 - **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Falls back to system fonts (`textlayout`) after zero-token live text edits clear `derived_glyphs`.
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.
@@ -119,7 +119,7 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 ## Roadmap
 
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
-- **Milestone 1 (Complete):** `ponte-render` (`skia-safe`, Metal on macOS, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
+- **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
 - **Milestone 3:** Live code portals, live real-code variations, AST sync-back to React/CSS.
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

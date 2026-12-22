@@ -35,11 +35,7 @@ fn unwrap_obj_expr<'a>(mut expr: &'a Expression<'a>) -> Option<&'a ObjectExpress
             Expression::TSAsExpression(e) => expr = &e.expression,
             Expression::ParenthesizedExpression(e) => expr = &e.expression,
             Expression::CallExpression(call) => {
-                if let Some(first) = call.arguments.first().and_then(|a| a.as_expression()) {
-                    expr = first;
-                } else {
-                    return None;
-                }
+                expr = call.arguments.first().and_then(|a| a.as_expression())?;
             }
             _ => return None,
         }

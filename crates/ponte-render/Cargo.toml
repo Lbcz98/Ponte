@@ -12,8 +12,5 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-skia-safe = { version = "0.159", features = ["metal", "textlayout"] }
-
 [lints]
 workspace = true
