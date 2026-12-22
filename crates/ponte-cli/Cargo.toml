@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 ponte-core.workspace = true
 ponte-fig.workspace = true
+ponte-git.workspace = true
 ponte-layout.workspace = true
 ponte-lint.workspace = true
 ponte-code.workspace = true

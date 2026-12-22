@@ -2622,6 +2622,7 @@ dependencies = [
  "ponte-code",
  "ponte-core",
  "ponte-fig",
+ "ponte-git",
  "ponte-layout",
  "ponte-lint",
  "ponte-mcp",
@@ -2677,6 +2678,15 @@ dependencies = [
  "thiserror 2.0.21",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "ponte-git"
+version = "0.1.0"
+dependencies = [
+ "ponte-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
