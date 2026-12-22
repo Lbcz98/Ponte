@@ -1,0 +1,233 @@
+//! Starting a browser and talking to it.
+
+use std::ffi::OsString;
+use std::fs;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use ponte_core::{PonteError, Result};
+use serde_json::{json, Value};
+use tungstenite::{Message, WebSocket};
+
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    /// The browser to start. Without it, see [`find_browser`].
+    pub executable: Option<PathBuf>,
+    /// Chromium refuses to run as root, as in most containers, unless its sandbox is off.
+    pub no_sandbox: bool,
+}
+
+/// A running browser. Dropping it closes the browser and deletes its profile.
+pub struct Browser {
+    process: Process,
+    socket: WebSocket<TcpStream>,
+    next_id: u64,
+}
+
+struct Process {
+    child: Child,
+    profile: PathBuf,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Helper processes may still be writing for a moment.
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+pub(crate) fn failed(what: impl Into<String>) -> PonteError {
+    PonteError::Browser(what.into())
+}
+
+/// The browser named in `PONTE_CHROME`, or an installed Chrome, Chromium, Edge or Brave.
+pub fn find_browser() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PONTE_CHROME").filter(|p| !p.is_empty()) {
+        return Some(path.into());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        for name in ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"] {
+            let app = format!("Applications/{name}.app/Contents/MacOS/{name}");
+            candidates.push(Path::new("/").join(&app));
+            candidates.push(home.join(app));
+        }
+    } else if cfg!(windows) {
+        for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            let Some(base) = std::env::var_os(base).map(PathBuf::from) else {
+                continue;
+            };
+            candidates.push(base.join("Google/Chrome/Application/chrome.exe"));
+            candidates.push(base.join("Microsoft/Edge/Application/msedge.exe"));
+        }
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        for name in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"] {
+            candidates.extend(folders.iter().map(|f| f.join(name)));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+impl Browser {
+    pub fn launch(options: &LaunchOptions) -> Result<Self> {
+        let executable = match &options.executable {
+            Some(path) => path.clone(),
+            None => find_browser().ok_or_else(|| {
+                failed("no Chrome, Chromium, Edge or Brave was found: name one in PONTE_CHROME")
+            })?,
+        };
+        let profile = new_profile()?;
+        let mut args: Vec<OsString> = [
+            "--headless",
+            // The browser picks a free port and only listens on this machine.
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-component-update",
+            // Keeps macOS from asking for access to the user's keychain.
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--hide-scrollbars",
+            "--mute-audio",
+            "--force-device-scale-factor=1",
+        ]
+        .map(OsString::from)
+        .into();
+        if options.no_sandbox {
+            args.push("--no-sandbox".into());
+        }
+        let mut user_data = OsString::from("--user-data-dir=");
+        user_data.push(&profile);
+        args.push(user_data);
+        args.push("about:blank".into());
+
+        let log = profile.join("ponte.log");
+        let child = fs::File::create(&log).and_then(|log| {
+            Command::new(&executable)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
+        });
+        let mut process = match child {
+            Ok(child) => Process { child, profile },
+            Err(e) => {
+                let _ = fs::remove_dir_all(&profile);
+                return Err(failed(format!("{} did not start: {e}", executable.display())));
+            }
+        };
+        let (port, path) = wait_for_port(&mut process, &log)?;
+        let stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(CALL_TIMEOUT))?;
+        stream.set_write_timeout(Some(CALL_TIMEOUT))?;
+        let url = format!("ws://127.0.0.1:{port}{path}");
+        let (socket, _) = tungstenite::client(url, stream)
+            .map_err(|e| failed(format!("no connection to the browser: {e}")))?;
+        Ok(Self {
+            process,
+            socket,
+            next_id: 0,
+        })
+    }
+
+    /// Calls a DevTools method and waits for its result.
+    pub(crate) fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut request = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            request["sessionId"] = session.into();
+        }
+        let broken = |e: tungstenite::Error| failed(format!("{method}: {e}"));
+        self.socket.send(Message::text(request.to_string())).map_err(broken)?;
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        while Instant::now() < deadline {
+            let message = self.socket.read().map_err(broken)?;
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let mut reply: Value = serde_json::from_str(&text)?;
+            // Anything else is an event.
+            if reply["id"].as_u64() != Some(id) {
+                continue;
+            }
+            if let Some(error) = reply["error"]["message"].as_str() {
+                return Err(failed(format!("{method}: {error}")));
+            }
+            return Ok(reply["result"].take());
+        }
+        Err(failed(format!("{method}: no answer")))
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // Lets the browser stop its helper processes. `Process` ends it if it does not.
+        if self.call(None, "Browser.close", json!({})).is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && matches!(self.process.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn new_profile() -> Result<PathBuf> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ponte-browser-{}-{n}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            // Left over from an earlier process with the same id.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The browser writes its port and address to a file in its profile.
+fn wait_for_port(process: &mut Process, log: &Path) -> Result<(u16, String)> {
+    let file = process.profile.join("DevToolsActivePort");
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Ok(text) = fs::read_to_string(&file)
+            && let Some((port, path)) = text.split_once('\n')
+            && let Ok(port) = port.trim().parse()
+            && path.starts_with('/')
+        {
+            return Ok((port, path.trim().to_string()));
+        }
+        let ended = process.child.try_wait()?;
+        if ended.is_some() || Instant::now() > deadline {
+            let log = fs::read_to_string(log).unwrap_or_default();
+            let last = log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no message");
+            let what = if ended.is_some() { "stopped right away" } else { "did not get ready" };
+            return Err(failed(format!("the browser {what}: {last}")));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

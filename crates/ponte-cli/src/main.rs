@@ -1,3 +1,5 @@
+mod verify;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -179,6 +181,16 @@ enum FigCommands {
         limit: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Show the generated code, or your own page, in a real browser and compare every box
+    ///
+    /// Starts an installed Chrome, Chromium, Edge or Brave without a window. Output contains only
+    /// node GUIDs and numbers, never layer names or text.
+    Verify {
+        #[command(flatten)]
+        args: verify::VerifyArgs,
+        #[command(flatten)]
+        ds: DsArgs,
     },
     /// Report collapsed, overflowing, clipped and overlapping layers, and text that is hard to read
     ///
@@ -851,6 +863,7 @@ async fn run() -> Result<()> {
                 let doc = FigDocument::open(&file)?;
                 print_layout_check(&doc, tolerance, limit, json)?;
             }
+            FigCommands::Verify { args, ds } => verify::run(&args, &load_ds(&ds)?)?,
             FigCommands::Lint {
                 file,
                 node,
