@@ -443,6 +443,16 @@ impl Source {
                 },
                 Err(why) => return Answer::Refused { why },
             };
+            // `opacity: 0.7` and white look like white at 70%.
+            let through = match setting {
+                Setting::Color(color) if !hit.agrees => parts.seen_through(hit.part, *color, node.opacity),
+                _ => Vec::new(),
+            };
+            let same_look = through.into_iter().find_map(|color| {
+                let hit = self.set(parts, hit.part, *property, &Setting::Color(color)).ok()??;
+                hit.agrees.then_some(hit)
+            });
+            let hit = same_look.unwrap_or(hit);
             // `bg-white bg-opacity-10` are one color.
             let opacity = match (opacity_of(*property), setting) {
                 (Some(opacity), Setting::Color(color)) => {

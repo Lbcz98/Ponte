@@ -185,8 +185,9 @@ impl Source {
                 plan.refused.push(NotChanged { what, why: "the layer has no such value".into() });
                 continue;
             };
-            let targets = full_values(wish.value, wish.to);
-            let rewrite = self.rewrite(placed, &targets, wish.to).and_then(|rewrite| {
+            let mut targets = full_values(wish.value, wish.to);
+            let is_possible = self.see_through(placed, &mut targets, wish.to);
+            let rewrite = is_possible.and_then(|()| self.rewrite(placed, &targets, wish.to)).and_then(|rewrite| {
                 let Some(first) = placed.set_by.first() else {
                     return Ok(rewrite);
                 };
@@ -303,6 +304,28 @@ impl Source {
             })
         };
         if is_there { Ok(()) } else { Err("something else in the code overrules this value".into()) }
+    }
+
+    /// Colors for an element that is transparent as a whole in the code, but not in the design.
+    fn see_through(&self, placed: &Placed, targets: &mut [(Property, Setting)], to: &DesignNode) -> Try<()> {
+        for (property, wanted) in targets {
+            let Some(hit) = placed.set_by.iter().find(|hit| hit.property == *property) else {
+                continue;
+            };
+            let (Setting::Color(color), Some(set)) = (&*wanted, &hit.set) else {
+                continue;
+            };
+            let parts = &self.components[hit.component].parts;
+            if parts.is_set_to(hit.part, set, wanted) {
+                continue;
+            }
+            match parts.seen_through(hit.part, *color, to.opacity).as_slice() {
+                [] => {}
+                [color] if color.a <= 1.005 => *wanted = Setting::Color(*color),
+                _ => return Err("the opacity of the whole element is also different in the code".into()),
+            }
+        }
+        Ok(())
     }
 
     fn rewrite(&self, placed: &Placed, targets: &[(Property, Setting)], to: &DesignNode) -> Try<Rewrite> {

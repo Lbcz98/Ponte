@@ -760,3 +760,28 @@ fn rows_that_want_different_values_are_not_written_twice() {
     assert_eq!(plan.changes.len(), 1, "{lines:?}");
     assert_eq!(new_lines(&plan, "Rates.tsx"), ["<Text color=\"white\" level=\"small\">{item.name}</Text>"]);
 }
+
+#[test]
+fn a_transparent_element_makes_its_color_transparent() {
+    let files = [
+        ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+        ("tailwind.config.js", r##"module.exports = { theme: { extend: { colors: { "white-70": "rgba(255, 255, 255, 0.7)", "white-50": "rgba(255, 255, 255, 0.5)" } } } };"##),
+        ("src/Page.jsx", r#"export const Page = () => (
+  <main><p className="text-white" style={{ opacity: 0.7 }}>Paid for by others</p><p className="text-white">Nothing else here</p></main>
+);
+"#),
+    ];
+    let source = read("opacity", &files, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0));
+    design.text(1, "Paid for by others", 16.0, "#FFFFFFB3");
+    design.text(1, "Nothing else here", 16.0, "#FFFFFF");
+    let change = |hex: &str| planned(&source, &design, &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid(hex)]).0;
+    // White at 70% is what the code shows already, and must not become 70% of 70%.
+    assert_eq!(change("#FFFFFFB3"), ["same: TextColor"]);
+    assert_eq!(change("#FFFFFF59"), ["Page.jsx:2 text-white -> text-white-50"]);
+    assert_eq!(change("#000000"), ["no: the opacity of the whole element is also different in the code"]);
+    let shown = places(&source, &design);
+    let color = shown.values.iter().find(|p| p.guid.local_id == 2 && p.value == Value::TextColor).unwrap();
+    assert!(matches!(color.answer, Answer::Found { agrees: true, .. }), "{:?}", color.answer);
+}

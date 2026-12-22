@@ -391,6 +391,21 @@ impl Parts {
         }
     }
 
+    /// The colors that look like `wanted` in a layer with `opacity`, because the element of the code
+    /// is more or less transparent as a whole. Empty if both are the same.
+    pub fn seen_through(&self, part: usize, wanted: Color, opacity: f32) -> Vec<Color> {
+        let own = self.sets(part, Property::Opacity).into_iter().filter_map(|s| match s.setting {
+            Setting::Number(own) => Some(own),
+            _ => None,
+        });
+        let mut own: Vec<f32> = own.collect();
+        own.dedup();
+        if own.iter().any(|own| (own - opacity).abs() <= 0.011) {
+            return Vec::new();
+        }
+        own.into_iter().filter(|own| *own > 0.01).map(|own| Color { a: wanted.a * opacity / own, ..wanted }).collect()
+    }
+
     /// What may set a property of a part. Text properties come from around it if it has none.
     pub fn sets(&self, part: usize, property: Property) -> Vec<&Set> {
         let own = |p: usize| self.parts[p].sets.iter().filter(|s| s.property == property).collect::<Vec<_>>();
