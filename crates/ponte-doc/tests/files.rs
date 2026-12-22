@@ -236,10 +236,36 @@ fn reloading_follows_the_file() {
     assert_same(&state(&ours), &state(&theirs));
     fs::write(&path, good).unwrap();
 
-    // Without the file there are no edits, and saving starts it again.
+    // Without the file, this may be the only copy: the edits stay, and saving writes it again.
     fs::remove_file(&path).unwrap();
     assert!(ours.changed_on_disk().unwrap());
     ours.reload().unwrap();
+    assert_same(&state(&ours), &state(&theirs));
+    assert!(ours.file_missing() && ours.has_unsaved_changes() && !ours.has_unsaved_edits());
+    assert!(!ours.changed_on_disk().unwrap());
+    ours.save(&path).unwrap();
+    assert!(!ours.file_missing() && !ours.has_unsaved_changes());
+    assert_same(&state(&open()), &state(&theirs));
+
+    // A file that comes back as it was keeps the undo history.
+    ours.edit(&Edit::Spacing { guid: id(2), spacing: 6.0 }).unwrap();
+    ours.save(&path).unwrap();
+    let aside = dir.path("edits/aside");
+    fs::rename(&path, &aside).unwrap();
+    ours.reload().unwrap();
+    fs::rename(&aside, &path).unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    ours.reload().unwrap();
+    assert!(!ours.file_missing() && !ours.has_unsaved_changes() && ours.can_undo());
+
+    // One that comes back different is followed, here the original design.
+    fs::remove_file(&path).unwrap();
+    ours.reload().unwrap();
+    let mut empty = Document::open_with_edits(&fig, &path, false, Box::new(Mono)).unwrap().document;
+    empty.save(&path).unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    ours.reload().unwrap();
+    assert!(!ours.file_missing() && !ours.can_undo());
     assert_same(&state(&ours), &original);
     ours.edit(&Edit::Spacing { guid: id(2), spacing: 5.0 }).unwrap();
     assert_eq!(ours.changed_layers(1).into_iter().collect::<Vec<_>>(), [id(2), id(4)]);

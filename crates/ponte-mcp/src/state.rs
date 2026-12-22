@@ -107,11 +107,16 @@ impl McpState {
         if !self.doc()?.changed_on_disk()? {
             return Ok(());
         }
+        let was_missing = self.doc()?.file_missing();
         if self.can_edit() {
-            self.edit(|session, doc| session.sync(doc)).map(drop)
+            self.edit(|session, doc| session.sync(doc))?;
         } else {
-            self.doc_mut()?.reload().map(drop)
+            self.doc_mut()?.reload()?;
         }
+        if !was_missing && self.doc()?.file_missing() {
+            eprintln!("ponte-mcp: the .ponte file is gone; its edits are kept until it is saved again");
+        }
+        Ok(())
     }
 
     pub(crate) fn manifest(&self) -> &str {

@@ -267,18 +267,34 @@ impl Document {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        Ok(read_if_there(path)?.as_deref().map(fingerprint) != self.on_disk)
+        let now = read_if_there(path)?.as_deref().map(fingerprint);
+        Ok(match self.file_missing {
+            // Its return is a change, even with the same content.
+            true => now.is_some(),
+            false => now != self.on_disk,
+        })
     }
 
-    /// Replace the edits by those in the `.ponte` file, or by none if it is gone. The undo history
-    /// is lost. Returns the edited layers that the design does not have. Nothing changes on error.
+    /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the edited
+    /// layers that the design does not have. Nothing changes on error.
+    ///
+    /// If the file was removed, the edits and their history stay, [`Document::file_missing`] says
+    /// so, and saving writes the file again. They also stay if it comes back as it was.
     pub fn reload(&mut self) -> Result<Vec<Guid>> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| PonteError::Unsupported("reloading a document without a file".into()))?;
         let (layers, on_disk) = match read_if_there(&path)? {
+            None if self.on_disk.is_some() => {
+                self.file_missing = true;
+                return Ok(Vec::new());
+            }
             None => (Vec::new(), None),
+            Some(text) if self.file_missing && Some(fingerprint(&text)) == self.on_disk => {
+                self.file_missing = false;
+                return Ok(Vec::new());
+            }
             Some(text) => {
                 let (saved, on_disk) = parse(&path, &text)?;
                 let ours = self.source.as_ref().map(|s| s.canvas_crc32);

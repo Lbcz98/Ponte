@@ -328,10 +328,20 @@ impl PonteApp {
         let now = ctx.input(|i| i.time);
         if now >= self.next_file_check {
             self.next_file_check = now + SECONDS;
-            let idle = self.drag_move.is_none() && !self.doc.has_unsaved_changes();
+            let idle = self.drag_move.is_none() && !self.doc.has_unsaved_edits();
             if idle && self.doc.changed_on_disk().unwrap_or(false) {
                 // A file that cannot be read may still be on its way: try again next time.
+                let was_missing = self.doc.file_missing();
+                let replaced = self.doc.times_replaced();
                 match self.doc.reload() {
+                    Ok(_) if self.doc.file_missing() => {
+                        self.status_msg = Some(
+                            "The .ponte file is gone. Your edits are still here: save to write it again".into(),
+                        );
+                    }
+                    Ok(_) if was_missing && self.doc.times_replaced() == replaced => {
+                        self.status_msg = Some("The .ponte file is back".into());
+                    }
                     Ok(_) => {
                         self.history_gen = self.history_gen.wrapping_add(1);
                         self.dirty = true;

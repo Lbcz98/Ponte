@@ -86,6 +86,9 @@ pub struct Applied {
     pub layers_changed: usize,
     /// The `.ponte` file from just before.
     pub checkpoint: Checkpoint,
+    /// The file had been removed, and was written again with all edits, not only these.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored_missing_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,6 +97,9 @@ pub struct Undone {
     pub checkpoint: Checkpoint,
     /// Applied proposals that can still be undone.
     pub remaining: usize,
+    /// The file had been removed, and was written again with all remaining edits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored_missing_file: bool,
 }
 
 impl Session {
@@ -114,12 +120,17 @@ impl Session {
     }
 
     /// Follow changes that another program, such as the desktop app, made to the file. Returns
-    /// whether there were any.
+    /// whether the edits were replaced. A removed file replaces nothing: the next save writes it
+    /// again.
     pub fn sync(&mut self, doc: &mut Document) -> Result<bool> {
         if !doc.changed_on_disk()? {
             return Ok(false);
         }
+        let replaced = doc.times_replaced();
         doc.reload()?;
+        if doc.times_replaced() == replaced {
+            return Ok(false);
+        }
         self.design_changed();
         self.applied.clear();
         Ok(true)
@@ -219,6 +230,7 @@ impl Session {
             )));
         }
         let checkpoint = self.checkpoint(&format!("Before agent edit: {}", proposal.reason))?;
+        let restored_missing_file = doc.file_missing();
         let mut steps = 0;
         let mut result = Ok(());
         for edit in &proposal.edits {
@@ -247,6 +259,7 @@ impl Session {
             saved_to: self.file.clone(),
             layers_changed,
             checkpoint,
+            restored_missing_file,
         })
     }
 
@@ -264,6 +277,7 @@ impl Session {
             )));
         };
         let checkpoint = self.checkpoint("Before undoing an agent edit")?;
+        let restored_missing_file = doc.file_missing();
         for _ in 0..steps {
             doc.undo();
         }
@@ -279,6 +293,7 @@ impl Session {
             saved_to: self.file.clone(),
             checkpoint,
             remaining: self.applied.len(),
+            restored_missing_file,
         })
     }
 

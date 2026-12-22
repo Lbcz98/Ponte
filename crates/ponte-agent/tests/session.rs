@@ -262,3 +262,25 @@ fn a_number_that_does_not_fit_cannot_ruin_the_file() {
     setup.doc.save(&file).unwrap();
     open(&setup.dir);
 }
+
+#[test]
+fn a_removed_file_is_written_again_with_every_edit() {
+    let mut setup = Setup::new("removed");
+    let resize = |width| Edit::Resize { guid: id(3), width, height: 40.0 };
+    let first = setup.propose(&[resize(70.0)]).proposal_id.unwrap();
+    let applied = setup.session.apply(&mut setup.doc, &first).unwrap();
+    assert!(!applied.restored_missing_file);
+
+    // Removed between a proposal and its apply.
+    let second = setup.propose(&[resize(80.0)]).proposal_id.unwrap();
+    fs::remove_file(setup.file()).unwrap();
+    let applied = setup.session.apply(&mut setup.doc, &second).unwrap();
+    assert!(applied.restored_missing_file);
+    assert_eq!(open(&setup.dir).get_node(&id(3)).unwrap().width, 80.0);
+
+    // The history is still there, also after another removal.
+    fs::remove_file(setup.file()).unwrap();
+    let undone = setup.session.undo(&mut setup.doc).unwrap();
+    assert!(undone.restored_missing_file && undone.remaining == 1);
+    assert_eq!(open(&setup.dir).get_node(&id(3)).unwrap().width, 70.0);
+}
