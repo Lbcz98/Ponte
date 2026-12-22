@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use ponte_core::{AutoLayout, LayoutConstraint, TextSizing};
 
-use crate::measure::{measure_node, TextMeasurer};
+use crate::measure::{auto_text_width, measure_node, TextMeasurer};
 use crate::tree::{linear_bounds, Item, Kind, LayoutTree};
 use crate::{same, GeometryChange, LayoutEdit, LayoutResult};
 
@@ -303,7 +303,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             wrap_at = Some(w);
         } else if free_width {
             if self.remeasure[i] {
-                let natural = measure_node(self.measurer, item.node, None).width;
+                let natural = auto_text_width(measure_node(self.measurer, item.node, None).width);
                 width = clamp(item, 0, natural);
                 wrap_at = (width < natural).then_some(width);
             }

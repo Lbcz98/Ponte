@@ -2,6 +2,7 @@ pub mod image_cache;
 pub mod paint;
 pub mod path;
 pub mod renderer;
+mod shape;
 pub mod text;
 
 pub use image_cache::ImageCache;

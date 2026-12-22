@@ -14,7 +14,7 @@ use ponte_core::{
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
-use ponte_layout::{audit, reflow, AuditReport, LayoutTree, TextMeasurer};
+use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
 use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
@@ -238,6 +238,8 @@ fn mb(bytes: u64) -> f64 {
 struct TextCheck {
     /// Layers whose width follows their text.
     auto_width: usize,
+    /// How many of those get exactly Figma's width.
+    same_width: usize,
     /// Median and 95th percentile of the width difference, in percent of Figma's width.
     width_error_median: f32,
     width_error_p95: f32,
@@ -262,7 +264,9 @@ fn check_text(doc: &FigDocument) -> [TextCheck; 2] {
         match style.auto_resize.as_deref() {
             Some("WIDTH_AND_HEIGHT") => {
                 let measured = SkiaTextMeasurer.measure(text, style, None);
-                errors[group].push((measured.width - node.width).abs() / node.width * 100.0);
+                let error = (auto_text_width(measured.width) - node.width).abs();
+                checks[group].same_width += usize::from(error < 0.01);
+                errors[group].push(error / node.width * 100.0);
             }
             Some("HEIGHT") => {
                 let line = SkiaTextMeasurer.measure("", style, None).height;
@@ -425,9 +429,9 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
     println!("  Text measured on this machine, compared with Figma:");
     for (label, t) in [("font installed", installed), ("font missing", stand_in)] {
         println!(
-            "    {label:<14}  {} auto-width layers: width differs {:.1}% (median), {:.1}% (95th percentile); \
+            "    {label:<14}  {} / {} auto-width layers have the same width; difference {:.1}% (median), {:.1}% (95th percentile); \
              {} / {} wrapped layers have the same number of lines",
-            t.auto_width, t.width_error_median, t.width_error_p95, t.same_lines, t.auto_height
+            t.same_width, t.auto_width, t.width_error_median, t.width_error_p95, t.same_lines, t.auto_height
         );
     }
     if total_mismatches > 0 {
