@@ -31,6 +31,7 @@ impl GlyphPathCache {
 struct FontCache {
     mgr: FontMgr,
     typefaces: HashMap<(String, i32, bool), Option<Typeface>>,
+    installed: HashMap<String, bool>,
 }
 
 impl FontCache {
@@ -38,7 +39,17 @@ impl FontCache {
         Self {
             mgr: FontMgr::new(),
             typefaces: HashMap::new(),
+            installed: HashMap::new(),
         }
+    }
+
+    fn is_installed(&mut self, family: &str) -> bool {
+        if let Some(&known) = self.installed.get(family) {
+            return known;
+        }
+        let found = self.mgr.match_family(family).count() > 0;
+        self.installed.insert(family.to_string(), found);
+        found
     }
 
     fn get(&mut self, family: &str, weight: i32, italic: bool) -> Option<Typeface> {
@@ -65,7 +76,7 @@ thread_local! {
 /// Whether this machine has the font family of `style`, rather than a stand-in for it.
 pub fn font_installed(style: &TextStyle) -> bool {
     style.font_family.as_deref().is_some_and(|family| {
-        FONT_CACHE.with(|cache| cache.borrow().mgr.match_family(family).count() > 0)
+        FONT_CACHE.with(|cache| cache.borrow_mut().is_installed(family))
     })
 }
 
@@ -354,6 +365,18 @@ mod tests {
         assert!((words.width - longest).abs() < 0.01);
         assert_eq!(m.measure("a\n\nb", &style(), None).height, 90.0);
         assert_eq!(m.measure("", &style(), None).height, 30.0);
+    }
+
+    #[test]
+    fn only_real_families_count_as_installed() {
+        let mut named = style();
+        assert!(!font_installed(&named), "no family is named");
+        named.font_family = Some("Ponte Test Family That Does Not Exist".into());
+        assert!(!font_installed(&named));
+        let real = FontMgr::new().family_names().next();
+        named.font_family = Some(real.expect("the test host needs at least one font"));
+        // The second answer comes from the cache.
+        assert!(font_installed(&named) && font_installed(&named));
     }
 
     #[test]

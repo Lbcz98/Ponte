@@ -17,7 +17,7 @@ use ponte_core::{
 use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{export_node_svg, FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
-    hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, GlyphPathCache,
+    font_installed, hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, GlyphPathCache,
     ImageCache,
 };
 
@@ -1191,7 +1191,7 @@ impl PonteApp {
                 ui.colored_label(col, label);
             }
             for warn in &cache.snippets.drift_warnings {
-                ui.colored_label(Color32::from_rgb(251, 191, 36), format!("⚠ {warn}"));
+                ui.colored_label(Color32::from_rgb(251, 191, 36), warn);
             }
             ui.separator();
         }
@@ -1397,6 +1397,19 @@ impl PonteApp {
         if node.node_type == "TEXT" {
             ui.separator();
             ui.label("Text");
+            if let Some(ref style) = node.text_style
+                && let Some(ref family) = style.font_family
+                && !font_installed(style)
+            {
+                ui.colored_label(
+                    Color32::from_rgb(251, 191, 36),
+                    format!(
+                        "{family} is not installed. Edited text uses another font, so its \
+                         size and the layout around it can differ from Figma. Install the font \
+                         and reopen Ponte."
+                    ),
+                );
+            }
             ui.text_edit_multiline(&mut self.edit_text_buf);
             if ui.button("Apply Text").clicked() {
                 let text = self.edit_text_buf.clone();

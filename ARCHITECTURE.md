@@ -107,7 +107,7 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag to move or reorder in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
 - **Right Inspector / Editor Panel:**
   - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
-  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text`, and primary `Solid` fill hex.
+  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), and primary `Solid` fill hex.
 
 ## Pluggable Design System Providers (`ponte-code`)
 
