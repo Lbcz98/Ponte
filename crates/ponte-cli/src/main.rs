@@ -1,3 +1,4 @@
+mod live;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -41,6 +42,11 @@ enum Commands {
     Ds {
         #[command(subcommand)]
         action: DsCommands,
+    },
+    /// Show the real components of a Storybook on this machine next to the design
+    Live {
+        #[command(subcommand)]
+        action: live::LiveCommands,
     },
     /// Save files before a change, and bring them back
     Checkpoint {
@@ -640,6 +646,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Live { action } => live::run(action)?,
         Commands::Fig { action } => match action {
             FigCommands::Summary { file, libs, json } => {
                 let doc = FigDocument::open(&file)?;

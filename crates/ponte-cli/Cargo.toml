@@ -14,6 +14,7 @@ ponte-fig.workspace = true
 ponte-git.workspace = true
 ponte-layout.workspace = true
 ponte-lint.workspace = true
+ponte-live.workspace = true
 ponte-code.workspace = true
 ponte-render.workspace = true
 ponte-mcp.workspace = true

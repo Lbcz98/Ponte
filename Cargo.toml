@@ -17,6 +17,7 @@ ponte-git = { path = "crates/ponte-git" }
 ponte-lint = { path = "crates/ponte-lint" }
 ponte-render = { path = "crates/ponte-render" }
 ponte-verify = { path = "crates/ponte-verify" }
+ponte-live = { path = "crates/ponte-live" }
 ponte-mcp = { path = "crates/ponte-mcp" }
 ponte-agent = { path = "crates/ponte-agent" }
 
@@ -35,6 +36,7 @@ oxc_span = "0.163"
 oxc_ast = "0.163"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-std", "net", "signal"] }
 axum = "0.8"
+data-encoding = "2"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 skia-safe = { version = "0.159", features = ["textlayout"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }

@@ -9,6 +9,7 @@ ponte-core.workspace = true
 ponte-layout.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+data-encoding.workspace = true
 tungstenite.workspace = true
 
 [lints]

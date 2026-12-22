@@ -1,0 +1,121 @@
+// Runs before the scripts of a story, so that a picture always shows the same moment.
+(() => {
+  let frozen = false;
+  const { setTimeout, setInterval, requestAnimationFrame } = window;
+  const hold = (f) =>
+    typeof f === "function" ? function (...args) { if (!frozen) return f.apply(this, args); } : f;
+  window.setTimeout = (f, ms, ...args) => setTimeout(hold(f), ms, ...args);
+  // A slow interval is a demonstration, such as a story that switches its state.
+  window.setInterval = (f, ms, ...args) => setInterval(ms >= 1000 ? () => {} : hold(f), ms, ...args);
+  window.requestAnimationFrame = (f) => requestAnimationFrame(hold(f));
+
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const frame = () => new Promise((done) => requestAnimationFrame(done));
+  const root = () => document.querySelector("#storybook-root") ?? document.querySelector("#root");
+
+  // null while the story is still being prepared, "" once it is shown, or what went wrong.
+  const problem = () => {
+    const page = document.body?.classList;
+    if (page?.contains("sb-show-errordisplay")) {
+      const text = document.querySelector("#error-message")?.innerText.trim();
+      return text || "the story reports an error";
+    }
+    if (page?.contains("sb-show-nopreview")) return "there is no such story";
+    const phase = window.__STORYBOOK_PREVIEW__?.currentRender?.phase;
+    const ready = phase
+      ? ["completed", "afterEach", "finished"].includes(phase)
+      : page?.contains("sb-show-main") && root()?.childElementCount > 0;
+    return ready ? "" : null;
+  };
+
+  const details = async (ids) => {
+    const preview = window.__STORYBOOK_PREVIEW__;
+    const store = [preview, preview?.storyStoreValue, preview?.storyStore].find((s) => s?.loadStory);
+    if (!store) return null;
+    const plain = (v) => ["string", "number", "boolean"].includes(typeof v);
+    return Promise.all(ids.map(async (id) => {
+      try {
+        const story = await store.loadStory({ storyId: id });
+        const props = {};
+        for (const [name, type] of Object.entries(story.argTypes ?? {})) {
+          const options = type.options ?? type.type?.value;
+          props[name] = {
+            kind: type.type?.name ?? "",
+            options: Array.isArray(options) ? options.filter(plain) : [],
+          };
+        }
+        return {
+          id,
+          args: Object.fromEntries(Object.entries(story.initialArgs ?? {}).filter(([, v]) => plain(v))),
+          props,
+          own_render: typeof story.moduleExport?.render === "function",
+          uses_args: story.parameters?.__isArgsStory !== false,
+        };
+      } catch (error) {
+        return { id, error: String(error?.message ?? error) };
+      }
+    }));
+  };
+
+  const setProps = async (id, args) => {
+    const channel = window.__STORYBOOK_ADDONS_CHANNEL__;
+    if (!channel) return "this Storybook does not let its props be changed";
+    const shown = new Promise((done) => {
+      for (const event of ["storyRendered", "storyErrored", "storyThrewException"]) {
+        channel.once(event, () => done(true));
+      }
+    });
+    channel.emit("updateStoryArgs", { storyId: id, updatedArgs: args });
+    if (!(await Promise.race([shown, wait(10000)]))) return "the story did not react to its props";
+    return problem() ?? "the story did not finish";
+  };
+
+  // Everything that the story put on the page, without empty wrappers.
+  const boxes = (element) => {
+    const { left, top, width, height } = element.getBoundingClientRect();
+    if (width > 0 && height > 0) return [[left, top, left + width, top + height]];
+    return [...element.children].flatMap(boxes);
+  };
+
+  const settle = async (width) => {
+    const style = document.createElement("style");
+    style.textContent =
+      "html, html body, html body.sb-show-main, html body #storybook-root, html body #root" +
+      "{ background: transparent !important; transition: none !important }";
+    document.head.append(style);
+    if (width) {
+      // The root may have padding of its own, which is not part of the component.
+      const size = { width: `${width}px`, "max-width": "none", flex: "none", "box-sizing": "content-box" };
+      for (const [name, value] of Object.entries(size)) root().style.setProperty(name, value, "important");
+    }
+    await frame();
+    const loaded = [document.fonts.ready, ...[...document.images].map((i) => i.decode().catch(() => {}))];
+    await Promise.race([Promise.all(loaded), wait(10000)]);
+    await frame();
+    frozen = true;
+    for (const animation of document.getAnimations()) {
+      try {
+        if (animation.effect?.getComputedTiming().endTime === Infinity) {
+          animation.pause();
+          animation.currentTime = 0;
+        } else {
+          animation.finish();
+        }
+      } catch {}
+    }
+    for (const svg of document.querySelectorAll("svg")) {
+      svg.pauseAnimations?.();
+      svg.setCurrentTime?.(0);
+    }
+    for (const video of document.querySelectorAll("video")) video.pause();
+    await frame();
+    await frame();
+    const found = [...root().children].flatMap(boxes);
+    if (!found.length) return null;
+    const edge = (i, pick) => pick(...found.map((b) => b[i]));
+    const [left, top] = [edge(0, Math.min), edge(1, Math.min)];
+    return [left + scrollX, top + scrollY, edge(2, Math.max) - left, edge(3, Math.max) - top];
+  };
+
+  window.__ponte = { problem, details, setProps, settle };
+})();

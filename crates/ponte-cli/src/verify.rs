@@ -53,7 +53,7 @@ pub struct VerifyArgs {
     json: bool,
 }
 
-fn parse_window(value: &str) -> std::result::Result<[u32; 2], String> {
+pub fn parse_window(value: &str) -> std::result::Result<[u32; 2], String> {
     let side = |s: &str| s.parse().ok().filter(|n| (1..=MAX_WINDOW as u32).contains(n));
     value
         .split_once('x')

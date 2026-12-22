@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
 use serde_json::{json, Value};
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_MESSAGE: usize = 256 << 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
@@ -141,7 +143,11 @@ impl Browser {
         stream.set_read_timeout(Some(CALL_TIMEOUT))?;
         stream.set_write_timeout(Some(CALL_TIMEOUT))?;
         let url = format!("ws://127.0.0.1:{port}{path}");
-        let (socket, _) = tungstenite::client(url, stream)
+        // Pictures come as one message.
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) = tungstenite::client::client_with_config(url, stream, Some(config))
             .map_err(|e| failed(format!("no connection to the browser: {e}")))?;
         Ok(Self {
             process,

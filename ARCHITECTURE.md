@@ -35,8 +35,13 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-layout
   │     ├── ponte-code
   │     └── ponte-core
-  ├── ponte-verify  (runs an installed Chromium browser and compares its boxes with the design)
+  ├── ponte-verify  (runs an installed Chromium browser: pictures, and its boxes compared with the design)
   │     ├── ponte-layout
+  │     └── ponte-core
+  ├── ponte-live    (Storybook on this machine: finds the story and props of a design component, and takes its picture)
+  │     ├── ponte-code
+  │     ├── ponte-fig
+  │     ├── ponte-verify
   │     └── ponte-core
   ├── ponte-render
   ├── ponte-layout
@@ -147,7 +152,7 @@ A checkpoint saves the current state of named files before something changes the
 - **Only local pages** are opened: `localhost`, loopback addresses and `file:///`. A page may still load what it asks for itself.
 - **Compared with** the geometry in the file, or with Ponte's CSS-Native layout (`--css-native`). Each box is compared relative to the nearest layer around it, so a shift is reported once, where it happens.
 - **Limits:** contents of instances are not compared. Text needs its font on this machine; the report counts layers without it. Legacy wrapped rows that need an inner element are counted, not built.
-- `tungstenite` (WebSocket) is only allowed in this crate. Tests that need a browser fail on CI if there is none, and are skipped with a message elsewhere.
+- `tungstenite` (WebSocket) and `data-encoding` are only allowed in this crate. Tests that need a browser fail on CI if there is none, and are skipped with a message elsewhere.
 
 ## Edits by an Agent (`ponte-agent`)
 
@@ -183,6 +188,19 @@ A checkpoint saves the current state of named files before something changes the
 - For others without a warning: set `PONTE_SIGN_IDENTITY` to a Developer ID certificate and `PONTE_NOTARY_PROFILE` to a stored `notarytool` profile. Both come from an Apple Developer account and stay in the keychain, not in the repository.
 - Double-clicking a design in the Finder does not open it: receiving that event takes `unsafe` code, which the workspace forbids.
 
+## Real Components (`ponte-live`)
+
+`ponte live` shows the team's own components from a Storybook on this machine. It only reads code.
+
+- **Where from:** `--from http://localhost:6006` (the default), or the folder that `storybook build` makes, which Ponte serves to its own browser on a loopback port. Storybook 7 or later. Ponte does not start Storybook.
+- **`ponte live stories`** lists its components and stories.
+- **`ponte live links design.fig`** finds the code for each component of the design with the rules of `ponte-code`, and picks a story and props for each combination of variant properties. Every other component has a reason: no similar name, no story, or stories that do not load. `--repo` or `--storybook` adds what only the source says, such as Figma links. Hidden layers do not count. One copy of each component is measured in the browser, and a size far from the design's is reported, because the same name can stand for different components.
+- **Suggestions:** `--write-links links.json` writes the most similar name for each component without a link to a new Code Connect file. It never replaces a file. The user corrects it and passes it with `--code-connect`; nothing is linked by likeness alone.
+- **Props** come from what Storybook knows about the component: `State=Focused` sets a switch such as `isFocused`, `Size=Large` one of the values of `size`, and a design's text the prop that holds it. English and Portuguese words are known. What has no counterpart is listed. Stories that draw themselves their own way are used last, because they may ignore props.
+- **`ponte live picture design.fig --node 12:34 -o button.png`** takes the picture, with the window as large as the design's screen, so breakpoints and `rem` match, and the component as wide as in the design. `--story`, `--prop`, `--window` and `--width` override this.
+- **Still pictures:** endless animations stop at their start and others at their end, intervals of a second or more never run, and fonts and images are loaded first. The background is transparent, and a margin leaves room for shadows and focus rings.
+- **Limits:** a component that draws outside Storybook's root, such as a dialog, is reported as empty. Props that are objects or functions keep the story's values.
+
 ## Pluggable Design System Providers (`ponte-code`)
 
 Ponte stays general-purpose by composing up to three optional Design System adapters plus optional Open Code Connect mappings into a single `DesignSystemWorkspace`:
@@ -195,7 +213,8 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 ### Perceptual Token Matching & Baseline-Safe Codegen
 
 - sRGB -> CIE Lab -> **CIEDE2000** (`delta_e_2000`) classifies observed colors into `ExactSemantic`, `CoreOnly`, `NearDrift` (`ΔE <= 3.0`), or `Untracked`, alongside dimension/opacity drift thresholds (`<= 2px`, `<= 0.05`).
-- Snippets follow the mapping that the `CSS-Native` solver assumes. How a layer is sized and placed depends on its parent, so the generator looks up neighboring layers. Sizes that hug or fill are left out, children outside the flow are positioned from their constraints, and components and top-level layers stand on their own. Tailwind classes use the steps that Tailwind 2 has, and arbitrary values (JIT mode) otherwise.
+- Snippets follow the mapping that the `CSS-Native` solver assumes. How a layer is sized and placed depends on its parent, so the generator looks up neighboring layers. Sizes that hug or fill are left out, children outside the flow are positioned from their constraints, and components and top-level layers stand on their own. Tailwind classes use the steps that Tailwind 2 has, then the project's own steps, and arbitrary values otherwise. Where the project's Tailwind has no JIT mode, those would do nothing, so they are left out and `layout_notes` names them.
+- The size of a `rem`, and how it changes with the window, come from `font-size` rules for the root element in the project's CSS, unless the design system states them.
 - Spacing that `gap` cannot express (the legacy baseline, or negative spacing) is a separate rule for the children, `child_css`. Wrapped rows give every child a right and bottom margin and take the same amount from the container's padding. `layout_notes` says when that needs an extra element, or when Tailwind has no matching class.
 - Grids are not translated: their children are positioned absolutely.
 - Code snippet generation enforces `PlatformRules.css_baseline`: when set to `legacy`, emitted CSS and Tailwind avoid `gap`, `row-gap`, `column-gap`, `inset`, `@layer`, `color-mix()`, and `:has()`, falling back to sibling margins / `space-x-*` / `space-y-*`, and reports clean trailing-zero-stripped `rem` values (e.g. `5.5rem`) with computed px at each `rootScale` viewport breakpoint.
@@ -228,5 +247,5 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3:** Live code portals, live real-code variations, AST sync-back to React/CSS.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components.
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

@@ -16,29 +16,12 @@ use ponte_core::{
 
 use crate::codegen::{css_dim_or_var, fmt_dim, trim_number, Snippet};
 use crate::matcher::match_dimension;
-use crate::workspace::DesignSystemWorkspace;
+use crate::tailwind::tw_space;
 
 /// Looks up layers of the document a node belongs to.
 pub type NodeLookup<'g, 'a> = &'g dyn Fn(&Guid) -> Option<&'a DesignNode>;
 
-/// The spacing scale of Tailwind 2, in quarters of a rem.
-const TAILWIND_SPACING: [f32; 34] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0,
-    16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0, 64.0, 72.0, 80.0, 96.0,
-];
-
 const AXES: [(&str, &str); 2] = [("width", "w"), ("height", "h")];
-
-/// `prefix` with a step of Tailwind's spacing scale, or an arbitrary value when no step fits.
-pub(crate) fn tw_space(prefix: &str, px: f32, ws: &DesignSystemWorkspace) -> String {
-    let root = ws.platform.root_font_size;
-    let step = px.abs() / if root > 0.0 { root } else { 16.0 } * 4.0;
-    match TAILWIND_SPACING.iter().find(|s| (**s - step).abs() < 0.01) {
-        Some(step) if px < 0.0 => format!("-{prefix}-{step}"),
-        Some(step) => format!("{prefix}-{step}"),
-        None => format!("{prefix}-[{}]", fmt_dim(px, ws)),
-    }
-}
 
 /// The layer that surrounds `node` in the generated markup. Components and top-level layers stand
 /// on their own.
@@ -555,6 +538,7 @@ mod tests {
     use ponte_core::{Matrix2D, TextStyle};
 
     use super::*;
+    use crate::workspace::DesignSystemWorkspace;
     use crate::codegen::{generate_node_snippets, NodeCodeSnippets};
 
     const HUG: &str = "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE";
