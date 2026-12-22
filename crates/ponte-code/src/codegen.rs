@@ -155,6 +155,12 @@ pub(crate) fn sanitize_css_var(var: &str) -> Option<String> {
 }
 
 fn escape_jsx_text(s: &str) -> String {
+    // JSX trims lines and collapses line breaks, but keeps a string expression as written.
+    let trimmed_away = s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
+    if trimmed_away || s.contains(['\n', '\r', '\t', '\u{2028}', '\u{2029}']) {
+        let literal = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+        return format!("{{{literal}}}");
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -192,15 +198,20 @@ fn escape_css_string(s: &str) -> String {
     out
 }
 
+/// Letters and digits of any script, with the accents that may follow a letter.
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c)
+}
+
 fn is_valid_jsx_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    chars.all(|c| is_name_char(c) || c == '_' || c == '$')
 }
 
 fn is_valid_jsx_prop_name(s: &str) -> bool {
@@ -222,16 +233,16 @@ fn sanitize_jsx_component_name(name: &str) -> String {
         return name.to_string();
     }
     let mut out = String::new();
-    for part in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for part in name.split(|c: char| !is_name_char(c)) {
         if part.is_empty() {
             continue;
         }
         let mut chars = part.chars();
         if let Some(first) = chars.next() {
-            if out.is_empty() && first.is_ascii_digit() {
+            if out.is_empty() && first.is_numeric() {
                 out.push('C');
             }
-            out.push(first.to_ascii_uppercase());
+            out.extend(first.to_uppercase());
             out.extend(chars);
         }
     }
@@ -602,5 +613,14 @@ mod tests {
 
         let jsx = sn.react_jsx.unwrap();
         assert!(jsx.contains("AT&amp;amp;T &lt;ok&gt;"), "jsx={jsx}");
+    }
+
+    #[test]
+    fn jsx_keeps_names_breaks_and_outer_spaces() {
+        assert_eq!(sanitize_jsx_component_name("Botão primário"), "BotãoPrimário");
+        assert_eq!(sanitize_jsx_component_name("Карточка"), "Карточка");
+        assert_eq!(sanitize_jsx_component_name("2 columns"), "C2Columns");
+        assert_eq!(escape_jsx_text("  a\n<b>"), "{\"  a\\n<b>\"}");
+        assert_eq!(escape_jsx_text("a  b"), "a  b");
     }
 }

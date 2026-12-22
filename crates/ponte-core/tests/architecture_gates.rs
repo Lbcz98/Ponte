@@ -4,6 +4,28 @@ use std::process::Command;
 
 use serde_json::Value;
 
+/// The settings under a `[header]` of a manifest, without comments and blank lines.
+fn section<'a>(manifest: &'a str, header: &str) -> Vec<&'a str> {
+    manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
+#[test]
+fn workspace_forbids_unsafe_code() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let manifest = std::fs::read_to_string(path).expect("failed to read workspace Cargo.toml");
+    assert!(
+        section(&manifest, "[workspace.lints.rust]").contains(&r#"unsafe_code = "forbid""#),
+        "the workspace must keep unsafe_code = \"forbid\""
+    );
+}
+
 #[test]
 fn crate_dependency_dag_and_third_party_boundaries() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -85,9 +107,10 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         let manifest_path = Path::new(pkg["manifest_path"].as_str().expect("missing manifest_path"));
         let manifest_text =
             std::fs::read_to_string(manifest_path).expect("failed to read crate Cargo.toml");
-        assert!(
-            manifest_text.contains("[lints]") && manifest_text.contains("workspace = true"),
-            "crate '{name}' must inherit workspace lints ([lints] workspace = true) in {}",
+        assert_eq!(
+            section(&manifest_text, "[lints]"),
+            ["workspace = true"],
+            "crate '{name}' must inherit workspace lints, and set none of its own, in {}",
             manifest_path.display()
         );
 

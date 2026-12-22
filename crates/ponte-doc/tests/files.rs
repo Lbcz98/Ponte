@@ -120,6 +120,34 @@ fn saving_never_replaces_an_unrelated_file() {
 }
 
 #[test]
+fn saving_never_replaces_changes_made_elsewhere() {
+    let dir = Folder::new("elsewhere");
+    let path = dir.path("mine.ponte");
+    edited(&dir.path("design.fig")).save(&path).unwrap();
+    let mut doc = open(&path).unwrap().document;
+    let theirs = fs::read_to_string(&path).unwrap() + "\n";
+    fs::write(&path, &theirs).unwrap();
+    assert!(doc.save(&path).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), theirs);
+    // Once the other version is out of the way, saving works again.
+    fs::remove_file(&path).unwrap();
+    doc.save(&path).unwrap();
+    doc.save(&path).unwrap();
+}
+
+#[test]
+fn numbers_that_do_not_fit_are_refused() {
+    let dir = Folder::new("range");
+    let path = dir.path("mine.ponte");
+    edited(&dir.path("design.fig")).save(&path).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("81.3"));
+    fs::write(&path, saved.replace("81.3", "1e39")).unwrap();
+    let error = open(&path).err().unwrap();
+    assert!(error.to_string().contains("out of range"), "{error}");
+}
+
+#[test]
 fn a_changed_design_must_be_named_explicitly() {
     let dir = Folder::new("changed");
     let path = dir.path("mine.ponte");

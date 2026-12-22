@@ -67,21 +67,20 @@ fn find_style_ref_name(doc: &FigDocument, node: &ponte_core::DesignNode, needle:
 }
 
 fn derive_default_mode_hint(doc: &FigDocument) -> Option<String> {
-    if let Some(m) = doc
+    let from_set = doc
         .variables
-        .by_guid
-        .values()
-        .find_map(|v| v.default_mode.as_deref().filter(|s| !s.is_empty()))
-    {
-        return Some(m.to_string());
+        .sets
+        .iter()
+        .find_map(|set| set.modes.iter().find(|m| !m.name.is_empty()));
+    if let Some(mode) = from_set {
+        return Some(mode.name.clone());
     }
     doc.variables
-        .sets
-        .first()?
-        .modes
-        .iter()
-        .find(|m| !m.name.is_empty())
-        .map(|m| m.name.clone())
+        .by_guid
+        .values()
+        .filter_map(|v| Some((v.guid, v.default_mode.as_deref().filter(|s| !s.is_empty())?)))
+        .min_by_key(|(guid, _)| *guid)
+        .map(|(_, mode)| mode.to_string())
 }
 
 /// Export a full offline `.fig` file directly into Chroma's `schemaVersion: 1` Evidence format.
@@ -120,12 +119,14 @@ pub fn export_chroma_evidence(doc: &FigDocument, source_id: &str) -> ChromaEvide
     };
 
     // 1. Declared Figma variables across all modes.
-    for var in doc.variables.by_guid.values() {
-        for (mode_name, raw_val) in &var.values_by_mode {
-            let resolved = match raw_val {
-                VariableValue::Alias { target } => doc.variables.resolve(target, Some(mode_name)),
-                other => Some(other.clone()),
-            };
+    // In GUID order: which value and locations a shared observation keeps must not vary by run.
+    let mut variables: Vec<_> = doc.variables.by_guid.values().collect();
+    variables.sort_by_key(|v| v.guid);
+    for var in variables {
+        for mode_name in var.values_by_mode.keys() {
+            // Resolving from the variable itself lets an alias cross into a collection that
+            // names its modes differently: the target then answers in its default mode.
+            let resolved = doc.variables.resolve(&var.guid, Some(mode_name));
             let loc = format!("var:{}", var.guid);
             match resolved {
                 Some(VariableValue::Color { value }) => {
@@ -579,5 +580,57 @@ mod tests {
             .observations
             .iter()
             .any(|o| o.category == "fontWeight" && o.value == "700"));
+    }
+
+    #[test]
+    fn aliases_cross_into_collections_with_other_modes() {
+        let mut vars = VariableTable::default();
+        for (id, mode, value) in [
+            (1, "Light", VariableValue::Alias { target: Guid::new(9, 2) }),
+            (2, "Value", VariableValue::Color { value: Color::new(1.0, 0.0, 0.0, 1.0) }),
+        ] {
+            let guid = Guid::new(9, id);
+            vars.by_guid.insert(
+                guid,
+                VariableDef {
+                    guid,
+                    name: format!("v{id}"),
+                    collection: None,
+                    resolved_type: Some("COLOR".into()),
+                    default_mode: Some(mode.into()),
+                    values_by_mode: BTreeMap::from([(mode.into(), value)]),
+                },
+            );
+        }
+        let doc = FigDocument {
+            path: "t.fig".into(),
+            meta: FigMeta {
+                file_name: None,
+                exported_at: None,
+            },
+            version: 110,
+            origin_file_key: None,
+            nodes: Vec::new(),
+            guid_to_idx: HashMap::new(),
+            blobs: Vec::new(),
+            pages: Vec::new(),
+            internal_canvas: None,
+            variables: vars,
+            media_stats: MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 0,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        };
+        let evidence = export_chroma_evidence(&doc, "test");
+        assert!(evidence
+            .observations
+            .iter()
+            .any(|o| o.name.as_deref() == Some("v1") && o.mode.as_deref() == Some("Light")));
     }
 }

@@ -2,6 +2,7 @@ pub mod adapters;
 mod box_model;
 pub mod code_connect;
 pub mod codegen;
+mod guard;
 pub mod matcher;
 pub mod resolver;
 pub mod workspace;

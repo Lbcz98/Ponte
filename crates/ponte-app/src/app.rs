@@ -131,7 +131,8 @@ impl PonteApp {
             }
         }
         let available_modes: Vec<String> = modes_set.into_iter().collect();
-        let selected_mode = available_modes.first().cloned();
+        // `None` shows each collection's own default mode.
+        let selected_mode = None;
 
         Self {
             doc,
@@ -514,6 +515,12 @@ impl PonteApp {
                     .selected_text(cur_mode)
                     .width(110.0)
                     .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut self.selected_mode, None, "default")
+                            .changed()
+                        {
+                            self.dirty = true;
+                        }
                         for m in self.available_modes.clone() {
                             if ui
                                 .selectable_value(&mut self.selected_mode, Some(m.clone()), m)
@@ -1086,7 +1093,12 @@ impl PonteApp {
             }
             let mut resolved_vars = Vec::new();
             for (field, vid) in &node.bound_variables {
-                if let Some(val) = self.doc.variables.resolve(vid, self.selected_mode.as_deref()) {
+                // A collection without the selected mode keeps showing its default.
+                let variables = &self.doc.variables;
+                let value = variables
+                    .resolve(vid, self.selected_mode.as_deref())
+                    .or_else(|| variables.resolve(vid, None));
+                if let Some(val) = value {
                     let formatted = match val {
                         VariableValue::Color { value } => value.to_hex_rgba(),
                         VariableValue::Float { value } => format!("{value:.2}"),

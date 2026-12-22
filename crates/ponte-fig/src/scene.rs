@@ -89,6 +89,15 @@ impl FigDocument {
 
         let t_index = Instant::now();
         let mut nodes = raw.nodes;
+        // One layer per GUID, the last one winning. Lookups go by GUID, so duplicates
+        // would give a layer several parents and make traversals factorial.
+        let mut seen = HashSet::with_capacity(nodes.len());
+        let mut is_last: Vec<bool> = nodes.iter().rev().map(|n| seen.insert(n.guid)).collect();
+        nodes.reverse();
+        let mut keep = is_last.drain(..);
+        nodes.retain(|_| keep.next() == Some(true));
+        nodes.reverse();
+        drop(keep);
         for n in &mut nodes {
             sanitize_node(n);
         }
@@ -187,15 +196,21 @@ impl FigDocument {
             })
             .map(|(i, _)| i)
             .collect();
-        let mut on_stack = vec![false; nodes.len()];
-        for root_idx in roots {
-            compute_abs_bounds(
-                &mut nodes,
-                &guid_to_idx,
-                root_idx,
-                Matrix2D::identity(),
-                0,
-                &mut on_stack,
+        let mut visited = vec![false; nodes.len()];
+        let mut stack: Vec<(usize, Matrix2D)> = roots
+            .into_iter()
+            .map(|idx| (idx, Matrix2D::identity()))
+            .collect();
+        while let Some((idx, parent_xf)) = stack.pop() {
+            if std::mem::replace(&mut visited[idx], true) {
+                continue;
+            }
+            let node = &mut nodes[idx];
+            let world = set_abs_bounds(node, parent_xf);
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter_map(|c| guid_to_idx.get(c).map(|&i| (i, world))),
             );
         }
 
@@ -206,38 +221,7 @@ impl FigDocument {
         let mut instances_count = 0usize;
         let mut instances_resolved_locally = 0usize;
         let mut instances_via_internal_canvas = 0usize;
-        let mut page_cache: HashMap<usize, bool> = HashMap::new();
-
-        let is_on_internal = |mut idx: usize,
-                              nodes: &[DesignNode],
-                              map: &HashMap<Guid, usize>,
-                              cache: &mut HashMap<usize, bool>|
-         -> bool {
-            let mut trail = Vec::new();
-            let mut result = false;
-            for _ in 0..64 {
-                if let Some(&cached) = cache.get(&idx) {
-                    result = cached;
-                    break;
-                }
-                trail.push(idx);
-                if nodes[idx].node_type == "CANVAS" {
-                    result = nodes[idx].name == "Internal Only Canvas";
-                    break;
-                }
-                if let Some(pg) = nodes[idx].parent
-                    && let Some(&pidx) = map.get(&pg)
-                {
-                    idx = pidx;
-                } else {
-                    break;
-                }
-            }
-            for t in trail {
-                cache.insert(t, result);
-            }
-            result
-        };
+        let mut canvases = HashMap::new();
 
         for n in &nodes {
             if n.style_type.is_some() {
@@ -255,7 +239,8 @@ impl FigDocument {
                     && let Some(&sidx) = guid_to_idx.get(&sid)
                 {
                     instances_resolved_locally += 1;
-                    if is_on_internal(sidx, &nodes, &guid_to_idx, &mut page_cache) {
+                    let page = canvas_of(&nodes, &guid_to_idx, sidx, &mut canvases);
+                    if page.is_some_and(|i| nodes[i].name == "Internal Only Canvas") {
                         instances_via_internal_canvas += 1;
                     }
                 }
@@ -306,7 +291,7 @@ impl FigDocument {
     pub fn parent_world_transform(&self, guid: &Guid) -> Matrix2D {
         let mut world = Matrix2D::identity();
         let mut cur = self.get_node(guid).and_then(|n| n.parent);
-        for _ in 0..256 {
+        for _ in 0..self.nodes.len() {
             let Some(node) = cur.and_then(|g| self.get_node(&g)) else {
                 break;
             };
@@ -331,11 +316,7 @@ impl FigDocument {
                 continue;
             }
             let node = &mut self.nodes[idx];
-            let world = match node.node_type.as_str() {
-                "CANVAS" | "DOCUMENT" => Matrix2D::identity(),
-                _ => parent_xf.multiply(node.transform),
-            };
-            node.abs_bounds = world.transform_rect(node.width, node.height);
+            let world = set_abs_bounds(node, parent_xf);
             stack.extend(node.children.iter().map(|c| (*c, world)));
         }
     }
@@ -345,18 +326,9 @@ impl FigDocument {
     }
 
     pub fn page_of(&self, guid: &Guid) -> Option<&str> {
-        let mut cur = self.get_node(guid)?;
-        for _ in 0..256 {
-            if cur.node_type == "CANVAS" {
-                return Some(cur.name.as_str());
-            }
-            let pg = cur.parent?;
-            if pg == cur.guid {
-                return None;
-            }
-            cur = self.get_node(&pg)?;
-        }
-        None
+        let idx = *self.guid_to_idx.get(guid)?;
+        let page = canvas_of(&self.nodes, &self.guid_to_idx, idx, &mut HashMap::new())?;
+        Some(self.nodes[page].name.as_str())
     }
 
     pub fn style_name(&self, guid: &Guid) -> Option<&str> {
@@ -480,18 +452,21 @@ impl FigDocument {
         let pf = page_filter.map(|s| s.to_ascii_lowercase());
 
         let mut results = Vec::new();
-        for node in &self.nodes {
+        let mut canvases = HashMap::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
             if let Some(ref want_type) = nt
                 && node.node_type != *want_type
             {
                 continue;
             }
+            let page_name = canvas_of(&self.nodes, &self.guid_to_idx, idx, &mut canvases)
+                .map(|i| self.nodes[i].name.as_str());
             if let Some(ref page_q) = pf {
-                let page_name = self.page_of(&node.guid).unwrap_or("");
+                let page_name = page_name.unwrap_or("");
                 if !page_name.to_ascii_lowercase().contains(page_q) {
                     continue;
                 }
-            } else if self.page_of(&node.guid) == Some("Internal Only Canvas") {
+            } else if page_name == Some("Internal Only Canvas") {
                 continue;
             }
             if let Some(ref qq) = q {
@@ -552,6 +527,34 @@ impl FigDocument {
     }
 }
 
+/// The page holding a layer. `cache` keeps a scan over every layer linear.
+fn canvas_of(
+    nodes: &[DesignNode],
+    guid_to_idx: &HashMap<Guid, usize>,
+    mut idx: usize,
+    cache: &mut HashMap<usize, Option<usize>>,
+) -> Option<usize> {
+    let mut trail = Vec::new();
+    let mut page = None;
+    while trail.len() <= nodes.len() {
+        if let Some(&cached) = cache.get(&idx) {
+            page = cached;
+            break;
+        }
+        trail.push(idx);
+        if nodes[idx].node_type == "CANVAS" {
+            page = Some(idx);
+            break;
+        }
+        match nodes[idx].parent.and_then(|p| guid_to_idx.get(&p)) {
+            Some(&parent) if parent != idx => idx = parent,
+            _ => break,
+        }
+    }
+    cache.extend(trail.into_iter().map(|t| (t, page)));
+    page
+}
+
 fn sanitize_color(c: &mut ponte_core::Color) {
     let f = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     c.r = f(c.r);
@@ -568,9 +571,10 @@ fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
                 sanitize_color(color);
                 *opacity = f_op(*opacity);
             }
-            ponte_core::Paint::GradientLinear { stops, opacity, .. }
-            | ponte_core::Paint::GradientRadial { stops, opacity, .. }
-            | ponte_core::Paint::GradientAngular { stops, opacity, .. } => {
+            ponte_core::Paint::GradientLinear { stops, opacity, transform, .. }
+            | ponte_core::Paint::GradientRadial { stops, opacity, transform, .. }
+            | ponte_core::Paint::GradientAngular { stops, opacity, transform, .. } => {
+                *transform = transform.filter(|m| is_finite_matrix(*m));
                 *opacity = f_op(*opacity);
                 for s in stops {
                     sanitize_color(&mut s.color);
@@ -605,14 +609,7 @@ pub fn sanitize_node(node: &mut DesignNode) {
     node.corner_radii.top_right = nonneg(node.corner_radii.top_right);
     node.corner_radii.bottom_right = nonneg(node.corner_radii.bottom_right);
     node.corner_radii.bottom_left = nonneg(node.corner_radii.bottom_left);
-    let m = node.transform;
-    if !m.m00.is_finite()
-        || !m.m01.is_finite()
-        || !m.m02.is_finite()
-        || !m.m10.is_finite()
-        || !m.m11.is_finite()
-        || !m.m12.is_finite()
-    {
+    if !is_finite_matrix(node.transform) {
         node.transform = Matrix2D::identity();
     }
     if let Some(ref mut al) = node.auto_layout {
@@ -639,31 +636,82 @@ pub fn sanitize_node(node: &mut DesignNode) {
     }
     sanitize_paints(&mut node.fills);
     sanitize_paints(&mut node.strokes);
-}
-
-fn compute_abs_bounds(
-    nodes: &mut [DesignNode],
-    guid_to_idx: &HashMap<Guid, usize>,
-    idx: usize,
-    parent_xf: Matrix2D,
-    depth: usize,
-    on_stack: &mut [bool],
-) {
-    if depth > 256 || on_stack[idx] {
-        return;
+    sanitize_effects(&mut node.effects);
+    if let Some(style) = &mut node.text_style {
+        for v in [&mut style.font_size, &mut style.line_height_px] {
+            *v = v.filter(|x| x.is_finite() && *x > 0.0);
+        }
+        style.letter_spacing = style.letter_spacing.filter(|x| x.is_finite());
     }
-    on_stack[idx] = true;
-    let world_xf = if nodes[idx].node_type == "CANVAS" || nodes[idx].node_type == "DOCUMENT" {
-        Matrix2D::identity()
-    } else {
-        parent_xf.multiply(nodes[idx].transform)
-    };
-    nodes[idx].abs_bounds = world_xf.transform_rect(nodes[idx].width, nodes[idx].height);
-    let children = nodes[idx].children.clone();
-    for cg in children {
-        if let Some(&cidx) = guid_to_idx.get(&cg) {
-            compute_abs_bounds(nodes, guid_to_idx, cidx, world_xf, depth + 1, on_stack);
+    sanitize_glyphs(&mut node.derived_glyphs);
+    if let Some(vn) = &mut node.vector_network {
+        vn.normalized_width = nonneg(vn.normalized_width);
+        vn.normalized_height = nonneg(vn.normalized_height);
+    }
+    for o in node
+        .symbol_overrides
+        .iter_mut()
+        .chain(&mut node.derived_symbol_data)
+    {
+        o.opacity = o.opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        o.width = o.width.filter(|v| v.is_finite()).map(|v| v.max(0.0));
+        o.height = o.height.filter(|v| v.is_finite()).map(|v| v.max(0.0));
+        o.transform = o.transform.filter(|m| is_finite_matrix(*m));
+        for paints in [&mut o.fills, &mut o.strokes].into_iter().flatten() {
+            sanitize_paints(paints);
+        }
+        if let Some(glyphs) = &mut o.derived_glyphs {
+            sanitize_glyphs(glyphs);
         }
     }
-    on_stack[idx] = false;
+}
+
+fn is_finite_matrix(m: Matrix2D) -> bool {
+    [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12]
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+fn sanitize_effects(effects: &mut [ponte_core::Effect]) {
+    use ponte_core::Effect;
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let nonneg = |v: f32| finite(v).max(0.0);
+    for effect in effects {
+        match effect {
+            Effect::DropShadow { color, offset_x, offset_y, radius, spread, .. }
+            | Effect::InnerShadow { color, offset_x, offset_y, radius, spread, .. } => {
+                if let Some(c) = color {
+                    sanitize_color(c);
+                }
+                *offset_x = finite(*offset_x);
+                *offset_y = finite(*offset_y);
+                *radius = nonneg(*radius);
+                *spread = finite(*spread);
+            }
+            Effect::LayerBlur { radius, .. } | Effect::BackgroundBlur { radius, .. } => {
+                *radius = nonneg(*radius);
+            }
+            Effect::Other { .. } => {}
+        }
+    }
+}
+
+fn sanitize_glyphs(glyphs: &mut [ponte_core::GlyphRun]) {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    for g in glyphs {
+        g.x = finite(g.x);
+        g.y = finite(g.y);
+        g.font_size = finite(g.font_size).max(0.0);
+        g.rotation = finite(g.rotation);
+    }
+}
+
+/// Set `abs_bounds` from the parent's transform and return this node's own.
+fn set_abs_bounds(node: &mut DesignNode, parent_xf: Matrix2D) -> Matrix2D {
+    let world = match node.node_type.as_str() {
+        "CANVAS" | "DOCUMENT" => Matrix2D::identity(),
+        _ => parent_xf.multiply(node.transform),
+    };
+    node.abs_bounds = world.transform_rect(node.width, node.height);
+    world
 }

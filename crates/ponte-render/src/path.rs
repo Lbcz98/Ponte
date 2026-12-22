@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
 use ponte_core::{DesignNode, GeometryRef};
 use ponte_fig::{decode_vector_network_blob, FigDocument, VectorNetwork, VnSegment};
 use skia_safe::{Path, PathBuilder, PathFillType, RRect, Rect, Vector};
@@ -75,6 +78,62 @@ pub fn commands_blob_to_path(blob: &[u8]) -> Option<Path> {
     Some(pb.detach())
 }
 
+/// Blobs decoded during one render. Many layers, and many references in one
+/// layer, can point at the same blob.
+#[derive(Default)]
+pub struct GeometryCache {
+    paths: HashMap<u32, Option<Path>>,
+    networks: HashMap<u32, Option<Rc<VectorNetwork>>>,
+}
+
+impl GeometryCache {
+    fn path(&mut self, doc: &FigDocument, blob_index: u32) -> Option<Path> {
+        self.paths
+            .entry(blob_index)
+            .or_insert_with(|| {
+                doc.blobs
+                    .get(blob_index as usize)
+                    .and_then(|blob| commands_blob_to_path(blob))
+            })
+            .clone()
+    }
+
+    fn network(&mut self, doc: &FigDocument, blob_index: u32) -> Option<Rc<VectorNetwork>> {
+        self.networks
+            .entry(blob_index)
+            .or_insert_with(|| {
+                doc.blobs
+                    .get(blob_index as usize)
+                    .and_then(|blob| decode_vector_network_blob(blob).ok())
+                    .map(Rc::new)
+            })
+            .clone()
+    }
+
+    /// The paths behind `refs`, each listed once, and the number that cannot be read.
+    pub fn paths(&mut self, doc: &FigDocument, refs: &[GeometryRef]) -> (Vec<Path>, usize) {
+        let mut seen = HashSet::new();
+        let (mut paths, mut unreadable) = (Vec::new(), 0);
+        for g in refs {
+            if !seen.insert((g.blob_index, g.winding_nonzero)) {
+                continue;
+            }
+            match self.path(doc, g.blob_index) {
+                Some(mut p) => {
+                    p.set_fill_type(if g.winding_nonzero {
+                        PathFillType::Winding
+                    } else {
+                        PathFillType::EvenOdd
+                    });
+                    paths.push(p);
+                }
+                None => unreadable += 1,
+            }
+        }
+        (paths, unreadable)
+    }
+}
+
 fn emit_vn_segment(
     pb: &mut PathBuilder,
     net: &VectorNetwork,
@@ -119,9 +178,19 @@ pub fn vector_network_to_paths(
     target_w: f32,
     target_h: f32,
 ) -> Vec<(Path, bool)> {
-    let Ok(net) = decode_vector_network_blob(blob) else {
-        return Vec::new();
-    };
+    match decode_vector_network_blob(blob) {
+        Ok(net) => network_to_paths(&net, norm_w, norm_h, target_w, target_h),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn network_to_paths(
+    net: &VectorNetwork,
+    norm_w: f32,
+    norm_h: f32,
+    target_w: f32,
+    target_h: f32,
+) -> Vec<(Path, bool)> {
     let sx = if norm_w > 1e-4 && target_w > 0.0 {
         target_w / norm_w
     } else {
@@ -139,7 +208,7 @@ pub fn vector_network_to_paths(
         for seg in &net.segments {
             if let Some(a) = net.vertices.get(seg.start) {
                 pb.move_to((a.x * sx, a.y * sy));
-                emit_vn_segment(&mut pb, &net, seg, false, sx, sy);
+                emit_vn_segment(&mut pb, net, seg, false, sx, sy);
                 any = true;
             }
         }
@@ -184,10 +253,10 @@ pub fn vector_network_to_paths(
                     continue;
                 };
                 if seg.start == cur_v {
-                    emit_vn_segment(&mut pb, &net, seg, false, sx, sy);
+                    emit_vn_segment(&mut pb, net, seg, false, sx, sy);
                     cur_v = seg.end;
                 } else {
-                    emit_vn_segment(&mut pb, &net, seg, true, sx, sy);
+                    emit_vn_segment(&mut pb, net, seg, true, sx, sy);
                     cur_v = seg.start;
                 }
             }
@@ -214,39 +283,23 @@ pub fn node_fill_paths(
     w: f32,
     h: f32,
     fill_geo: &[GeometryRef],
+    cache: &mut GeometryCache,
 ) -> Vec<Path> {
     if !fill_geo.is_empty() {
-        let mut paths = Vec::new();
-        for g in fill_geo {
-            if let Some(blob) = doc.blobs.get(g.blob_index as usize)
-                && let Some(mut p) = commands_blob_to_path(blob)
-            {
-                p.set_fill_type(if g.winding_nonzero {
-                    PathFillType::Winding
-                } else {
-                    PathFillType::EvenOdd
-                });
-                paths.push(p);
-            }
-        }
+        let (paths, _) = cache.paths(doc, fill_geo);
         if !paths.is_empty() {
             return paths;
         }
     }
 
     if let Some(vn) = node.vector_network
-        && let Some(blob) = doc.blobs.get(vn.blob_index as usize)
+        && let Some(net) = cache.network(doc, vn.blob_index)
     {
-        let paths: Vec<Path> = vector_network_to_paths(
-            blob,
-            vn.normalized_width,
-            vn.normalized_height,
-            w,
-            h,
-        )
-        .into_iter()
-        .map(|(p, _)| p)
-        .collect();
+        let paths: Vec<Path> =
+            network_to_paths(&net, vn.normalized_width, vn.normalized_height, w, h)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
         if !paths.is_empty() {
             return paths;
         }

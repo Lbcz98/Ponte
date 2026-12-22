@@ -213,22 +213,22 @@ impl FigArchive {
         MediaStats {
             images_total: self.images.len(),
             images_referenced: img_refs.len(),
-            images_total_bytes: self.images.values().map(|e| e.size_bytes).sum(),
+            images_total_bytes: self.images.values().map(|e| e.size_bytes).fold(0, u64::saturating_add),
             images_referenced_bytes: self
                 .images
                 .iter()
                 .filter(|(k, _)| img_refs.contains(k.as_str()))
                 .map(|(_, e)| e.size_bytes)
-                .sum(),
+                .fold(0, u64::saturating_add),
             videos_total: self.videos.len(),
             videos_referenced: vid_refs.len(),
-            videos_total_bytes: self.videos.values().map(|e| e.size_bytes).sum(),
+            videos_total_bytes: self.videos.values().map(|e| e.size_bytes).fold(0, u64::saturating_add),
             videos_referenced_bytes: self
                 .videos
                 .iter()
                 .filter(|(k, _)| vid_refs.contains(k.as_str()))
                 .map(|(_, e)| e.size_bytes)
-                .sum(),
+                .fold(0, u64::saturating_add),
         }
     }
 }

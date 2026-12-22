@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -191,7 +192,7 @@ impl Document {
             });
         }
 
-        let saved = read(path)?;
+        let (saved, on_disk) = read(path)?;
         let (source, expected) = match fig {
             Some(fig) => (fig.to_path_buf(), None),
             None => {
@@ -223,6 +224,7 @@ impl Document {
         }
         document.refresh_layers(touched);
         document.path = Some(path.to_path_buf());
+        document.on_disk = Some(on_disk);
         Ok(Opened {
             document,
             archive,
@@ -231,7 +233,7 @@ impl Document {
     }
 
     /// Save to `path`, which must end in `.ponte`. An existing file is only replaced when the
-    /// document was opened from it or saved to it before.
+    /// document was opened from it or saved to it before, and nobody changed it since.
     pub fn save(&mut self, path: &Path) -> Result<()> {
         if !is_document(path) {
             return Err(PonteError::InvalidArgument(format!(
@@ -239,11 +241,20 @@ impl Document {
                 path.display()
             )));
         }
-        if self.path.as_deref() != Some(path) && fs::symlink_metadata(path).is_ok() {
-            return Err(PonteError::InvalidArgument(format!(
-                "{} already exists",
-                path.display()
-            )));
+        if self.path.as_deref() != Some(path) {
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(PonteError::InvalidArgument(format!(
+                    "{} already exists",
+                    path.display()
+                )));
+            }
+        } else if fs::symlink_metadata(path).is_ok()
+            && Some(fingerprint(&read_text(path)?)) != self.on_disk
+        {
+            return Err(invalid(
+                path,
+                "the file changed on disk; move it aside to save, or open it again",
+            ));
         }
         let source = self
             .source
@@ -272,6 +283,7 @@ impl Document {
         text.push('\n');
         replace_file(path, text.as_bytes())?;
         self.path = Some(path.to_path_buf());
+        self.on_disk = Some(fingerprint(&text));
         self.mark_saved();
         Ok(())
     }
@@ -312,7 +324,12 @@ fn open_source(
     Ok((document, archive))
 }
 
-fn read(path: &Path) -> Result<SavedDocument> {
+/// Tells whether a file still holds what was last read from or written to it.
+fn fingerprint(text: &str) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+}
+
+fn read_text(path: &Path) -> Result<String> {
     let mut text = String::new();
     File::open(path)?
         .take(MAX_FILE_BYTES + 1)
@@ -323,6 +340,25 @@ fn read(path: &Path) -> Result<SavedDocument> {
             path.display()
         )));
     }
+    Ok(text)
+}
+
+/// Every number is read into an `f32` or smaller. One that does not fit would turn into infinity
+/// and then silently into zero.
+fn check_numbers(value: &serde_json::Value) -> std::result::Result<(), String> {
+    use serde_json::Value;
+    match value {
+        Value::Number(n) if n.as_f64().is_some_and(|v| !(v as f32).is_finite()) => {
+            Err(format!("the number {n} is out of range"))
+        }
+        Value::Array(items) => items.iter().try_for_each(check_numbers),
+        Value::Object(fields) => fields.values().try_for_each(check_numbers),
+        _ => Ok(()),
+    }
+}
+
+fn read(path: &Path) -> Result<(SavedDocument, u64)> {
+    let text = read_text(path)?;
     let header: Header = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
     if header.format != FORMAT {
         return Err(invalid(path, "not a Ponte document"));
@@ -333,7 +369,10 @@ fn read(path: &Path) -> Result<SavedDocument> {
             format!("version {} needs a newer Ponte", header.version),
         ));
     }
-    serde_json::from_str(&text).map_err(|e| invalid(path, e))
+    let value = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+    check_numbers(&value).map_err(|why| invalid(path, why))?;
+    let saved = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+    Ok((saved, fingerprint(&text)))
 }
 
 /// `target` as seen from the directory of `document`. Absolute if they share no root.

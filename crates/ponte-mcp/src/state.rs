@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +37,9 @@ impl McpState {
         mut allowed_diff_dirs: Vec<PathBuf>,
     ) -> Arc<Self> {
         let export_dir = export_dir.unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("ponte-exports-{}", std::process::id()))
+            // Not guessable, so no other user of a shared temp folder can create it first.
+            let random = RandomState::new().hash_one(std::process::id());
+            std::env::temp_dir().join(format!("ponte-exports-{random:016x}"))
         });
         if allowed_diff_dirs.is_empty()
             && let Some(parent) = Path::new(&doc.path).parent()

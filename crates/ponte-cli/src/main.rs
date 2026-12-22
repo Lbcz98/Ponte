@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -450,6 +450,38 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
     Ok(())
 }
 
+/// An output path must not name the input, under this or another name.
+fn refuse_overwriting_input(input: &Path, out: &Path) -> Result<()> {
+    let linked = |a: &fs::Metadata, b: &fs::Metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (a, b);
+            false
+        }
+    };
+    let same = input == out
+        || matches!(
+            (fs::canonicalize(input), fs::canonicalize(out)),
+            (Ok(a), Ok(b)) if a == b
+        )
+        || matches!(
+            (fs::metadata(input), fs::metadata(out)),
+            (Ok(a), Ok(b)) if linked(&a, &b)
+        );
+    if same {
+        return Err(PonteError::InvalidArgument(format!(
+            "Refusing to overwrite input .fig file '{}'",
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -616,16 +648,7 @@ async fn run() -> Result<()> {
                 }
                 let background =
                     parse_color(&bg).ok_or_else(|| PonteError::InvalidColor(bg.clone()))?;
-                let same_file = match (fs::canonicalize(&file), fs::canonicalize(&out)) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => file == out,
-                };
-                if same_file {
-                    return Err(PonteError::InvalidArgument(format!(
-                        "Refusing to overwrite input .fig file '{}'",
-                        file.display()
-                    )));
-                }
+                refuse_overwriting_input(&file, &out)?;
                 let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
                 let g: Guid = guid.parse()?;
                 let mut cache = ImageCache::new();
@@ -681,6 +704,7 @@ async fn run() -> Result<()> {
                 let g: Guid = guid.parse()?;
                 let svg = export_node_svg(&doc, &g)?;
                 if let Some(path) = out {
+                    refuse_overwriting_input(&file, &path)?;
                     fs::write(&path, &svg)?;
                     println!("Saved SVG ({} bytes) to {}", svg.len(), path.display());
                 } else {
@@ -692,6 +716,7 @@ async fn run() -> Result<()> {
                 let ev = export_chroma_evidence(&doc, &id);
                 let text = serde_json::to_string_pretty(&ev)?;
                 if let Some(path) = out {
+                    refuse_overwriting_input(&file, &path)?;
                     fs::write(&path, &text)?;
                     println!(
                         "Exported {} observations ({} text styles, {} fonts) to {}",
@@ -859,4 +884,31 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_never_replaces_the_input_under_any_name() {
+        let dir = std::env::temp_dir().join(format!("ponte-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let input = dir.join("design.fig");
+        fs::write(&input, "design").unwrap();
+        let hard = dir.join("hard.svg");
+        fs::hard_link(&input, &hard).unwrap();
+        let mut outputs = vec![input.clone(), dir.join("sub/../design.fig"), hard];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&input, dir.join("soft.svg")).unwrap();
+            outputs.push(dir.join("soft.svg"));
+        }
+        for out in outputs {
+            assert!(refuse_overwriting_input(&input, &out).is_err(), "{}", out.display());
+        }
+        assert!(refuse_overwriting_input(&input, &dir.join("design.svg")).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

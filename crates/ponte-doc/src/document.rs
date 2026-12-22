@@ -40,10 +40,15 @@ pub struct Document {
     measurer: Box<dyn TextMeasurer>,
     /// Edited layers as they are in the `.fig`.
     pub(crate) base: HashMap<Guid, DesignNode>,
+    /// The layers in `base` that belong to a component, so finding them does not mean a walk over
+    /// every edited layer.
+    component_edits: Vec<Guid>,
     /// Saved edits for layers that the current `.fig` does not have.
     pub(crate) orphans: BTreeMap<Guid, NodePatch>,
     pub(crate) source: Option<Source>,
     pub(crate) path: Option<PathBuf>,
+    /// Fingerprint of the `.ponte` file as this document last read or wrote it.
+    pub(crate) on_disk: Option<u64>,
     scaled: ScaledBlobs,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -68,9 +73,11 @@ impl Document {
             fig,
             measurer,
             base: HashMap::new(),
+            component_edits: Vec::new(),
             orphans: BTreeMap::new(),
             source: None,
             path: None,
+            on_disk: None,
             scaled: ScaledBlobs::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -324,9 +331,9 @@ impl Document {
     }
 
     fn edited_component_layers(&self) -> EditedLayers<'_> {
-        self.base
-            .values()
-            .filter(|n| self.is_in_component(n.guid))
+        self.component_edits
+            .iter()
+            .filter_map(|g| self.base.get(g))
             .map(|n| (child_override_id(n), n))
             .collect()
     }
@@ -371,9 +378,14 @@ impl Document {
     /// Mutable access to a layer. Remembers the original the first time.
     pub(crate) fn node_mut(&mut self, guid: Guid) -> Option<&mut DesignNode> {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
-        let node = &mut self.fig.nodes[idx];
-        self.base.entry(guid).or_insert_with(|| node.clone());
-        Some(node)
+        if !self.base.contains_key(&guid) {
+            self.base.insert(guid, self.fig.nodes[idx].clone());
+            // Edits never move a layer to another parent, so this stays true.
+            if self.is_in_component(guid) {
+                self.component_edits.push(guid);
+            }
+        }
+        Some(&mut self.fig.nodes[idx])
     }
 
     /// Outermost layer that contains `guid`.

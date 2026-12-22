@@ -20,12 +20,40 @@ fn clamp_limit(raw: Option<u64>, default: usize) -> usize {
     raw.map(|v| v as usize).unwrap_or(default).clamp(1, MAX_TOOL_LIMIT)
 }
 
+/// Exports never replace a design: not the open one, and not any other `.fig` or `.ponte`.
+fn refuse_design_target(target: &Path, design: &Path) -> Result<()> {
+    let is_design = target.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("fig") || e.eq_ignore_ascii_case("ponte")
+    }) || matches!(
+        (fs::canonicalize(target), fs::canonicalize(design)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if is_design {
+        return Err(PonteError::InvalidArgument(format!(
+            "out_path must not replace a design file: '{}'",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Creates `export_dir` readable by its owner only.
+fn create_export_dir(export_dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(export_dir)?;
+    Ok(())
+}
+
 fn resolve_safe_export_path(
     export_dir: &Path,
+    design: &Path,
     requested: Option<&str>,
     default_filename: &str,
 ) -> Result<PathBuf> {
-    fs::create_dir_all(export_dir)?;
+    create_export_dir(export_dir)?;
     let root = export_dir.canonicalize()?;
 
     let candidate = match requested {
@@ -84,6 +112,7 @@ fn resolve_safe_export_path(
     let file_name = candidate.file_name().ok_or_else(|| {
         PonteError::InvalidArgument("out_path must specify a file name".into())
     })?;
+    refuse_design_target(&candidate, design)?;
     Ok(canon_parent.join(file_name))
 }
 
@@ -401,6 +430,7 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
         } else {
             Some(resolve_safe_export_path(
                 &state.export_dir,
+                Path::new(&state.doc.path),
                 out_path,
                 &format!("ponte-render-{}-{}.png", guid.session_id, guid.local_id),
             )?)
@@ -802,8 +832,9 @@ fn call_tool_inner(
             }
 
             let mut out = json!({});
+            let mut truncated = false;
             if source == "all" || source == "figma" {
-                let fig_vars: Vec<Value> = state
+                let mut matching: Vec<_> = state
                     .doc
                     .variables
                     .by_guid
@@ -813,6 +844,12 @@ fn call_tool_inner(
                             .as_ref()
                             .is_none_or(|q| v.name.to_ascii_lowercase().contains(q))
                     })
+                    .collect();
+                matching.sort_by_key(|v| (&v.collection, &v.name, v.guid.session_id, v.guid.local_id));
+                truncated |= matching.len() > limit;
+                out["figma_variables_total"] = json!(matching.len());
+                let fig_vars: Vec<Value> = matching
+                    .into_iter()
                     .take(limit)
                     .map(|v| {
                         json!({
@@ -826,7 +863,7 @@ fn call_tool_inner(
                 out["figma_variables"] = Value::Array(fig_vars);
             }
             if source == "all" || source == "ds" {
-                let ds_toks: Vec<Value> = state
+                let matching: Vec<_> = state
                     .ds
                     .tokens
                     .iter()
@@ -836,6 +873,11 @@ fn call_tool_inner(
                                 || t.value.to_ascii_lowercase().contains(q)
                         })
                     })
+                    .collect();
+                truncated |= matching.len() > limit;
+                out["ds_tokens_total"] = json!(matching.len());
+                let ds_toks: Vec<Value> = matching
+                    .into_iter()
                     .take(limit)
                     .map(|t| {
                         json!({
@@ -849,6 +891,7 @@ fn call_tool_inner(
                     .collect();
                 out["ds_tokens"] = Value::Array(ds_toks);
             }
+            out["truncated"] = json!(truncated);
             Ok(serde_json::to_string_pretty(&out)?)
         }
         "ponte_resolve_components" => {
@@ -938,6 +981,7 @@ fn call_tool_inner(
                     if out_path.is_some() {
                         let target = resolve_safe_export_path(
                             &state.export_dir,
+                            Path::new(&state.doc.path),
                             out_path,
                             &format!("ponte-{}-{}.svg", guid.session_id, guid.local_id),
                         )?;
@@ -976,6 +1020,7 @@ fn call_tool_inner(
                         .extract_media(&hash)?;
                     let target = resolve_safe_export_path(
                         &state.export_dir,
+                        Path::new(&state.doc.path),
                         out_path,
                         &format!("ponte-{hash}.bin"),
                     )?;
@@ -1059,12 +1104,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let ok = resolve_safe_export_path(&dir, Some("out.png"), "default.png").unwrap();
+        let ok = resolve_safe_export_path(&dir, Path::new("open.fig"), Some("out.png"), "default.png").unwrap();
         assert!(ok.ends_with("out.png"));
         assert!(ok.starts_with(dir.canonicalize().unwrap()));
 
-        assert!(resolve_safe_export_path(&dir, Some("../escape.png"), "default.png").is_err());
-        assert!(resolve_safe_export_path(&dir, Some("/etc/passwd"), "default.png").is_err());
+        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), Some("../escape.png"), "default.png").is_err());
+        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), Some("/etc/passwd"), "default.png").is_err());
+
+        for name in ["other.fig", "work.PONTE"] {
+            let path = Path::new("open.fig");
+            assert!(resolve_safe_export_path(&dir, path, Some(name), "default.png").is_err());
+        }
+        // The open design is protected whatever its name is.
+        let design = dir.join("design.bin");
+        fs::write(&design, b"design").unwrap();
+        assert!(resolve_safe_export_path(&dir, &design, Some("design.bin"), "x.png").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
