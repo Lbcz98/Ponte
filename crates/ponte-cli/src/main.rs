@@ -11,7 +11,7 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    Color, DesignNode, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
+    Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
 };
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
@@ -19,8 +19,8 @@ use ponte_fig::{
 use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
-use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
-use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
+use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpOptions, McpState};
+use ponte_render::{font_installed, render_node_to_png, text_fit, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -54,8 +54,13 @@ enum Commands {
     },
     /// Start the unlimited local MCP server (stdio by default, or --http)
     Mcp {
+        /// A .fig design, or a .ponte document to read with its edits.
         #[arg(long)]
         fig: PathBuf,
+        /// Let the agent propose and apply design edits, kept in this .ponte file. It is created
+        /// when needed, and the .fig is never changed. Without this, the server only reads.
+        #[arg(long, value_name = "FILE.ponte")]
+        edits: Option<PathBuf>,
         #[arg(long = "lib")]
         libs: Vec<PathBuf>,
         #[command(flatten)]
@@ -362,19 +367,6 @@ fn lint_layers(
         backdrop,
         ..GeometryOptions::default()
     };
-    // Another font would report text that fits in the real one.
-    let mut fit = |node: &DesignNode, width: f32| {
-        let (text, style) = (node.text.as_deref()?, node.text_style.as_ref()?);
-        if !font_installed(style) {
-            return None;
-        }
-        // Figma and Skia round glyph widths differently.
-        let mut needed = SkiaTextMeasurer.measure(text, style, Some(width + 1.0));
-        if needed.width <= width + 1.0 {
-            needed.width = needed.width.min(width);
-        }
-        Some(needed)
-    };
     let mut findings = Vec::new();
     for root in roots {
         let solved = css_native.then(|| {
@@ -386,7 +378,7 @@ fn lint_layers(
             |g| doc.get_node(g),
             solved.as_ref(),
             &options,
-            &mut fit,
+            &mut text_fit,
         ));
     }
     Ok(findings)
@@ -1009,20 +1001,21 @@ async fn run() -> Result<()> {
             ds,
             http,
             export_dir,
+            edits,
         } => {
-            let (doc, archive) = FigDocument::open_with_archive(&fig)?;
-            let lib_idx = load_libs(&libs)?;
-            let ws = load_ds(&ds)?;
-            eprintln!(
-                "ponte-mcp ready: {} ({} nodes, opened in {} ms), {} lib symbols, {} DS tokens, {} DS components",
-                doc.meta.file_name.as_deref().unwrap_or(&doc.path),
-                doc.nodes.len(),
-                doc.load_timings.total_ms,
-                lib_idx.symbol_count(),
-                ws.tokens.len(),
-                ws.components.len()
-            );
-            let state = McpState::with_dirs(doc, Some(archive), lib_idx, ws, export_dir, Vec::new());
+            let libs = load_libs(&libs)?;
+            let ds = load_ds(&ds)?;
+            let (symbols, tokens, components) = (libs.symbol_count(), ds.tokens.len(), ds.components.len());
+            let state = McpState::open(McpOptions { fig, edits, libs, ds, export_dir, checkpoint_store: None })?;
+            {
+                let doc = state.doc()?;
+                eprintln!(
+                    "ponte-mcp ready: {} ({} nodes, opened in {} ms), {symbols} lib symbols, {tokens} DS tokens, {components} DS components",
+                    doc.meta.file_name.as_deref().unwrap_or(&doc.path),
+                    doc.nodes.len(),
+                    doc.load_timings.total_ms,
+                );
+            }
             if let Some(addr) = http {
                 serve_http(state, &addr).await?;
             } else {

@@ -1,0 +1,20 @@
+[package]
+name = "ponte-agent"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ponte-core.workspace = true
+ponte-code.workspace = true
+ponte-doc.workspace = true
+ponte-git.workspace = true
+ponte-lint.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ponte-layout.workspace = true
+
+[lints]
+workspace = true

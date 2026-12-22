@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use ponte_agent::{parse_edits, MAX_EDITS};
 use ponte_code::{
     generate_node_snippets, match_color, match_dimension, parse_color, parse_dimension_px,
     resolve_component_for_file,
 };
 use ponte_core::{Guid, Paint, PonteError, Result, TokenCategory};
 use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
+use ponte_render::text_fit;
 use serde_json::{json, Value};
 
 use crate::state::McpState;
@@ -247,8 +249,81 @@ fn fit_node_spec_json(payload: &mut Value, max_bytes: usize) -> Result<String> {
     Ok(serde_json::to_string_pretty(payload)?)
 }
 
-pub fn tool_definitions() -> Value {
-    json!([
+/// The tools of a server, with those that edit the design if it `can_edit`.
+pub fn tool_definitions(can_edit: bool) -> Vec<Value> {
+    let mut tools = read_tools();
+    if can_edit {
+        tools.extend(edit_tools());
+    }
+    tools
+}
+
+fn edit_tools() -> [Value; 3] {
+    [
+        json!({
+            "name": "ponte_propose_edits",
+            "description": "Check up to 100 design edits together without making them. Returns problems per edit (off-token values, broken bindings, invalid edits), layout problems the edits would cause (overflow, overlap, clipping, low contrast), the layers that would change, and a proposal_id if there are no errors. Fix errors and look at warnings before applying. Edits run in order.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["edits", "reason"],
+                "properties": {
+                    "reason": { "type": "string", "description": "One line on what this is for. It names the checkpoint." },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_EDITS,
+                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e'; replaces all fills). spacing: spacing. padding: padding [top, right, bottom, left].",
+                        "items": {
+                            "type": "object",
+                            "required": ["op", "guid"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding"] },
+                                "guid": { "type": "string" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "width": { "type": "number" },
+                                "height": { "type": "number" },
+                                "index": { "type": "integer", "minimum": 0 },
+                                "text": { "type": "string" },
+                                "visible": { "type": "boolean" },
+                                "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                                "radius": { "type": "number", "minimum": 0 },
+                                "color": { "type": "string" },
+                                "spacing": { "type": "number" },
+                                "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                            }
+                        }
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "ponte_apply_edits",
+            "description": "Make the edits of a checked proposal and save them in the .ponte file, after a checkpoint. The .fig is never changed. Refused if the design changed since the check.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal_id"],
+                "properties": { "proposal_id": { "type": "string" } }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "ponte_undo_edits",
+            "description": "Take back the latest applied proposal, after a checkpoint. Call it again for the one before. Refused if someone else changed the file since.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+    ]
+}
+
+fn read_tools() -> Vec<Value> {
+    let tools = json!([
+        {
+            "name": "ponte_get_design_system",
+            "description": "The rules, tokens and components of the connected design system on one page. Read it once, before writing code or proposing edits.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
         {
             "name": "ponte_workspace_overview",
             "description": "Summary of the open .fig design file, attached libraries, media sizes, and connected design-system workspace rules.",
@@ -373,7 +448,11 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    match tools {
+        Value::Array(tools) => tools,
+        _ => Vec::new(),
+    }
 }
 
 fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
@@ -390,7 +469,10 @@ fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
 }
 
 pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
+    state.sync()?;
     if name == "ponte_render_image" {
+        let doc = state.doc()?;
+        let doc: &FigDocument = &doc;
         let guid: Guid = args
             .get("node_id")
             .and_then(Value::as_str)
@@ -430,7 +512,7 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
         } else {
             Some(resolve_safe_export_path(
                 &state.export_dir,
-                Path::new(&state.doc.path),
+                Path::new(&doc.path),
                 out_path,
                 &format!("ponte-render-{}-{}.png", guid.session_id, guid.local_id),
             )?)
@@ -449,7 +531,7 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
                 .lock()
                 .map_err(|_| PonteError::Internal("Archive lock poisoned".into()))?;
             ponte_render::render_node_to_png(
-                &state.doc,
+                doc,
                 Some(&mut *arch),
                 &mut cache,
                 &mut glyph_cache,
@@ -459,7 +541,7 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
             )?
         } else {
             ponte_render::render_node_to_png(
-                &state.doc,
+                doc,
                 None,
                 &mut cache,
                 &mut glyph_cache,
@@ -549,36 +631,66 @@ pub fn call_tool_unbounded(state: &McpState, name: &str, args: &Value) -> Result
     call_tool_inner(state, name, args, true)
 }
 
+/// The tools that need the design for themselves. `None` for the others.
+fn call_edit_tool(state: &McpState, name: &str, args: &Value) -> Option<Result<String>> {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| PonteError::InvalidArgument(format!("Missing '{key}'")))
+    };
+    let result = match name {
+        "ponte_propose_edits" => parse_edits(args.get("edits").unwrap_or(&Value::Null))
+            .and_then(|edits| Ok((edits, text("reason")?)))
+            .and_then(|(edits, reason)| {
+                state.edit(|session, doc| session.propose(doc, &state.ds, edits, reason, &mut text_fit))
+            })
+            .and_then(|review| Ok(serde_json::to_string(&review)?)),
+        "ponte_apply_edits" => text("proposal_id")
+            .and_then(|id| state.edit(|session, doc| session.apply(doc, id)))
+            .and_then(|applied| Ok(serde_json::to_string(&applied)?)),
+        "ponte_undo_edits" => state
+            .edit(|session, doc| session.undo(doc))
+            .and_then(|undone| Ok(serde_json::to_string(&undone)?)),
+        _ => return None,
+    };
+    Some(result)
+}
+
 fn call_tool_inner(
     state: &McpState,
     name: &str,
     args: &Value,
     allow_unbounded: bool,
 ) -> Result<String> {
+    if let Some(result) = call_edit_tool(state, name, args) {
+        return result;
+    }
+    let doc = state.doc()?;
+    let doc: &FigDocument = &doc;
     match name {
+        "ponte_get_design_system" => Ok(state.manifest().to_string()),
         "ponte_workspace_overview" => {
-            let (by_key, by_pid, by_pg, other) = state.libs.summarize_matches(&state.doc);
+            let (by_key, by_pid, by_pg, other) = state.libs.summarize_matches(doc);
             let ds_stats = state.ds.stats();
-            let pages: Vec<&str> = state
-                .doc
+            let pages: Vec<&str> = doc
                 .visible_pages()
                 .into_iter()
                 .map(|p| p.name.as_str())
                 .collect();
             let payload = json!({
-                "file": state.doc.meta.file_name.as_deref().unwrap_or(&state.doc.path),
-                "kiwi_version": state.doc.version,
-                "nodes": state.doc.nodes.len(),
+                "file": doc.meta.file_name.as_deref().unwrap_or(&doc.path),
+                "kiwi_version": doc.version,
+                "nodes": doc.nodes.len(),
                 "pages": pages,
-                "symbols": state.doc.symbols_count,
-                "state_groups": state.doc.state_groups_count,
-                "styles": state.doc.styles_count,
-                "variable_sets": state.doc.variables.sets.len(),
-                "variables": state.doc.variables.by_guid.len(),
+                "symbols": doc.symbols_count,
+                "state_groups": doc.state_groups_count,
+                "styles": doc.styles_count,
+                "variable_sets": doc.variables.sets.len(),
+                "variables": doc.variables.by_guid.len(),
                 "instances": {
-                    "total": state.doc.instances_count,
-                    "resolved_locally": state.doc.instances_resolved_locally,
-                    "via_internal_canvas": state.doc.instances_via_internal_canvas,
+                    "total": doc.instances_count,
+                    "resolved_locally": doc.instances_resolved_locally,
+                    "via_internal_canvas": doc.instances_via_internal_canvas,
                     "matched_libraries": {
                         "libraries": state.libs.libraries,
                         "by_component_key": by_key,
@@ -586,8 +698,9 @@ fn call_tool_inner(
                         "other": other
                     }
                 },
-                "media": state.doc.media_stats,
-                "load_timings_ms": state.doc.load_timings,
+                "media": doc.media_stats,
+                "load_timings_ms": doc.load_timings,
+                "can_edit": state.can_edit(),
                 "design_system": {
                     "sources": state.ds.sources,
                     "platform": state.ds.platform,
@@ -605,7 +718,7 @@ fn call_tool_inner(
                 .transpose()?;
             let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
             let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 60);
-            let items = state.doc.outline(node_id, page, depth, limit)?;
+            let items = doc.outline(node_id, page, depth, limit)?;
             let mut out = String::new();
             for item in &items {
                 format_outline_item(item, 0, &mut out);
@@ -623,7 +736,7 @@ fn call_tool_inner(
             let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 25);
 
             let mut hits = Vec::new();
-            let raw_hits = state.doc.find_nodes(
+            let raw_hits = doc.find_nodes(
                 query,
                 node_type.or(comp_filter.as_ref().map(|_| "INSTANCE")),
                 page,
@@ -631,7 +744,7 @@ fn call_tool_inner(
             );
             for n in raw_hits {
                 let comp = if n.node_type == "INSTANCE" {
-                    state.libs.resolve_instance(&state.doc, &n.guid)
+                    state.libs.resolve_instance(doc, &n.guid)
                 } else {
                     None
                 };
@@ -655,7 +768,7 @@ fn call_tool_inner(
                     "guid": n.guid.to_string(),
                     "type": n.node_type,
                     "name": n.name,
-                    "page": state.doc.page_of(&n.guid),
+                    "page": doc.page_of(&n.guid),
                     "size": format!("{:.0}x{:.0}", n.width, n.height),
                     "component": comp.and_then(|c| c.component_set_name.or(c.symbol_name)),
                 }));
@@ -677,13 +790,12 @@ fn call_tool_inner(
                 .unwrap_or(1) as usize;
             let mode = args.get("mode").and_then(Value::as_str);
 
-            let node = state
-                .doc
+            let node = doc
                 .get_node(&guid)
                 .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
 
             let resolved_inst = if node.node_type == "INSTANCE" {
-                state.libs.resolve_instance(&state.doc, &guid)
+                state.libs.resolve_instance(doc, &guid)
             } else {
                 None
             };
@@ -706,35 +818,33 @@ fn call_tool_inner(
                 .unwrap_or_default();
             let comp_match = resolve_component_for_file(
                 guid,
-                state.doc.origin_file_key.as_deref(),
+                doc.origin_file_key.as_deref(),
                 &candidate_names,
                 &vprops,
                 &state.ds,
             );
             let snippets = generate_node_snippets(
                 node,
-                &|g| state.doc.get_node(g),
+                &|g| doc.get_node(g),
                 comp_match.as_ref(),
                 &state.ds,
             );
 
             let mut bound_vars = BTreeMap::new();
             for (field, vg) in &node.bound_variables {
-                let vname = state
-                    .doc
+                let vname = doc
                     .variables
                     .name_of(vg)
                     .unwrap_or("unknown")
                     .to_string();
-                let resolved_val = state.doc.variables.resolve(vg, mode);
+                let resolved_val = doc.variables.resolve(vg, mode);
                 bound_vars.insert(
                     field.clone(),
                     json!({ "name": vname, "value": resolved_val }),
                 );
             }
 
-            let children = state
-                .doc
+            let children = doc
                 .outline(Some(guid), None, child_depth, 20)?
                 .into_iter()
                 .next()
@@ -745,7 +855,7 @@ fn call_tool_inner(
                 "guid": node.guid.to_string(),
                 "name": node.name,
                 "type": node.node_type,
-                "page": state.doc.page_of(&guid),
+                "page": doc.page_of(&guid),
                 "bounds": node.abs_bounds,
                 "size": { "width": node.width, "height": node.height },
                 "opacity": node.opacity,
@@ -780,7 +890,7 @@ fn call_tool_inner(
                 .and_then(Value::as_str)
                 .ok_or_else(|| PonteError::InvalidArgument("Missing 'to_id'".into()))?
                 .parse()?;
-            Ok(serde_json::to_string_pretty(&state.doc.measure(from, to)?)?)
+            Ok(serde_json::to_string_pretty(&doc.measure(from, to)?)?)
         }
         "ponte_get_tokens" => {
             let source = match args.get("source") {
@@ -834,8 +944,7 @@ fn call_tool_inner(
             let mut out = json!({});
             let mut truncated = false;
             if source == "all" || source == "figma" {
-                let mut matching: Vec<_> = state
-                    .doc
+                let mut matching: Vec<_> = doc
                     .variables
                     .by_guid
                     .values()
@@ -905,13 +1014,12 @@ fn call_tool_inner(
 
             let mut summary: BTreeMap<String, (usize, Option<String>, Option<String>)> =
                 BTreeMap::new();
-            for n in &state.doc.nodes {
+            for n in &doc.nodes {
                 if n.node_type != "INSTANCE" {
                     continue;
                 }
                 if let Some(p) = page
-                    && !state
-                        .doc
+                    && !doc
                         .page_of(&n.guid)
                         .unwrap_or("")
                         .to_ascii_lowercase()
@@ -920,11 +1028,11 @@ fn call_tool_inner(
                     continue;
                 }
                 if let Some(rg) = root
-                    && !is_in_subtree(&state.doc, n.guid, rg)
+                    && !is_in_subtree(doc, n.guid, rg)
                 {
                     continue;
                 }
-                if let Some(ri) = state.libs.resolve_instance(&state.doc, &n.guid) {
+                if let Some(ri) = state.libs.resolve_instance(doc, &n.guid) {
                     let key = ri
                         .component_set_name
                         .clone()
@@ -934,7 +1042,7 @@ fn call_tool_inner(
                         let cands = [key.as_str(), ri.instance_name.as_str()];
                         let m = resolve_component_for_file(
                             n.guid,
-                            state.doc.origin_file_key.as_deref(),
+                            doc.origin_file_key.as_deref(),
                             &cands,
                             &ri.variant_props,
                             &state.ds,
@@ -977,11 +1085,11 @@ fn call_tool_inner(
 
             match fmt {
                 "svg" => {
-                    let svg = export_node_svg(&state.doc, &guid)?;
+                    let svg = export_node_svg(doc, &guid)?;
                     if out_path.is_some() {
                         let target = resolve_safe_export_path(
                             &state.export_dir,
-                            Path::new(&state.doc.path),
+                            Path::new(&doc.path),
                             out_path,
                             &format!("ponte-{}-{}.svg", guid.session_id, guid.local_id),
                         )?;
@@ -997,8 +1105,7 @@ fn call_tool_inner(
                     }
                 }
                 "image" => {
-                    let node = state
-                        .doc
+                    let node = doc
                         .get_node(&guid)
                         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
                     let hash = node
@@ -1020,7 +1127,7 @@ fn call_tool_inner(
                         .extract_media(&hash)?;
                     let target = resolve_safe_export_path(
                         &state.export_dir,
-                        Path::new(&state.doc.path),
+                        Path::new(&doc.path),
                         out_path,
                         &format!("ponte-{hash}.bin"),
                     )?;
@@ -1054,7 +1161,7 @@ fn call_tool_inner(
                 let ga: Guid = na.parse()?;
                 let gb: Guid = nb.parse()?;
                 Ok(serde_json::to_string_pretty(&diff_subtrees(
-                    &state.doc, ga, gb,
+                    doc, ga, gb,
                 )?)?)
             } else {
                 Err(PonteError::InvalidArgument(

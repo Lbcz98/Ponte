@@ -1,0 +1,249 @@
+//! Propose, apply and undo on a synthetic design.
+
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod fig;
+#[path = "../../ponte-layout/tests/common/mod.rs"]
+mod layout;
+
+use std::fs;
+use std::path::PathBuf;
+
+use fig::design::{write_fig, Node};
+use layout::{id, Mono};
+use ponte_agent::{manifest, parse_edits, Review, Session, MAX_EDITS};
+use ponte_code::DesignSystemWorkspace;
+use ponte_core::{DesignToken, Edit, Paint, PonteError, TokenCategory, TokenTier};
+use ponte_doc::Document;
+use ponte_lint::Rule;
+use serde_json::json;
+
+struct Setup {
+    dir: PathBuf,
+    doc: Document,
+    session: Session,
+    ws: DesignSystemWorkspace,
+}
+
+impl Setup {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ponte-agent-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A row that hugs two boxes, in a frame that is just wide enough.
+        write_fig(
+            &dir.join("design.fig"),
+            vec![
+                Node::new(1, None, "CANVAS"),
+                Node::new(5, Some(1), "FRAME")
+                    .pair("size", 120.0, 60.0)
+                    .name("stackMode", "VERTICAL")
+                    .name("stackPrimarySizing", "FIXED"),
+                Node::new(2, Some(5), "FRAME")
+                    .pair("size", 100.0, 40.0)
+                    .name("stackMode", "HORIZONTAL")
+                    .name("stackPrimarySizing", "RESIZE_TO_FIT"),
+                Node::new(3, Some(2), "FRAME").pair("size", 60.0, 40.0),
+                Node::new(4, Some(2), "FRAME").pair("size", 40.0, 40.0),
+            ],
+        );
+        let session = Session::new(&dir.join("design.ponte"), &dir.join("store")).unwrap();
+        let mut setup = Self {
+            doc: open(&dir),
+            dir,
+            session,
+            ws: DesignSystemWorkspace::new(),
+        };
+        setup.ws.tokens = vec![token("space.sm", 8.0), token("space.md", 16.0)];
+        setup
+    }
+
+    fn propose(&mut self, edits: &[Edit]) -> Review {
+        self.try_propose(edits).unwrap()
+    }
+
+    fn try_propose(&mut self, edits: &[Edit]) -> Result<Review, PonteError> {
+        let fit = &mut |_: &_, _| None;
+        self.session.propose(&mut self.doc, &self.ws, edits.to_vec(), "Wider\n row", fit)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join("design.ponte")
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn open(dir: &std::path::Path) -> Document {
+    let (fig, file) = (dir.join("design.fig"), dir.join("design.ponte"));
+    Document::open_with_edits(&fig, &file, Box::new(Mono)).unwrap().document
+}
+
+fn token(path: &str, px: f32) -> DesignToken {
+    DesignToken {
+        path: path.into(),
+        css_var: Some(format!("--{}", path.replace('.', "-"))),
+        tailwind_class: None,
+        tier: TokenTier::Semantic,
+        category: TokenCategory::Spacing,
+        value: format!("{px}px"),
+        description: None,
+        usage: None,
+        source: "test".into(),
+    }
+}
+
+fn state(doc: &Document) -> String {
+    format!("{:?}", doc.nodes)
+}
+
+fn spacing(spacing: f32) -> Edit {
+    Edit::Spacing { guid: id(2), spacing }
+}
+
+#[test]
+fn a_proposal_changes_nothing_until_it_is_applied() {
+    let mut s = Setup::new("apply");
+    let original = state(&s.doc);
+
+    let review = s.propose(&[spacing(8.0)]);
+    assert!(review.can_apply && review.edits.is_empty() && review.layout_findings.is_empty());
+    assert_eq!(review.layers_total, 2);
+    let row = &review.layers[0];
+    assert_eq!((row.guid, row.before.width, row.after.unwrap().width), (id(2), 100.0, 108.0));
+    assert_eq!(state(&s.doc), original);
+    assert!(!s.file().exists());
+
+    let applied = s.session.apply(&mut s.doc, review.proposal_id.as_deref().unwrap()).unwrap();
+    assert_eq!(applied.checkpoint.message, "Before agent edit: Wider row");
+    assert_eq!(applied.layers_changed, 2);
+    assert_eq!(state(&open(&s.dir)), state(&s.doc));
+    let changed = state(&s.doc);
+    assert_ne!(changed, original);
+
+    let id = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
+    s.session.apply(&mut s.doc, &id).unwrap();
+    assert_eq!(s.session.undo(&mut s.doc).unwrap().remaining, 1);
+    assert_eq!(state(&s.doc), changed);
+    assert_eq!(state(&open(&s.dir)), changed);
+    s.session.undo(&mut s.doc).unwrap();
+    assert_eq!(state(&open(&s.dir)), original);
+    assert!(s.session.undo(&mut s.doc).is_err());
+}
+
+#[test]
+fn problems_are_reported_and_errors_refused() {
+    let mut s = Setup::new("problems");
+    let original = state(&s.doc);
+
+    // Not a token, and now wider than the frame around it.
+    let review = s.propose(&[spacing(30.0)]);
+    assert!(review.can_apply);
+    assert_eq!(review.edits[0].findings[0].rule, Rule::OffToken);
+    assert!(matches!(review.layout_findings[0].rule, Rule::Overflow | Rule::Clipped));
+    assert_eq!(review.layout_findings_total, review.layout_findings.len());
+
+    // The edits after a broken one are checked too.
+    let review = s.propose(&[
+        Edit::Text { guid: id(3), text: "x".into() },
+        Edit::Opacity { guid: id(9), opacity: 1.0 },
+        spacing(8.0),
+        spacing(-1.0),
+    ]);
+    assert!(!review.can_apply && review.proposal_id.is_none());
+    let rules: Vec<_> = review.edits.iter().map(|e| (e.index, e.findings[0].rule)).collect();
+    assert_eq!(rules[..2], [(0, Rule::NotApplicable), (1, Rule::UnknownLayer)]);
+
+    // Nothing would change.
+    let review = s.propose(&[spacing(0.0)]);
+    assert!(!review.can_apply);
+    assert_eq!(review.edits[0].findings[0].rule, Rule::NoEffect);
+
+    assert!(s.try_propose(&[]).is_err());
+    assert!(s.try_propose(&vec![spacing(8.0); MAX_EDITS + 1]).is_err());
+    assert_eq!(state(&s.doc), original);
+}
+
+#[test]
+fn a_proposal_is_only_valid_for_the_design_it_was_checked_on() {
+    let mut s = Setup::new("stale");
+    let first = s.propose(&[spacing(8.0)]).proposal_id.unwrap();
+    let second = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
+    s.session.apply(&mut s.doc, &first).unwrap();
+    let e = s.session.apply(&mut s.doc, &second).unwrap_err().to_string();
+    assert!(e.contains("propose the edits again"), "{e}");
+    assert!(s.session.apply(&mut s.doc, "p99").is_err());
+
+    // The desktop app saves the same file.
+    let third = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
+    let mut app = open(&s.dir);
+    app.edit(&Edit::Resize { guid: id(5), width: 300.0, height: 60.0 }).unwrap();
+    app.save(&s.file()).unwrap();
+    assert!(s.session.apply(&mut s.doc, &third).is_err());
+    assert_eq!(state(&s.doc), state(&app));
+    let e = s.session.undo(&mut s.doc).unwrap_err().to_string();
+    assert!(e.contains("cannot undo"), "{e}");
+    assert_eq!(state(&open(&s.dir)), state(&app));
+
+    // Its edits are kept by the next proposal.
+    let fourth = s.propose(&[spacing(16.0)]).proposal_id.unwrap();
+    s.session.apply(&mut s.doc, &fourth).unwrap();
+    assert_eq!(open(&s.dir).get_node(&id(5)).unwrap().width, 300.0);
+}
+
+#[test]
+fn a_failed_save_leaves_the_document_as_it_was() {
+    let mut s = Setup::new("failed");
+    let original = state(&s.doc);
+    let id = s.propose(&[spacing(8.0)]).proposal_id.unwrap();
+    // The checkpoint store cannot be created.
+    fs::write(s.dir.join("store"), "").unwrap();
+    assert!(s.session.apply(&mut s.doc, &id).is_err());
+    assert_eq!(state(&s.doc), original);
+    assert!(!s.file().exists());
+}
+
+#[test]
+fn edits_can_be_written_short() {
+    let edits = parse_edits(&json!([
+        { "op": "fills", "guid": "1:2", "color": "#ff000080" },
+        { "op": "corner_radius", "guid": "1:2", "radius": 4 },
+        { "op": "padding", "guid": "1:2", "padding": [1, 2, 3, 4] },
+    ]))
+    .unwrap();
+    let Edit::Fills { fills, .. } = &edits[0] else { panic!() };
+    let Paint::Solid { color, opacity, visible: true, .. } = &fills[0] else { panic!() };
+    assert_eq!((color.r, color.a), (1.0, 1.0));
+    assert!((opacity - 0.5).abs() < 0.01);
+    let Edit::CornerRadius { radii, .. } = &edits[1] else { panic!() };
+    assert_eq!((radii.top_left, radii.bottom_left), (4.0, 4.0));
+
+    for (bad, why) in [
+        (json!({}), "must be a list"),
+        (json!([]), "empty"),
+        (json!([{ "op": "fills", "guid": "1:2", "color": "blurple" }]), "edit 0"),
+        (json!([{ "op": "visible", "guid": "1:2", "visible": true }, { "op": "explode" }]), "edit 1"),
+        (json!([{ "op": "visible", "guid": "1:2", "visible": true, "color": "#fff" }]), "edit 0"),
+    ] {
+        let e = parse_edits(&bad).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+#[test]
+fn the_manifest_is_stable_and_bounded() {
+    let mut ws = DesignSystemWorkspace::new();
+    assert!(manifest(&ws).contains("None is connected"));
+    ws.tokens = (0..2000).map(|i| token(&format!("space.{i:04}"), i as f32)).collect();
+    ws.tokens.push(DesignToken { tier: TokenTier::Core, ..token("raw.1", 1.0) });
+    let text = manifest(&ws);
+    assert!(text.contains("space.0001 | --space-0001 | - | 1px"));
+    assert!(text.contains(" more. List them with ponte_get_tokens."));
+    assert!(text.contains("1 core and component tokens are left out"));
+    assert!(text.len() < 16_000, "{}", text.len());
+    ws.tokens.reverse();
+    assert_eq!(manifest(&ws), text);
+}

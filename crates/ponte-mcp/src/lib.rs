@@ -4,6 +4,6 @@ pub mod tools;
 pub mod transport;
 
 pub use protocol::handle_jsonrpc;
-pub use state::McpState;
+pub use state::{McpOptions, McpState};
 pub use tools::{call_tool, call_tool_content, call_tool_unbounded, tool_definitions};
 pub use transport::{serve_http, serve_stdio};

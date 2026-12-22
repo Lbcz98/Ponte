@@ -89,6 +89,8 @@ pub struct PonteApp {
     canvas_dpr: f32,
     canvas_tex: Option<TextureHandle>,
     dirty: bool,
+    /// When to look next whether another program changed the `.ponte` file.
+    next_file_check: f64,
     fitted_once: bool,
     last_draw_ms: u64,
     last_nodes_drawn: usize,
@@ -156,6 +158,7 @@ impl PonteApp {
             canvas_dpr: 1.0,
             canvas_tex: None,
             dirty: true,
+            next_file_check: 0.0,
             fitted_once: false,
             last_draw_ms: 0,
             last_nodes_drawn: 0,
@@ -270,6 +273,34 @@ impl PonteApp {
             Err(e) => format!("Save failed: {e}"),
         });
         result.is_ok()
+    }
+
+    /// Show what another program, such as a coding agent, saved in the same file. Unsaved edits are
+    /// never replaced: saving them then reports the conflict.
+    fn follow_file(&mut self, ctx: &egui::Context) {
+        const SECONDS: f64 = 1.0;
+        if self.doc.path().is_none() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if now >= self.next_file_check {
+            self.next_file_check = now + SECONDS;
+            let idle = self.drag_move.is_none() && !self.doc.has_unsaved_changes();
+            if idle && self.doc.changed_on_disk().unwrap_or(false) {
+                // A file that cannot be read may still be on its way: try again next time.
+                match self.doc.reload() {
+                    Ok(_) => {
+                        self.history_gen = self.history_gen.wrapping_add(1);
+                        self.dirty = true;
+                        self.edit_node_guid = None;
+                        self.sync_edit_buffers(self.selected);
+                        self.status_msg = Some("Updated: another program changed the file".into());
+                    }
+                    Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
+                }
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(SECONDS));
     }
 
     /// Ask before closing the window with unsaved edits.
@@ -1488,6 +1519,7 @@ impl eframe::App for PonteApp {
             self.handle_shortcuts(&ctx);
         }
         self.guard_close(&ctx);
+        self.follow_file(&ctx);
 
         egui::Panel::top("ponte_top_bar")
             .exact_size(40.0)

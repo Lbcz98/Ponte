@@ -37,7 +37,7 @@ struct Gesture {
 /// A design with edits. Reads like the [`FigDocument`] it wraps; changes go through [`Edit`]s.
 pub struct Document {
     fig: FigDocument,
-    measurer: Box<dyn TextMeasurer>,
+    measurer: Box<dyn TextMeasurer + Send + Sync>,
     /// Edited layers as they are in the `.fig`.
     pub(crate) base: HashMap<Guid, DesignNode>,
     /// The layers in `base` that belong to a component, so finding them does not mean a walk over
@@ -68,7 +68,7 @@ impl Deref for Document {
 }
 
 impl Document {
-    pub fn new(fig: FigDocument, measurer: Box<dyn TextMeasurer>) -> Self {
+    pub fn new(fig: FigDocument, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Self {
         Self {
             fig,
             measurer,
@@ -166,6 +166,32 @@ impl Document {
         // Later edits of a running gesture would otherwise replace the saved step.
         self.end_gesture();
         self.saved_state = self.state();
+    }
+
+    /// The layers changed by the latest `steps` undo steps, including those that auto-layout moved.
+    pub fn changed_layers(&self, steps: usize) -> BTreeSet<Guid> {
+        let steps = self.undo.iter().rev().take(steps);
+        steps.flat_map(|s| &s.changes).map(|c| c.guid).collect()
+    }
+
+    /// Back to the original design, without any undo history. Returns the layers that had edits:
+    /// the caller must pass them to [`Document::refresh_layers`].
+    pub(crate) fn reset(&mut self) -> BTreeSet<Guid> {
+        let edited = self.base.keys().copied().collect();
+        for (guid, original) in self.base.drain() {
+            if let Some(&idx) = self.fig.guid_to_idx.get(&guid) {
+                self.fig.nodes[idx] = original;
+            }
+        }
+        self.component_edits.clear();
+        self.orphans.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.gesture = None;
+        self.oldest_state = self.next_step;
+        self.saved_state = self.next_step;
+        self.next_step += 1;
+        edited
     }
 
     /// Siblings that a layer can be reordered among, or `None` if auto-layout does not place it.

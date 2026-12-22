@@ -177,7 +177,7 @@ fn is_document(path: &Path) -> bool {
 impl Document {
     /// Open a `.ponte` document, or a `.fig` as a new document. `fig` names the design to use
     /// instead of the one the `.ponte` refers to, which also accepts a newer export of it.
-    pub fn open(path: &Path, fig: Option<&Path>, measurer: Box<dyn TextMeasurer>) -> Result<Opened> {
+    pub fn open(path: &Path, fig: Option<&Path>, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Result<Opened> {
         if !is_document(path) {
             if fig.is_some() {
                 return Err(PonteError::InvalidArgument(
@@ -192,14 +192,12 @@ impl Document {
             });
         }
 
-        let (saved, on_disk) = read(path)?;
+        let (saved, on_disk) = parse(path, &read_text(path)?)?;
         let (source, expected) = match fig {
             Some(fig) => (fig.to_path_buf(), None),
             None => {
                 let dir = path.parent().unwrap_or(Path::new(""));
-                let crc = u32::from_str_radix(&saved.source.canvas_crc32, 16)
-                    .map_err(|_| invalid(path, "the source checksum is malformed"))?;
-                (dir.join(&saved.source.path), Some(crc))
+                (dir.join(&saved.source.path), Some(source_crc32(path, &saved)?))
             }
         };
         let (mut document, archive) = open_source(&source, expected, measurer).map_err(|e| match e {
@@ -207,22 +205,7 @@ impl Document {
             e => e,
         })?;
 
-        let mut touched = BTreeSet::new();
-        let mut missing = Vec::new();
-        for patch in saved.layers {
-            let guid: Guid = patch.guid.parse()?;
-            match document.node_mut(guid) {
-                Some(node) => {
-                    patch.apply(node);
-                    touched.insert(guid);
-                }
-                None => {
-                    missing.push(guid);
-                    document.orphans.insert(guid, patch);
-                }
-            }
-        }
-        document.refresh_layers(touched);
+        let missing = document.apply_saved(parse_layers(saved.layers)?, BTreeSet::new());
         document.path = Some(path.to_path_buf());
         document.on_disk = Some(on_disk);
         Ok(Opened {
@@ -230,6 +213,81 @@ impl Document {
             archive,
             missing,
         })
+    }
+
+    /// Open the design `fig` with the edits in the `.ponte` file `path`, which [`Document::save`]
+    /// creates if there is none yet.
+    pub fn open_with_edits(
+        fig: &Path,
+        path: &Path,
+        measurer: Box<dyn TextMeasurer + Send + Sync>,
+    ) -> Result<Opened> {
+        if is_document(fig) || !is_document(path) {
+            return Err(PonteError::InvalidArgument(format!(
+                "edits are kept in a .{DOCUMENT_EXTENSION} file, next to a .fig design"
+            )));
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            return Self::open(path, Some(fig), measurer);
+        }
+        let mut opened = Self::open(fig, None, measurer)?;
+        opened.document.path = Some(path.to_path_buf());
+        Ok(opened)
+    }
+
+    /// Whether another program changed, created or removed the `.ponte` file since this document
+    /// last read or wrote it.
+    pub fn changed_on_disk(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        Ok(read_if_there(path)?.as_deref().map(fingerprint) != self.on_disk)
+    }
+
+    /// Replace the edits by those in the `.ponte` file, or by none if it is gone. The undo history
+    /// is lost. Returns the edited layers that the design does not have. Nothing changes on error.
+    pub fn reload(&mut self) -> Result<Vec<Guid>> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| PonteError::Unsupported("reloading a document without a file".into()))?;
+        let (layers, on_disk) = match read_if_there(&path)? {
+            None => (Vec::new(), None),
+            Some(text) => {
+                let (saved, on_disk) = parse(&path, &text)?;
+                let ours = self.source.as_ref().map(|s| s.canvas_crc32);
+                if Some(source_crc32(&path, &saved)?) != ours {
+                    return Err(invalid(&path, "the edits now belong to another version of the design"));
+                }
+                (parse_layers(saved.layers)?, Some(on_disk))
+            }
+        };
+        let restored = self.reset();
+        self.on_disk = on_disk;
+        Ok(self.apply_saved(layers, restored))
+    }
+
+    /// Returns the layers that the design does not have.
+    fn apply_saved(
+        &mut self,
+        layers: Vec<(Guid, NodePatch)>,
+        mut touched: BTreeSet<Guid>,
+    ) -> Vec<Guid> {
+        let mut missing = Vec::new();
+        for (guid, patch) in layers {
+            match self.node_mut(guid) {
+                Some(node) => {
+                    patch.apply(node);
+                    touched.insert(guid);
+                }
+                None => {
+                    missing.push(guid);
+                    self.orphans.insert(guid, patch);
+                }
+            }
+        }
+        self.refresh_layers(touched);
+        missing
     }
 
     /// Save to `path`, which must end in `.ponte`. An existing file is only replaced when the
@@ -308,7 +366,7 @@ impl Document {
 fn open_source(
     path: &Path,
     expected_crc32: Option<u32>,
-    measurer: Box<dyn TextMeasurer>,
+    measurer: Box<dyn TextMeasurer + Send + Sync>,
 ) -> Result<(Document, FigArchive)> {
     // Check the revision before decoding anything.
     let canvas_crc32 = FigArchive::open(path)?.canvas_crc32()?;
@@ -357,9 +415,25 @@ fn check_numbers(value: &serde_json::Value) -> std::result::Result<(), String> {
     }
 }
 
-fn read(path: &Path) -> Result<(SavedDocument, u64)> {
-    let text = read_text(path)?;
-    let header: Header = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+fn read_if_there(path: &Path) -> Result<Option<String>> {
+    match read_text(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(PonteError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_layers(layers: Vec<NodePatch>) -> Result<Vec<(Guid, NodePatch)>> {
+    layers.into_iter().map(|p| Ok((p.guid.parse()?, p))).collect()
+}
+
+fn source_crc32(path: &Path, saved: &SavedDocument) -> Result<u32> {
+    u32::from_str_radix(&saved.source.canvas_crc32, 16)
+        .map_err(|_| invalid(path, "the source checksum is malformed"))
+}
+
+fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
+    let header: Header = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     if header.format != FORMAT {
         return Err(invalid(path, "not a Ponte document"));
     }
@@ -369,10 +443,10 @@ fn read(path: &Path) -> Result<(SavedDocument, u64)> {
             format!("version {} needs a newer Ponte", header.version),
         ));
     }
-    let value = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
+    let value = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     check_numbers(&value).map_err(|why| invalid(path, why))?;
-    let saved = serde_json::from_str(&text).map_err(|e| invalid(path, e))?;
-    Ok((saved, fingerprint(&text)))
+    let saved = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
+    Ok((saved, fingerprint(text)))
 }
 
 /// `target` as seen from the directory of `document`. Absolute if they share no root.

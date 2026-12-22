@@ -53,6 +53,17 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-git", &["ponte-core"][..]),
         ("ponte-layout", &["ponte-core"][..]),
         ("ponte-verify", &["ponte-core", "ponte-layout"][..]),
+        (
+            "ponte-agent",
+            &[
+                "ponte-code",
+                "ponte-core",
+                "ponte-doc",
+                "ponte-git",
+                "ponte-layout", // tests only
+                "ponte-lint",
+            ][..],
+        ),
         ("ponte-lint", &["ponte-code", "ponte-core", "ponte-layout"][..]),
         (
             "ponte-doc",
@@ -64,7 +75,14 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ),
         (
             "ponte-mcp",
-            &["ponte-code", "ponte-core", "ponte-fig", "ponte-render"][..],
+            &[
+                "ponte-agent",
+                "ponte-code",
+                "ponte-core",
+                "ponte-doc",
+                "ponte-fig",
+                "ponte-render",
+            ][..],
         ),
         (
             "ponte-cli",
