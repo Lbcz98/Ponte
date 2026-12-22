@@ -101,6 +101,8 @@ pub struct RenderStats {
     pub paint_failures: usize,
     pub glyph_failures: usize,
     pub dropped_vectors: usize,
+    /// Videos shown as a stand-in instead of their first frame.
+    pub video_stand_ins: usize,
 }
 
 struct DrawCtx<'a> {
@@ -708,6 +710,7 @@ pub fn render_node_to_png(
         paint_failures: ctx.paint_failures,
         glyph_failures: ctx.glyph_failures,
         dropped_vectors: ctx.dropped_vectors,
+        video_stand_ins: ctx.image_cache.stand_ins(),
     };
     Ok((data.as_bytes().to_vec(), stats))
 }
@@ -817,6 +820,7 @@ pub fn render_viewport_rgba(
             paint_failures: ctx.paint_failures,
             glyph_failures: ctx.glyph_failures,
             dropped_vectors: ctx.dropped_vectors,
+            video_stand_ins: ctx.image_cache.stand_ins(),
         },
     ))
 }

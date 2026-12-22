@@ -568,6 +568,11 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                 bg,
             )?
         };
+        let video_hint = match stats.video_stand_ins {
+            0 => None,
+            _ if cache.needs_ffmpeg() => Some("ffmpeg was not found: install it, or name it in PONTE_FFMPEG"),
+            _ => Some("these videos could not be read in time, or at all"),
+        };
         drop(glyph_cache);
         drop(cache);
 
@@ -584,7 +589,9 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                 "missing_symbols": stats.missing_symbols,
                 "paint_failures": stats.paint_failures,
                 "glyph_failures": stats.glyph_failures,
-                "dropped_vectors": stats.dropped_vectors
+                "dropped_vectors": stats.dropped_vectors,
+                "video_stand_ins": stats.video_stand_ins,
+                "video_hint": video_hint
             });
             return Ok(json!([
                 { "type": "image", "data": b64, "mimeType": "image/png" },
@@ -606,7 +613,9 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
             "missing_symbols": stats.missing_symbols,
             "paint_failures": stats.paint_failures,
             "glyph_failures": stats.glyph_failures,
-            "dropped_vectors": stats.dropped_vectors
+            "dropped_vectors": stats.dropped_vectors,
+            "video_stand_ins": stats.video_stand_ins,
+            "video_hint": video_hint
         });
         return Ok(json!([{ "type": "text", "text": meta.to_string() }]));
     }

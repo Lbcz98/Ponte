@@ -1381,7 +1381,9 @@ impl PonteApp {
                 }
             }
             if ui.button("Export PNG 2×").clicked() {
-                match render_node_to_png(
+                // The file must show the videos, not what stands in while they are read.
+                self.image_cache.set_videos_in_background(false);
+                let rendered = render_node_to_png(
                     &self.doc,
                     Some(&mut self.archive),
                     &mut self.image_cache,
@@ -1389,7 +1391,9 @@ impl PonteApp {
                     node.guid,
                     2.0,
                     Color::new(0.0, 0.0, 0.0, 0.0),
-                ) {
+                );
+                self.image_cache.set_videos_in_background(true);
+                match rendered {
                     Ok((png, stats)) => {
                         let out = export_path(node.guid, "png");
                         match safe_write_export(&out, &png) {
@@ -1398,16 +1402,18 @@ impl PonteApp {
                                     + stats.missing_symbols
                                     + stats.paint_failures
                                     + stats.glyph_failures
-                                    + stats.dropped_vectors;
+                                    + stats.dropped_vectors
+                                    + stats.video_stand_ins;
                                 if warn_total > 0 {
                                     self.status_msg = Some(format!(
-                                        "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={})",
+                                        "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={} video={})",
                                         out.display(),
                                         stats.nodes_skipped_depth,
                                         stats.missing_symbols,
                                         stats.paint_failures,
                                         stats.glyph_failures,
-                                        stats.dropped_vectors
+                                        stats.dropped_vectors,
+                                        stats.video_stand_ins
                                     ));
                                 } else {
                                     self.status_msg = Some(format!("Saved {}", out.display()));

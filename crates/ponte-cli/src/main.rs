@@ -816,6 +816,8 @@ async fn run() -> Result<()> {
                 );
                 if cache.needs_ffmpeg() {
                     eprintln!("warning: install ffmpeg to see videos");
+                } else if stats.video_stand_ins > 0 {
+                    eprintln!("warning: {} videos are stand-ins: they could not be read", stats.video_stand_ins);
                 }
                 if stats.nodes_skipped_depth > 0
                     || stats.missing_symbols > 0

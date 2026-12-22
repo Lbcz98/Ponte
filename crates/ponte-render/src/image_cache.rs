@@ -1,14 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
+use ponte_core::{PonteError, Result};
 use ponte_fig::FigArchive;
 use skia_safe::{Data, Image};
 
-use crate::video::{find_ffmpeg, first_frame, Worker};
+use crate::video::{find_ffmpeg, first_frame, Limits, Worker};
 
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGE_DIM: i32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// For all the videos of one render that waits for them, so that none can hold it for long.
+const RENDER_BUDGET: Duration = Duration::from_secs(10);
 
 struct CacheEntry {
     image: Image,
@@ -41,6 +46,11 @@ pub struct ImageCache {
     /// Those of them that the current render drew.
     wanted: Vec<(PathBuf, String)>,
     out_of_room: bool,
+    /// Videos that the current render drew as a stand-in.
+    stand_ins: usize,
+    missing: HashSet<String>,
+    /// When the current render has no time left for videos that it waits for.
+    budget: Option<Instant>,
 }
 
 impl Default for ImageCache {
@@ -72,6 +82,9 @@ impl ImageCache {
             left_out: HashMap::new(),
             wanted: Vec::new(),
             out_of_room: false,
+            stand_ins: 0,
+            missing: HashSet::new(),
+            budget: None,
         }
     }
 
@@ -79,6 +92,16 @@ impl ImageCache {
     pub fn read_videos_in_background(mut self) -> Self {
         self.read_in_background = true;
         self
+    }
+
+    /// Wait for videos, or draw a stand-in until they are there. An export waits.
+    pub fn set_videos_in_background(&mut self, background: bool) {
+        self.read_in_background = background;
+    }
+
+    /// How many videos the last render drew as a stand-in.
+    pub(crate) fn stand_ins(&self) -> usize {
+        self.stand_ins
     }
 
     /// Whether a video was drawn as a stand-in because ffmpeg is not installed.
@@ -100,10 +123,19 @@ impl ImageCache {
         self.pass += 1;
         self.wanted.clear();
         self.out_of_room = false;
+        self.stand_ins = 0;
+        self.missing.clear();
+        self.budget = Some(Instant::now() + RENDER_BUDGET);
     }
 
     /// Now that everything on screen is known, read the frames that there is room for again.
     pub(crate) fn end_pass(&mut self) {
+        // Videos that are no longer on screen do not hold up those that are.
+        if self.read_in_background
+            && let Some(worker) = &mut self.worker
+        {
+            worker.keep_only(&self.missing);
+        }
         for (archive, hash) in std::mem::take(&mut self.wanted) {
             let bytes = self.left_out.get(&hash).copied().unwrap_or(0);
             if !self.has_room(bytes) {
@@ -126,7 +158,7 @@ impl ImageCache {
         let done = self.worker.as_mut().map(Worker::finished).unwrap_or_default();
         let mut any = false;
         for (hash, frame) in done {
-            let Some((image, len)) = self.decode_frame(&hash, frame.ok()) else {
+            let Some((image, len)) = self.decode_frame(&hash, frame) else {
                 continue;
             };
             let bytes = image_bytes(&image, len);
@@ -144,6 +176,14 @@ impl ImageCache {
 
     /// The first frame of a video, if it is known or can be read now.
     pub fn video_frame(&mut self, hash: &str, archive: Option<&mut FigArchive>) -> Option<Image> {
+        let frame = self.known_or_read_frame(hash, archive);
+        if frame.is_none() {
+            self.stand_ins += 1;
+        }
+        frame
+    }
+
+    fn known_or_read_frame(&mut self, hash: &str, archive: Option<&mut FigArchive>) -> Option<Image> {
         let key = video_key(hash);
         let (tick, pass) = (self.next_tick(), self.pass);
         if let Some(entry) = self.videos.get_mut(hash) {
@@ -159,6 +199,7 @@ impl ImageCache {
             return None;
         };
         if self.read_in_background {
+            self.missing.insert(hash.to_string());
             let worker = self.worker.get_or_insert_with(|| Worker::start(ffmpeg.clone()));
             if self.left_out.contains_key(hash) {
                 self.wanted.push((archive.path.clone(), hash.to_string()));
@@ -168,7 +209,8 @@ impl ImageCache {
             return None;
         }
         // The caller waits for this frame and does not draw again, so there is no loop to avoid.
-        let frame = first_frame(ffmpeg, archive, hash).ok();
+        let limits = Limits { budget: self.budget, cancel: &AtomicBool::new(false) };
+        let frame = first_frame(ffmpeg, archive, hash, &limits);
         let (image, len) = self.decode_frame(hash, frame)?;
         let bytes = image_bytes(&image, len);
         self.insert_video(hash.to_string(), image.clone(), bytes);
@@ -176,8 +218,12 @@ impl ImageCache {
     }
 
     /// The frame and the length of its PNG.
-    fn decode_frame(&mut self, hash: &str, png: Option<Vec<u8>>) -> Option<(Image, usize)> {
-        let frame = png.and_then(|png| Some((decode(&png)?, png.len())));
+    fn decode_frame(&mut self, hash: &str, png: Result<Vec<u8>>) -> Option<(Image, usize)> {
+        // A full disk or a lack of time may pass: the next render tries again.
+        if matches!(png, Err(PonteError::Io(_))) {
+            return None;
+        }
+        let frame = png.ok().and_then(|png| Some((decode(&png)?, png.len())));
         match frame {
             Some(_) => self.decoded_count += 1,
             // Trying again would take as long and fail again.

@@ -203,3 +203,35 @@ fn frames_that_do_not_fit_are_not_read_over_and_over() {
     settle(&mut cache, 3);
     assert!(cache.decoded_count >= 3 && !cache.out_of_room());
 }
+
+#[test]
+fn pixels_that_are_not_square_are_widened() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let dir = Folder::new("sar");
+    let file = dir.0.join("a.mp4");
+    make_video(&ffmpeg, &file, &["-c:v", "mpeg4"]);
+    let wide = dir.0.join("wide.mp4");
+    let done = Command::new(&ffmpeg)
+        .args(["-loglevel", "error", "-i"])
+        .arg(&file)
+        .args(["-vf", "setsar=2", "-c:v", "mpeg4"])
+        .arg(&wide)
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let (_, mut archive) = dir.design(&fs::read(&wide).unwrap(), "FILL");
+    let frame = ImageCache::new().video_frame("abc1", Some(&mut archive)).unwrap();
+    assert_eq!((frame.width(), frame.height()), (128, 32));
+}
+
+#[test]
+fn padding_that_would_fill_the_disk_is_not_unpacked() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = Folder::new("padding");
+    // A header that looks like a video, in an entry that says it is 1 GB.
+    let (_, mut archive) = dir.design(b"\0\0\0\x20ftypisom", "FIT");
+    archive.videos.get_mut("abc1").unwrap().size_bytes = 1024 * 1024 * 1024;
+    assert!(archive.video_start("abc1").is_err());
+}
