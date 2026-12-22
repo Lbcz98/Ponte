@@ -1,5 +1,5 @@
 use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{
+use ponte_core::{MAX_LENGTH, 
     Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
     TokenMatchVerdict,
 };
@@ -37,7 +37,7 @@ pub fn lint_edit<'a>(
         return check.findings;
     }
     if !valid_numbers(edit) {
-        check.error(Rule::InvalidValue, "Numbers must be finite.");
+        check.error(Rule::InvalidValue, "Numbers must be finite and at most a million.");
         return check.findings;
     }
     let changes = check.edit(edit, &get);
@@ -61,7 +61,7 @@ fn finite_transform(paint: &Paint) -> bool {
 }
 
 fn valid_numbers(edit: &Edit) -> bool {
-    let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
+    let finite = |values: &[f32]| values.iter().all(|v| v.abs() <= MAX_LENGTH);
     match edit {
         Edit::Move { x, y, .. } => finite(&[*x, *y]),
         Edit::Resize { width, height, .. } => finite(&[*width, *height]),

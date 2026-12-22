@@ -12,6 +12,6 @@ mod flow;
 mod instance;
 
 pub use document::{Document, MAX_UNDO_STEPS};
-pub use file::{Opened, DOCUMENT_EXTENSION};
+pub use file::{follow_link, Opened, DOCUMENT_EXTENSION};
 pub use flow::FlowSiblings;
 pub use ponte_core::Edit;

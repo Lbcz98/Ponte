@@ -70,6 +70,9 @@ pub fn parse_color(input: &str) -> Option<Color> {
             .rem_euclid(360.0);
         let sat = parts[1].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
         let lit = parts[2].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+        if !(h.is_finite() && sat.is_finite() && lit.is_finite()) {
+            return None;
+        }
         let a = if let Some(a_raw) = alpha_str {
             parse_alpha(a_raw)?
         } else if parts.len() >= 4 {
@@ -495,6 +498,9 @@ mod tests {
         assert!(parse_dimension_px("nanpx", 16.0).is_none());
         assert!(parse_dimension_px("infrem", 16.0).is_none());
         assert!(parse_color("rgb(nan,0,0)").is_none());
+        for bad in ["hsl(nan, 50%, 50%)", "hsl(inf, 50%, 50%)", "hsl(0, nan%, 50%)", "hsl(0, 50%, nan%)"] {
+            assert!(parse_color(bad).is_none(), "{bad}");
+        }
         assert!(parse_color("rgba(10, 20, 30, nan)").is_none());
     }
 }

@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::fs::TryLockError;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
@@ -23,6 +23,8 @@ pub const DOCUMENT_EXTENSION: &str = "ponte";
 const FORMAT: &str = "ponte";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
+const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(unix)]
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -196,6 +198,7 @@ impl Document {
         same_export: bool,
         measurer: Box<dyn TextMeasurer + Send + Sync>,
     ) -> Result<Opened> {
+        let path = &follow_link(path);
         if !is_document(path) {
             if fig.is_some() {
                 return Err(PonteError::InvalidArgument(
@@ -253,6 +256,7 @@ impl Document {
                 "edits are kept in a .{DOCUMENT_EXTENSION} file, next to a .fig design"
             )));
         }
+        let path = &follow_link(path);
         if fs::symlink_metadata(path).is_ok() {
             return Self::open_checked(path, Some(fig), !accept_new_export, measurer);
         }
@@ -341,6 +345,8 @@ impl Document {
                 path.display()
             )));
         }
+        // A link stays, and what it points at is replaced.
+        let path = &follow_link(path);
         // Held until the file is replaced.
         let _lock = lock_folder(path)?;
         if self.path.as_deref() != Some(path) {
@@ -383,6 +389,13 @@ impl Document {
         };
         let mut text = serde_json::to_string_pretty(&saved)?;
         text.push('\n');
+        if text.len() as u64 > MAX_SAVED_BYTES {
+            return Err(PonteError::LimitExceeded(format!(
+                "{}: the edits are larger than {} MB, which a checkpoint cannot keep",
+                path.display(),
+                MAX_SAVED_BYTES / 1024 / 1024
+            )));
+        }
         // Never replace a file by one that cannot be opened again.
         parse(path, &text)?;
         replace_file(path, text.as_bytes())?;
@@ -406,6 +419,16 @@ impl Document {
             })
             .map(|name| fig.with_file_name(name))
             .find(|p| fs::symlink_metadata(p).is_err())
+    }
+}
+
+/// The file that a link points at, so that it can be replaced without replacing the link. Other
+/// paths, and links that lead nowhere, stay as they are.
+pub fn follow_link(path: &Path) -> PathBuf {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    match is_link.then(|| fs::canonicalize(path)) {
+        Some(Ok(target)) => target,
+        _ => path.to_path_buf(),
     }
 }
 
@@ -548,15 +571,21 @@ fn folder_of(path: &Path) -> &Path {
 /// Write next to `path` first, so that a crash or a full disk cannot damage the existing file.
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path.file_name().unwrap_or(OsStr::new("document"));
+    // Random, so that a file left behind by a crash does not stand in the way.
     let mut temporary = OsStr::new(".").to_os_string();
     temporary.push(name);
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    temporary.push(format!(".{:016x}.tmp", RandomState::new().hash_one(std::process::id())));
     let temporary = path.with_file_name(temporary);
+    let permissions = fs::metadata(path).ok().map(|m| m.permissions());
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
         .and_then(|mut file| {
+            // Who could read the file before can read it now, and nobody else.
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&temporary, path)

@@ -317,3 +317,39 @@ fn saving_waits_for_whoever_is_saving() {
     saving.join().unwrap().unwrap();
     assert!(path.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn saving_keeps_links_and_permissions() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = Folder::new("links");
+    let (fig, path) = (dir.path("design.fig"), dir.path("edits/a.ponte"));
+    let open = |path: &std::path::Path| {
+        Document::open_with_edits(&fig, path, false, Box::new(Mono)).unwrap().document
+    };
+    let mut doc = open(&path);
+    doc.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
+    doc.save(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path("edits/link.ponte");
+    symlink(&path, &link).unwrap();
+
+    let mut doc = open(&link);
+    assert_eq!(doc.path(), Some(fs::canonicalize(&path).unwrap().as_path()));
+    doc.edit(&Edit::Spacing { guid: id(2), spacing: 5.0 }).unwrap();
+    doc.save(&link).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_same(&state(&open(&path)), &state(&doc));
+}
+
+#[test]
+fn lengths_that_would_add_up_to_infinity_are_refused() {
+    let dir = Folder::new("huge");
+    let mut doc = Document::open_with_edits(&dir.path("design.fig"), &dir.path("a.ponte"), false, Box::new(Mono))
+        .unwrap()
+        .document;
+    assert!(doc.edit(&Edit::Spacing { guid: id(2), spacing: 3.4e38 }).is_err());
+    assert!(doc.edit(&Edit::Resize { guid: id(3), width: 2e6, height: 40.0 }).is_err());
+    assert!(!doc.can_undo());
+}

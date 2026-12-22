@@ -50,7 +50,7 @@ impl McpState {
         let (opened, session) = match &options.edits {
             None => (Document::open(&options.fig, None, measurer)?, None),
             Some(file) => {
-                let file = std::path::absolute(file)?;
+                let file = ponte_doc::follow_link(&std::path::absolute(file)?);
                 let store = match options.checkpoint_store {
                     Some(store) => store,
                     None => ponte_agent::default_store()?,
