@@ -393,9 +393,28 @@ pub struct TextStyle {
     /// `WIDTH_AND_HEIGHT`, `HEIGHT`, or `NONE` (`None` when the file does not say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resize: Option<String>,
+    /// Text that does not fit ends in an ellipsis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncate: bool,
+    /// Most lines to show. Figma ignores it unless `truncate` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u32>,
 }
 
 impl TextStyle {
+    /// Lines that truncated text may have in a box of the given height.
+    pub fn line_limit(&self, box_height: f32, line_height: f32) -> Option<usize> {
+        if !self.truncate {
+            return None;
+        }
+        if let Some(n) = self.max_lines.filter(|n| *n > 0) {
+            return Some(n as usize);
+        }
+        // Without a number, a fixed box shows as many lines as fit. Others grow with their text.
+        let fixed = !matches!(self.auto_resize.as_deref(), Some("WIDTH_AND_HEIGHT" | "HEIGHT"));
+        (fixed && line_height > 0.0).then(|| ((box_height + 0.5) / line_height).max(1.0) as usize)
+    }
+
     /// Resolve `line_height_px` into pixel units taking `line_height_unit` into account.
     pub fn resolved_line_height_px(&self) -> Option<f32> {
         let v = self.line_height_px?;

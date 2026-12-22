@@ -47,16 +47,8 @@ fn container<'a>(node: &DesignNode, get: NodeLookup<'_, 'a>) -> Option<&'a Desig
         return None;
     }
     let parent = node.parent.and_then(|p| get(&p))?;
-    (holds_layers(parent) && parent.node_type != "SECTION" && !parent.is_state_group)
+    (parent.holds_layers() && parent.node_type != "SECTION" && !parent.is_state_group)
         .then_some(parent)
-}
-
-/// Whether the layer's children become elements. The operands of a boolean shape do not.
-fn holds_layers(node: &DesignNode) -> bool {
-    matches!(
-        node.node_type.as_str(),
-        "FRAME" | "GROUP" | "SECTION" | "SYMBOL" | "INSTANCE"
-    )
 }
 
 fn is_flex(al: &AutoLayout) -> bool {
@@ -124,7 +116,7 @@ pub(crate) fn write_box(node: &DesignNode, get: NodeLookup<'_, '_>, out: &mut Sn
 
     // Positioned children need a positioned parent.
     if !place.absolute
-        && holds_layers(node)
+        && node.holds_layers()
         && children.iter().any(|c| flex.is_none() || c.layout_child.absolute)
     {
         out.rule("position: relative", "relative");
@@ -334,6 +326,11 @@ fn write_spacing(al: &AutoLayout, children: &[&DesignNode], out: &mut Snippet<'_
     let lines_css = value("line spacing", lines);
     let vertical = al.main_axis() == 1;
 
+    // Without children to carry the space, there is none to give back.
+    let has_flow = children.iter().any(|c| !c.layout_child.absolute);
+    if wrap && legacy && !has_flow {
+        return padding;
+    }
     if wrap && legacy && (spacing > 0.0 || lines > 0.0) {
         // Every child carries the space to its right and below it. The container gives the same
         // amount back from its padding, so lines break and align as they do with `gap`.
@@ -510,7 +507,35 @@ fn write_transform(node: &DesignNode, out: &mut Snippet<'_>) {
 
 fn write_text_flow(node: &DesignNode, out: &mut Snippet<'_>) {
     let breaks = node.text.as_deref().is_some_and(|t| t.contains(['\n', '\u{2028}']));
+    let style = node.text_style.as_ref();
+    let limit = style
+        // Auto-width text is never cut, only text after a line break.
+        .filter(|_| node.text_sizing() != TextSizing::AutoWidth || breaks)
+        .and_then(|s| {
+            let line = s.resolved_line_height_px().or(s.font_size.map(|size| size * 1.2));
+            s.line_limit(node.height, line.unwrap_or(0.0))
+        });
+    match limit {
+        Some(1) if !breaks => {
+            out.css_line("white-space: nowrap");
+            out.css_line("overflow: hidden");
+            out.css_line("text-overflow: ellipsis");
+            out.class("truncate");
+        }
+        Some(n) => {
+            out.css_line("overflow: hidden");
+            out.css_line("display: -webkit-box");
+            out.css_line("-webkit-box-orient: vertical");
+            out.css_line(&format!("-webkit-line-clamp: {n}"));
+            out.class("overflow-hidden");
+            out.notes.push(format!(
+                "Tailwind 2 has no class for text cut off after {n} lines: use the line clamp from the CSS."
+            ));
+        }
+        None => {}
+    }
     match (node.text_sizing(), breaks) {
+        _ if limit == Some(1) && !breaks => {}
         (TextSizing::AutoWidth, false) => out.rule("white-space: nowrap", "whitespace-nowrap"),
         (TextSizing::AutoWidth, true) => out.rule("white-space: pre", "whitespace-pre"),
         (_, true) => out.rule("white-space: pre-wrap", "whitespace-pre-wrap"),
@@ -644,6 +669,40 @@ mod tests {
     }
 
     #[test]
+    fn truncated_text_ends_in_an_ellipsis() {
+        let parent = node(1, "FRAME", [0.0, 0.0, 300.0, 100.0]);
+        let mut text = node(2, "TEXT", [0.0, 0.0, 90.0, 20.0]);
+        text.text = Some("A long label".into());
+        text.text_style = Some(TextStyle {
+            auto_resize: Some("HEIGHT".into()),
+            truncate: true,
+            max_lines: Some(1),
+            ..TextStyle::default()
+        });
+        let with = |change: &dyn Fn(&mut DesignNode)| {
+            let mut text = text.clone();
+            change(&mut text);
+            snippets(vec![parent.clone(), text], 1, CssBaseline::Legacy)
+        };
+        let ellipsis = ["white-space: nowrap;", "overflow: hidden;", "text-overflow: ellipsis;"];
+        let sn = with(&|_| {});
+        has(&sn.css, &ellipsis);
+        has(&sn.tailwind, &["truncate"]);
+        // A fixed box of one line without a number of lines.
+        let sn = with(&|t| {
+            let style = t.text_style.as_mut().unwrap();
+            (style.auto_resize, style.max_lines, style.font_size) = (None, None, Some(16.0));
+        });
+        has(&sn.css, &ellipsis);
+        let sn = with(&|t| t.text_style.as_mut().unwrap().max_lines = Some(2));
+        has(&sn.css, &["-webkit-line-clamp: 2;", "display: -webkit-box;"]);
+        assert!(sn.layout_notes.iter().any(|n| n.contains("2 lines")), "{:?}", sn.layout_notes);
+
+        let sn = with(&|t| t.text_style.as_mut().unwrap().truncate = false);
+        assert!(!sn.css.contains("overflow"), "{}", sn.css);
+    }
+
+    #[test]
     fn legacy_spacing_is_a_working_child_rule() {
         let mut frame = node(1, "FRAME", [0.0, 0.0, 300.0, 100.0]);
         frame.auto_layout = Some(row(12.0));
@@ -698,13 +757,16 @@ mod tests {
         has(&sn.css, &["flex-wrap: wrap;", "gap: 4px 12px;", "padding: 20px;"]);
         has(&sn.tailwind, &["gap-x-3", "gap-y-1", "p-5"]);
 
-        let sn = snippets(vec![frame.clone()], 0, CssBaseline::Legacy);
+        let empty = snippets(vec![frame.clone()], 0, CssBaseline::Legacy);
+        has(&empty.css, &["padding: 20px;"]);
+        let child = node(2, "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+        let sn = snippets(vec![frame.clone(), child.clone()], 0, CssBaseline::Legacy);
         assert!(!sn.css.contains("gap"), "{}", sn.css);
         has(&sn.css, &["padding: 20px 8px 16px 20px;"]);
         has(sn.child_css.as_deref().unwrap(), &["> * { margin: 0 12px 4px 0; }"]);
 
         frame.auto_layout.as_mut().unwrap().padding = [0.0; 4];
-        let sn = snippets(vec![frame], 0, CssBaseline::Legacy);
+        let sn = snippets(vec![frame, child], 0, CssBaseline::Legacy);
         has(&sn.layout_notes.join("\n"), &["margin-right: -12px", "margin-bottom: -4px"]);
     }
 

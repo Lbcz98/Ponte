@@ -22,9 +22,14 @@ ponte-cli  (binary: `ponte`)
   │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
+  ├── ponte-git     (checkpoints of files in a git repository of its own)
+  │     └── ponte-core
   ├── ponte-lint    (checks before an edit and on laid-out layers)
   │     ├── ponte-layout
   │     ├── ponte-code
+  │     └── ponte-core
+  ├── ponte-verify  (runs an installed Chromium browser and compares its boxes with the design)
+  │     ├── ponte-layout
   │     └── ponte-core
   ├── ponte-render
   ├── ponte-layout
@@ -45,8 +50,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
 
 Planned Milestone 2+ crates:
 
-- `ponte-git` — isolated shadow-git checkpoints and plain-text diffing
-- `ponte-verify` — external Chromium CDP comparison of rendered boxes with `CSS-Native` layout
 - `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
 
 Dependency boundaries are enforced automatically by `crates/ponte-core/tests/architecture_gates.rs`.
@@ -115,8 +118,32 @@ A `Document` wraps a decoded `.fig` and is the only place that changes it. It de
 - **Before an edit (`lint_edit`):** the layer exists and can take the edit, values are in range, and the edit would change something. It warns when a resize stops an axis from hugging or filling, and when a spacing, padding, radius or color is not a semantic token. `Edit` lives in `ponte-core` so that this crate does not depend on `ponte-doc`.
 - **After layout (`lint_geometry`):** collapsed layers, flow children and text that do not fit, content cut off by a clipping layer, layers that cover each other, and WCAG 2 AA contrast. It takes the result of either layout mode, so it can check what a browser would show.
 - **Contrast** is computed against the color really behind the text, with translucent layers mixed in. Text over an image, a gradient, an instance, a special blend mode or the edge of a surface is skipped rather than guessed.
+- **Truncated text** ("truncate text" in Figma) is cut to its number of lines with an ellipsis when it is measured and drawn, becomes `text-overflow` or `-webkit-line-clamp` in CSS, and is not reported as too large.
+- **Small differences** are not reported: text that is less than half a line too high, or that loses only the empty edge of its box. The command line lists findings that say the same once, with a count.
 - **Not covered:** the contents of instances (their main component is checked instead), and text whose font is not installed, for size only.
 - **Command line:** `ponte fig lint <file> [--node <guid>] [--css-native]`, or `--edit '<json>'` to check proposed edits.
+
+## Checkpoints (`ponte-git`)
+
+A checkpoint saves the current state of named files before something changes them. It needs the `git` command.
+
+- **Separate store:** one bare repository per project folder, in the user's app data folder (`~/Library/Application Support/Ponte/checkpoints` on macOS, `PONTE_DATA_DIR` to change it), readable by the user only.
+- **The user's repository is never involved:** only low-level git commands run, on the store, without a work tree. `GIT_*` variables, user settings, hooks, filters and attributes are ignored. Files are read and written by Ponte itself, byte for byte.
+- **Only named files:** never a whole folder. Paths outside the project folder, links, git's own files and files over 32 MB are refused.
+- **Restoring** saves the current state first, replaces each file in one step, and removes files that did not exist at the checkpoint. If it stops halfway, the error names the checkpoint to go back to.
+- **Command line:** `ponte checkpoint save <files> [-m <message>]`, `list`, `diff <id>`, `restore <id>`.
+- Checkpoints are kept until the user deletes the store.
+
+## Checking in a Real Browser (`ponte-verify`)
+
+`ponte fig verify` shows a page in a real browser and compares every box with the design.
+
+- **The page** is either built from Ponte's own CSS snippets (`preview_page` in `ponte-code`) or your own (`--url`), for example a Storybook story. Your own elements name their layers in `data-node-id`; `--attribute` changes that.
+- **The browser** is an installed Chrome, Chromium, Edge or Brave (`PONTE_CHROME` to choose), without a window and with an empty temporary profile. It is controlled over a loopback port that it picks itself, and closed afterwards.
+- **Only local pages** are opened: `localhost`, loopback addresses and `file:///`. A page may still load what it asks for itself.
+- **Compared with** the geometry in the file, or with Ponte's CSS-Native layout (`--css-native`). Each box is compared relative to the nearest layer around it, so a shift is reported once, where it happens.
+- **Limits:** contents of instances are not compared. Text needs its font on this machine; the report counts layers without it. Legacy wrapped rows that need an inner element are counted, not built.
+- `tungstenite` (WebSocket) is only allowed in this crate. Tests that need a browser fail on CI if there is none, and are skipped with a message elsewhere.
 
 ## Native Desktop Application (`ponte-app`)
 

@@ -140,8 +140,15 @@ struct TextLine {
 }
 
 /// Split text into lines, wrapping at spaces when `max_width` is given. Words wider than the limit
-/// are kept whole, and spaces at a wrap point do not count towards the width.
-fn break_lines(text: &str, font: &Font, style: &TextStyle, max_width: Option<f32>) -> TextLines {
+/// are kept whole, and spaces at a wrap point do not count towards the width. Text that needs more
+/// than `max_lines` ends in an ellipsis.
+fn break_lines(
+    text: &str,
+    font: &Font,
+    style: &TextStyle,
+    max_width: Option<f32>,
+    max_lines: Option<usize>,
+) -> TextLines {
     let spacing = style.resolved_letter_spacing_px().unwrap_or(0.0);
     let mut out = TextLines {
         paragraphs: Vec::new(),
@@ -178,7 +185,41 @@ fn break_lines(text: &str, font: &Font, style: &TextStyle, max_width: Option<f32
         }
         out.paragraphs.push(shaped);
     }
+    if let Some(n) = max_lines.filter(|n| *n > 0) {
+        out.truncate(n, text, max_width.unwrap_or(f32::INFINITY), &|t| {
+            FONT_CACHE.with(|c| Shaped::new(t, font, spacing, &c.borrow().shaper))
+        });
+    }
     out
+}
+
+impl TextLines {
+    /// Keep `n` lines, and end the last one in an ellipsis if anything was cut off.
+    fn truncate(&mut self, n: usize, text: &str, limit: f32, shape: &dyn Fn(&str) -> Shaped) {
+        let cut = self.lines.len() > n;
+        let Some(last) = self.lines.get_mut(n - 1) else {
+            return;
+        };
+        if !cut && last.width <= limit + 0.01 {
+            return;
+        }
+        let Some(source) = text.split(['\n', '\u{2028}']).nth(last.paragraph) else {
+            return;
+        };
+        let ellipsis = shape("\u{2026}");
+        let room = limit - ellipsis.width(0..'\u{2026}'.len_utf8());
+        let shaped = &self.paragraphs[last.paragraph];
+        let end = shaped.fitting(last.range.start..source.len(), room);
+        let shown = format!("{}\u{2026}", source[last.range.start..end].trim_end());
+        let shaped = shape(&shown);
+        *last = TextLine {
+            paragraph: self.paragraphs.len(),
+            range: 0..shown.len(),
+            width: shaped.width(0..shown.len()),
+        };
+        self.paragraphs.push(shaped);
+        self.lines.truncate(n);
+    }
 }
 
 /// Text without stored glyphs, laid out in a layer's box.
@@ -205,7 +246,7 @@ impl TextBox<'_> {
         // Only text known to have a fixed width wraps; auto-width text never does.
         let wrap_at = matches!(style.auto_resize.as_deref(), Some("HEIGHT" | "NONE")).then_some(w);
         let line_h = line_height(style);
-        let TextLines { paragraphs, lines } = break_lines(text, font, style, wrap_at);
+        let TextLines { paragraphs, lines } = break_lines(text, font, style, wrap_at, style.line_limit(h, line_h));
         let free_height = (h - line_h * lines.len() as f32).max(0.0);
         let mut y = font_size(style)
             + match style.align_vertical.as_deref() {
@@ -242,7 +283,9 @@ impl TextMeasurer for SkiaTextMeasurer {
                 baseline: font_size(style),
             };
         };
-        let lines = break_lines(text, &font, style, max_width).lines;
+        // How high a fixed box is does not change how much room its text needs.
+        let max_lines = style.line_limit(f32::INFINITY, line_height(style));
+        let lines = break_lines(text, &font, style, max_width, max_lines).lines;
         TextMetrics {
             width: lines.iter().map(|l| l.width).fold(0.0, f32::max),
             height: line_height(style) * lines.len() as f32,
@@ -426,6 +469,39 @@ mod tests {
         let delta = m.measure("abcd", &spaced, None).width - m.measure("abcd", &style(), None).width;
         // Between the four letters, not after the last one.
         assert!((delta - 6.0).abs() < 0.01, "{delta}");
+    }
+
+    #[test]
+    fn long_text_ends_in_an_ellipsis() {
+        let mut m = SkiaTextMeasurer;
+        let text = "wide words wrap again and again";
+        let mut one = style();
+        one.truncate = true;
+        one.max_lines = Some(1);
+        let natural = m.measure(text, &style(), None).width;
+        let cut = m.measure(text, &one, Some(100.0));
+        assert_eq!(cut.height, 30.0);
+        assert!(cut.width > 60.0 && cut.width <= 100.0, "{cut:?}");
+        assert_eq!(m.measure(text, &one, Some(natural + 1.0)).width, natural);
+        one.max_lines = Some(2);
+        assert_eq!(m.measure(text, &one, Some(100.0)).height, 60.0);
+
+        // One long word, and a second paragraph that is not shown.
+        one.max_lines = Some(1);
+        assert!(m.measure("unbreakableword", &one, Some(60.0)).width <= 60.0);
+        let ellipsis = m.measure("a\u{2026}", &style(), None).width;
+        assert_eq!(m.measure("a\nb", &one, None).width, ellipsis);
+        // Not even the ellipsis fits.
+        assert_eq!(m.measure("\u{e9}t\u{e9}", &one, Some(0.0)).height, 30.0);
+
+        // A fixed box decides by its height.
+        one.max_lines = None;
+        assert_eq!((one.line_limit(65.0, 30.0), one.line_limit(10.0, 30.0)), (Some(2), Some(1)));
+        one.auto_resize = Some("HEIGHT".into());
+        assert_eq!(one.line_limit(65.0, 30.0), None);
+        one.truncate = false;
+        one.max_lines = Some(1);
+        assert_eq!(m.measure(text, &one, Some(100.0)).height, m.measure(text, &style(), Some(100.0)).height);
     }
 
     #[test]

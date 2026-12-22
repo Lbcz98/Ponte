@@ -17,7 +17,7 @@ const OPTIONAL_VECTOR: i32 = 2;
 const PARENT_INDEX: i32 = 3;
 const FIRST_ENUM: i32 = 4;
 
-const ENUMS: [(&str, &[&str]); 8] = [
+const ENUMS: [(&str, &[&str]); 9] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT"]),
     ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
     ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
@@ -26,10 +26,11 @@ const ENUMS: [(&str, &[&str]); 8] = [
     ("ConstraintType", &["MIN", "CENTER", "MAX", "STRETCH", "SCALE", "FIXED_MIN", "FIXED_MAX"]),
     ("TextAutoResize", &["NONE", "WIDTH_AND_HEIGHT", "HEIGHT"]),
     ("StackCounterAlignContent", &["AUTO", "SPACE_BETWEEN"]),
+    ("TextTruncation", &["DISABLED", "ENDING"]),
 ];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 20] = [
+const FIELDS: [(&str, i32); 22] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -50,6 +51,8 @@ const FIELDS: [(&str, i32); 20] = [
     ("stackCounterAlignContent", FIRST_ENUM + 7),
     ("name", STRING),
     ("stackCounterSizing", FIRST_ENUM + 2),
+    ("textTruncation", FIRST_ENUM + 8),
+    ("maxLines", UINT),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {

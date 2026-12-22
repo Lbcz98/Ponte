@@ -1,0 +1,13 @@
+[package]
+name = "ponte-git"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ponte-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

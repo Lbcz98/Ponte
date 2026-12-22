@@ -1,3 +1,5 @@
+mod verify;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,8 +16,9 @@ use ponte_core::{
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
+use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
-use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule};
+use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
 use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
@@ -39,6 +42,16 @@ enum Commands {
         #[command(subcommand)]
         action: DsCommands,
     },
+    /// Save files before a change, and bring them back
+    Checkpoint {
+        /// The project folder; file paths are relative to it
+        #[arg(long, default_value = ".", global = true)]
+        root: PathBuf,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: CheckpointCommands,
+    },
     /// Start the unlimited local MCP server (stdio by default, or --http)
     Mcp {
         #[arg(long)]
@@ -52,6 +65,26 @@ enum Commands {
         #[arg(long = "export-dir")]
         export_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCommands {
+    /// Save the current state of the named files, and of no others
+    Save {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, short, default_value = "")]
+        message: String,
+    },
+    /// List checkpoints, newest first
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show what has changed since a checkpoint
+    Diff { id: String },
+    /// Bring the files of a checkpoint back. Their current state is saved first
+    Restore { id: String },
 }
 
 #[derive(Args, Clone, Default)]
@@ -149,6 +182,16 @@ enum FigCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show the generated code, or your own page, in a real browser and compare every box
+    ///
+    /// Starts an installed Chrome, Chromium, Edge or Brave without a window. Output contains only
+    /// node GUIDs and numbers, never layer names or text.
+    Verify {
+        #[command(flatten)]
+        args: verify::VerifyArgs,
+        #[command(flatten)]
+        ds: DsArgs,
+    },
     /// Report collapsed, overflowing, clipped and overlapping layers, and text that is hard to read
     ///
     /// With --edit, check proposed edits instead, without applying them. Output contains only node
@@ -169,7 +212,7 @@ enum FigCommands {
         edit: Option<String>,
         #[command(flatten)]
         ds: DsArgs,
-        /// Number of findings to list per rule
+        /// Number of findings to list per rule. Without --json, equal ones count as one
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
@@ -349,19 +392,113 @@ fn lint_layers(
     Ok(findings)
 }
 
+fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result<()> {
+    let checkpoints = Checkpoints::open(root, &Checkpoints::default_store()?)?;
+    let out = match action {
+        CheckpointCommands::Save { files, message } => {
+            // Named from the current folder, as in any other command.
+            let files = files.iter().map(|f| from_here(f)).collect::<Result<Vec<_>>>()?;
+            let (checkpoint, new) = checkpoints.create(&files, &message)?;
+            if !json {
+                let note = if new { "Saved" } else { "Nothing has changed since" };
+                println!("{note} {}", &checkpoint.id[..10]);
+            }
+            json!({ "checkpoint": checkpoint, "new": new })
+        }
+        CheckpointCommands::List { limit } => {
+            let list = checkpoints.list(limit)?;
+            if !json && list.is_empty() {
+                println!("No checkpoints.");
+            }
+            for c in list.iter().filter(|_| !json) {
+                let title = c.message.lines().next().unwrap_or("");
+                println!("{}  {}  {title}", &c.id[..10], ago(c.time));
+            }
+            json!({ "checkpoints": list })
+        }
+        CheckpointCommands::Diff { id } => {
+            let diff = checkpoints.diff(&id)?;
+            if !json {
+                print!("{diff}");
+            }
+            json!({ "diff": diff })
+        }
+        CheckpointCommands::Restore { id } => {
+            let done = checkpoints.restore(&id)?;
+            if !json {
+                for path in &done.written {
+                    println!("restored  {path}");
+                }
+                for path in &done.removed {
+                    println!("removed   {path}");
+                }
+                if done.written.is_empty() && done.removed.is_empty() {
+                    println!("Nothing to restore.");
+                } else {
+                    println!("To undo this, restore {}", &done.before.id[..10]);
+                }
+            }
+            serde_json::to_value(done)?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    Ok(())
+}
+
+/// A full path without `..`. The file itself is not followed if it is a link.
+fn from_here(file: &Path) -> Result<PathBuf> {
+    let full = std::path::absolute(file)?;
+    Ok(match (full.parent().map(Path::canonicalize), full.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => full,
+    })
+}
+
+/// How long ago a time in seconds since 1970 was, in one unit.
+fn ago(time: i64) -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64);
+    let seconds = (now - time).max(0);
+    let (n, unit) = match seconds {
+        0..60 => return "just now".into(),
+        60..3600 => (seconds / 60, "min"),
+        3600..86_400 => (seconds / 3600, "h"),
+        _ => (seconds / 86_400, "d"),
+    };
+    format!("{n} {unit} ago")
+}
+
+/// Findings that say the same, most common first, with at most `limit` groups per rule.
+fn group_findings(findings: &[Finding], limit: usize) -> Vec<Vec<&Finding>> {
+    let mut groups: BTreeMap<(Severity, Rule, &str), Vec<&Finding>> = BTreeMap::new();
+    for f in findings {
+        groups.entry((f.severity, f.rule, &f.message)).or_default().push(f);
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_key(|g| (g[0].severity, g[0].rule, std::cmp::Reverse(g.len())));
+    let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
+    groups.retain(|g| {
+        let n = listed.entry(g[0].rule).or_default();
+        *n += 1;
+        *n <= limit
+    });
+    groups
+}
+
 fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Result<()> {
     findings.sort_by_key(|f| (f.severity, f.rule));
     let mut counts: BTreeMap<Rule, usize> = BTreeMap::new();
     for f in &findings {
         *counts.entry(f.rule).or_default() += 1;
     }
-    let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
-    findings.retain(|f| {
-        let n = listed.entry(f.rule).or_default();
-        *n += 1;
-        *n <= limit
-    });
     if json {
+        let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
+        findings.retain(|f| {
+            let n = listed.entry(f.rule).or_default();
+            *n += 1;
+            *n <= limit
+        });
         let out = json!({ "counts": counts, "findings": findings });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -377,9 +514,17 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
         println!("{:<16} {count}", name(*rule)?);
     }
     println!();
-    for f in &findings {
-        let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
-        println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+    for group in group_findings(&findings, limit) {
+        let f = group[0];
+        if group.len() == 1 {
+            let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
+            println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+            continue;
+        }
+        println!("{:<16} {:<12} {}", name(f.rule)?, format!("{} layers", group.len()), f.message);
+        let guids: Vec<_> = group.iter().take(5).map(|f| f.guid.to_string()).collect();
+        let more = if group.len() > 5 { ", ..." } else { "" };
+        println!("{:<16} {:<12} {}{more}", "", "", guids.join(", "));
     }
     Ok(())
 }
@@ -743,6 +888,7 @@ async fn run() -> Result<()> {
                 let doc = FigDocument::open(&file)?;
                 print_layout_check(&doc, tolerance, limit, json)?;
             }
+            FigCommands::Verify { args, ds } => verify::run(&args, &load_ds(&ds)?)?,
             FigCommands::Lint {
                 file,
                 node,
@@ -856,6 +1002,7 @@ async fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             }
         },
+        Commands::Checkpoint { root, json, action } => run_checkpoint(&root, action, json)?,
         Commands::Mcp {
             fig,
             libs,
@@ -910,5 +1057,21 @@ mod tests {
         }
         assert!(refuse_overwriting_input(&input, &dir.join("design.svg")).is_ok());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn equal_findings_are_listed_once() {
+        let finding = |n: u32, message: &str| Finding {
+            rule: Rule::LowContrast,
+            severity: Severity::Warning,
+            guid: Guid::new(1, n),
+            related: None,
+            message: message.into(),
+        };
+        let all = [finding(1, "a"), finding(2, "b"), finding(3, "b"), finding(4, "c")];
+        let sizes = |limit| group_findings(&all, limit).iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(10), [2, 1, 1]);
+        // The limit counts groups, and keeps the largest.
+        assert_eq!(sizes(1), [2]);
     }
 }

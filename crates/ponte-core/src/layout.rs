@@ -124,6 +124,15 @@ impl DesignNode {
         }
     }
 
+    /// Whether the layer's children are layers of their own. The operands of a boolean shape are
+    /// not.
+    pub fn holds_layers(&self) -> bool {
+        matches!(
+            self.node_type.as_str(),
+            "FRAME" | "GROUP" | "SECTION" | "SYMBOL" | "INSTANCE"
+        )
+    }
+
     pub fn text_sizing(&self) -> TextSizing {
         match self.text_style.as_ref().and_then(|s| s.auto_resize.as_deref()) {
             Some("WIDTH_AND_HEIGHT") => TextSizing::AutoWidth,

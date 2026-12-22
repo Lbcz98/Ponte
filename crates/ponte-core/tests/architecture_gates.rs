@@ -50,7 +50,9 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-core", &[][..]),
         ("ponte-fig", &["ponte-core"][..]),
         ("ponte-code", &["ponte-core"][..]),
+        ("ponte-git", &["ponte-core"][..]),
         ("ponte-layout", &["ponte-core"][..]),
+        ("ponte-verify", &["ponte-core", "ponte-layout"][..]),
         ("ponte-lint", &["ponte-code", "ponte-core", "ponte-layout"][..]),
         (
             "ponte-doc",
@@ -70,10 +72,12 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-code",
                 "ponte-core",
                 "ponte-fig",
+                "ponte-git",
                 "ponte-layout",
                 "ponte-lint",
                 "ponte-mcp",
                 "ponte-render",
+                "ponte-verify",
             ][..],
         ),
         (
@@ -148,6 +152,12 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 assert!(
                     matches!(name, "ponte-mcp" | "ponte-cli"),
                     "tokio is only allowed in ponte-mcp/ponte-cli, found in {name}"
+                );
+            }
+            if dep_name == "tungstenite" {
+                assert_eq!(
+                    name, "ponte-verify",
+                    "tungstenite is only allowed in ponte-verify, found in {name}"
                 );
             }
             if dep_name.starts_with("oxc_") {

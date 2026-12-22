@@ -7,6 +7,10 @@ use crate::{px, Finding, Rule, Severity};
 
 /// Text boxes include line spacing, so stacked text may share this part of its height.
 const TEXT_OVERLAP_ALLOWED: f32 = 0.2;
+/// Letters rarely reach the edges of their box, so only this part of a line may be missing.
+const LINE_CUT_ALLOWED: f32 = 0.2;
+/// Text is too high when at least this part of a line has no room.
+const LINE_OVERFLOW_ALLOWED: f32 = 0.5;
 /// A background counts when it covers more than this part of the text; it can only be judged when
 /// it covers all of it.
 const PARTIAL_COVER_ALLOWED: f32 = 0.1;
@@ -181,6 +185,8 @@ impl<'a> Lint<'a, '_, '_> {
         }
         match node.node_type.as_str() {
             "TEXT" => node.text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            // A shape without a path draws nothing, whatever its fill.
+            "VECTOR" | "BOOLEAN_OPERATION" | "STAR" | "POLYGON" | "REGULAR_POLYGON" => false,
             // A flat rectangle with a stroke is a line.
             "RECTANGLE" | "ROUNDED_RECTANGLE" | "ELLIPSE" => {
                 node.strokes.is_empty() && node.fills.iter().any(is_visible)
@@ -266,13 +272,24 @@ impl<'a> Lint<'a, '_, '_> {
             return;
         }
         let tolerance = self.options.tolerance;
-        // An automatic width always fits.
+        let style = node.text_style.as_ref();
+        let line = style.map_or(0.0, |s| {
+            s.resolved_line_height_px().unwrap_or(s.font_size.unwrap_or(0.0) * 1.2)
+        });
+        // Room between the letters and the left and right edges of the box.
+        let mut spare = 0.0;
+        // An automatic width always fits, and truncated text is made to fit.
         if node.text_sizing() != TextSizing::AutoWidth
+            && !style.is_some_and(|s| s.truncate)
             && let Some(needed) = (self.fit)(node, at.size[0])
         {
+            if style.and_then(|s| s.align_horizontal.as_deref()) == Some("CENTER") {
+                spare = ((at.size[0] - needed.width) * 0.5).max(0.0);
+            }
             let excess = [needed.width - at.size[0], needed.height - at.size[1]];
-            for (axis, excess) in ["wide", "high"].iter().zip(excess) {
-                if excess > tolerance {
+            let allowed = [tolerance, tolerance.max(line * LINE_OVERFLOW_ALLOWED)];
+            for ((axis, excess), allowed) in ["wide", "high"].iter().zip(excess).zip(allowed) {
+                if excess > allowed {
                     let message = format!("The text is {} too {axis} for its box.", px(excess));
                     self.report(Rule::Overflow, Severity::Warning, node.guid, message);
                 }
@@ -283,12 +300,14 @@ impl<'a> Lint<'a, '_, '_> {
         if shown.width <= tolerance || shown.height <= tolerance {
             return;
         }
-        let hidden = (rect.width - shown.width).max(rect.height - shown.height);
+        let [across, down] = [rect.width - shown.width, rect.height - shown.height];
+        let cut = across > tolerance.max(spare) || down > tolerance.max(line * LINE_CUT_ALLOWED);
+        let hidden = across.max(down);
         // Flow children have been reported by their container.
         let parent = node.parent.and_then(|p| (self.get)(&p));
         let reported = parent
             .is_some_and(|p| p.clips_content && p.auto_layout.is_some() && node.in_flow());
-        if hidden > tolerance && !reported {
+        if cut && !reported {
             let message = format!("{} of this text are cut off.", px(hidden));
             self.report(Rule::Clipped, Severity::Warning, node.guid, message);
         }
