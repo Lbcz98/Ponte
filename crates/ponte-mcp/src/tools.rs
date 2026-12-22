@@ -7,7 +7,7 @@ use ponte_code::{
     generate_node_snippets, match_color, match_dimension, parse_color, parse_dimension_px,
     resolve_component_for_file,
 };
-use ponte_core::{Guid, Paint, PonteError, Result, TokenCategory};
+use ponte_core::{check_output, Guid, Paint, PonteError, Result, TokenCategory};
 use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
 use ponte_render::text_fit;
 use serde_json::{json, Value};
@@ -20,23 +20,6 @@ const MAX_TOOL_LIMIT: usize = 200;
 
 fn clamp_limit(raw: Option<u64>, default: usize) -> usize {
     raw.map(|v| v as usize).unwrap_or(default).clamp(1, MAX_TOOL_LIMIT)
-}
-
-/// Exports never replace a design: not the open one, and not any other `.fig` or `.ponte`.
-fn refuse_design_target(target: &Path, design: &Path) -> Result<()> {
-    let is_design = target.extension().is_some_and(|e| {
-        e.eq_ignore_ascii_case("fig") || e.eq_ignore_ascii_case("ponte")
-    }) || matches!(
-        (fs::canonicalize(target), fs::canonicalize(design)),
-        (Ok(a), Ok(b)) if a == b
-    );
-    if is_design {
-        return Err(PonteError::InvalidArgument(format!(
-            "out_path must not replace a design file: '{}'",
-            target.display()
-        )));
-    }
-    Ok(())
 }
 
 /// Creates `export_dir` readable by its owner only.
@@ -114,7 +97,8 @@ fn resolve_safe_export_path(
     let file_name = candidate.file_name().ok_or_else(|| {
         PonteError::InvalidArgument("out_path must specify a file name".into())
     })?;
-    refuse_design_target(&candidate, design)?;
+    // Exports never replace a design: not the open one, and not any other.
+    check_output(&candidate, [design])?;
     Ok(canon_parent.join(file_name))
 }
 
@@ -1257,7 +1241,10 @@ mod tests {
         // The open design is protected whatever its name is.
         let design = dir.join("design.bin");
         fs::write(&design, b"design").unwrap();
-        assert!(resolve_safe_export_path(&dir, &design, Some("design.bin"), "x.png").is_err());
+        fs::hard_link(&design, dir.join("other.png")).unwrap();
+        for name in ["design.bin", "other.png"] {
+            assert!(resolve_safe_export_path(&dir, &design, Some(name), "x.png").is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

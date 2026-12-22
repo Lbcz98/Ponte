@@ -1,4 +1,4 @@
-//! `ponte code change` from a design file to the source code, and back with `ponte code undo`.
+//! `ponte code change` suggests a change of the source code from a design file, and writes nothing.
 
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod common;
@@ -22,23 +22,7 @@ export const Welcome = () => (
   </Card>
 );
 "#;
-const PREVIEW: &str = r##"
-const code = async (file) => (await fetch(file, { cache: "no-store" })).text();
-const [card, page] = await Promise.all([code("repo/src/Card.jsx"), code("repo/src/Welcome.jsx")]);
-const id = new URLSearchParams(location.search).get("id");
-const isBroken = id.endsWith("--picky") && !card.includes(" p-4 ");
-const root = document.querySelector("#storybook-root");
-root.innerHTML = `<div style="background: #246; color: #fff; padding: ${card.match(/ px?-(\d+)/)[1] * 4}px"></div>`;
-root.firstChild.textContent = page.match(/<p>(.*)<\/p>/)[1];
-document.body.className = isBroken ? "sb-show-errordisplay" : "sb-show-main";
-document.querySelector("#error-message").innerText = isBroken ? "broken on purpose" : "";
-window.__STORYBOOK_PREVIEW__ = {
-  currentRender: { id, phase: "finished" },
-  loadStory: async () => ({ initialArgs: {}, argTypes: {}, parameters: { __isArgsStory: true }, moduleExport: {} }),
-};
-"##;
-
-/// A design, the code for it in a folder, and a Storybook that shows this code.
+/// A design, and the code for it in a folder.
 struct Demo(PathBuf);
 
 impl Demo {
@@ -50,14 +34,6 @@ impl Demo {
         fs::write(dir.join("repo/package.json"), r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#).unwrap();
         fs::write(dir.join("repo/src/Card.jsx"), CARD).unwrap();
         fs::write(dir.join("repo/src/Welcome.jsx"), PAGE).unwrap();
-        fs::write(dir.join("preview.js"), PREVIEW).unwrap();
-        let html = "<!doctype html><body><div id=error-message></div><div id=storybook-root></div>\
-            <script type=module src=./preview.js></script>";
-        fs::write(dir.join("iframe.html"), html).unwrap();
-        let story = |id: &str| format!(r#""{id}":{{"id":"{id}","title":"Welcome","name":"A","importPath":"./a.jsx","type":"story"}}"#);
-        let index = format!(r#"{{"v":5,"entries":{{{},{}}}}}"#, story("welcome--default"), story("welcome--picky"));
-        fs::write(dir.join("index.json"), index).unwrap();
-
         let text = |id, words: &str| {
             Node::new(id, Some(3), "TEXT").name("textAutoResize", "WIDTH_AND_HEIGHT").pair("size", 150.0, 20.0).raw("name", |o| {
                 common::cstr("Words", o);
@@ -100,11 +76,10 @@ impl Drop for Demo {
 }
 
 #[test]
-fn a_change_is_shown_then_written_then_undone() {
-    let demo = Demo::new("write");
-    let old = [CARD.to_string(), PAGE.to_string()];
+fn a_change_is_suggested_and_nothing_is_written() {
+    let demo = Demo::new("suggest");
     let (is_ok, text) = demo.change(&[]);
-    assert!(is_ok && text.contains("Nothing was written"), "{text}");
+    assert!(is_ok && text.contains("This is a suggestion, and nothing was written."), "{text}");
     for line in [
         "-  <section className=\"rounded-lg p-4 flex flex-col\">{children}</section>",
         "+  <section className=\"rounded-2xl px-8 py-6 flex flex-col\">{children}</section>",
@@ -112,48 +87,16 @@ fn a_change_is_shown_then_written_then_undone() {
     ] {
         assert!(text.contains(line), "{text}");
     }
-    assert_eq!(demo.code(), old);
+    let (is_ok, json) = demo.change(&["--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(is_ok && json["note"].as_str().unwrap().starts_with("This is a suggestion"), "{json}");
+    assert_eq!(json["diffs"].as_array().unwrap().len(), 2);
 
-    let (is_ok, text) = demo.change(&["--write"]);
-    assert!(is_ok, "{text}");
-    let new = [
-        CARD.replace("rounded-lg p-4", "rounded-2xl px-8 py-6"),
-        PAGE.replace("Old words here", "New sentence"),
-    ];
-    assert_eq!(demo.code(), new);
-    let (is_ok, text) = demo.change(&["--write"]);
-    assert!(is_ok && text.contains("There is nothing to write"), "{text}");
-
-    let (is_ok, text) = demo.run(&["undo", "--repo", "repo"]);
-    assert!(is_ok && text.contains("undone: "), "{text}");
-    assert_eq!(demo.code(), old);
+    // It comes back once its mistakes are fixed.
+    for args in [&["--write"][..], &["--write", "--story", "welcome--default"]] {
+        let (is_ok, text) = demo.change(args);
+        assert!(!is_ok && text.contains("unexpected argument '--write'"), "{text}");
+    }
     assert!(!demo.run(&["undo", "--repo", "repo"]).0);
-}
-
-#[test]
-fn a_story_that_breaks_takes_the_change_back() {
-    if std::env::var_os("PONTE_CHROME").is_none() {
-        eprintln!("skipped: PONTE_CHROME is not set");
-        return;
-    }
-    let demo = Demo::new("story");
-    let mut check = vec!["--write", "--from", ".", "--wait", "2", "--out", "check.png", "--story"];
-    if std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some() {
-        check.insert(0, "--no-sandbox");
-    }
-    let (is_ok, text) = demo.change(&[&check[..], &["welcome--picky"]].concat());
-    assert!(!text.contains("Browser error: Browser error"), "{text}");
-    assert!(!is_ok && text.contains("broken on purpose") && text.contains("was taken back"), "{text}");
     assert_eq!(demo.code(), [CARD, PAGE]);
-    // A story that does not exist is noticed before anything is written.
-    assert!(!demo.change(&[&check[..], &["welcome--missing"]].concat()).0);
-    assert_eq!(demo.code(), [CARD, PAGE]);
-
-    let (is_ok, text) = demo.change(&[&check[..], &["welcome--default"]].concat());
-    assert!(is_ok && text.contains("still works and has changed"), "{text}");
-    assert!(demo.0.join("check.png").exists());
-    assert_ne!(demo.code(), [CARD, PAGE]);
-    if let Some(keep) = std::env::var_os("PONTE_KEEP_CHECK") {
-        fs::copy(demo.0.join("check.png"), keep).unwrap();
-    }
 }

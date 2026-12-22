@@ -6,8 +6,11 @@ use std::path::Path;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// Brackets plus chained operators that one expression may open.
 const MAX_NESTING: usize = 2_000;
+/// Links of one chain such as `a.b().c as D`. The parser reads them in a loop, but every link holds
+/// the ones before it, so going through the result recurses.
+const MAX_CHAIN: usize = 20_000;
 /// `oxc_parser` recurses once per level, so give it far more than `MAX_NESTING` needs.
-const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+const PARSER_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Whether `path`, with links followed, stays inside the already canonical `root`.
 pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
@@ -17,7 +20,11 @@ pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
 /// Runs `parse` on a stack that fits `src`, or returns `None` for a source that is too large
 /// or too deeply nested to parse safely.
 pub(crate) fn parse_bounded<R: Send>(src: &str, parse: impl FnOnce() -> R + Send) -> Option<R> {
-    if src.len() > MAX_SOURCE_BYTES || nesting(src) > MAX_NESTING {
+    if src.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let (nesting, chain) = nesting(src);
+    if nesting > MAX_NESTING || chain > MAX_CHAIN {
         return None;
     }
     std::thread::scope(|scope| {
@@ -34,9 +41,13 @@ pub(crate) fn parse_bounded<R: Send>(src: &str, parse: impl FnOnce() -> R + Send
 ///
 /// Strings and comments are skipped. A quote only starts a string where an expression can
 /// start, so an apostrophe in JSX text does not hide the code after it.
-fn nesting(src: &str) -> usize {
+///
+/// The second number is an estimate for the longest chain of `.b`, `[b]`, `()`, `!` and `as B`.
+fn nesting(src: &str) -> (usize, usize) {
     let bytes = src.as_bytes();
     let (mut depth, mut chain, mut deepest) = (0usize, 0usize, 0usize);
+    // What is in brackets does not end the chain around them.
+    let (mut links, mut longest, mut around) = (0usize, 0usize, Vec::new());
     let mut previous = b';';
     let mut i = 0;
     while i < bytes.len() {
@@ -70,7 +81,9 @@ fn nesting(src: &str) -> usize {
             b',' | b';' => chain = 0,
             b'!' | b'~' | b'-' | b'+' | b'?' | b':' | b'=' | b'<' | b'*' | b'&' | b'|' | b'^' => {
                 chain += 1;
+                links += usize::from(b == b'!');
             }
+            b'.' | b'`' => links += 1,
             // Keywords that nest without punctuation.
             b' ' | b'\n' => {
                 let head = &bytes[..i];
@@ -90,13 +103,30 @@ fn nesting(src: &str) -> usize {
             }
             _ => {}
         }
+        match b {
+            b'(' | b'[' | b'{' => {
+                around.push(links);
+                links += 1;
+            }
+            b')' | b']' | b'}' => links = around.pop().unwrap_or(links) + 1,
+            b',' | b';' => links = around.last().copied().unwrap_or(0),
+            b'a' | b's' if is_word(bytes, i, b"as") || is_word(bytes, i, b"satisfies") => links += 1,
+            _ => {}
+        }
         deepest = deepest.max(depth + chain);
+        longest = longest.max(links);
         if !b.is_ascii_whitespace() {
             previous = b;
         }
         i += 1;
     }
-    deepest
+    (deepest, longest)
+}
+
+/// Whether this word starts at `i`.
+fn is_word(bytes: &[u8], i: usize, word: &[u8]) -> bool {
+    let is_part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+    bytes[i..].starts_with(word) && !is_part(bytes.get(i + word.len())) && !is_part(i.checked_sub(1).map(|i| &bytes[i]))
 }
 
 /// The closing quote of the string that starts at `from`, if it closes on the same line.
@@ -152,11 +182,26 @@ mod tests {
     }
 
     #[test]
+    fn long_chains_are_refused() {
+        for link in [
+            ".b", "()", "[0]", "!", " as any", " satisfies A", "?.b", "`a`", "\nas any", "({})", "(1, 2)", ".b({ c: 1, d: [2, 3] })",
+            "/* */.b", ".then(() => { a.b(); c; })",
+        ] {
+            assert!(!parses(&format!("export const x = a{};", link.repeat(21_000))), "{link}");
+        }
+        // Many short ones are fine.
+        for line in ["a.b().c;\n", "a.b(c.d, { e: f.g });\n", "f(() => { a.b(); });\n"] {
+            assert!(parses(&line.repeat(30_000)), "{line}");
+        }
+        assert!(parses(&format!("f(() => {{{}}})", "a.b.c(d.e);".repeat(30_000))));
+    }
+
+    #[test]
     fn strings_comments_and_long_flat_files_are_not_nesting() {
         let data = "+/=".repeat(5_000);
-        assert_eq!(nesting(&format!("const a = '{data}'; // {data}\n/* {data} */")), 1);
-        assert!(nesting(&"export const A = { args: { a: 1, b: 2 } };\n".repeat(500)) < 20);
+        assert_eq!(nesting(&format!("const a = '{data}'; // {data}\n/* {data} */")).0, 1);
+        assert!(nesting(&"export const A = { args: { a: 1, b: 2 } };\n".repeat(500)).0 < 20);
         // An apostrophe in JSX text must not hide what follows.
-        assert!(nesting("<p>Don't {[[[[1]]]]}</p>") >= 5);
+        assert!(nesting("<p>Don't {[[[[1]]]]}</p>").0 >= 5);
     }
 }

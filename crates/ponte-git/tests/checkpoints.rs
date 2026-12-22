@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ponte_git::{Checkpoints, NewText};
+use ponte_git::Checkpoints;
 
 /// An empty folder that is removed again.
 struct Temp(PathBuf);
@@ -203,46 +203,4 @@ fn links_and_permissions() {
     assert!(c.create(&["dir/run.sh"], "").is_err());
     assert!(c.restore(&saved.id).is_err());
     assert_eq!(fs::read_to_string(t.0.join("elsewhere/run.sh")).unwrap(), "theirs");
-}
-
-#[test]
-fn writes_can_be_undone_one_by_one() {
-    let temp = Temp::new("undo");
-    let checkpoints = temp.open();
-    assert!(checkpoints.undo().unwrap_err().to_string().contains("nothing to undo"));
-    temp.write("src/a.css", "one\r\n");
-    temp.write("src/b.css", "red\n");
-    let write = |path, before, after, message| checkpoints.write(&[NewText { path, before, after }], message);
-    write("src/a.css", "one\r\n", "two\r\n", "first").unwrap();
-    write("src/b.css", "red\n", "blue\n", "second").unwrap();
-    assert_eq!((temp.read("src/a.css"), temp.read("src/b.css")), ("two\r\n".into(), "blue\n".into()));
-
-    let undone = checkpoints.undo().unwrap();
-    assert_eq!((undone.message.as_str(), undone.restored.written), ("second", vec!["src/b.css".to_string()]));
-    assert_eq!((temp.read("src/a.css"), temp.read("src/b.css")), ("two\r\n".into(), "red\n".into()));
-    assert_eq!(checkpoints.undo().unwrap().message, "first");
-    assert_eq!(temp.read("src/a.css"), "one\r\n");
-    assert!(checkpoints.undo().is_err());
-}
-
-#[test]
-fn nobodys_work_is_overwritten() {
-    let temp = Temp::new("clash");
-    let checkpoints = temp.open();
-    temp.write("a.css", "one\n");
-    temp.write("b.css", "red\n");
-    // One file is not as expected, so none is written.
-    let texts = [
-        NewText { path: "a.css", before: "one\n", after: "two\n" },
-        NewText { path: "b.css", before: "green\n", after: "blue\n" },
-    ];
-    assert!(checkpoints.write(&texts, "both").unwrap_err().to_string().contains("Nothing was written"));
-    assert_eq!((temp.read("a.css"), temp.read("b.css")), ("one\n".into(), "red\n".into()));
-    assert!(checkpoints.write(&[NewText { path: "../x", before: "", after: "" }], "outside").is_err());
-
-    checkpoints.write(&texts[..1], "one").unwrap();
-    temp.write("a.css", "two, and more by hand\n");
-    let error = checkpoints.undo().unwrap_err().to_string();
-    assert!(error.contains("changed since: a.css"), "{error}");
-    assert_eq!(temp.read("a.css"), "two, and more by hand\n");
 }
