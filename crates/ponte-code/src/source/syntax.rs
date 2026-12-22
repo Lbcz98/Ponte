@@ -1,6 +1,7 @@
 //! The part of a TypeScript or JavaScript module that decides what a component shows, with the
 //! place of every value in the file.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -146,7 +147,7 @@ impl Module {
             (!parsed.program.body.is_empty() || parsed.diagnostics.is_empty()).then(|| {
                 let mut module = Module::default();
                 for statement in &parsed.program.body {
-                    module.read(statement, &Reader { src });
+                    module.read(statement, &Reader { src, depth: Cell::new(0) });
                 }
                 module
             })
@@ -264,9 +265,25 @@ fn export_name(name: &ModuleExportName<'_>) -> Option<String> {
 
 struct Reader<'s> {
     src: &'s str,
+    /// How many elements, expressions and statements are around the one that is read.
+    depth: Cell<usize>,
 }
 
+/// What is deeper than this is unknown. A chain such as `a.b().c` has a level for every link.
+const MAX_DEPTH: usize = 2_000;
+
 impl Reader<'_> {
+    /// Reads what is one level deeper. `None` if that is too deep.
+    fn inside<R>(&self, read: impl FnOnce() -> R) -> Option<R> {
+        if self.depth.get() >= MAX_DEPTH {
+            return None;
+        }
+        self.depth.set(self.depth.get() + 1);
+        let found = read();
+        self.depth.set(self.depth.get() - 1);
+        Some(found)
+    }
+
     fn declaration(&self, declaration: &Declaration<'_>) -> Vec<Step> {
         match declaration {
             Declaration::VariableDeclaration(variables) => variables
@@ -292,6 +309,10 @@ impl Reader<'_> {
     }
 
     fn pattern(&self, pattern: &BindingPattern<'_>) -> Pattern {
+        self.inside(|| self.pattern_inside(pattern)).unwrap_or(Pattern::List(Vec::new()))
+    }
+
+    fn pattern_inside(&self, pattern: &BindingPattern<'_>) -> Pattern {
         match pattern {
             BindingPattern::BindingIdentifier(id) => Pattern::Name(id.name.to_string()),
             BindingPattern::AssignmentPattern(assigned) => self.pattern(&assigned.left),
@@ -336,6 +357,12 @@ impl Reader<'_> {
     }
 
     fn step(&self, statement: &Statement<'_>) -> Vec<Step> {
+        // It may return anything.
+        let unknown = || vec![Step::Return(Some(Expr { at: statement.span().into(), kind: Kind::Other }))];
+        self.inside(|| self.step_inside(statement)).unwrap_or_else(unknown)
+    }
+
+    fn step_inside(&self, statement: &Statement<'_>) -> Vec<Step> {
         match statement {
             Statement::ReturnStatement(r) => vec![Step::Return(r.argument.as_ref().map(|a| self.expr(a)))],
             Statement::BlockStatement(block) => self.steps(&block.body),
@@ -408,6 +435,11 @@ impl Reader<'_> {
     }
 
     fn expr(&self, expression: &Expression<'_>) -> Expr {
+        let unknown = || Expr { at: expression.span().into(), kind: Kind::Other };
+        self.inside(|| self.expr_inside(expression)).unwrap_or_else(unknown)
+    }
+
+    fn expr_inside(&self, expression: &Expression<'_>) -> Expr {
         let kind = match expression {
             Expression::StringLiteral(s) => return self.text(s),
             Expression::NumericLiteral(n) => Kind::Number(n.value),
@@ -525,6 +557,10 @@ impl Reader<'_> {
     }
 
     fn element(&self, element: &ast::JSXElement<'_>) -> Kind {
+        self.inside(|| self.element_inside(element)).unwrap_or(Kind::Other)
+    }
+
+    fn element_inside(&self, element: &ast::JSXElement<'_>) -> Kind {
         let opening = &element.opening_element;
         let name = match &opening.name {
             JSXElementName::Identifier(id) => id.name.to_string(),
@@ -570,6 +606,11 @@ impl Reader<'_> {
     }
 
     fn children(&self, children: &[JSXChild<'_>]) -> Vec<Expr> {
+        let unknown = || children.iter().map(|c| Expr { at: c.span().into(), kind: Kind::Other }).collect();
+        self.inside(|| self.children_inside(children)).unwrap_or_else(unknown)
+    }
+
+    fn children_inside(&self, children: &[JSXChild<'_>]) -> Vec<Expr> {
         let child = |child: &JSXChild<'_>| {
             let at = child.span().into();
             Some(match child {
@@ -632,16 +673,33 @@ mod tests {
 
     /// Every link of a chain holds the ones before it, so reading it goes as deep as it is long.
     #[test]
-    fn the_longest_chains_are_safe_to_read() {
-        for link in [".b", "()", "[0]", "!", " as any", " satisfies A", "?.b", "`a`"] {
-            let chain = format!("a{}", link.repeat(if matches!(link, "!" | "?.b") { 600 } else { 6_000 }));
+    fn endless_chains_are_safe_to_read() {
+        for link in [".b", "()", "[0]", "!", " as any", " satisfies A", "?.b", "`a`", "+a", "/a", " in a", "({})", ".then(() => { a.b(); c; })"] {
+            let chain = format!("a{}", link.repeat(150_000 / 3 / link.len()));
             for src in [
                 format!("export const x = {chain};"),
                 format!("export function X() {{ {chain}; return <a b={{{chain}}}>{{{chain}}}</a>; }}"),
-                format!("{chain};"),
+                format!("const r = /[/*]/;\nexport const X = () => <p className={{{chain}}}>Hi</p>;"),
+                format!("export const X = () => <p>http://{{{chain}}}</p>;"),
+                format!("export const X = () => <p>so: '{{{chain}}}'</p>;"),
             ] {
-                assert!(Module::parse(&src, SourceType::tsx()).is_some(), "{link}");
+                // Those that look like nesting are refused before.
+                let is_refused = ["!", "?.b", "+a", "?"].iter().any(|start| link.starts_with(start));
+                assert!(Module::parse(&src, SourceType::tsx()).is_some() || is_refused, "{link}: {}", &src[..60]);
             }
+        }
+    }
+
+    #[test]
+    fn what_is_too_deep_is_unknown_and_the_rest_is_read() {
+        for (open, close) in [
+            ("(", ")"), ("[", "]"), ("{a:", "}"), ("<a>", "</a>"), ("<>", "</>"), ("()=>{return ", "}"), ("({a:b=", "})=>1"), ("a?1:", ""), ("async()=>{if(a)return ", "}"),
+        ] {
+            // The text in front hides it from the first check.
+            let (open, close) = (open.repeat(5_000), close.repeat(5_000));
+            let src = format!("const r = /[/*]/; export const deep = {open}1{close};\nexport const near = 'p-4';");
+            let module = parse(&src);
+            assert!(module.values.contains_key("deep") && matches!(module.values["near"].kind, Kind::Text(_)), "{}", &src[..60]);
         }
     }
 

@@ -7,7 +7,7 @@ use ponte_code::{
     generate_node_snippets, match_color, match_dimension, parse_color, parse_dimension_px,
     resolve_component_for_file,
 };
-use ponte_core::{check_output, Guid, Paint, PonteError, Result, TokenCategory};
+use ponte_core::{check_media_output, check_png_output, check_svg_output, Guid, Paint, PonteError, Result, TokenCategory};
 use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
 use ponte_render::text_fit;
 use serde_json::{json, Value};
@@ -32,9 +32,13 @@ fn create_export_dir(export_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fails if an output would destroy something, see `ponte_core::check_png_output`.
+type Check = for<'a> fn(&Path, [&'a Path; 1]) -> Result<()>;
+
 fn resolve_safe_export_path(
     export_dir: &Path,
     design: &Path,
+    check: Check,
     requested: Option<&str>,
     default_filename: &str,
 ) -> Result<PathBuf> {
@@ -97,8 +101,8 @@ fn resolve_safe_export_path(
     let file_name = candidate.file_name().ok_or_else(|| {
         PonteError::InvalidArgument("out_path must specify a file name".into())
     })?;
-    // Exports never replace a design: not the open one, and not any other.
-    check_output(&candidate, [design])?;
+    // Exports never replace a design, not the open one and not any other, or a file of another kind.
+    check(&candidate, [design])?;
     Ok(canon_parent.join(file_name))
 }
 
@@ -515,6 +519,7 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
             Some(resolve_safe_export_path(
                 &state.export_dir,
                 Path::new(&doc.path),
+                |out, inputs| check_png_output(out, inputs),
                 out_path,
                 &format!("ponte-render-{}-{}.png", guid.session_id, guid.local_id),
             )?)
@@ -1106,6 +1111,7 @@ fn call_tool_inner(
                         let target = resolve_safe_export_path(
                             &state.export_dir,
                             Path::new(&doc.path),
+                            |out, inputs| check_svg_output(out, inputs),
                             out_path,
                             &format!("ponte-{}-{}.svg", guid.session_id, guid.local_id),
                         )?;
@@ -1144,6 +1150,7 @@ fn call_tool_inner(
                     let target = resolve_safe_export_path(
                         &state.export_dir,
                         Path::new(&doc.path),
+                        |out, inputs| check_media_output(out, inputs),
                         out_path,
                         &format!("ponte-{hash}.bin"),
                     )?;
@@ -1227,23 +1234,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let ok = resolve_safe_export_path(&dir, Path::new("open.fig"), Some("out.png"), "default.png").unwrap();
+        let ok = resolve_safe_export_path(&dir, Path::new("open.fig"), |out, inputs| check_png_output(out, inputs), Some("out.png"), "default.png").unwrap();
         assert!(ok.ends_with("out.png"));
         assert!(ok.starts_with(dir.canonicalize().unwrap()));
 
-        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), Some("../escape.png"), "default.png").is_err());
-        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), Some("/etc/passwd"), "default.png").is_err());
+        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), |out, inputs| check_png_output(out, inputs), Some("../escape.png"), "default.png").is_err());
+        assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), |out, inputs| check_png_output(out, inputs), Some("/etc/passwd"), "default.png").is_err());
 
+        fs::write(dir.join("App.tsx"), "export {}").unwrap();
+        let checks: [Check; 3] = [|a, b| check_png_output(a, b), |a, b| check_svg_output(a, b), |a, b| check_media_output(a, b)];
+        for check in checks {
+            assert!(resolve_safe_export_path(&dir, Path::new("open.fig"), check, Some("App.tsx"), "x.png").is_err());
+        }
         for name in ["other.fig", "work.PONTE"] {
             let path = Path::new("open.fig");
-            assert!(resolve_safe_export_path(&dir, path, Some(name), "default.png").is_err());
+            assert!(resolve_safe_export_path(&dir, path, |out, inputs| check_png_output(out, inputs), Some(name), "default.png").is_err());
         }
         // The open design is protected whatever its name is.
         let design = dir.join("design.bin");
         fs::write(&design, b"design").unwrap();
         fs::hard_link(&design, dir.join("other.png")).unwrap();
         for name in ["design.bin", "other.png"] {
-            assert!(resolve_safe_export_path(&dir, &design, Some(name), "x.png").is_err());
+            assert!(resolve_safe_export_path(&dir, &design, |out, inputs| check_png_output(out, inputs), Some(name), "x.png").is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
