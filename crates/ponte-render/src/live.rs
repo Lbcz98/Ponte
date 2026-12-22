@@ -1,5 +1,6 @@
 //! Pictures of real components, drawn in place of their copies in the design.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -15,6 +16,7 @@ pub struct LivePicture {
     place: SkRect,
     /// The component's size.
     size: (f32, f32),
+    painted: OnceCell<SkRect>,
 }
 
 /// A [`LivePicture`] on its way from the thread that decoded it. Large ones take a while.
@@ -40,18 +42,21 @@ impl DecodedPicture {
 }
 
 impl LivePicture {
-    /// The picture of a layer that is `size` large, from [`crate::render_node_to_png`].
-    pub fn of_layer(png: &[u8], size: (f32, f32)) -> Option<Self> {
+    /// The picture of a layer that is `size` large, from [`crate::render_node_with_margin`]. `margin`
+    /// is the margin's width at that size.
+    pub fn of_layer(png: &[u8], size: (f32, f32), margin: f32) -> Option<Self> {
         let image = images::deferred_from_encoded_data(Data::new_copy(png), None)?;
         let image = image.make_raster_image(None, None)?;
         let image = image.with_default_mipmaps().unwrap_or(image);
-        Some(Self { image, place: SkRect::from_wh(size.0, size.1), size })
+        let place = SkRect::from_wh(size.0, size.1).with_outset((margin, margin));
+        Some(Self { image, place, size, painted: OnceCell::new() })
     }
 }
 
 impl From<DecodedPicture> for LivePicture {
     fn from(decoded: DecodedPicture) -> Self {
-        Self { image: decoded.image.into_inner(), place: decoded.place, size: decoded.size }
+        let DecodedPicture { image, place, size } = decoded;
+        Self { image: image.into_inner(), place, size, painted: OnceCell::new() }
     }
 }
 
@@ -59,6 +64,52 @@ impl LivePicture {
     /// The component's size.
     pub fn size(&self) -> (f32, f32) {
         self.size
+    }
+
+    /// What is painted at least this strongly, seen from the corner of the component. `None` if
+    /// nothing is.
+    pub(crate) fn painted_from(&self, alpha: u8) -> Option<SkRect> {
+        let pixels = self.image.peek_pixels()?;
+        let (width, row_bytes) = (pixels.width() as usize, pixels.row_bytes());
+        let (mut x, mut y) = ([usize::MAX, 0], [usize::MAX, 0]);
+        for (row, line) in pixels.bytes()?.chunks(row_bytes).enumerate() {
+            // Alpha comes last in both orders that Skia uses for raster images.
+            let line = &line.as_chunks::<4>().0[..width];
+            let is_painted = |p: &[u8; 4]| p[3] >= alpha;
+            if let (Some(first), Some(last)) =
+                (line.iter().position(is_painted), line.iter().rposition(is_painted))
+            {
+                x = [x[0].min(first), x[1].max(last + 1)];
+                y = [y[0].min(row), row + 1];
+            }
+        }
+        let scale = [
+            self.place.width() / width as f32,
+            self.place.height() / pixels.height() as f32,
+        ];
+        (y[1] > 0).then(|| {
+            SkRect::new(
+                self.place.left + x[0] as f32 * scale[0],
+                self.place.top + y[0] as f32 * scale[1],
+                self.place.left + x[1] as f32 * scale[0],
+                self.place.top + y[1] as f32 * scale[1],
+            )
+        })
+    }
+
+    /// The space it needs around the middle of the component, with everything it paints outside
+    /// the component's box.
+    pub(crate) fn room(&self) -> (f32, f32) {
+        let (w, h) = self.size;
+        let own = SkRect::from_wh(w, h);
+        // Weaker than this, the end of a shadow cannot be seen.
+        let painted = self.painted.get_or_init(|| self.painted_from(6).unwrap_or(own));
+        let reach = |low: f32, high: f32, side: f32| side.max(side - 2.0 * low).max(2.0 * high - side);
+        (reach(painted.left, painted.right, w), reach(painted.top, painted.bottom, h))
+    }
+
+    pub(crate) fn draw_image(&self, canvas: &Canvas) {
+        self.draw(canvas, self.size, &Paint::default());
     }
 
     /// Draws it in place of a copy that is `w` by `h`: from the same corner, or in the middle if it

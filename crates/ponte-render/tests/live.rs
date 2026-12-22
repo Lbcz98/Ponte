@@ -9,10 +9,13 @@ use fig::design::{write_fig, Node};
 use ponte_core::{Color, Guid, Paint, Rect};
 use ponte_fig::FigDocument;
 use ponte_render::{
-    render_live_viewport_rgba, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
+    looks_different, render_live_viewport_rgba, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
     Sheet, SheetCell,
 };
-use skia_safe::{surfaces, Color as SkColor, EncodedImageFormat, Paint as SkPaint, Rect as SkRect};
+use skia_safe::{
+    gradient, surfaces, Canvas, Color as SkColor, Color4f, EncodedImageFormat, Paint as SkPaint, PaintStyle,
+    Rect as SkRect, TileMode,
+};
 
 /// A blue component at 20,20 with a red layer over its lower half.
 fn design(name: &str) -> FigDocument {
@@ -155,7 +158,8 @@ fn a_picture_of_the_same_shape_goes_in_the_middle() {
 fn a_sheet_shows_design_and_code_at_the_same_scale() {
     let cell = |live| SheetCell {
         title: "State=Default".into(),
-        note: None,
+        notes: Vec::new(),
+        difference: None,
         design: Some(live),
         live: None,
         missing: "Loading…".into(),
@@ -173,4 +177,142 @@ fn a_sheet_shows_design_and_code_at_the_same_scale() {
     // 60 by 40, with its margin, at two pixels per point.
     assert!((60 * 40 * 4..=80 * 60 * 4).contains(&green), "{green}");
     assert!(Sheet::draw(&[], 500.0, 1.0).is_ok());
+}
+
+const CLEAR: Color = Color::new(0.0, 0.0, 0.0, 0.0);
+
+/// Layer 1:3 with its blue copy moved so that it reaches `reach` pixels past the left edge and as
+/// much past the other edges.
+fn ringed(name: &str, reach: f32, clips: bool) -> LivePicture {
+    let mut doc = design(name);
+    doc.nodes.retain(|n| n.guid.local_id != 5);
+    doc.guid_to_idx = doc.nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect();
+    for node in &mut doc.nodes {
+        match node.guid.local_id {
+            3 => node.clips_content = clips,
+            4 => {
+                (node.width, node.height) = (100.0 + 2.0 * reach, 100.0 + 2.0 * reach);
+                (node.transform.m02, node.transform.m12) = (-reach, -reach);
+            }
+            _ => {}
+        }
+    }
+    let (images, glyphs) = (&mut ImageCache::new(), &mut GlyphPathCache::default());
+    let (png, stats) =
+        render_node_with_margin(&doc, None, images, glyphs, Guid::new(1, 3), 2.0, 32.0, CLEAR).unwrap();
+    assert_eq!((stats.width, stats.height), (328, 328));
+    LivePicture::of_layer(&png, (100.0, 100.0), 32.0).unwrap()
+}
+
+/// The box around all pixels of the sheet that `is_it` accepts, in points.
+fn box_of(sheet: &Sheet, is_it: impl Fn(&[u8; 4]) -> bool) -> [f32; 4] {
+    let ([w, _], pixels) = sheet.rgba().unwrap();
+    let at = pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| is_it(p)).map(|(i, _)| (i % w, i / w));
+    let [x0, y0, x1, y1] = at.fold([usize::MAX, usize::MAX, 0, 0], |b, (x, y)| {
+        [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)]
+    });
+    let scale = w as f32 / sheet.size[0];
+    [x0, y0, x1, y1].map(|v| v as f32 / scale)
+}
+
+#[test]
+fn a_ring_larger_than_its_component_is_whole_in_the_sheet() {
+    fn cell<'a>(design: Option<&'a LivePicture>, live: Option<&'a LivePicture>) -> SheetCell<'a> {
+        let (title, missing) = ("Focus=yes".into(), String::new());
+        SheetCell { title, notes: Vec::new(), difference: None, design, live, missing }
+    }
+    let is_blue = |p: &[u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+    let blue_box = |picture: &LivePicture| {
+        let sheet = Sheet::draw(&[cell(Some(picture), None)], 800.0, 2.0).unwrap();
+        let [x0, y0, x1, y1] = box_of(&sheet, is_blue);
+        [x1 - x0, y1 - y0]
+    };
+    let ring = ringed("render-ring", 12.0, false);
+    let [w, h] = blue_box(&ring);
+    assert!((w - 124.0).abs() <= 1.0 && (h - 124.0).abs() <= 1.0, "{w} x {h}");
+    let [w, h] = blue_box(&ringed("render-ring-clipped", 12.0, true));
+    assert!((w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0, "clipped by its frame: {w} x {h}");
+
+    // Design and live next to each other do not touch.
+    let sheet = Sheet::draw(&[cell(Some(&ring), Some(&ring))], 800.0, 2.0).unwrap();
+    let ([w, _], pixels) = sheet.rgba().unwrap();
+    let middle = pixels.as_chunks::<4>().0.chunks(w).nth((box_of(&sheet, is_blue)[1] * 2.0) as usize + 100).unwrap();
+    let starts = middle.windows(2).filter(|p| !is_blue(&p[0]) && is_blue(&p[1])).count();
+    assert_eq!(starts, 2);
+}
+
+/// A white disc of 104 in a component of 128, with a ring around it that leaves the component.
+fn disc(side: f32, letters: f32, ring: impl Fn(&mut SkPaint)) -> LivePicture {
+    let mut surface = surfaces::raster_n32_premul((400, 400)).unwrap();
+    let canvas: &Canvas = surface.canvas();
+    canvas.translate((200.0, 200.0)).scale((side / 64.0, side / 64.0));
+    let mut paint = SkPaint::default();
+    paint.set_anti_alias(true).set_color(SkColor::WHITE);
+    canvas.draw_circle((0.0, 0.0), 52.0, &paint);
+    // Fine detail, like letters.
+    paint.set_color(SkColor::BLACK);
+    for i in -4..=4 {
+        canvas.draw_rect(SkRect::from_xywh(i as f32 * 8.0 + letters, -8.0, 2.0, 16.0), &paint);
+    }
+    ring(&mut paint);
+    paint.set_style(PaintStyle::Stroke).set_stroke_width(12.0);
+    canvas.draw_circle((0.0, 0.0), 68.0, &paint);
+    let png = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).unwrap();
+    let component = Rect::new((200.0 - side) / 2.0, (200.0 - side) / 2.0, side, side);
+    DecodedPicture::new(&png, component, 2.0).unwrap().into()
+}
+
+fn blue(paint: &mut SkPaint) {
+    paint.set_color(SkColor::from_rgb(65, 79, 253));
+}
+
+fn rainbow(paint: &mut SkPaint) {
+    let colors = [0xed6001, 0xe7c300, 0x00e879, 0xeeddfe, 0x35c7f3, 0x414ffd]
+        .map(|c: u32| Color4f::from(SkColor::new(0xff00_0000 | c)));
+    let colors = gradient::Colors::new(&colors, None, TileMode::Clamp, None);
+    let shades = gradient::Gradient::new(colors, gradient::Interpolation::default());
+    paint.set_shader(gradient::shaders::linear_gradient(((-68.0, 0.0), (68.0, 0.0)), &shades, None));
+}
+
+#[test]
+fn only_what_looks_different_is_noted() {
+    let design = disc(64.0, 0.0, blue);
+    let share = design.difference(&disc(64.0, 0.0, rainbow));
+    assert!((0.1..0.6).contains(&share), "another ring: {share}");
+    assert!(looks_different(share).unwrap().starts_with("Looks different ("));
+
+    let nearly = [
+        ("the same", disc(64.0, 0.0, blue)),
+        ("a little smaller", disc(61.0, 0.0, blue)),
+        ("letters drawn by another program", disc(64.0, 0.6, blue)),
+        ("a slightly other blue", disc(64.0, 0.0, |p| _ = p.set_color(SkColor::from_rgb(75, 85, 240)))),
+    ];
+    for (what, other) in &nearly {
+        let share = design.difference(other);
+        assert!(looks_different(share).is_none() && share < 0.05, "{what}: {share}");
+    }
+    let nothing = || {
+        let png = surfaces::raster_n32_premul((8, 8)).unwrap().image_snapshot();
+        let png = png.encode(None, EncodedImageFormat::PNG, None).unwrap();
+        LivePicture::of_layer(&png, (8.0, 8.0), 0.0).unwrap()
+    };
+    assert_eq!([design.difference(&nothing()), nothing().difference(&nothing())], [1.0, 0.0]);
+}
+
+#[test]
+fn every_note_has_a_line_of_its_own() {
+    let picture = green();
+    let cell = |notes: &[&str], difference| SheetCell {
+        title: "Style=Avatar".into(),
+        notes: notes.iter().map(|n| n.to_string()).collect(),
+        difference,
+        design: Some(&picture),
+        live: Some(&picture),
+        missing: String::new(),
+    };
+    let height = |cell: SheetCell| Sheet::draw(&[cell], 800.0, 1.0).unwrap().size[1];
+    let one = height(cell(&["Not in the code: Style=Avatar"], Some(0.02)));
+    assert_eq!(one, height(cell(&[], None)), "room for one note is always there");
+    let all = height(cell(&["Not in the code: Style=Avatar", "Other size: 4 × 4"], Some(0.34)));
+    assert_eq!(all - one, 2.0 * 17.0);
 }

@@ -6,10 +6,11 @@ use skia_safe::{
     ImageInfo, Paint, Rect,
 };
 
+use crate::compare::{looks_different, BACKDROP};
 use crate::live::LivePicture;
 
 const BACKGROUND: Color = Color::from_rgb(28, 28, 32);
-const CARD: Color = Color::from_rgb(38, 38, 44);
+const CARD: Color = Color::from_rgb(BACKDROP[0], BACKDROP[1], BACKDROP[2]);
 const TEXT: Color = Color::from_rgb(235, 235, 240);
 const QUIET: Color = Color::from_rgb(150, 150, 160);
 const AMBER: Color = Color::from_rgb(245, 158, 11);
@@ -26,12 +27,38 @@ const MAX_SIDE: f32 = 8192.0;
 /// One variant.
 pub struct SheetCell<'a> {
     pub title: String,
-    /// What to know about it, such as what the code does not have.
-    pub note: Option<String>,
+    /// What to know about it, such as what the code does not have. One line each.
+    pub notes: Vec<String>,
+    /// From [`LivePicture::difference`]. Noted if it is large.
+    pub difference: Option<f32>,
     pub design: Option<&'a LivePicture>,
     pub live: Option<&'a LivePicture>,
     /// Stands in place of a missing live picture.
     pub missing: String,
+}
+
+impl SheetCell<'_> {
+    fn lines(&self) -> impl Iterator<Item = String> {
+        self.difference.and_then(looks_different).into_iter().chain(self.notes.iter().cloned())
+    }
+}
+
+/// Cells beside each other, and what they have in common.
+struct Row<'c, 'p> {
+    cells: &'c [SheetCell<'p>],
+    place_h: f32,
+    notes: usize,
+}
+
+impl Row<'_, '_> {
+    /// From the top of a card to its pictures.
+    fn above(&self) -> f32 {
+        2.0 * PAD + (2 + self.notes) as f32 * LINE
+    }
+
+    fn height(&self) -> f32 {
+        self.above() + self.place_h + PAD
+    }
 }
 
 pub struct Sheet {
@@ -47,21 +74,21 @@ impl Sheet {
         let sides = |pick: fn(&LivePicture) -> f32| {
             cells.iter().flat_map(|c| [c.design, c.live]).flatten().map(pick).fold(0.0, f32::max)
         };
-        let place_w = sides(|p| p.size().0).clamp(MIN_PLACE[0], MAX_PLACE[0]);
+        let place_w = sides(|p| p.room().0).clamp(MIN_PLACE[0], MAX_PLACE[0]);
         let card_w = 2.0 * place_w + 3.0 * PAD;
         let columns = (((width - GAP) / (card_w + GAP)).floor() as usize).clamp(1, cells.len().max(1));
-        let rows: Vec<(&[SheetCell], f32)> = cells
+        let rows: Vec<Row> = cells
             .chunks(columns)
-            .map(|row| {
-                let pictures = row.iter().flat_map(|c| [c.design, c.live]).flatten();
-                let height = pictures.map(|p| p.size().1 * fit(p, place_w)).fold(0.0, f32::max);
-                (row, height.clamp(MIN_PLACE[1], MAX_PLACE[1]))
+            .map(|cells| {
+                let pictures = cells.iter().flat_map(|c| [c.design, c.live]).flatten();
+                let height = pictures.map(|p| p.room().1 * fit(p, place_w)).fold(0.0, f32::max);
+                let notes = cells.iter().map(|c| c.lines().count()).max().unwrap_or(0);
+                Row { cells, place_h: height.clamp(MIN_PLACE[1], MAX_PLACE[1]), notes: notes.max(1) }
             })
             .collect();
-        let card_h = |place_h: f32| place_h + 3.0 * LINE + 3.0 * PAD;
         let size = [
             columns as f32 * (card_w + GAP) + GAP,
-            rows.iter().map(|(_, h)| card_h(*h) + GAP).sum::<f32>() + GAP,
+            rows.iter().map(|row| row.height() + GAP).sum::<f32>() + GAP,
         ];
         let scale = scale.min(MAX_SIDE / size[0]).min(MAX_SIDE / size[1]);
         let pixels = size.map(|side| (side * scale).ceil() as i32);
@@ -72,42 +99,42 @@ impl Sheet {
 
         let write = Writer::new();
         let mut y = GAP;
-        for (row, place_h) in rows {
-            for (i, cell) in row.iter().enumerate() {
+        for row in rows {
+            for (i, cell) in row.cells.iter().enumerate() {
                 let x = GAP + i as f32 * (card_w + GAP);
                 let mut paint = Paint::default();
                 paint.set_anti_alias(true).set_color(CARD);
-                let card = Rect::from_xywh(x, y, card_w, card_h(place_h));
+                let card = Rect::from_xywh(x, y, card_w, row.height());
                 canvas.draw_round_rect(card, 8.0, 8.0, &paint);
                 let wide = card_w - 2.0 * PAD;
                 write.line(canvas, &cell.title, (x + PAD, y + PAD + 12.0), wide, 13.0, TEXT);
-                if let Some(note) = &cell.note {
-                    write.line(canvas, note, (x + PAD, y + PAD + LINE + 11.0), wide, 11.0, AMBER);
+                for (i, note) in cell.lines().enumerate() {
+                    let below = y + PAD + (1 + i) as f32 * LINE + 11.0;
+                    write.line(canvas, &note, (x + PAD, below), wide, 11.0, AMBER);
                 }
                 let scale = [cell.design, cell.live].into_iter().flatten().map(|p| fit(p, place_w));
                 let scale = scale.fold(1.0, f32::min);
                 let sides = [("Design", cell.design, "Not shown"), ("Live", cell.live, cell.missing.as_str())];
                 for (side, (name, picture, missing)) in sides.into_iter().enumerate() {
                     let left = x + PAD + side as f32 * (place_w + PAD);
-                    let top = y + 2.0 * PAD + 2.0 * LINE;
-                    write.line(canvas, name, (left, top + 9.0), place_w, 11.0, QUIET);
-                    let place = Rect::from_xywh(left, top + LINE, place_w, place_h);
+                    let top = y + row.above();
+                    write.line(canvas, name, (left, top - LINE + 9.0), place_w, 11.0, QUIET);
+                    let place = Rect::from_xywh(left, top, place_w, row.place_h);
                     match picture {
                         Some(picture) => {
-                            // Shadows and focus rings may leave the place, but not the card.
                             canvas.save();
-                            canvas.clip_rect(card, None, true);
+                            canvas.clip_rect(place, None, true);
                             let (w, h) = picture.size();
                             canvas.translate((place.center_x(), place.center_y())).scale((scale, scale));
                             canvas.translate((-w * 0.5, -h * 0.5));
-                            picture.draw(canvas, (w, h), &Paint::default());
+                            picture.draw_image(canvas);
                             canvas.restore();
                         }
                         None => write.line(canvas, missing, (left, place.center_y() + 4.0), place_w, 11.0, QUIET),
                     }
                 }
             }
-            y += card_h(place_h) + GAP;
+            y += row.height() + GAP;
         }
         Ok(Self { image: surface.image_snapshot(), size })
     }
@@ -133,7 +160,7 @@ impl Sheet {
 
 /// The scale at which a picture fits into its place. Small ones keep their size.
 fn fit(picture: &LivePicture, place_w: f32) -> f32 {
-    let (w, h) = picture.size();
+    let (w, h) = picture.room();
     (place_w / w.max(1.0)).min(MAX_PLACE[1] / h.max(1.0)).min(1.0)
 }
 

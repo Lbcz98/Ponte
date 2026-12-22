@@ -13,9 +13,9 @@ use ponte_code::{read_code_connect, CodeConnectConfig, DesignSystemWorkspace};
 use ponte_core::{Guid, Rect, Result};
 use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_live::{
-    variant_title, CopyState, LiveCopy, LivePage, LiveVariants, Picture, Prop, StoryDetails,
+    variant_title, CopyState, LiveCopy, LivePage, LiveVariants, Picture, PictureOptions, Prop, StoryDetails,
 };
-use ponte_render::{DecodedPicture, LivePicture, LivePictures, Sheet, SheetCell};
+use ponte_render::{looks_different, DecodedPicture, LivePicture, LivePictures, Sheet, SheetCell};
 use serde_json::{Map, Value};
 
 use crate::app::draw_pill;
@@ -95,6 +95,8 @@ struct VariantsWindow {
     designs: HashMap<Guid, Option<LivePicture>>,
     designs_from: u64,
     live: HashMap<Guid, Rc<LivePicture>>,
+    /// How much each design differs from the live picture next to it.
+    compared: HashMap<Guid, (Rc<LivePicture>, f32)>,
     /// The sheet with its size in points, and the width that it was drawn for.
     sheet: Option<(egui::TextureHandle, [f32; 2])>,
     drawn_for: f32,
@@ -486,6 +488,7 @@ impl LiveView {
                     designs: HashMap::new(),
                     designs_from: 0,
                     live: HashMap::new(),
+                    compared: HashMap::new(),
                     sheet: None,
                     drawn_for: 0.0,
                 });
@@ -504,13 +507,14 @@ impl LiveView {
         ui.separator();
     }
 
-    /// The window with all variants. `draw` gives a layer of the design at a scale.
+    /// The window with all variants. `draw` gives a layer of the design at a scale and
+    /// with a margin.
     pub fn variants_window(
         &mut self,
         ctx: &egui::Context,
         doc: &FigDocument,
         edits: u64,
-        mut draw: impl FnMut(Guid, f32) -> Option<Vec<u8>>,
+        mut draw: impl FnMut(Guid, f32, f32) -> Option<Vec<u8>>,
     ) {
         let Some(page) = self.page.as_ref().filter(|_| self.view != View::Design) else {
             return;
@@ -520,6 +524,7 @@ impl LiveView {
         };
         if window.designs_from != edits {
             window.designs.clear();
+            window.compared.clear();
             (window.designs_from, window.sheet) = (edits, None);
         }
         let name = page.variants().map_or("Variants".into(), |v| format!("Variants of {}", v.set.name));
@@ -538,6 +543,9 @@ impl LiveView {
             let fits = |c: &&LiveCopy| pick(c).is_some_and(|p| p.unmatched.is_empty());
             let found = variants.copies.iter().filter(fits).count();
             ui.label(format!("{found} of {} variants are in the code", variants.copies.len()));
+            let compared: Vec<f32> = variants.copies.iter().filter_map(|c| window.difference(c)).collect();
+            let other = compared.iter().filter(|share| looks_different(**share).is_some()).count();
+            ui.label(format!("{other} of {} compared variants look different", compared.len()));
             for (what, which) in variants.differences.lines() {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(AMBER, format!("{what}:"));
@@ -553,10 +561,14 @@ impl LiveView {
                     for copy in &variants.copies {
                         window.designs.entry(copy.guid).or_insert_with(|| {
                             let (node, scale) = (doc.get_node(&copy.guid)?, variants.set.scale);
-                            let png = draw(copy.guid, scale * dpr)?;
-                            LivePicture::of_layer(&png, (node.width * scale, node.height * scale))
+                            let margin = PictureOptions::default().margin;
+                            let png = draw(copy.guid, scale * dpr, margin / scale)?;
+                            LivePicture::of_layer(&png, (node.width * scale, node.height * scale), margin)
                         });
                     }
+                    window.compare();
+                    // For the count above the sheet.
+                    ctx.request_repaint();
                     match window.draw(page, doc, variants, width, dpr) {
                         Ok((image, size)) => {
                             let texture = ctx.load_texture("ponte_variants", image, egui::TextureOptions::LINEAR);
@@ -577,6 +589,19 @@ impl LiveView {
 }
 
 impl VariantsWindow {
+    fn compare(&mut self) {
+        self.compared.retain(|guid, (seen, _)| self.live.get(guid).is_some_and(|now| Rc::ptr_eq(seen, now)));
+        for (guid, live) in &self.live {
+            if let Some(Some(design)) = self.designs.get(guid) {
+                self.compared.entry(*guid).or_insert_with(|| (live.clone(), design.difference(live)));
+            }
+        }
+    }
+
+    fn difference(&self, copy: &LiveCopy) -> Option<f32> {
+        self.compared.get(&copy.guid).map(|(_, share)| *share)
+    }
+
     fn draw(
         &self,
         page: &LivePage,
@@ -593,7 +618,8 @@ impl VariantsWindow {
                 let size = page.sizes(doc, copy).filter(|s| s.differ()).map(|s| format!("Other size: {s}"));
                 SheetCell {
                     title: variant_title(&variant.uses[0].variants),
-                    note: pick(copy).and_then(|p| p.missing()).or(size),
+                    notes: pick(copy).and_then(|p| p.missing()).into_iter().chain(size).collect(),
+                    difference: self.difference(copy),
                     design: self.designs.get(&copy.guid).and_then(Option::as_ref),
                     live: self.live.get(&copy.guid).map(Rc::as_ref),
                     missing: match page.state(copy) {

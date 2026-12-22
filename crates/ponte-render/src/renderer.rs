@@ -751,11 +751,27 @@ fn open_mask_layers(
 #[allow(clippy::too_many_arguments)]
 pub fn render_node_to_png(
     doc: &FigDocument,
+    archive: Option<&mut FigArchive>,
+    image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
+    guid: Guid,
+    scale: f32,
+    background: Color,
+) -> Result<(Vec<u8>, RenderStats)> {
+    render_node_with_margin(doc, archive, image_cache, glyph_cache, guid, scale, 0.0, background)
+}
+
+/// Like [`render_node_to_png`], with `margin` pixels of the design on every side for what the layer
+/// paints outside its box, such as focus rings and shadows.
+#[allow(clippy::too_many_arguments)]
+pub fn render_node_with_margin(
+    doc: &FigDocument,
     mut archive: Option<&mut FigArchive>,
     image_cache: &mut ImageCache,
     glyph_cache: &mut GlyphPathCache,
     guid: Guid,
     scale: f32,
+    margin: f32,
     background: Color,
 ) -> Result<(Vec<u8>, RenderStats)> {
     let t0 = Instant::now();
@@ -768,8 +784,8 @@ pub fn render_node_to_png(
             node.width, node.height
         )));
     }
-    let nw = node.width.max(1.0);
-    let nh = node.height.max(1.0);
+    let nw = node.width.max(1.0) + 2.0 * margin;
+    let nh = node.height.max(1.0) + 2.0 * margin;
     let req_s = if scale.is_finite() {
         scale.clamp(0.1, 4.0)
     } else {
@@ -783,7 +799,7 @@ pub fn render_node_to_png(
         .ok_or_else(|| PonteError::Render("Failed to allocate Skia raster surface".into()))?;
     let canvas = surface.canvas();
     canvas.clear(to_sk_color(background, 1.0));
-    canvas.scale((w as f32 / nw, h as f32 / nh));
+    canvas.scale((w as f32 / nw, h as f32 / nh)).translate((margin, margin));
 
     let before_imgs = image_cache.decoded_count;
     image_cache.begin_pass();

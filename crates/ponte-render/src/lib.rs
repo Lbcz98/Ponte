@@ -1,3 +1,4 @@
+mod compare;
 pub mod image_cache;
 mod live;
 pub mod paint;
@@ -8,11 +9,12 @@ mod sheet;
 pub mod text;
 mod video;
 
+pub use compare::looks_different;
 pub use image_cache::ImageCache;
 pub use live::{DecodedPicture, LivePicture, LivePictures};
 pub use renderer::{
-    hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png, render_viewport_rgba,
-    Camera2D, RenderStats,
+    hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
+    render_node_with_margin, render_viewport_rgba, Camera2D, RenderStats,
 };
 pub use sheet::{Sheet, SheetCell};
 pub use video::find_ffmpeg;
