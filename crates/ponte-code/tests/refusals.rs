@@ -222,6 +222,70 @@ fn the_design_system_is_the_one_of_the_file() {
     assert!(found.starts_with("no: "), "{found}");
 }
 
+/// Each of these gives the classes another meaning, or could.
+#[test]
+fn configurations_that_are_not_understood_leave_the_classes_unknown() {
+    let page = code("className=\"p-4\"", "className=\"text-white\"");
+    let run = |name: &str, config: &str| {
+        let base = ("shared/tailwind.config.js", "module.exports = { theme: { spacing: { 4: \"16px\", 9: \"24px\" } } };");
+        pad(name, &[base, ("tailwind.config.js", config), ("src/Page.jsx", &page)], 16.0, 24.0)
+    };
+    for (i, config) in [
+        "module.exports = { content: [\"./src/**/*.jsx\"] };",
+        "module.exports = { prefix: \"\", important: false, separator: \":\" };",
+        "module.exports = { presets: [require(\"./shared/tailwind.config\")] };",
+        "const base = require(\"./shared/tailwind.config\");\nmodule.exports = { ...base };",
+    ].iter().enumerate() {
+        // The one that it is based on has another step for this.
+        let step = if config.contains("shared") { "p-9" } else { "p-6" };
+        assert_eq!(run(&format!("config-known-{i}"), config), format!("Page.jsx:3 p-4 -> {step}"), "{config}");
+    }
+    for (i, config) in [
+        "module.exports = { prefix: \"tw-\" };",
+        "module.exports = { important: true };",
+        "module.exports = { important: \"#app\" };",
+        "module.exports = { separator: \"_\" };",
+        "module.exports = { corePlugins: { padding: false } };",
+        "module.exports = { corePlugins: [\"margin\"] };",
+        // The theme of one replaces that of the other.
+        "module.exports = { ...require(\"./shared/tailwind.config\"), theme: { extend: {} } };",
+        "module.exports = { ...require(\"elsewhere\") };",
+        "module.exports = { ...window.config };",
+        "module.exports = { presets: window.presets };",
+        // Only files with the name of a configuration are read.
+        "module.exports = { presets: [require(\"./shared/theme\")] };",
+        "module.exports = { presets: [] };",
+        "module.exports = { theme: window.theme };",
+        "module.exports = withMore({ content: [] });",
+        "module.exports = makeConfig();",
+    ].iter().enumerate() {
+        let found = run(&format!("config-unknown-{i}"), config);
+        assert!(found.starts_with("no: "), "{config}: {found}");
+    }
+}
+
+/// The version is not always written in the `package.json` of the project.
+#[test]
+fn the_version_of_tailwind_is_found_where_it_is_written() {
+    let page = code("className=\"p-4\"", "className=\"text-white\"");
+    let run = |name: &str, version: &str, more: &[(&str, &str)]| {
+        let package = format!(r#"{{"name":"demo","devDependencies":{{"tailwindcss":"{version}"}}}}"#);
+        color(name, &[&[("package.json", &*package), ("src/Page.jsx", &page)], more].concat(), "#10B981")
+    };
+    let installed = |version| (("node_modules/tailwindcss/package.json"), version);
+    let (v2, v3) = ("Page.jsx:4 text-white -> text-green-500", "Page.jsx:4 text-white -> text-emerald-500");
+    assert_eq!(run("installed-2", "latest", &[installed(r#"{"version":"2.2.19"}"#)]), v2);
+    assert_eq!(run("installed-3", ">=2", &[installed(r#"{"version":"3.4.1"}"#)]), v3);
+    assert_eq!(run("catalog-2", "catalog:", &[("pnpm-workspace.yaml", "catalog:\n  tailwindcss: ^2.2.16\n  react: 18.0.0\n")]), v2);
+    assert_eq!(run("catalog-3", "catalog:", &[("pnpm-workspace.yaml", "catalog:\n  'tailwindcss': \"3.4.1\" # the last one\n")]), v3);
+    // Two versions, and none at all.
+    let two = "catalogs:\n  old:\n    tailwindcss: 2.2.16\n  new:\n    tailwindcss: 3.4.1\n";
+    for (i, more) in [&[("pnpm-workspace.yaml", two)][..], &[]].iter().enumerate() {
+        let found = run(&format!("catalog-none-{i}"), "catalog:", more);
+        assert!(found.starts_with("no: "), "{found}");
+    }
+}
+
 #[test]
 fn the_size_of_a_rem_is_the_one_of_the_page() {
     let page = code("className=\"p-4\"", "className=\"text-white\"");

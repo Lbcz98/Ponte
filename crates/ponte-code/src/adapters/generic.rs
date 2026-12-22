@@ -278,7 +278,7 @@ impl TailwindConfigs {
             }
         }
         // A theme of its own takes the place of the whole theme that was spread before it.
-        own.is_unclear |= is_spread && has_theme;
+        own.is_unusual |= is_spread && has_theme;
         // A configuration built on another one has that one's mode.
         if jit || v2 || !shares {
             self.modes.push((jit, v2));
