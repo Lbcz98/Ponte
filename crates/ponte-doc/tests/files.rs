@@ -353,3 +353,26 @@ fn lengths_that_would_add_up_to_infinity_are_refused() {
     assert!(doc.edit(&Edit::Resize { guid: id(3), width: 2e6, height: 40.0 }).is_err());
     assert!(!doc.can_undo());
 }
+
+#[test]
+fn a_conflict_and_a_new_export_can_be_told_apart() {
+    let dir = Folder::new("conflict");
+    let (fig, path) = (dir.path("design.fig"), dir.path("edits/a.ponte"));
+    let mut doc = Document::open_with_edits(&fig, &path, false, Box::new(Mono)).unwrap().document;
+    assert!(!doc.changed_by_another().unwrap());
+    doc.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
+    doc.save(&path).unwrap();
+    assert!(!doc.changed_by_another().unwrap());
+    assert_eq!(fs::canonicalize(Document::design_of(&path).unwrap()).unwrap(), fs::canonicalize(&fig).unwrap());
+
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}\n")).unwrap();
+    assert!(doc.changed_by_another().unwrap());
+    fs::remove_file(&path).unwrap();
+    assert!(!doc.changed_by_another().unwrap());
+
+    doc.keep_new_export();
+    assert!(doc.has_unsaved_changes() && !doc.has_unsaved_edits());
+    doc.save(&path).unwrap();
+    assert!(!doc.has_unsaved_changes());
+}

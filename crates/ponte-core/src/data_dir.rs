@@ -23,6 +23,12 @@ pub fn data_dir() -> Result<PathBuf> {
         })
     };
     Ok(if let Some(dir) = var("PONTE_DATA_DIR") {
+        // A relative one would mean another folder wherever Ponte is started.
+        if !dir.is_absolute() {
+            return Err(PonteError::InvalidArgument(
+                "PONTE_DATA_DIR must be an absolute path".into(),
+            ));
+        }
         dir
     } else if cfg!(target_os = "macos") {
         home("HOME")?.join("Library/Application Support/Ponte")

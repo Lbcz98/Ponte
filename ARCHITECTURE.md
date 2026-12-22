@@ -160,6 +160,7 @@ A checkpoint saves the current state of named files before something changes the
 - **Together with the app:** the server and `ponte-app` can have the same `.ponte` file open. Each follows what the other saves; the app only while it has no unsaved edits. Text or a color typed in the app but not yet applied stays, unless the other program changed that same property.
 - If the `.fig` is exported again while the server runs, it refuses further edits until restarted. If the `.ponte` file cannot be read, edits are refused and reading goes on with a warning.
 - Over HTTP, a server with `--edits` asks for a key, which it prints at startup: any program on the machine could otherwise edit. `PONTE_HTTP_KEY` keeps it the same between runs.
+- In the app, a file saved by another program while there are unsaved edits shows a bar that offers to save a copy or to reload. A `.ponte` whose design was exported again offers to use the new export or to choose the `.fig`.
 - The `.fig` is never written. Edits only change existing layers: they cannot add or delete any.
 
 ## Native Desktop Application (`ponte-app`)

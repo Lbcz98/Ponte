@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Key, Painter, Pos2, Rect as EguiRect, Sense, Stroke,
@@ -108,6 +108,8 @@ pub struct PonteApp {
     confirm_close: bool,
     close_anyway: bool,
     open_requested: bool,
+    /// Another program saved while there are edits that are not saved.
+    conflict: bool,
 }
 
 /// The shortcut to open a design.
@@ -173,6 +175,7 @@ impl PonteApp {
             confirm_close: false,
             close_anyway: false,
             open_requested: false,
+            conflict: false,
         }
     }
 
@@ -187,7 +190,7 @@ impl PonteApp {
             self.status_msg = Some("Save your edits before opening another design".into());
             return false;
         }
-        if self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from {
+        if self.has_typing() {
             self.status_msg = Some(
                 "Apply what you typed, or select another layer to drop it, before opening another design"
                     .into(),
@@ -195,6 +198,17 @@ impl PonteApp {
             return false;
         }
         true
+    }
+
+    /// Whether something was typed in a field and not applied.
+    fn has_typing(&self) -> bool {
+        self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from
+    }
+
+    /// Open another export of the design: saving then ties the edits to it.
+    pub fn keep_new_export(&mut self) {
+        self.doc.keep_new_export();
+        self.status_msg = Some("Using the new export: save to keep it".into());
     }
 
     pub fn show_message(&mut self, message: String) {
@@ -315,7 +329,72 @@ impl PonteApp {
             Ok(()) => format!("Saved {}", path.display()),
             Err(e) => format!("Save failed: {e}"),
         });
+        // A conflict shows at once.
+        self.next_file_check = 0.0;
         result.is_ok()
+    }
+
+    /// Save the edits next to the file that another program changed, and go on with the copy.
+    fn save_copy(&mut self) {
+        let Some(path) = self.doc.path().and_then(free_copy) else {
+            self.status_msg = Some("Save failed: no free file name".into());
+            return;
+        };
+        self.status_msg = Some(match self.doc.save(&path) {
+            Ok(()) => {
+                self.conflict = false;
+                format!("Saved a copy: {}", path.display())
+            }
+            Err(e) => format!("Save failed: {e}"),
+        });
+    }
+
+    /// Show what the file holds in place of what was on screen.
+    fn reload(&mut self) {
+        let was_missing = self.doc.file_missing();
+        let replaced = self.doc.times_replaced();
+        match self.doc.reload() {
+            Ok(_) if self.doc.file_missing() => {
+                self.status_msg = Some(
+                    "The .ponte file is gone. Your edits are still here: save to write it again".into(),
+                );
+            }
+            Ok(_) if was_missing && self.doc.times_replaced() == replaced => {
+                self.status_msg = Some("The .ponte file is back".into());
+            }
+            Ok(_) => {
+                self.history_gen = self.history_gen.wrapping_add(1);
+                self.dirty = true;
+                let replaced = self.reload_edit_buffers();
+                self.status_msg = Some(if replaced {
+                    "Another program changed what you were typing over: the field shows its value".into()
+                } else {
+                    "Updated: another program changed the file".into()
+                });
+            }
+            Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
+        }
+    }
+
+    fn conflict_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.conflict {
+            return;
+        }
+        egui::Panel::top("ponte_conflict").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::from_rgb(245, 158, 11),
+                    "Another program changed the file, so your edits can't be saved over it.",
+                );
+                if ui.button("Save mine as a copy").clicked() {
+                    self.save_copy();
+                }
+                if ui.button("Discard mine and reload").clicked() {
+                    self.reload();
+                    self.conflict = false;
+                }
+            });
+        });
     }
 
     /// Show what another program, such as a coding agent, saved in the same file. Unsaved edits are
@@ -328,32 +407,15 @@ impl PonteApp {
         let now = ctx.input(|i| i.time);
         if now >= self.next_file_check {
             self.next_file_check = now + SECONDS;
-            let idle = self.drag_move.is_none() && !self.doc.has_unsaved_edits();
+            let unsaved = self.doc.has_unsaved_edits();
+            // A file that cannot be read may still be on its way: try again next time.
+            match self.doc.changed_by_another() {
+                Ok(changed) => self.conflict = unsaved && changed,
+                Err(_) => self.conflict &= unsaved,
+            }
+            let idle = self.drag_move.is_none() && !unsaved;
             if idle && self.doc.changed_on_disk().unwrap_or(false) {
-                // A file that cannot be read may still be on its way: try again next time.
-                let was_missing = self.doc.file_missing();
-                let replaced = self.doc.times_replaced();
-                match self.doc.reload() {
-                    Ok(_) if self.doc.file_missing() => {
-                        self.status_msg = Some(
-                            "The .ponte file is gone. Your edits are still here: save to write it again".into(),
-                        );
-                    }
-                    Ok(_) if was_missing && self.doc.times_replaced() == replaced => {
-                        self.status_msg = Some("The .ponte file is back".into());
-                    }
-                    Ok(_) => {
-                        self.history_gen = self.history_gen.wrapping_add(1);
-                        self.dirty = true;
-                        let replaced = self.reload_edit_buffers();
-                        self.status_msg = Some(if replaced {
-                            "Another program changed what you were typing over: the field shows its value".into()
-                        } else {
-                            "Updated: another program changed the file".into()
-                        });
-                    }
-                    Err(e) => self.status_msg = Some(format!("Can't read the changed file: {e}")),
-                }
+                self.reload();
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(SECONDS));
@@ -362,7 +424,7 @@ impl PonteApp {
     /// Ask before closing the window with unsaved edits.
     fn guard_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
-            && self.doc.has_unsaved_changes()
+            && (self.doc.has_unsaved_changes() || self.has_typing())
             && !self.close_anyway
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -372,17 +434,25 @@ impl PonteApp {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
-            ui.heading("Save your edits before closing?");
-            ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+            let unsaved = self.doc.has_unsaved_changes();
+            if unsaved {
+                ui.heading("Save your edits before closing?");
+                ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+            } else {
+                ui.heading("Close without applying what you typed?");
+            }
+            if unsaved && self.has_typing() {
+                ui.label("What you typed and did not apply is not saved.");
+            }
             if let Some(ref msg) = self.status_msg {
                 ui.small(msg);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() && self.save() {
+                if unsaved && ui.button("Save").clicked() && self.save() {
                     self.close_anyway = true;
                 }
-                if ui.button("Don't save").clicked() {
+                if ui.button(if unsaved { "Don't save" } else { "Close" }).clicked() {
                     self.close_anyway = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -1618,6 +1688,7 @@ impl eframe::App for PonteApp {
                 ui.centered_and_justified(|ui| self.top_toolbar(ui));
             });
 
+        self.conflict_bar(ui);
         egui::Panel::left("ponte_layers")
             .resizable(true)
             .default_size(240.0)
@@ -1708,6 +1779,17 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "SECTION" => "[S]",
         _ => "[-]",
     }
+}
+
+/// A name next to `path` that no file has yet.
+fn free_copy(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy();
+    (1..100)
+        .map(|n| match n {
+            1 => path.with_file_name(format!("{stem} copy.ponte")),
+            n => path.with_file_name(format!("{stem} copy {n}.ponte")),
+        })
+        .find(|copy| fs::symlink_metadata(copy).is_err())
 }
 
 #[cfg(test)]

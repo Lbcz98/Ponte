@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, RichText};
+use ponte_core::PonteError;
+use ponte_doc::Document;
 
 use crate::app::{PonteApp, OPEN};
 use crate::recent::Recent;
@@ -25,6 +27,28 @@ pub struct Window {
     /// The recent designs that exist, looked up when the start screen appears.
     listed: Vec<PathBuf>,
     error: Option<String>,
+    /// A `.ponte` whose design cannot be used as it is, until the user says which to use.
+    blocked: Option<Blocked>,
+}
+
+pub struct Blocked {
+    path: PathBuf,
+    why: String,
+    /// The design it refers to, when that was only exported again.
+    new_export: Option<PathBuf>,
+}
+
+impl Blocked {
+    /// What can be offered when `path` could not be opened, if anything.
+    pub fn from(path: &Path, error: &PonteError) -> Option<Self> {
+        let design = Document::design_of(path).ok()?;
+        let new_export = ponte_doc::is_design_changed(error).then(|| design.clone());
+        (new_export.is_some() || !design.is_file()).then(|| Self {
+            path: path.to_path_buf(),
+            why: error.to_string(),
+            new_export,
+        })
+    }
 }
 
 fn is_design(path: &Path) -> bool {
@@ -41,28 +65,76 @@ fn choose_design() -> Option<PathBuf> {
 }
 
 impl Window {
-    pub fn new(design: Option<PonteApp>, system: DesignSystem, recent: Recent) -> Self {
+    pub fn new(
+        design: Option<PonteApp>,
+        system: DesignSystem,
+        recent: Recent,
+        blocked: Option<Blocked>,
+    ) -> Self {
         Self {
             design,
             system,
             listed: recent.existing(),
             recent,
             error: None,
+            blocked,
         }
     }
 
-    fn open(&mut self, path: &Path, ctx: &egui::Context) {
+    fn open(&mut self, path: &Path, fig: Option<&Path>, ctx: &egui::Context) {
         if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
             return;
         }
-        match open_design(path, None, &self.system) {
-            Ok((design, title)) => {
+        match open_design(path, fig, &self.system) {
+            Ok((mut design, title)) => {
+                if fig.is_some() {
+                    design.keep_new_export();
+                }
                 self.recent.add(path);
                 self.design = Some(design);
                 self.error = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
-            Err(e) => self.report(format!("Can't open this design: {e}")),
+            Err(e) => match Blocked::from(path, &e) {
+                Some(blocked) => self.blocked = Some(blocked),
+                None => self.report(format!("Can't open this design: {e}")),
+            },
+        }
+    }
+
+    /// Ask what to open a `.ponte` with, and do it.
+    fn offer_design(&mut self, ctx: &egui::Context) {
+        let Some(blocked) = &self.blocked else {
+            return;
+        };
+        let (mut chosen, mut close) = (None, false);
+        let modal = egui::Modal::new(egui::Id::unique("blocked_design")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("The design does not match the edits");
+            ui.label(&blocked.why);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if let Some(design) = &blocked.new_export
+                    && ui.button("Use the new export").clicked()
+                {
+                    chosen = Some(design.clone());
+                }
+                if ui.button("Choose the .fig…").clicked() {
+                    chosen = rfd::FileDialog::new()
+                        .set_title("Choose the design")
+                        .add_filter("Figma designs (.fig)", &["fig"])
+                        .pick_file();
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(fig) = chosen {
+            let path = blocked.path.clone();
+            self.blocked = None;
+            self.open(&path, Some(&fig), ctx);
+            ctx.request_repaint();
+        } else if close || modal.should_close() {
+            self.blocked = None;
         }
     }
 
@@ -134,8 +206,9 @@ impl eframe::App for Window {
             }
             chosen = self.start_screen(ui).or(chosen);
         }
+        self.offer_design(&ctx);
         if let Some(path) = chosen.and_then(|path| path.or_else(choose_design)) {
-            self.open(&path, &ctx);
+            self.open(&path, None, &ctx);
             ctx.request_repaint();
         }
     }

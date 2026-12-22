@@ -279,6 +279,22 @@ impl Document {
         })
     }
 
+    /// Whether the file holds something else than this document last read or wrote there, so that
+    /// saving would be refused. A removed file does not count: saving writes it again.
+    pub fn changed_by_another(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        Ok(read_if_there(path)?.is_some_and(|text| Some(fingerprint(&text)) != self.on_disk))
+    }
+
+    /// The design that the `.ponte` file `path` was saved for.
+    pub fn design_of(path: &Path) -> Result<PathBuf> {
+        let path = &follow_link(path);
+        let (saved, _) = parse(path, &read_text(path)?)?;
+        Ok(path.parent().unwrap_or(Path::new("")).join(saved.source.path))
+    }
+
     /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the edited
     /// layers that the design does not have. Nothing changes on error.
     ///
@@ -432,6 +448,14 @@ pub fn follow_link(path: &Path) -> PathBuf {
     }
 }
 
+const DESIGN_CHANGED: &str = "the design changed since the edits were saved";
+
+/// Whether opening failed because the design was exported again, which [`Document::open`] accepts
+/// when the design is named.
+pub fn is_design_changed(error: &PonteError) -> bool {
+    matches!(error, PonteError::Document(why) if why.ends_with(DESIGN_CHANGED))
+}
+
 fn open_source(
     path: &Path,
     expected_crc32: Option<u32>,
@@ -440,7 +464,7 @@ fn open_source(
     // Check the revision before decoding anything.
     let canvas_crc32 = FigArchive::open(path)?.canvas_crc32()?;
     if expected_crc32.is_some_and(|e| e != canvas_crc32) {
-        return Err(invalid(path, "the design changed since the edits were saved"));
+        return Err(invalid(path, DESIGN_CHANGED));
     }
     let (fig, archive) = FigDocument::open_with_archive(path)?;
     let mut document = Document::new(fig, measurer);
