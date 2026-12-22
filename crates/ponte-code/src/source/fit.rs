@@ -4,7 +4,7 @@
 //! the same order, is searched with a score: equal texts, sizes, colours and names speak for a
 //! pair, different ones against it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ponte_core::{AutoLayoutDirection, Color, DesignNode, Guid, Paint};
 
@@ -17,12 +17,18 @@ use crate::code_connect::normalize_component_key;
 const MAX_STATES: usize = 1_500_000;
 /// Lists longer than this are only compared one by one, not in groups.
 const MAX_GROUP: usize = 12;
+/// What it costs to repeat a part of a list, so that the columns of a row are not taken for rows.
+const AGAIN: f32 = 0.5;
+/// What the values of a pair and those in it must add up to if no text or link speaks for it.
+const MIN_SUPPORT: f32 = 0.5;
 
 /// A layer of the design with the ones in it, in reading order.
 pub struct Layer<'a> {
     pub node: &'a DesignNode,
     /// The component of an instance, or of a component's own layer: normalized names.
     pub names: Vec<String>,
+    /// The name in the code that a link gives.
+    pub link: Option<String>,
     pub children: Vec<usize>,
     pub parent: Option<usize>,
 }
@@ -43,13 +49,13 @@ impl<'a> Layers<'a> {
         links: &HashMap<String, String>,
         depth: usize,
     ) -> Option<usize> {
-        let node = get(guid).filter(|n| n.visible && depth < 200)?;
+        let node = get(guid).filter(|n| n.visible && n.opacity > 0.005 && depth < 200)?;
         if let Some(known) = self.by_guid.get(guid) {
             return Some(*known);
         }
         let index = self.all.len();
-        let names = component_names(node, get, links);
-        self.all.push(Layer { node, names, children: Vec::new(), parent });
+        let (names, link) = component_names(node, get, links);
+        self.all.push(Layer { node, names, link, children: Vec::new(), parent });
         self.by_guid.insert(*guid, index);
         let mut inside: Vec<&DesignNode> = node.children.iter().filter_map(get).collect();
         let is_flow = node.auto_layout.as_ref().is_some_and(|al| al.direction != AutoLayoutDirection::Grid);
@@ -72,18 +78,20 @@ impl<'a> Layers<'a> {
 }
 
 /// The names under which the component of a layer may be known in the code.
-fn component_names(node: &DesignNode, get: NodeLookup<'_, '_>, links: &HashMap<String, String>) -> Vec<String> {
+fn component_names(node: &DesignNode, get: NodeLookup<'_, '_>, links: &HashMap<String, String>) -> (Vec<String>, Option<String>) {
     let component = match node.node_type.as_str() {
         "INSTANCE" => node.overridden_symbol_id.or(node.symbol_id).and_then(|id| get(&id)),
         "SYMBOL" => Some(node),
         _ => None,
     };
     let Some(component) = component else {
-        return links.get(&normalize_component_key(&node.name)).cloned().into_iter().collect();
+        let link = links.get(&normalize_component_key(&node.name)).cloned();
+        return (link.clone().into_iter().collect(), link);
     };
     let set = component.parent.and_then(|p| get(&p)).filter(|p| p.is_state_group);
     let own = normalize_component_key(&set.unwrap_or(component).name);
-    links.get(&own).cloned().into_iter().chain([own]).filter(|n| !n.is_empty()).collect()
+    let link = links.get(&own).cloned();
+    (link.clone().into_iter().chain([own]).filter(|n| !n.is_empty()).collect(), link)
 }
 
 /// What to do with the first layers and parts of two lists.
@@ -109,6 +117,8 @@ enum Cover {
     Choice(u16),
     /// This many layers for the first time, then again.
     Again(u16),
+    /// The first layer only groups what is repeated.
+    Group,
 }
 
 /// A list and a range in it.
@@ -135,10 +145,13 @@ struct Fit<'f> {
 pub struct Found {
     pub score: f32,
     pub pairs: Vec<(usize, usize)>,
+    /// A text or a link says that this is the right component, not only its looks.
+    pub has_proof: bool,
 }
 
 /// `None` if nothing fits, or if it takes too long.
 pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
+    let layers_of_design = layers;
     let own = [layer];
     let children = layers.all.iter().map(|l| l.children.as_slice());
     let mut costs = vec![0.0; layers.all.len()];
@@ -160,16 +173,17 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
     if fit.steps.len() + fit.covers.len() >= MAX_STATES || score <= 0.0 {
         return None;
     }
-    let mut pairs = Vec::new();
+    let mut pairs = Pairs::default();
     fit.collect(start, &mut pairs);
-    Some(Found { score, pairs })
+    let (pairs, has_proof) = pairs.sure(layers_of_design);
+    Some(Found { score, pairs, has_proof })
 }
 
 impl Fit<'_> {
     fn best(&mut self, key: Key) -> f32 {
         let ((list, from, to), (item_list, item, end)) = (key.layers, key.items);
         if from == to {
-            return 0.0;
+            return -(item..end).map(|item| self.item_cost(item_list, item)).sum::<f32>();
         }
         if let Some((score, _)) = self.steps.get(&key) {
             return *score;
@@ -198,7 +212,7 @@ impl Fit<'_> {
             }
             let inside = self.layers.all[first].children.len() as u16;
             if inside > 0 {
-                for count in 2..=(end - item).min(MAX_GROUP as u16) {
+                for count in 1..=(end - item).min(MAX_GROUP as u16) {
                     let inner = Key { layers: (first as u32, 0, inside), items: (item_list, item, item + count) };
                     let after = Key { layers: (list, from + 1, to), items: (item_list, item + count, end) };
                     try_step(self.best(inner) + self.best(after) - 0.1, Step::Unwrap(count));
@@ -239,14 +253,10 @@ impl Fit<'_> {
                 let items = self.whole(inner.children);
                 let through = self.best(Key { layers, items }) - 0.05;
                 let layer = self.lists[list as usize][from as usize];
-                let names_it = to - from == 1 && inner.shape == Shape::Component && {
-                    let name = normalize_component_key(&inner.name);
-                    let layer = &self.layers.all[layer];
-                    layer.names.contains(&name) || normalize_component_key(&layer.node.name) == name
-                };
+                let name = if to - from == 1 { name_score(&self.layers.all[layer], inner) } else { 0.0 };
                 if items.2 > 0 {
                     // The same name leads to the component even if it is built in another way.
-                    let score = if names_it { through.max(0.0) + 4.0 } else { through };
+                    let score = if name > 0.0 { through.max(0.0) + name } else { through };
                     try_cover(score, Cover::Through);
                 }
                 if to - from == 1 {
@@ -254,7 +264,7 @@ impl Fit<'_> {
                     let own = pair_score(&self.layers.all[layer], inner, parts, *part);
                     if let Some(own) = own {
                         let inside = self.best(Key { layers: (layer as u32, 0, children), items });
-                        try_cover(own + inside + if names_it { 4.0 } else { 0.0 }, Cover::Pair);
+                        try_cover(own + inside + name, Cover::Pair);
                     }
                 }
             }
@@ -267,8 +277,15 @@ impl Fit<'_> {
                 let items = self.whole(*list);
                 for count in 1..=(to - from) {
                     let once = self.best(Key { layers: (layers.0, from, from + count), items });
-                    let again = if from + count == to { 0.0 } else { self.cover((layers.0, from + count, to), item_list, item) };
+                    let again = if from + count == to { 0.0 } else { self.cover((layers.0, from + count, to), item_list, item) - AGAIN };
                     try_cover(once + again, Cover::Again(count));
+                }
+                let first = self.lists[layers.0 as usize][from as usize];
+                let inside = self.layers.all[first].children.len() as u16;
+                if inside > 0 {
+                    let grouped = self.cover((first as u32, 0, inside), item_list, item) - 0.1;
+                    let again = if from + 1 == to { 0.0 } else { self.cover((layers.0, from + 1, to), item_list, item) - AGAIN };
+                    try_cover(grouped + again, Cover::Group);
                 }
             }
         }
@@ -276,19 +293,17 @@ impl Fit<'_> {
         best.0
     }
 
-    /// What it costs that an item of the code is not in the design: only texts that are always there.
+    /// What it costs that an item of the code is not in the design. Texts are always there, unless
+    /// they depend on something.
     fn item_cost(&self, list: u32, item: u16) -> f32 {
         match &self.parts.lists[list as usize][item as usize] {
-            Item::Part(part) => {
-                let part = &self.parts.parts[*part];
-                let is_fixed = part.shape == Shape::Text && part.texts.iter().flatten().all(Option::is_some);
-                if is_fixed { 0.4 } else { 0.05 }
-            }
+            Item::Part(part) if self.parts.parts[*part].shape == Shape::Text => 0.4,
+            Item::Part(_) => 0.05,
             _ => 0.0,
         }
     }
 
-    fn collect(&self, key: Key, pairs: &mut Vec<(usize, usize)>) {
+    fn collect(&self, key: Key, pairs: &mut Pairs) {
         let ((list, from, to), (item_list, item, end)) = (key.layers, key.items);
         let step = self.steps.get(&key).map_or(Step::End, |s| s.1);
         match step {
@@ -309,17 +324,24 @@ impl Fit<'_> {
         }
     }
 
-    fn collect_cover(&self, layers: Range, item_list: u32, item: u16, pairs: &mut Vec<(usize, usize)>) {
+    fn collect_cover(&self, layers: Range, item_list: u32, item: u16, pairs: &mut Pairs) {
         let cover = self.covers.get(&(layers, item_list, item)).map_or(Cover::None, |c| c.1);
         let layer = self.lists[layers.0 as usize][layers.1 as usize];
         match (cover, &self.parts.lists[item_list as usize][item as usize]) {
             (Cover::Pair, Item::Part(part)) => {
-                pairs.push((layer, *part));
+                let (shown, inner) = (&self.layers.all[layer], &self.parts.parts[*part]);
+                let score = pair_score(shown, inner, self.parts, *part).unwrap_or(0.0);
+                let is_proof = shown.node.node_type == "TEXT" && is_written(shown.node, inner);
+                pairs.all.push(Pair { layer, part: *part, score, is_proof });
+                pairs.add_name(layer, shown, inner);
                 let children = self.layers.all[layer].children.len() as u16;
                 let items = self.whole(self.parts.parts[*part].children);
                 self.collect(Key { layers: (layer as u32, 0, children), items }, pairs);
             }
             (Cover::Through, Item::Part(part)) => {
+                if layers.2 - layers.1 == 1 {
+                    pairs.add_name(layer, &self.layers.all[layer], &self.parts.parts[*part]);
+                }
                 self.collect(Key { layers, items: self.whole(self.parts.parts[*part].children) }, pairs);
             }
             (Cover::Choice(i), Item::OneOf(lists)) => {
@@ -332,9 +354,104 @@ impl Fit<'_> {
                     self.collect_cover((layers.0, middle, layers.2), item_list, item, pairs);
                 }
             }
+            (Cover::Group, Item::Repeat(_)) => {
+                let inside = self.layers.all[layer].children.len() as u16;
+                self.collect_cover((layer as u32, 0, inside), item_list, item, pairs);
+                if layers.1 + 1 < layers.2 {
+                    self.collect_cover((layers.0, layers.1 + 1, layers.2), item_list, item, pairs);
+                }
+            }
             _ => {}
         }
     }
+}
+
+struct Pair {
+    layer: usize,
+    part: usize,
+    score: f32,
+    /// The code has exactly this text.
+    is_proof: bool,
+}
+
+#[derive(Default)]
+struct Pairs {
+    all: Vec<Pair>,
+    /// Layers of a component that a link names.
+    linked: HashSet<usize>,
+    /// Layers of a component with the same name.
+    named: HashSet<usize>,
+}
+
+impl Pairs {
+    fn add_name(&mut self, index: usize, layer: &Layer<'_>, part: &Part) {
+        if name_score(layer, part) > 0.0 {
+            self.named.insert(index);
+            if layer.link.is_some() {
+                self.linked.insert(index);
+            }
+        }
+    }
+
+    /// Only the pairs that something speaks for: a text or a linked component in them, their own
+    /// component, enough values that are the same, or their place in a row. Others only came along.
+    fn sure(self, layers: &Layers<'_>) -> (Vec<(usize, usize)>, bool) {
+        let mut proven = HashSet::new();
+        let mut support: HashMap<usize, f32> = HashMap::new();
+        for pair in &self.all {
+            for around in layers.around(pair.layer) {
+                *support.entry(around).or_default() += pair.score;
+                if pair.is_proof {
+                    proven.insert(around);
+                }
+            }
+        }
+        proven.extend(self.linked.iter().flat_map(|l| layers.around(*l)));
+        let has_proof = !proven.is_empty();
+        let paired: HashSet<usize> = self.all.iter().map(|p| p.layer).collect();
+        let mut sure = HashSet::new();
+        // From outside to inside.
+        for Pair { layer, .. } in &self.all {
+            // A row whose parts were all found, and nothing speaks against this one.
+            let is_in_order = layers.all[*layer].parent.is_some_and(|parent| {
+                sure.contains(&parent) && layers.all[parent].children.iter().all(|c| paired.contains(c))
+            });
+            if proven.contains(layer)
+                || self.named.contains(layer)
+                || support[layer] >= MIN_SUPPORT
+                || (is_in_order && support[layer] >= 0.0)
+            {
+                sure.insert(*layer);
+            }
+        }
+        let pairs = self.all.iter().filter(|p| sure.contains(&p.layer));
+        (pairs.map(|p| (p.layer, p.part)).collect(), has_proof)
+    }
+}
+
+/// What the name of a component says. A link was made on purpose, but many components of different
+/// systems are a `Button`.
+fn name_score(layer: &Layer<'_>, part: &Part) -> f32 {
+    let name = normalize_component_key(&part.name);
+    if part.shape != Shape::Component {
+        0.0
+    } else if layer.link.as_ref() == Some(&name) {
+        4.0
+    } else if layer.names.contains(&name) {
+        1.5
+    } else {
+        0.0
+    }
+}
+
+/// Whether the code has the text of a layer, and not only a letter or number.
+fn is_written(node: &DesignNode, part: &Part) -> bool {
+    let wanted = plain_text(node.text.as_deref().unwrap_or(""));
+    wanted.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && part.texts.iter().any(|pieces| {
+            let known: Option<String> = pieces.iter().map(|t| t.as_ref().map(|t| &*t.text)).collect();
+            known.is_some_and(|known| plain_text(&known) == wanted)
+        })
 }
 
 /// How well a layer and a part go together, without what is in them. `None` if they cannot.
@@ -411,23 +528,10 @@ fn compare(parts: &Parts, part: usize, property: Property, wanted: &Setting, wei
     let sets = parts.sets(part, property);
     if sets.is_empty() {
         0.0
-    } else if sets.iter().any(|s| is_same(&s.setting, wanted)) {
+    } else if sets.iter().any(|s| parts.is_set_to(part, s, wanted)) {
         weight
     } else {
         -0.5 * weight
-    }
-}
-
-pub fn is_same(a: &Setting, b: &Setting) -> bool {
-    match (a, b) {
-        // `rounded-full` is as round as it gets.
-        (Setting::Px(a), Setting::Px(b)) => (a - b).abs() <= 0.5 || (*a >= 999.0 && *b >= 999.0),
-        (Setting::Number(a), Setting::Number(b)) => (a - b).abs() <= 0.011,
-        (Setting::Color(a), Setting::Color(b)) => {
-            // How strong it is may be set by a class of its own.
-            [(a.r, b.r), (a.g, b.g), (a.b, b.b)].iter().all(|(a, b)| (a - b).abs() <= 0.02)
-        }
-        _ => false,
     }
 }
 

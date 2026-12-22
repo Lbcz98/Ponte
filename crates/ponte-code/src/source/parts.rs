@@ -1,5 +1,7 @@
 //! A component as boxes, texts and pictures, with everything that sets how they look.
 
+use ponte_core::Color;
+
 use super::classes::{Property, Setting, Theme};
 use super::eval::{Node, Object, Place, Text, Value};
 use super::project::Project;
@@ -356,6 +358,34 @@ impl Parts {
         std::iter::successors(Some(part), |p| self.parts[*p].parent)
     }
 
+    /// The one part in a list, if that is all there ever is.
+    pub fn only_child(&self, part: usize) -> Option<usize> {
+        match self.lists[self.parts[part].children].as_slice() {
+            [Item::Part(only)] => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// Whether something sets a property to a value. Colors with their classes for transparency,
+    /// such as `bg-white bg-opacity-10`.
+    pub fn is_set_to(&self, part: usize, set: &Set, wanted: &Setting) -> bool {
+        let opacity = match set.property {
+            Property::Background => Property::BackgroundOpacity,
+            Property::TextColor => Property::TextOpacity,
+            _ => return is_same(&set.setting, wanted),
+        };
+        let mut with = self.sets(part, opacity).into_iter().filter_map(|s| match s.setting {
+            Setting::Number(opacity) => Some(opacity),
+            _ => None,
+        });
+        match (&set.setting, with.next()) {
+            (Setting::Color(color), Some(first)) => std::iter::once(first).chain(with).any(|opacity| {
+                is_same(&Setting::Color(Color { a: color.a * opacity, ..*color }), wanted)
+            }),
+            _ => is_same(&set.setting, wanted),
+        }
+    }
+
     /// What may set a property of a part. Text properties come from around it if it has none.
     pub fn sets(&self, part: usize, property: Property) -> Vec<&Set> {
         let own = |p: usize| self.parts[p].sets.iter().filter(|s| s.property == property).collect::<Vec<_>>();
@@ -367,5 +397,17 @@ impl Parts {
             return own(part);
         }
         self.around(part).map(own).find(|sets| !sets.is_empty()).unwrap_or_default()
+    }
+}
+
+pub fn is_same(a: &Setting, b: &Setting) -> bool {
+    match (a, b) {
+        // `rounded-full` is as round as it gets.
+        (Setting::Px(a), Setting::Px(b)) => (a - b).abs() <= 0.5 || (*a >= 999.0 && *b >= 999.0),
+        (Setting::Number(a), Setting::Number(b)) => (a - b).abs() <= 0.011,
+        (Setting::Color(a), Setting::Color(b)) => {
+            [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)].iter().all(|(a, b)| (a - b).abs() <= 0.02)
+        }
+        _ => false,
     }
 }

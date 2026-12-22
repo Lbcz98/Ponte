@@ -1,6 +1,6 @@
 //! The source files of a project and how they import each other.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -9,7 +9,7 @@ use ponte_core::{PonteError, Result};
 use walkdir::WalkDir;
 
 use super::classes::{css_rules, CssRule, Theme};
-use super::syntax::{Expr, Kind, Module, Step, Taken};
+use super::syntax::{Expr, Kind, Module, Step, Taken, Span};
 use crate::guard::is_inside;
 
 /// More files than this are not read.
@@ -32,9 +32,14 @@ pub struct Project {
     packages: BTreeMap<String, (String, Option<String>)>,
     /// Declarations of plain CSS classes, with their file.
     pub css: HashMap<String, Vec<(usize, CssRule)>>,
-    /// How often an element of this name is written.
-    pub uses: HashMap<String, usize>,
+    /// Where each value is used as an element.
+    uses: HashMap<Named, Vec<(usize, Span)>>,
+    /// Values made from another one, such as `const Card = withFocus(CardBase)`, by the other one.
+    made_from: HashMap<Named, Vec<Named>>,
 }
+
+/// A value at the top of a file.
+type Named = (usize, String);
 
 /// What an import leads to.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +64,7 @@ impl Project {
             packages: BTreeMap::new(),
             css: HashMap::new(),
             uses: HashMap::new(),
+            made_from: HashMap::new(),
         };
         let walk = WalkDir::new(&real_root).sort_by_file_name().into_iter().filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -99,13 +105,92 @@ impl Project {
             } else {
                 Module::parse(&src, SourceType::from_path(entry.path()).unwrap_or_default())
             };
-            for value in module.iter().flat_map(|m| m.values.values()) {
-                count_elements(value, &mut project.uses);
-            }
             project.by_path.insert(path.clone(), index);
             project.files.push(SourceFile { path, src, module });
         }
+        project.count_uses();
         Ok(project)
+    }
+
+    fn count_uses(&mut self) {
+        for file in 0..self.files.len() {
+            let Some(module) = &self.files[file].module else {
+                continue;
+            };
+            let mut elements = Vec::new();
+            let mut made = Vec::new();
+            for (name, value) in &module.values {
+                find_elements(value, &mut elements);
+                let mut open = vec![&**value];
+                while let Some(expr) = open.pop() {
+                    match &expr.kind {
+                        Kind::Call(_, args) => open.extend(args),
+                        Kind::Name(from) if from != name => made.push((name.clone(), from.clone())),
+                        _ => {}
+                    }
+                }
+            }
+            for (name, at) in elements {
+                if let Some(used) = self.definition(file, &name) {
+                    self.uses.entry(used).or_default().push((file, at));
+                }
+            }
+            for (name, from) in made {
+                if let Some(from) = self.definition(file, &from) {
+                    self.made_from.entry(from).or_default().push((file, name));
+                }
+            }
+        }
+    }
+
+    /// Whether a place is in a component, and not in a table of values.
+    pub fn is_in_component(&self, file: usize, at: Span) -> bool {
+        let values = self.files[file].module.iter().flat_map(|m| m.values.values());
+        values.filter(|v| v.at.start <= at.start && at.end <= v.at.end).any(|value| {
+            let mut elements = Vec::new();
+            find_elements(value, &mut elements);
+            !elements.is_empty()
+        })
+    }
+
+    /// The component that shows this place of the code in more than one place, and how often.
+    pub fn shared(&self, file: usize, at: Span) -> Option<(String, usize)> {
+        let (mut file, mut at) = (file, at);
+        let mut seen = HashSet::new();
+        loop {
+            let values = &self.files[file].module.as_ref()?.values;
+            let mut holders = values.iter().filter(|(_, v)| v.at.start <= at.start && at.end <= v.at.end);
+            // The same component again, or going round in circles.
+            let holder = holders.find(|(name, _)| seen.insert((file, name.to_string())))?;
+            let (mut open, mut sites, mut best) = (vec![(file, holder.0.clone())], Vec::new(), (0, String::new()));
+            let mut names = HashSet::new();
+            while let Some(named) = open.pop() {
+                if !names.insert(named.clone()) {
+                    continue;
+                }
+                open.extend(self.made_from.get(&named).into_iter().flatten().cloned());
+                let own = self.uses.get(&named).map_or(&[][..], Vec::as_slice);
+                if own.len() > best.0 {
+                    best = (own.len(), self.shown_name(&named));
+                }
+                sites.extend(own);
+            }
+            match sites.as_slice() {
+                [] => return None,
+                [site] => (file, at) = *site,
+                _ => return Some((best.1, sites.len())),
+            }
+        }
+    }
+
+    /// The name, or that of the file for a value without one.
+    pub fn shown_name(&self, (file, name): &(usize, String)) -> String {
+        if name != "default" {
+            return name.clone();
+        }
+        let path = &self.files[*file].path;
+        let stem = path.rsplit('/').next().unwrap_or(path).split('.').next();
+        stem.unwrap_or(path).to_string()
     }
 
     fn add_package(&mut self, path: &str, src: &str) {
@@ -223,7 +308,7 @@ impl Project {
     }
 }
 
-fn count_elements(expr: &Expr, uses: &mut HashMap<String, usize>) {
+fn find_elements(expr: &Expr, found: &mut Vec<(String, Span)>) {
     let mut open = vec![expr];
     let mut steps: Vec<&Step> = Vec::new();
     loop {
@@ -257,7 +342,7 @@ fn count_elements(expr: &Expr, uses: &mut HashMap<String, usize>) {
             Kind::Function(function) => steps.extend(&function.body),
             Kind::Element(element) => {
                 if let Some(name) = &element.name {
-                    *uses.entry(name.clone()).or_default() += 1;
+                    found.push((name.clone(), element.at));
                 }
                 open.extend(element.props.iter().map(|(_, value)| value).chain(&element.children));
             }

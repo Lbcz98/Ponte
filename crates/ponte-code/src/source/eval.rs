@@ -49,6 +49,8 @@ pub struct DefaultOf {
     pub prop: String,
     /// The opening tag of the element without the prop.
     pub element: Place,
+    /// All of the default, when `text` is only one class of it.
+    pub text: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
@@ -694,8 +696,17 @@ impl<'p> Eval<'p> {
         let shown = component.map(|component| match component {
             Value::Function(closure) => self.invoke(closure, &[Value::Object(props.clone())]),
             Value::Nothing => Value::Nothing,
-            // Wrappers from elsewhere, such as providers, show what is in them.
-            _ => Value::Nodes(Rc::new(props.get("children").nodes())),
+            // Wrappers from elsewhere, such as providers, show what is in them. Routes name what
+            // they show: `<Route component={Page} />` or `<Route element={<Page />} />`.
+            _ => {
+                let mut nodes = props.get("children").nodes();
+                nodes.extend(props.get("element").nodes());
+                if let Value::Function(closure) = props.get("component") {
+                    let page = self.invoke(&closure, &[Value::Object(Rc::new(Object::default()))]);
+                    nodes.push(Node::Component { name: "component".into(), place, inner: Rc::new(page.nodes()) });
+                }
+                Value::Nodes(Rc::new(nodes))
+            }
         });
         vec![Node::Component { name: name.into(), place, inner: Rc::new(shown.nodes()) }]
     }
@@ -720,7 +731,8 @@ impl Object {
 fn mark_default(value: Value, prop: &str, props: &Value) -> Value {
     match (value, props) {
         (Value::Text(text), Value::Object(object)) if object.element.is_some() && text.default_of.is_none() => {
-            let default_of = object.element.map(|element| Arc::new(DefaultOf { prop: prop.into(), element }));
+            let default = |element| DefaultOf { prop: prop.into(), element, text: text.text.clone() };
+            let default_of = object.element.map(|element| Arc::new(default(element)));
             Value::Text(Text { default_of, ..text })
         }
         (value, _) => value,

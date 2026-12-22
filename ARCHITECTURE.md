@@ -241,7 +241,7 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 1. `syntax` parses JavaScript and TypeScript with OXC into a small tree with byte ranges. `project` follows imports, `export *` and the packages of a monorepo. Tests, stories, configuration, `node_modules` and build output are skipped.
 2. `eval` works out what each component shows without running it: props, defaults, tables of options, templates, `clsx`, conditions, lists and wrappers. Each text keeps the place it was written. It has a limit of steps and depth.
 3. `parts` turns this into boxes with their styles from Tailwind classes, inline styles and plain CSS.
-4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score, and a low score means no component.
+4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score. A component only counts with proof, which is an exact text or a link, and each of its elements needs proof in it or enough equal values. Similar looks are not enough, because a wrong place is worse than none. Invisible layers are left out.
 5. `place` answers for each value:
    - **Found:** file, line, column, byte range and what stands there, whether the code has the design's value, the options of a prop, or the prop to add. If the component is used more than once, its name and number of uses are given.
    - **Not set:** the element is known, but nothing sets this there.

@@ -11,15 +11,15 @@ use serde::Serialize;
 
 use super::classes::{Property, Setting, Theme};
 use super::eval::{Eval, Place, Text};
-use super::fit::{fit, is_same, plain_fill, plain_text, Layers};
-use super::parts::{Builder, Kind, Part, Parts, Set, Shape};
+use super::fit::{fit, plain_fill, plain_text, Layers};
+use super::parts::{Builder, Kind, Parts, Set, Shape};
 use super::project::Project;
 use crate::box_model::NodeLookup;
 use crate::code_connect::normalize_component_key;
 use crate::workspace::DesignSystemWorkspace;
 
 /// Components that are compared with one layer.
-const MAX_CANDIDATES: usize = 6;
+const MAX_CANDIDATES: usize = 8;
 /// A component must fit at least this well.
 const MIN_SCORE: f32 = 4.0;
 
@@ -273,7 +273,7 @@ impl Source {
                         let children: Vec<Option<usize>> = children.collect();
                         let one = &found[index];
                         let parts = &self.components[one.component].parts;
-                        let stack = stack(parts, part, i, &one.pairs, &layers);
+                        let stack = Stack::new(parts, part, i, &one.pairs, &layers);
                         self.answer(parts, &stack, &children, value, layer.node, &wanted)
                     }
                 };
@@ -355,7 +355,7 @@ impl Source {
                 };
                 // A component that is linked by name is right even if it has few texts.
                 let is_linked = vote >= 5.0;
-                if is_linked || fit.score >= MIN_SCORE {
+                if is_linked || (fit.has_proof && fit.score >= MIN_SCORE) {
                     let score = if is_linked { fit.score + 5.0 } else { fit.score };
                     let one = OneFit { layer, component, score, pairs: fit.pairs };
                     found.lock().unwrap_or_else(|e| e.into_inner()).push(one);
@@ -375,15 +375,14 @@ impl Source {
     fn answer(
         &self,
         parts: &Parts,
-        stack: &[usize],
+        stack: &Stack,
         children: &[Option<usize>],
         value: Value,
         node: &DesignNode,
         wanted: &[(Property, Setting)],
     ) -> Answer {
-        let part = stack[0];
         if value == Value::Text {
-            return self.text(parts, part, node);
+            return self.text(parts, stack.sure[0], node);
         }
         let mut spots: Vec<Spot> = Vec::new();
         let mut agrees = true;
@@ -391,13 +390,27 @@ impl Source {
             let (spot, is_same) = match self.set_in(parts, stack, *property, setting) {
                 Ok(Some(found)) => found,
                 Ok(None) if value == Value::Spacing => {
-                    return self.margins(parts, stack, children, *property, setting).unwrap_or_else(|| self.not_set(parts, part));
+                    return self.margins(parts, stack, children, *property, setting).unwrap_or_else(|| self.not_set(parts, stack));
                 }
-                Ok(None) => return self.not_set(parts, part),
+                Ok(None) => match self.edge(parts, stack, children, *property, setting) {
+                    Some(found) => found,
+                    None => return self.not_set(parts, stack),
+                },
                 Err(why) => return Answer::Refused { why },
             };
             agrees &= is_same;
             if !spots.contains(&spot) {
+                spots.push(spot);
+            }
+            // `bg-white bg-opacity-10` are one color.
+            let opacity = match property {
+                Property::Background => Property::BackgroundOpacity,
+                Property::TextColor => Property::TextOpacity,
+                _ => continue,
+            };
+            if let Setting::Color(color) = setting
+                && let Ok(Some((spot, _))) = self.set_in(parts, stack, opacity, &Setting::Number(color.a))
+            {
                 spots.push(spot);
             }
         }
@@ -405,9 +418,9 @@ impl Source {
     }
 
     /// Like [`Self::set`] for a layer that is several elements inside each other.
-    fn set_in(&self, parts: &Parts, stack: &[usize], property: Property, wanted: &Setting) -> SetBy {
+    fn set_in(&self, parts: &Parts, stack: &Stack, property: Property, wanted: &Setting) -> SetBy {
         let mut best = Ok(None);
-        for part in stack {
+        for part in &stack.sure {
             match self.set(parts, *part, property, wanted) {
                 Ok(Some((spot, true))) => return Ok(Some((spot, true))),
                 Ok(None) => {}
@@ -416,11 +429,28 @@ impl Source {
                 _ => {}
             }
         }
-        best
+        let inner = stack.maybe.iter().filter_map(|p| self.set(parts, *p, property, wanted).ok().flatten());
+        inner.into_iter().find(|(_, agrees)| *agrees).map_or(best, |found| Ok(Some(found)))
     }
 
-    fn not_set(&self, parts: &Parts, part: usize) -> Answer {
-        if parts.parts[part].is_open {
+    /// The first or last child can keep the distance to the edge instead of its parent.
+    fn edge(&self, parts: &Parts, stack: &Stack, children: &[Option<usize>], side: Property, wanted: &Setting) -> Option<(Spot, bool)> {
+        use Property::{MarginBottom, MarginLeft, MarginRight, MarginTop, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop};
+        let (child, properties) = match side {
+            PaddingTop => (children.first(), [PaddingTop, MarginTop]),
+            PaddingLeft => (children.first(), [PaddingLeft, MarginLeft]),
+            PaddingBottom => (children.last(), [PaddingBottom, MarginBottom]),
+            PaddingRight => (children.last(), [PaddingRight, MarginRight]),
+            _ => return None,
+        };
+        let up_to_part = parts.around((*child?)?).take_while(|p| !stack.sure.contains(p));
+        let mut found = up_to_part.flat_map(|p| properties.map(|property| self.set(parts, p, property, wanted)));
+        found.find_map(|found| found.ok().flatten().filter(|(_, agrees)| *agrees))
+    }
+
+    fn not_set(&self, parts: &Parts, stack: &Stack) -> Answer {
+        let part = stack.element;
+        if stack.sure.iter().any(|p| parts.parts[*p].is_open) {
             return Answer::Refused { why: Refusal::Calculated };
         }
         Answer::NotSet { element: self.spot(parts, part, parts.parts[part].place, How::Written) }
@@ -435,7 +465,7 @@ impl Source {
         };
         // What is always overruled does not count.
         sets.retain(|s| s.kind >= strongest);
-        let as_wanted: Vec<&Set> = sets.iter().copied().filter(|s| is_same(&s.setting, wanted)).collect();
+        let as_wanted: Vec<&Set> = sets.iter().copied().filter(|s| parts.is_set_to(part, s, wanted)).collect();
         let agrees = !as_wanted.is_empty();
         let mut choice = if agrees { as_wanted } else { sets };
         if choice.len() > 1 && choice.iter().any(|s| s.is_sure) {
@@ -458,7 +488,7 @@ impl Source {
     fn margins(
         &self,
         parts: &Parts,
-        stack: &[usize],
+        stack: &Stack,
         children: &[Option<usize>],
         gap: Property,
         wanted: &Setting,
@@ -477,7 +507,7 @@ impl Source {
             };
             // The child or a wrapper around it.
             let find = |child: usize, properties: [Property; 2]| {
-                let up_to_part = parts.around(child).take_while(|p| !stack.contains(p));
+                let up_to_part = parts.around(child).take_while(|p| !stack.sure.contains(p));
                 up_to_part.flat_map(|p| properties.map(|property| (p, property))).find_map(|(p, property)| {
                     self.set(parts, p, property, wanted).ok().flatten()
                 })
@@ -527,55 +557,20 @@ impl Source {
             text = &chosen.key;
         }
         if let Some(default_of) = &text.default_of {
-            let how = How::NewProp { prop: default_of.prop.clone(), default: text.text.to_string() };
+            let how = How::NewProp { prop: default_of.prop.clone(), default: default_of.text.to_string() };
             return Some(self.spot(parts, part, default_of.element, how));
         }
         Some(self.spot(parts, part, text.place?, how))
-    }
-
-    /// The component that changes in several places when this place of the code does.
-    fn shared(&self, parts: &Parts, part: usize, place: Place) -> Option<Shared> {
-        let around: Vec<&Part> = parts.around(part).map(|p| &parts.parts[p]).collect();
-        let components = || around.iter().filter(|p| p.shape == Shape::Component);
-        // From inside to outside: is the place in the code of this component, and where is that used?
-        let found_from = |mut at: Place| {
-            let mut found = Vec::new();
-            for component in components() {
-                if self.is_in(at, component) {
-                    found.push(component.name.as_str());
-                    at = component.place;
-                }
-            }
-            found
-        };
-        let mut names = found_from(place);
-        // CSS files and lists of values belong to no component, so the element with them counts.
-        if names.is_empty() && around.iter().all(|p| p.place.file != place.file) {
-            names = found_from(around[0].place);
-        }
-        // Components that others wrap: rather one warning too many.
-        if names.is_empty() {
-            names = components().filter(|p| p.place.file != place.file).map(|p| p.name.as_str()).collect();
-        }
-        let uses = |name: &str| self.project.uses.get(name).copied().unwrap_or(0);
-        let most = names.into_iter().rev().max_by_key(|name| uses(name))?;
-        (uses(most) > 1).then(|| Shared { component: most.to_string(), uses: uses(most) })
-    }
-
-    /// Whether a place is in the code of a component, not only in what it is given.
-    fn is_in(&self, place: Place, component: &Part) -> bool {
-        let Some((file, name)) = self.project.definition(component.place.file, &component.name) else {
-            return false;
-        };
-        let written = self.project.files[file].module.as_ref().and_then(|m| m.values.get(&name));
-        let holds = |at: super::syntax::Span| at.start <= place.at.start && place.at.end <= at.end;
-        file == place.file && (file != component.place.file || written.is_some_and(|w| holds(w.at)))
     }
 
     fn spot(&self, parts: &Parts, part: usize, place: Place, how: How) -> Spot {
         let file = &self.project.files[place.file];
         let (start, end) = (place.at.start as usize, place.at.end as usize);
         let before = file.src.get(..start).unwrap_or("");
+        // CSS files and tables of values are no components, so the element that uses them counts.
+        let is_code = self.project.is_in_component(place.file, place.at);
+        let used = if is_code { place } else { parts.parts[part].place };
+        let shared = self.project.shared(used.file, used.at);
         Spot {
             file: file.path.clone(),
             line: before.matches('\n').count() + 1,
@@ -584,28 +579,49 @@ impl Source {
             end,
             code: file.src.get(start..end).unwrap_or("").to_string(),
             how,
-            shared: self.shared(parts, part, place),
+            shared: shared.map(|(component, uses)| Shared { component, uses }),
         }
     }
 }
 
-/// The elements that together are one layer: the one that was found first, then those which wrap only
-/// it, and those in it that wrap everything the layer has inside.
-fn stack(parts: &Parts, part: usize, layer: usize, pairs: &[(usize, usize)], layers: &Layers<'_>) -> Vec<usize> {
-    let holds = |outer: usize, inner: usize| parts.around(inner).any(|p| p == outer);
-    let (inside, others): (Vec<&(usize, usize)>, Vec<_>) = pairs
-        .iter()
-        .filter(|(l, _)| *l != layer)
-        .partition(|(l, _)| layers.around(*l).any(|l| l == layer));
-    let mut stack = vec![part];
-    let wraps_only_it = |p: &usize| others.iter().all(|(_, other)| !holds(*p, *other));
-    stack.extend(parts.around(part).skip(1).take_while(wraps_only_it));
-    if let Some((_, first)) = inside.first() {
-        let between: Vec<usize> = parts.around(*first).skip(1).take_while(|p| *p != part).collect();
-        let holds_all = |p: &usize| inside.iter().all(|(_, other)| holds(*p, *other));
-        stack.extend(between.into_iter().rev().take_while(holds_all));
+/// The elements that together are one layer.
+struct Stack {
+    /// The one that was found first, then those which wrap only it, and those in it that wrap
+    /// everything the layer has inside.
+    sure: Vec<usize>,
+    /// Further ones inside that count only if they have the value of the design.
+    maybe: Vec<usize>,
+    /// The HTML element that stands for the layer.
+    element: usize,
+}
+
+impl Stack {
+    fn new(parts: &Parts, part: usize, layer: usize, pairs: &[(usize, usize)], layers: &Layers<'_>) -> Self {
+        let holds = |outer: usize, inner: usize| parts.around(inner).any(|p| p == outer);
+        let (inside, others): (Vec<&(usize, usize)>, Vec<_>) = pairs
+            .iter()
+            .filter(|(l, _)| *l != layer)
+            .partition(|(l, _)| layers.around(*l).any(|l| l == layer));
+        let mut sure = vec![part];
+        let mut maybe = Vec::new();
+        let is_component = |p: usize| parts.parts[p].shape == Shape::Component;
+        let wraps_only_it = |p: &usize| others.iter().all(|(_, other)| !holds(*p, *other));
+        sure.extend(parts.around(part).skip(1).take_while(wraps_only_it));
+        if let Some((_, first)) = inside.first() {
+            let between: Vec<usize> = parts.around(*first).skip(1).take_while(|p| *p != part).collect();
+            let holds_all = |p: &usize| inside.iter().all(|(_, other)| holds(*p, *other));
+            sure.extend(between.into_iter().rev().take_while(holds_all));
+        } else {
+            // A component that is drawn as a whole: its outer element, and what that wraps.
+            let mut last = part;
+            while let Some(only) = parts.only_child(last) {
+                if is_component(last) { sure.push(only) } else { maybe.push(only) }
+                last = only;
+            }
+        }
+        let element = if is_component(part) { sure.iter().copied().find(|p| !is_component(*p) && holds(part, *p)) } else { None };
+        Self { element: element.unwrap_or(part), sure, maybe }
     }
-    stack
 }
 
 /// A place and whether it has the value of the design. `None` if nothing sets it.
@@ -635,12 +651,7 @@ fn components(project: &Project, theme: &Theme) -> Vec<Component> {
             }
             let parts = eval.component(file, name).and_then(|nodes| builder.build(&nodes));
             if let Some(parts) = parts.filter(|p| !p.parts.is_empty()) {
-                let name = if name == "default" {
-                    let file = source.path.rsplit('/').next().unwrap_or(&source.path);
-                    file.split('.').next().unwrap_or(file).to_string()
-                } else {
-                    name.clone()
-                };
+                let name = project.shown_name(&(file, name.clone()));
                 components.push(Component { name, file, parts });
             }
         }

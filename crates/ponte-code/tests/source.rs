@@ -265,3 +265,152 @@ fn other_designs_and_differences_are_told_apart() {
     let is_refused = |a: &Answer| *a == Answer::Refused { why: Refusal::NoComponent };
     assert!(places.values.iter().all(|p| is_refused(&p.answer)) && !places.values.is_empty());
 }
+
+/// An app whose pages are only named in its routes, next to a panel with many buttons.
+const APP: &[(&str, &str)] = &[
+    ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+    ("tailwind.config.js", r##"module.exports = { theme: { extend: { colors: { "soft-50": "rgba(255, 255, 255, 0.5)", "soft-70": "rgba(255, 255, 255, 0.7)" } } } };"##),
+    (
+        "src/App.tsx",
+        r#"import { Route, Switch } from "some-router";
+import { StartPage } from "./StartPage";
+import { DebugPanel } from "./DebugPanel";
+
+export function App() {
+  const { isDebug } = useDebug();
+  return (
+    <div className="w-screen h-screen">
+      {isDebug && <DebugPanel />}
+      <Switch>
+        <Route path="/" component={StartPage} />
+      </Switch>
+    </div>
+  );
+}
+"#,
+    ),
+    (
+        "src/StartPage.tsx",
+        r#"import { RoundButton } from "./RoundButton";
+
+export function StartPage() {
+  const { items } = useItems();
+  return (
+    <div>
+      <nav className="flex space-x-8 bg-white bg-opacity-10">
+        <RoundButton icon="user" />
+        <RoundButton icon="clock" />
+      </nav>
+      <div>
+        {items.map((item) => {
+          if (item.isMain) return <h2 key={item.id} className="text-xl">Main news</h2>;
+          return <div key={item.id} className="flex"><p className={`text-base ${item.isNew ? "text-soft-50" : "text-white"}`}>{item.name}</p><i className="pb-3">{item.age}</i></div>;
+        })}
+        <p className="text-xs text-soft-70">All rights reserved</p>
+      </div>
+    </div>
+  );
+}
+"#,
+    ),
+    (
+        "src/RoundButton.tsx",
+        r#"import { memo } from "react";
+
+function RoundButtonBase({ icon, size = "w-16 h-16" }) {
+  return (
+    <div className="outline">
+      <div className={`rounded-full bg-black ${size}`}><img src={icon} className="w-8 h-8" /></div>
+    </div>
+  );
+}
+
+export const RoundButton = memo(RoundButtonBase);
+"#,
+    ),
+    (
+        "src/DebugPanel.tsx",
+        "import { Button } from \"./Button\";\nexport const DebugPanel = () => <div className=\"w-20\"><Button label=\"Clear\" /><Button label=\"Copy\" /><Button label=\"Close\" /><p>{log}</p></div>;\n",
+    ),
+    ("src/Button.tsx", "export const Button = ({ label }) => <button className=\"w-24\">{label}</button>;\n"),
+];
+
+fn row() -> Option<AutoLayout> {
+    let fixed = || Some("FIXED".to_string());
+    Some(AutoLayout { spacing: 32.0, primary_sizing: fixed(), counter_sizing: fixed(), ..AutoLayout::default() })
+}
+
+/// The start page. The list and the text after it are grouped in another way than in the code.
+fn start_page() -> Design {
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Start", (1280.0, 720.0));
+    let nav = design.add(Some(1), "FRAME", "Navigation", (300.0, 64.0));
+    nav.auto_layout = row();
+    nav.fills = vec![solid("#FFFFFF1A")];
+    for x in [0.0, 96.0] {
+        let button = design.add(Some(2), "FRAME", "Circle Button", (64.0, 64.0));
+        button.transform.m02 = x;
+    }
+    design.add(Some(1), "FRAME", "Content", (400.0, 300.0)).transform.m12 = 100.0;
+    design.text(5, "Main news", 20.0, "#EEEEEE");
+    design.add(Some(5), "FRAME", "Others", (400.0, 200.0)).transform.m12 = 60.0;
+    for y in [0.0, 60.0] {
+        let row = design.add(Some(7), "FRAME", "Row", (400.0, 40.0));
+        row.transform.m12 = y;
+        row.auto_layout = Some(AutoLayout { padding: [0.0, 0.0, 12.0, 0.0], ..AutoLayout::default() });
+        let row = design.0.len() as u32;
+        design.text(row, "Something", 16.0, "#FFFFFFB3");
+        design.text(row, "3 h", 16.0, "#FFFFFF");
+    }
+    let hidden = design.add(Some(1), "FRAME", "Old cards", (300.0, 100.0));
+    (hidden.opacity, hidden.transform.m12) = (0.0, 420.0);
+    let hidden = design.0.len() as u32;
+    design.text(hidden, "All rights reserved", 40.0, "#FF0000");
+    design.text(1, "All rights reserved", 12.0, "#FFFFFFB3");
+    design.0.last_mut().unwrap().transform.m12 = 600.0;
+    design
+}
+
+#[test]
+fn pages_of_routes_and_grouped_lists_are_followed() {
+    let link = CodeConnectRule {
+        figma_component: "Circle Button".into(),
+        code_component: "RoundButton".into(),
+        prop_map: Default::default(),
+        default_props: Default::default(),
+    };
+    let source = read("routes", APP, vec![link]);
+    let design = start_page();
+    let places = places(&source, &design);
+    let last = design.0.len() as u32;
+    let found = |id, value| answer(&places, id, value);
+    assert_eq!(found(last, Value::Text), "= StartPage.tsx:16 All rights reserved");
+    assert_eq!(found(last, Value::TextColor), "= StartPage.tsx:16 text-soft-70");
+    assert_eq!(found(6, Value::Text), "= StartPage.tsx:13 Main news");
+    assert_eq!(found(2, Value::Spacing), "= StartPage.tsx:7 space-x-8");
+    // Both classes make the color.
+    assert_eq!(found(2, Value::Fill), "= StartPage.tsx:7 bg-white, StartPage.tsx:7 bg-opacity-10");
+    // A component without layers of its own in the design: the size is inside it.
+    assert_eq!(found(3, Value::Width), "= StartPage.tsx:8 +size=w-16 h-16");
+    // Neither of two colors is the one of the design.
+    assert_eq!(found(9, Value::TextColor), "Ambiguous");
+    // The last text keeps the distance to the edge.
+    assert_eq!(found(8, Value::Padding), "= StartPage.tsx:14 pb-3");
+    // Nothing is said about layers that cannot be seen.
+    assert!(places.values.iter().all(|p| p.guid != Guid::new(1, last - 1)));
+}
+
+#[test]
+fn a_component_with_the_same_buttons_is_not_enough() {
+    let source = read("decoy", APP, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Screen", (1280.0, 720.0));
+    for i in 0..3 {
+        design.add(Some(1), "SYMBOL", "Button", (158.0, 122.0)).transform.m02 = 200.0 * i as f32;
+    }
+    design.text(1, "Tonight at nine", 16.0, "#FFFFFF");
+    let places = places(&source, &design);
+    let screen = places.values.iter().filter(|p| [1, 5].contains(&p.guid.local_id));
+    let answers: Vec<&Answer> = screen.map(|p| &p.answer).collect();
+    assert!(answers.iter().all(|a| **a == Answer::Refused { why: Refusal::NoComponent }), "{answers:?}");
+}
