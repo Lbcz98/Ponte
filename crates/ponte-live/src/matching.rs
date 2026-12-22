@@ -215,6 +215,11 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
         .collect();
     if let ([(_, text)], [name]) = (wanted.texts.as_slice(), texts.as_slice()) {
         args.entry((*name).clone()).or_insert(text.as_str().into());
+    } else if wanted.texts.is_empty() {
+        // The story's sample text would show where the design has none.
+        for name in texts {
+            args.entry(name.clone()).or_insert("".into());
+        }
     } else {
         for name in texts {
             let layer = wanted.texts.iter().find(|(layer, _)| key(layer) == key(name));
@@ -266,7 +271,8 @@ mod tests {
 
     fn wanted(variants: &[(&str, &str)]) -> Wanted {
         let variants = variants.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Wanted { variants, ..Wanted::default() }
+        let texts = vec![("Title".into(), "A".into())];
+        Wanted { variants, texts, ..Wanted::default() }
     }
 
     fn args(choice: &Choice) -> Value {
@@ -326,6 +332,9 @@ mod tests {
         // With several texts, only the name tells.
         wanted.texts.push(("Title".into(), "Hoje".into()));
         assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "Hoje" }));
+        // Without any, the story's sample text would be wrong.
+        wanted.texts.clear();
+        assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "" }));
         // A rule wins over a guess.
         wanted.props = BTreeMap::from([("title".into(), "Rule".into()), ("gone".into(), "x".into())]);
         assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "Rule" }));

@@ -165,6 +165,8 @@ fn diff_exact_fields(
     }
     exact!(node_type);
     exact!(is_mask);
+    exact!(mask_type);
+    exact!(instance_scale);
     exact!(clips_content);
     exact!(resize_to_fit);
     exact!(stroke_align);

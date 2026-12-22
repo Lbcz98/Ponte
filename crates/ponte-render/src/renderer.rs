@@ -1,13 +1,17 @@
 use std::time::Instant;
 
-use ponte_core::{Color, DesignNode, Effect, Guid, Matrix2D, Paint as PontePaint, PonteError, Rect, Result};
+use ponte_core::{
+    Color, DesignNode, Effect, Guid, MaskType, Matrix2D, Paint as PontePaint, PonteError, Rect,
+    Result,
+};
 use ponte_fig::{
     apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap,
-    FigArchive, FigDocument, InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
+    EffectiveProps, FigArchive, FigDocument, InstanceOverrideMap, OverrideChain,
+    MAX_INSTANCE_DEPTH,
 };
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
-    surfaces, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, ImageInfo, Paint,
+    surfaces, BlendMode, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, ImageInfo, Paint,
     PaintStyle, PathBuilder, PathFillType, QuickReject, Rect as SkRect,
 };
 
@@ -354,7 +358,7 @@ fn draw_node_recursive(
         ctx.paint_failures += pf;
         ctx.glyph_failures += gf;
         cached_fill_paths = Vec::new();
-    } else if !node.is_mask {
+    } else {
         cached_fill_paths =
             node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry, &mut ctx.geometry);
         if cached_fill_paths.is_empty()
@@ -398,8 +402,6 @@ fn draw_node_recursive(
                 eff.stroke_geometry,
             );
         }
-    } else {
-        cached_fill_paths = Vec::new();
     }
 
     // Clip children if frame clips content.
@@ -486,7 +488,7 @@ fn draw_node_recursive(
     }
 
     // Container strokes sit above clipped children, reusing the already-decoded fill paths.
-    if is_container && !node.is_mask && node.stroke_weight > 0.0 && !eff.strokes.is_empty() {
+    if is_container && node.stroke_weight > 0.0 && !eff.strokes.is_empty() {
         draw_strokes(
             canvas,
             ctx,
@@ -577,7 +579,7 @@ fn draw_children_with_masks(
     // Set for a page's own layers, to skip those entirely outside the view.
     cull: Option<SkRect>,
 ) {
-    let mut active_mask_saves = 0usize;
+    let mut masks: Vec<ActiveMask<'_>> = Vec::new();
     for cg in children {
         let Some(child) = ctx.doc.get_node(cg) else {
             continue;
@@ -598,6 +600,12 @@ fn draw_children_with_masks(
                 && eff.width.is_finite()
                 && eff.height.is_finite()
             {
+                if !is_clip(child, &eff)
+                    && let Some(layer_pixels) = open_mask_layers(canvas, ctx, child, &eff)
+                {
+                    masks.push(ActiveMask::Layer { child, path: child_path, layer_pixels });
+                    continue;
+                }
                 let paths = if child.node_type == "TEXT" {
                     text_outlines(
                         ctx.doc,
@@ -627,7 +635,7 @@ fn draw_children_with_masks(
                     let transformed = combined.make_transform(&skm);
                     canvas.save();
                     canvas.clip_path(&transformed, ClipOp::Intersect, true);
-                    active_mask_saves += 1;
+                    masks.push(ActiveMask::Clip);
                 }
             }
             continue;
@@ -650,9 +658,92 @@ fn draw_children_with_masks(
             instance_depth,
         );
     }
-    for _ in 0..active_mask_saves {
+    for mask in masks.into_iter().rev() {
+        if let ActiveMask::Layer { child, path, layer_pixels } = mask {
+            let mut paint = Paint::default();
+            paint.set_blend_mode(BlendMode::DstIn);
+            if child.mask_type == MaskType::Luminance {
+                paint.set_color_filter(skia_safe::luma_color_filter::new());
+            }
+            canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+            draw_node_recursive(
+                canvas,
+                ctx,
+                child,
+                &path,
+                parent_ov_path,
+                overrides,
+                active_props,
+                in_instance,
+                false,
+                tree_depth,
+                instance_depth,
+            );
+            canvas.restore();
+            canvas.restore();
+            ctx.layer_pixels -= layer_pixels;
+        }
         canvas.restore();
     }
+}
+
+/// A mask that applies to the layers after it.
+enum ActiveMask<'a> {
+    /// The canvas is clipped to the mask's outline.
+    Clip,
+    /// The masked layers are in a picture of their own, and the mask is drawn into it last.
+    Layer { child: &'a DesignNode, path: Vec<Guid>, layer_pixels: u64 },
+}
+
+/// Whether the mask's outline says all there is to know: it is solid inside and empty outside.
+fn is_clip(mask: &DesignNode, eff: &EffectiveProps<'_>) -> bool {
+    let is_solid = |paint: &PontePaint| {
+        matches!(paint, PontePaint::Solid { color, opacity, .. } if color.a * opacity >= 0.999)
+    };
+    let mut fills = eff.fills.iter().filter(|f| is_paint_visible(f)).peekable();
+    let has_strokes = mask.stroke_weight > 0.0 && eff.strokes.iter().any(is_paint_visible);
+    match mask.mask_type {
+        MaskType::Outline => true,
+        MaskType::Luminance => false,
+        MaskType::Alpha => {
+            !matches!(mask.node_type.as_str(), "FRAME" | "GROUP" | "SYMBOL" | "INSTANCE")
+                && eff.opacity >= 0.999
+                && mask.effects.is_empty()
+                && !has_strokes
+                && (fills.peek().is_none() || fills.any(is_solid))
+        }
+    }
+}
+
+/// Start the picture that holds the layers under a mask. `None` when there is no room for it.
+fn open_mask_layers(
+    canvas: &Canvas,
+    ctx: &mut DrawCtx<'_>,
+    mask: &DesignNode,
+    eff: &EffectiveProps<'_>,
+) -> Option<u64> {
+    canvas.save();
+    // Nothing outside a simple mask can show, which keeps the pictures small.
+    let is_simple = mask.children.is_empty()
+        && !matches!(mask.node_type.as_str(), "TEXT" | "INSTANCE")
+        && mask.effects.is_empty()
+        && mask.stroke_weight <= 0.0;
+    if is_simple {
+        let bounds = SkRect::from_wh(eff.width, eff.height).with_outset((1.0, 1.0));
+        let (bounds, _) = to_sk_matrix(eff.transform).map_rect(bounds);
+        canvas.clip_rect(bounds, None, false);
+    }
+    let clip = canvas.device_clip_bounds();
+    // One picture for the masked layers and one for the mask.
+    let pixels = clip.map_or(0, |r| r.width().max(0) as u64 * r.height().max(0) as u64) * 2;
+    if ctx.layer_pixels + pixels > MAX_LAYER_PIXELS {
+        ctx.nodes_skipped_depth += 1;
+        canvas.restore();
+        return None;
+    }
+    ctx.layer_pixels += pixels;
+    canvas.save_layer(&SaveLayerRec::default());
+    Some(pixels)
 }
 
 /// Render a single node (e.g. a 1280×720 screen frame) to PNG bytes.
@@ -2096,6 +2187,59 @@ mod tests {
         let (pixels, _) = view(vec![mask, fill], vec![square_blob(1.0)]);
         assert_eq!(red(&pixels, 5, 5), 255, "inside the letter");
         assert_eq!(red(&pixels, 30, 30), 0, "outside the letter");
+    }
+
+    #[test]
+    fn masks_let_through_as_much_as_they_are_opaque_or_bright() {
+        let stop = |position, color| ponte_core::ColorStop { position, color };
+        // Hard edge in the middle: the left half is one colour, the right half the other.
+        let halves = |left, right| PontePaint::GradientLinear {
+            stops: vec![stop(0.0, left), stop(0.5, left), stop(0.5, right), stop(1.0, right)],
+            opacity: 1.0,
+            visible: true,
+            transform: None,
+        };
+        let (black, white) = (Color::new(0.0, 0.0, 0.0, 1.0), Color::new(1.0, 1.0, 1.0, 1.0));
+        let clear = Color::new(1.0, 1.0, 1.0, 0.0);
+        let masked = |change: &dyn Fn(&mut DesignNode)| {
+            let mut mask = shape(1, 0, "RECTANGLE", 0.0, 30.0);
+            mask.is_mask = true;
+            change(&mut mask);
+            let mut fill = shape(2, 0, "RECTANGLE", 0.0, 40.0);
+            fill.fills.push(WHITE);
+            let (pixels, stats) = view(vec![mask, fill], Vec::new());
+            assert_eq!(stats.paint_failures, 0);
+            [5, 25, 35].map(|x| red(&pixels, x, 15))
+        };
+        assert_eq!(masked(&|m| m.fills = vec![halves(clear, white)]), [0, 255, 0]);
+        assert_eq!(masked(&|m| m.fills = vec![halves(black, white)]), [255, 255, 0]);
+        let by_brightness = masked(&|m| {
+            m.fills = vec![halves(black, white)];
+            m.mask_type = MaskType::Luminance;
+        });
+        assert_eq!(by_brightness, [0, 255, 0]);
+        let by_outline = masked(&|m| {
+            m.fills = vec![halves(clear, white)];
+            m.mask_type = MaskType::Outline;
+        });
+        assert_eq!(by_outline, [255, 255, 0]);
+        let half = masked(&|m| {
+            m.fills = vec![WHITE];
+            m.opacity = 0.5;
+        });
+        assert!((120..=135).contains(&half[0]) && half[2] == 0, "{half:?}");
+    }
+
+    #[test]
+    fn a_group_masks_with_its_layers() {
+        let mut group = shape(1, 0, "GROUP", 0.0, 40.0);
+        group.is_mask = true;
+        let mut dot = shape(2, 1, "RECTANGLE", 10.0, 10.0);
+        dot.fills.push(WHITE);
+        let mut fill = shape(3, 0, "RECTANGLE", 0.0, 40.0);
+        fill.fills.push(WHITE);
+        let (pixels, _) = view(vec![group, dot, fill], Vec::new());
+        assert_eq!([5, 15, 25].map(|x| red(&pixels, x, 5)), [0, 255, 0]);
     }
 
     #[test]

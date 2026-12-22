@@ -1,4 +1,4 @@
-//! Auto-layout child fields decode from a synthetic `.fig` file.
+//! Fields for layout, masks and scaled copies decode from a synthetic `.fig` file.
 
 mod common;
 
@@ -6,7 +6,7 @@ use std::fs;
 
 use common::design::{write_fig, Node};
 use common::temp_fig_path;
-use ponte_core::{Guid, LayoutConstraint};
+use ponte_core::{Guid, LayoutConstraint, MaskType};
 use ponte_fig::FigDocument;
 
 fn open(tag: &str, nodes: Vec<Node>) -> FigDocument {
@@ -72,4 +72,44 @@ fn auto_layout_child_fields_decode() {
     let style = text.text_style.as_ref().unwrap();
     assert_eq!(style.auto_resize.as_deref(), Some("HEIGHT"));
     assert_eq!((style.truncate, style.max_lines), (true, Some(3)));
+}
+
+#[test]
+fn mask_kinds_decode() {
+    let mask = |id: u32| Node::new(id, Some(1), "FRAME").raw("mask", |o| o.push(1));
+    let doc = open(
+        "mask-kinds",
+        vec![
+            Node::new(1, None, "CANVAS"),
+            mask(2),
+            mask(3).name("maskType", "LUMINANCE"),
+            mask(4).name("maskType", "OUTLINE"),
+            mask(5).raw("maskIsOutline", |o| o.push(1)),
+        ],
+    );
+    let kinds = [2, 3, 4, 5].map(|id| {
+        let node = doc.get_node(&Guid::new(1, id)).unwrap();
+        assert!(node.is_mask);
+        node.mask_type
+    });
+    use MaskType::{Alpha, Luminance, Outline};
+    assert_eq!(kinds, [Alpha, Luminance, Outline, Outline]);
+}
+
+#[test]
+fn layers_in_a_scaled_copy_are_scaled_when_a_design_is_opened() {
+    let doc = open(
+        "scaled-copy",
+        vec![
+            Node::new(1, None, "CANVAS"),
+            Node::new(2, Some(1), "SYMBOL").pair("size", 100.0, 100.0),
+            Node::new(3, Some(2), "FRAME").pair("size", 40.0, 40.0),
+            Node::new(4, Some(1), "INSTANCE").pair("size", 25.0, 25.0).scaled_copy_of(2, 0.25),
+        ],
+    );
+    let copy = doc.get_node(&Guid::new(1, 4)).unwrap();
+    assert_eq!(copy.instance_scale, Some(0.25));
+    let layer = &copy.derived_symbol_data[0];
+    assert_eq!(layer.guid_path, [Guid::new(1, 3)]);
+    assert_eq!((layer.width, layer.height), (Some(10.0), Some(10.0)));
 }
