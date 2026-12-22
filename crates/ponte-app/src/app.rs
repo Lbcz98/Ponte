@@ -1075,7 +1075,15 @@ impl PonteApp {
                 &vprops,
                 &self.ws,
             );
-            let snippets = generate_node_snippets(node, comp_match.as_ref(), &self.ws);
+            let mut snippets = generate_node_snippets(
+                node,
+                &|g| self.doc.get_node(g),
+                comp_match.as_ref(),
+                &self.ws,
+            );
+            if let Some(rules) = snippets.child_css.take() {
+                snippets.css = format!("{}\n{rules}", snippets.css);
+            }
             let mut resolved_vars = Vec::new();
             for (field, vid) in &node.bound_variables {
                 if let Some(val) = self.doc.variables.resolve(vid, self.selected_mode.as_deref()) {
@@ -1226,6 +1234,9 @@ impl PonteApp {
                 .desired_width(f32::INFINITY)
                 .desired_rows(8),
         );
+        for note in &cache.snippets.layout_notes {
+            ui.small(note);
+        }
         if ui.button("Copy Snippet").clicked() {
             ctx.copy_text(code_text.to_string());
             self.status_msg = Some("Copied snippet".into());

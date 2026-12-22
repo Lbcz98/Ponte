@@ -1,7 +1,7 @@
 use ponte_core::Guid;
 use serde::Serialize;
 
-use crate::figma::{grows, hugs, main_axis, sizing_unspecified, stretches, Solver};
+use crate::figma::Solver;
 use crate::measure::TextMeasurer;
 use crate::tree::LayoutTree;
 use crate::same;
@@ -99,27 +99,27 @@ pub fn audit(
         let parent = item
             .parent
             .and_then(|p| tree.items[p].auto_layout())
-            .filter(|_| item.in_flow());
+            .filter(|_| item.node.in_flow());
         for axis in 0..2 {
             let filled = parent.is_some_and(|p| {
-                if axis == main_axis(p) {
-                    grows(item)
+                if axis == p.main_axis() {
+                    item.node.fills_main_axis()
                 } else {
-                    stretches(item)
+                    item.node.fills_cross_axis()
                 }
             });
             if filled {
                 continue;
             }
-            if hugs(al, axis) {
+            if al.hugs(axis) {
                 outer[axis] = None;
             }
-            if sizing_unspecified(al, axis) {
+            if al.sizing(axis).is_none() {
                 let mut open = stored.map(Some);
                 open[axis] = None;
                 let content = solver.arrange(i, open, true).size[axis];
                 let fits = same(content, stored[axis]);
-                let counts = if axis == main_axis(al) {
+                let counts = if axis == al.main_axis() {
                     &mut report.unspecified_main
                 } else {
                     &mut report.unspecified_cross

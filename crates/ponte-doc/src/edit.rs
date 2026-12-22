@@ -1,49 +1,9 @@
 use ponte_core::{
-    AutoLayout, AutoLayoutDirection, CornerRadii, DesignNode, Guid, LayoutChild, Paint,
+    AutoLayout, CornerRadii, DesignNode, Edit, Guid, LayoutChild, Paint,
     PonteError, Result,
 };
 use ponte_fig::{sanitize_node, FigDocument};
-use ponte_layout::{hugs_axis, is_main_axis, LayoutEdit, EPSILON};
-use serde::{Deserialize, Serialize};
-
-/// One change to a document, described by its outcome so that it can be written as JSON.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Edit {
-    /// Position in the parent's coordinate space. Not available for children that auto-layout
-    /// places: use [`Edit::Reorder`].
-    Move { guid: Guid, x: f32, y: f32 },
-    /// Set the size. An axis whose size changes stops hugging its content or filling its parent.
-    Resize { guid: Guid, width: f32, height: f32 },
-    /// Move a child to `index` among the visible in-flow children of its auto-layout parent.
-    Reorder { guid: Guid, index: usize },
-    Text { guid: Guid, text: String },
-    Visible { guid: Guid, visible: bool },
-    Opacity { guid: Guid, opacity: f32 },
-    CornerRadius { guid: Guid, radii: CornerRadii },
-    Fills { guid: Guid, fills: Vec<Paint> },
-    /// Space between the children of an auto-layout container. May be negative.
-    Spacing { guid: Guid, spacing: f32 },
-    /// Padding of an auto-layout container: `[top, right, bottom, left]`.
-    Padding { guid: Guid, padding: [f32; 4] },
-}
-
-impl Edit {
-    pub fn guid(&self) -> Guid {
-        match self {
-            Edit::Move { guid, .. }
-            | Edit::Resize { guid, .. }
-            | Edit::Reorder { guid, .. }
-            | Edit::Text { guid, .. }
-            | Edit::Visible { guid, .. }
-            | Edit::Opacity { guid, .. }
-            | Edit::CornerRadius { guid, .. }
-            | Edit::Fills { guid, .. }
-            | Edit::Spacing { guid, .. }
-            | Edit::Padding { guid, .. } => *guid,
-        }
-    }
-}
+use ponte_layout::{LayoutEdit, EPSILON};
 
 /// A property value. Swapping it with the node's current value applies it and leaves behind what
 /// is needed to undo it.
@@ -244,20 +204,16 @@ fn finite(values: &[f32]) -> Result<()> {
 }
 
 fn layer(node: &DesignNode) -> Result<()> {
-    if matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT") {
+    if node.is_page() {
         return Err(PonteError::InvalidArgument(format!("{} is a page, not a layer", node.guid)));
     }
     Ok(())
 }
 
 fn container(node: &DesignNode) -> Result<&AutoLayout> {
-    // An instance's children belong to its main component, so its layout is not edited here.
-    node.auto_layout
-        .as_ref()
-        .filter(|al| al.direction != AutoLayoutDirection::Grid && node.node_type != "INSTANCE")
-        .ok_or_else(|| {
-            PonteError::InvalidArgument(format!("{} is not an auto-layout container", node.guid))
-        })
+    node.editable_layout().ok_or_else(|| {
+        PonteError::InvalidArgument(format!("{} is not an auto-layout container", node.guid))
+    })
 }
 
 fn parent<'a>(fig: &'a FigDocument, node: &DesignNode) -> Option<&'a DesignNode> {
@@ -266,8 +222,7 @@ fn parent<'a>(fig: &'a FigDocument, node: &DesignNode) -> Option<&'a DesignNode>
 
 /// The auto-layout parent that places `node`, if any.
 pub(crate) fn in_layout<'a>(fig: &'a FigDocument, node: &DesignNode) -> Option<&'a DesignNode> {
-    parent(fig, node)
-        .filter(|p| p.auto_layout.is_some() && node.visible && !node.layout_child.absolute)
+    parent(fig, node).filter(|p| node.is_placed_by(p))
 }
 
 /// Whether the parent decides the node's size on each axis.
@@ -276,7 +231,7 @@ pub(crate) fn filled_axes(fig: &FigDocument, node: &DesignNode) -> [bool; 2] {
         return [false; 2];
     };
     [0, 1].map(|a| {
-        if is_main_axis(al, a) {
+        if al.main_axis() == a {
             node.layout_child.grow > 0.0
         } else {
             node.layout_child.align_self.as_deref() == Some("STRETCH")
@@ -294,7 +249,7 @@ fn detach(fig: &FigDocument, node: &DesignNode, resized: [bool; 2]) -> Vec<Prop>
         if resized[a] && filled[a] {
             let main = in_layout(fig, node)
                 .and_then(|p| p.auto_layout.as_ref())
-                .is_some_and(|al| is_main_axis(al, a));
+                .is_some_and(|al| al.main_axis() == a);
             if main {
                 lc.grow = 0.0;
             } else {
@@ -309,8 +264,8 @@ fn detach(fig: &FigDocument, node: &DesignNode, resized: [bool; 2]) -> Vec<Prop>
     if let Some(al) = crate::instance::layout_of(fig, node) {
         let mut fixed = al.clone();
         for (a, resized) in resized.into_iter().enumerate() {
-            if resized && hugs_axis(al, a) {
-                let sizing = if is_main_axis(al, a) {
+            if resized && al.hugs(a) {
+                let sizing = if al.main_axis() == a {
                     &mut fixed.primary_sizing
                 } else {
                     &mut fixed.counter_sizing

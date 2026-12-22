@@ -13,6 +13,7 @@ ponte-layout = { path = "crates/ponte-layout" }
 ponte-fig = { path = "crates/ponte-fig" }
 ponte-doc = { path = "crates/ponte-doc" }
 ponte-code = { path = "crates/ponte-code" }
+ponte-lint = { path = "crates/ponte-lint" }
 ponte-render = { path = "crates/ponte-render" }
 ponte-mcp = { path = "crates/ponte-mcp" }
 

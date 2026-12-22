@@ -13,7 +13,7 @@ mod figma;
 mod measure;
 mod tree;
 
-use ponte_core::{AutoLayout, AutoLayoutDirection, Guid, LayoutMode};
+use ponte_core::{Guid, LayoutMode};
 use serde::Serialize;
 
 pub use audit::{audit, AuditMismatch, AuditReport, UnspecifiedAxes};
@@ -68,16 +68,6 @@ pub struct LayoutResult {
     pub changes: Vec<GeometryChange>,
     /// Containers left as stored because their layout type is not supported (grid).
     pub unsupported: Vec<Guid>,
-}
-
-/// Whether an auto-layout container's size on `axis` (0 is x, 1 is y) follows its content.
-pub fn hugs_axis(layout: &AutoLayout, axis: usize) -> bool {
-    layout.direction != AutoLayoutDirection::Grid && figma::hugs(layout, axis)
-}
-
-/// Whether `axis` (0 is x, 1 is y) is the one the container places its children along.
-pub fn is_main_axis(layout: &AutoLayout, axis: usize) -> bool {
-    figma::main_axis(layout) == axis
 }
 
 impl LayoutResult {

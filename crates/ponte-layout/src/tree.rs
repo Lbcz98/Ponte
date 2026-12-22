@@ -33,16 +33,6 @@ impl Item<'_> {
             _ => None,
         }
     }
-
-    pub fn in_flow(&self) -> bool {
-        self.node.visible && !self.node.layout_child.absolute
-    }
-
-    /// Only nodes without rotation or skew can fill an axis.
-    pub fn axis_aligned(&self) -> bool {
-        let t = self.node.transform;
-        t.m01.abs() < 1e-4 && t.m10.abs() < 1e-4
-    }
 }
 
 /// Borrowed view of a document subtree, in parent-before-child order.

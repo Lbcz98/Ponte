@@ -8,9 +8,37 @@ use crate::{PonteError, Result};
 
 /// Figma node identifier (`sessionID:localID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "GuidJson")]
 pub struct Guid {
     pub session_id: u32,
     pub local_id: u32,
+}
+
+/// JSON input may name a node by its parts or as `"1:2"`, the way every command prints it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GuidJson {
+    Text(String),
+    Parts { session_id: u32, local_id: u32 },
+}
+
+impl TryFrom<GuidJson> for Guid {
+    type Error = PonteError;
+
+    fn try_from(v: GuidJson) -> Result<Self> {
+        match v {
+            GuidJson::Text(s) => s.parse(),
+            GuidJson::Parts { session_id, local_id } => Ok(Self { session_id, local_id }),
+        }
+    }
+}
+
+/// For `#[serde(serialize_with)]`: writes a GUID as `"1:2"`.
+pub fn guid_as_text<S: serde::Serializer>(
+    guid: &Guid,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(guid)
 }
 
 impl Guid {

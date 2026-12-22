@@ -1,0 +1,152 @@
+#[path = "../../ponte-layout/tests/common/mod.rs"]
+mod common;
+
+use common::*;
+use ponte_code::DesignSystemWorkspace;
+use ponte_core::{
+    Color, CornerRadii, DesignToken, Edit, Paint, TokenCategory, TokenTier,
+};
+use ponte_lint::{lint_edit, Finding, Rule, Severity};
+
+fn token(category: TokenCategory, path: &str, value: &str) -> DesignToken {
+    DesignToken {
+        path: path.into(),
+        css_var: None,
+        tailwind_class: None,
+        tier: TokenTier::Semantic,
+        category,
+        value: value.into(),
+        description: None,
+        usage: None,
+        source: "test".into(),
+    }
+}
+
+fn workspace() -> DesignSystemWorkspace {
+    let mut ws = DesignSystemWorkspace::new();
+    ws.tokens = vec![
+        token(TokenCategory::Spacing, "space.md", "16px"),
+        token(TokenCategory::Radius, "radius.sm", "4px"),
+        token(TokenCategory::Color, "color.accent", "#0055ff"),
+    ];
+    ws
+}
+
+/// Page 1 with an auto-layout row 2 (children 3 to 5) and a free rectangle 6.
+fn doc() -> Doc {
+    let mut d = Doc::default();
+    d.add(1, None, "CANVAS", [0.0; 4]);
+    let mut al = row(8.0, 0.0);
+    al.counter_sizing = Some(HUG.into());
+    d.add(2, Some(1), "FRAME", [0.0, 0.0, 200.0, 50.0]).auto_layout = Some(al);
+    d.add(3, Some(2), "RECTANGLE", [0.0, 0.0, 50.0, 50.0]);
+    d.add(4, Some(2), "RECTANGLE", [58.0, 0.0, 92.0, 50.0]).layout_child.grow = 1.0;
+    d.text(5, 2, "label", "WIDTH_AND_HEIGHT", [150.0, 0.0, 50.0, 20.0]);
+    d.add(6, Some(1), "RECTANGLE", [300.0, 0.0, 40.0, 40.0]);
+    d
+}
+
+fn check(d: &Doc, edit: Edit) -> Vec<Finding> {
+    lint_edit(&edit, |g| d.nodes.get(g), &workspace())
+}
+
+#[track_caller]
+fn expect(edit: Edit, expected: &[(Severity, Rule)]) {
+    let findings = check(&doc(), edit.clone());
+    let found: Vec<_> = findings.iter().map(|f| (f.severity, f.rule)).collect();
+    assert_eq!(found, expected, "{edit:?}: {findings:#?}");
+}
+
+const E: Severity = Severity::Error;
+const W: Severity = Severity::Warning;
+
+#[test]
+fn layers_that_cannot_take_the_edit() {
+    let guid = id(99);
+    expect(Edit::Opacity { guid, opacity: 0.5 }, &[(E, Rule::UnknownLayer)]);
+    expect(Edit::Move { guid: id(1), x: 1.0, y: 1.0 }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Move { guid: id(3), x: 1.0, y: 1.0 }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Move { guid: id(6), x: 1.0, y: 1.0 }, &[]);
+    expect(Edit::Reorder { guid: id(6), index: 0 }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Reorder { guid: id(3), index: 3 }, &[(E, Rule::InvalidValue)]);
+    expect(Edit::Reorder { guid: id(3), index: 2 }, &[]);
+    expect(Edit::Text { guid: id(3), text: "a".into() }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Text { guid: id(5), text: "a".into() }, &[]);
+    expect(Edit::Spacing { guid: id(6), spacing: 16.0 }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Padding { guid: id(3), padding: [16.0; 4] }, &[(E, Rule::NotApplicable)]);
+}
+
+#[test]
+fn values_out_of_range() {
+    let guid = id(6);
+    expect(Edit::Opacity { guid, opacity: 1.5 }, &[(E, Rule::InvalidValue)]);
+    expect(Edit::Opacity { guid, opacity: f32::NAN }, &[(E, Rule::InvalidValue)]);
+    expect(Edit::Opacity { guid, opacity: 0.5 }, &[]);
+    expect(Edit::Resize { guid, width: -1.0, height: 40.0 }, &[(E, Rule::InvalidValue)]);
+    let mut radii = CornerRadii { top_left: -4.0, ..CornerRadii::default() };
+    expect(Edit::CornerRadius { guid, radii }, &[(E, Rule::InvalidValue)]);
+    radii.top_left = 4.0;
+    expect(Edit::CornerRadius { guid, radii }, &[]);
+    let padding = [16.0, -1.0, 0.0, 0.0];
+    expect(Edit::Padding { guid: id(2), padding }, &[(E, Rule::InvalidValue)]);
+    let fills = vec![solid(Color::new(255.0, 0.0, 0.0, 1.0))];
+    expect(Edit::Fills { guid, fills }, &[(E, Rule::InvalidValue)]);
+}
+
+fn solid(color: Color) -> Paint {
+    Paint::Solid {
+        color,
+        opacity: 1.0,
+        visible: true,
+        blend_mode: None,
+        variable_ref: None,
+    }
+}
+
+#[test]
+fn edits_without_effect_or_with_a_side_effect() {
+    expect(Edit::Visible { guid: id(6), visible: true }, &[(W, Rule::NoEffect)]);
+    expect(Edit::Visible { guid: id(6), visible: false }, &[]);
+    expect(Edit::Reorder { guid: id(4), index: 1 }, &[(W, Rule::NoEffect)]);
+
+    // The row hugs its height, layer 4 fills the width, and the text follows its content.
+    expect(Edit::Resize { guid: id(2), width: 300.0, height: 50.0 }, &[]);
+    expect(Edit::Resize { guid: id(2), width: 200.0, height: 60.0 }, &[(W, Rule::Detaches)]);
+    expect(Edit::Resize { guid: id(4), width: 60.0, height: 50.0 }, &[(W, Rule::Detaches)]);
+    expect(Edit::Resize { guid: id(5), width: 80.0, height: 20.0 }, &[(W, Rule::Detaches)]);
+
+    let mut d = doc();
+    d.at(2).auto_layout.as_mut().unwrap().primary_align = Some("SPACE_BETWEEN".into());
+    let found = check(&d, Edit::Spacing { guid: id(2), spacing: 16.0 });
+    assert_eq!(found[0].rule, Rule::NoEffect);
+}
+
+#[test]
+fn values_that_are_not_tokens() {
+    let guid = id(2);
+    expect(Edit::Spacing { guid, spacing: 16.0 }, &[]);
+    expect(Edit::Spacing { guid, spacing: -16.0 }, &[]);
+    expect(Edit::Spacing { guid, spacing: 0.0 }, &[]);
+    let found = check(&doc(), Edit::Spacing { guid, spacing: 15.0 });
+    assert_eq!(
+        found[0].message,
+        "Spacing 15px is not a token. The nearest is `space.md` (16px)."
+    );
+    // One finding per value, not per side.
+    expect(Edit::Padding { guid, padding: [15.0, 15.0, 16.0, 0.0] }, &[(W, Rule::OffToken)]);
+
+    let guid = id(6);
+    let round = |r| CornerRadii { top_left: r, top_right: r, bottom_right: r, bottom_left: r };
+    expect(Edit::CornerRadius { guid, radii: round(5.0) }, &[(W, Rule::OffToken)]);
+    // Fully round, whatever the number.
+    expect(Edit::CornerRadius { guid, radii: round(999.0) }, &[]);
+
+    let fills = |hex| vec![solid(Color::from_hex(hex).unwrap())];
+    expect(Edit::Fills { guid, fills: fills("#0055ff") }, &[]);
+    expect(Edit::Fills { guid, fills: fills("#ff0000") }, &[(W, Rule::OffToken)]);
+
+    // Without tokens there is nothing to compare with.
+    let edit = Edit::Fills { guid, fills: fills("#ff0000") };
+    let d = doc();
+    assert!(lint_edit(&edit, |g| d.nodes.get(g), &DesignSystemWorkspace::new()).is_empty());
+}

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,11 +8,14 @@ use ponte_code::{
     load_chroma, load_code_connect, load_generic_repo, load_storybook, match_color, match_dimension,
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
-use ponte_core::{Guid, PonteError, Result, TokenCategory};
+use ponte_core::{
+    Color, DesignNode, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
+};
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
-use ponte_layout::{audit, AuditReport, LayoutTree, TextMeasurer};
+use ponte_layout::{audit, reflow, AuditReport, LayoutTree, TextMeasurer};
+use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
 use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
@@ -145,6 +149,32 @@ enum FigCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Report collapsed, overflowing, clipped and overlapping layers, and text that is hard to read
+    ///
+    /// With --edit, check proposed edits instead, without applying them. Output contains only node
+    /// GUIDs, colors and numbers, never layer names or text.
+    Lint {
+        file: PathBuf,
+        /// Check only this layer and what is in it
+        #[arg(long)]
+        node: Option<String>,
+        /// Check the layout that a browser would produce instead of the one stored in the file
+        #[arg(long = "css-native")]
+        css_native: bool,
+        /// Color behind the checked layers, for text without a background of its own
+        #[arg(long)]
+        backdrop: Option<String>,
+        /// Edits as JSON, one or a list: '{"op":"spacing","guid":"1:2","spacing":16}'
+        #[arg(long, conflicts_with_all = ["node", "css_native", "backdrop"])]
+        edit: Option<String>,
+        #[command(flatten)]
+        ds: DsArgs,
+        /// Number of findings to list per rule
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Diff two revisions of a .fig file
     Diff {
         old_file: PathBuf,
@@ -255,6 +285,99 @@ fn check_text(doc: &FigDocument) -> [TextCheck; 2] {
         check.width_error_p95 = at(0.95);
     }
     checks
+}
+
+fn parse_edits(text: &str) -> Result<Vec<Edit>> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    Ok(if value.is_array() {
+        serde_json::from_value(value)?
+    } else {
+        vec![serde_json::from_value(value)?]
+    })
+}
+
+fn lint_layers(
+    doc: &FigDocument,
+    node: Option<&str>,
+    css_native: bool,
+    backdrop: Option<Color>,
+) -> Result<Vec<Finding>> {
+    let roots = match node {
+        Some(guid) => {
+            let guid: Guid = guid.parse()?;
+            doc.get_node(&guid)
+                .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+            vec![guid]
+        }
+        None => doc.visible_pages().iter().map(|p| p.guid).collect(),
+    };
+    let options = GeometryOptions {
+        backdrop,
+        ..GeometryOptions::default()
+    };
+    // Another font would report text that fits in the real one.
+    let mut fit = |node: &DesignNode, width: f32| {
+        let (text, style) = (node.text.as_deref()?, node.text_style.as_ref()?);
+        if !font_installed(style) {
+            return None;
+        }
+        // Figma and Skia round glyph widths differently.
+        let mut needed = SkiaTextMeasurer.measure(text, style, Some(width + 1.0));
+        if needed.width <= width + 1.0 {
+            needed.width = needed.width.min(width);
+        }
+        Some(needed)
+    };
+    let mut findings = Vec::new();
+    for root in roots {
+        let solved = css_native.then(|| {
+            let tree = LayoutTree::new(root, |g| doc.get_node(g));
+            reflow(&tree, LayoutMode::CssNative, &[], &mut SkiaTextMeasurer)
+        });
+        findings.extend(lint_geometry(
+            root,
+            |g| doc.get_node(g),
+            solved.as_ref(),
+            &options,
+            &mut fit,
+        ));
+    }
+    Ok(findings)
+}
+
+fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Result<()> {
+    findings.sort_by_key(|f| (f.severity, f.rule));
+    let mut counts: BTreeMap<Rule, usize> = BTreeMap::new();
+    for f in &findings {
+        *counts.entry(f.rule).or_default() += 1;
+    }
+    let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
+    findings.retain(|f| {
+        let n = listed.entry(f.rule).or_default();
+        *n += 1;
+        *n <= limit
+    });
+    if json {
+        let out = json!({ "counts": counts, "findings": findings });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if counts.is_empty() {
+        println!("No findings.");
+        return Ok(());
+    }
+    let name = |rule: Rule| -> Result<String> {
+        Ok(serde_json::to_value(rule)?.as_str().unwrap_or_default().to_string())
+    };
+    for (rule, count) in &counts {
+        println!("{:<16} {count}", name(*rule)?);
+    }
+    println!();
+    for f in &findings {
+        let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
+        println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+    }
+    Ok(())
 }
 
 fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: bool) -> Result<()> {
@@ -590,6 +713,36 @@ async fn run() -> Result<()> {
                 }
                 let doc = FigDocument::open(&file)?;
                 print_layout_check(&doc, tolerance, limit, json)?;
+            }
+            FigCommands::Lint {
+                file,
+                node,
+                css_native,
+                backdrop,
+                edit,
+                ds,
+                limit,
+                json,
+            } => {
+                let backdrop = match backdrop {
+                    Some(ref value) => Some(parse_color(value).ok_or_else(|| {
+                        PonteError::InvalidArgument(format!("Invalid --backdrop {value}"))
+                    })?),
+                    None => None,
+                };
+                let edits = edit.as_deref().map(parse_edits).transpose()?;
+                let doc = FigDocument::open(&file)?;
+                let findings = match edits {
+                    Some(edits) => {
+                        let ws = load_ds(&ds)?;
+                        edits
+                            .iter()
+                            .flat_map(|e| lint_edit(e, |g| doc.get_node(g), &ws))
+                            .collect()
+                    }
+                    None => lint_layers(&doc, node.as_deref(), css_native, backdrop)?,
+                };
+                print_findings(findings, limit, json)?;
             }
             FigCommands::Diff {
                 old_file,

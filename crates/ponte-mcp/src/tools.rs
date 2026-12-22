@@ -681,7 +681,12 @@ fn call_tool_inner(
                 &vprops,
                 &state.ds,
             );
-            let snippets = generate_node_snippets(node, comp_match.as_ref(), &state.ds);
+            let snippets = generate_node_snippets(
+                node,
+                &|g| state.doc.get_node(g),
+                comp_match.as_ref(),
+                &state.ds,
+            );
 
             let mut bound_vars = BTreeMap::new();
             for (field, vg) in &node.bound_variables {

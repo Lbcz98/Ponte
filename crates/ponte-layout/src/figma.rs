@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 
-use ponte_core::{AutoLayout, AutoLayoutDirection, LayoutConstraint};
+use ponte_core::{AutoLayout, LayoutConstraint, TextSizing};
 
-use crate::measure::{measure_node, text_sizing, TextMeasurer, TextSizing};
+use crate::measure::{measure_node, TextMeasurer};
 use crate::tree::{linear_bounds, Item, Kind, LayoutTree};
 use crate::{same, GeometryChange, LayoutEdit, LayoutResult};
 
@@ -92,86 +92,16 @@ pub(crate) fn reflow(
     }
 }
 
-pub(crate) fn main_axis(al: &AutoLayout) -> usize {
-    usize::from(al.direction == AutoLayoutDirection::Vertical)
-}
-
-fn axis_sizing(al: &AutoLayout, axis: usize) -> Option<&str> {
-    if axis == main_axis(al) {
-        al.primary_sizing.as_deref()
-    } else {
-        al.counter_sizing.as_deref()
-    }
-}
-
-/// Whether the container hugs its content on `axis`. When the file omits the setting, the main axis
-/// hugs and the cross axis is fixed.
-pub(crate) fn hugs(al: &AutoLayout, axis: usize) -> bool {
-    axis_sizing(al, axis).map_or(axis == main_axis(al), |s| s.starts_with("RESIZE_TO_FIT"))
-}
-
-pub(crate) fn sizing_unspecified(al: &AutoLayout, axis: usize) -> bool {
-    axis_sizing(al, axis).is_none()
-}
-
-/// Space the container's own strokes take from its content box, per side.
-pub(crate) fn stroke_inset(item: &Item<'_>) -> f32 {
-    let node = item.node;
-    if !node.auto_layout.as_ref().is_some_and(|al| al.strokes_take_space) || node.strokes.is_empty()
-    {
-        return 0.0;
-    }
-    match node.stroke_align.as_deref() {
-        Some("OUTSIDE") => 0.0,
-        Some("CENTER") => node.stroke_weight * 0.5,
-        _ => node.stroke_weight,
-    }
-}
-
-pub(crate) fn wraps(al: &AutoLayout) -> bool {
-    al.wrap && al.direction == AutoLayoutDirection::Horizontal
-}
-
-/// `SPACE_EVENLY` is the file format's older name for what the editor calls "Auto" spacing.
-pub(crate) fn space_between(align: Option<&str>) -> bool {
-    matches!(align, Some("SPACE_BETWEEN" | "SPACE_EVENLY"))
-}
-
-pub(crate) fn grows(item: &Item<'_>) -> bool {
-    item.node.layout_child.grow > 0.0 && item.axis_aligned()
-}
-
-pub(crate) fn stretches(item: &Item<'_>) -> bool {
-    item.node.layout_child.align_self.as_deref() == Some("STRETCH") && item.axis_aligned()
-}
-
-/// Effective counter-axis alignment of a child.
-pub(crate) fn cross_align<'x>(al: &'x AutoLayout, item: &'x Item<'_>) -> &'x str {
-    match item.node.layout_child.align_self.as_deref() {
-        Some(a @ ("MIN" | "CENTER" | "MAX" | "BASELINE")) => a,
-        _ => al.counter_align.as_deref().unwrap_or("MIN"),
-    }
-}
-
-pub(crate) fn limits(item: &Item<'_>, axis: usize) -> (Option<f32>, Option<f32>) {
-    let lc = &item.node.layout_child;
-    if axis == 0 {
-        (lc.min_width, lc.max_width)
-    } else {
-        (lc.min_height, lc.max_height)
-    }
-}
-
 /// Apply min and max limits. The minimum wins when they conflict, as in CSS.
 fn clamp(item: &Item<'_>, axis: usize, v: f32) -> f32 {
-    let (min, max) = limits(item, axis);
+    let (min, max) = item.node.size_limits(axis);
     v.min(max.unwrap_or(f32::INFINITY)).max(min.unwrap_or(0.0))
 }
 
 fn follows_content(item: &Item<'_>, axis: usize) -> bool {
     match item.kind {
-        Kind::Flex => item.auto_layout().is_some_and(|al| hugs(al, axis)),
-        Kind::Text => match text_sizing(item.node) {
+        Kind::Flex => item.auto_layout().is_some_and(|al| al.hugs(axis)),
+        Kind::Text => match item.node.text_sizing() {
             TextSizing::AutoWidth => true,
             TextSizing::AutoHeight => axis == 1,
             TextSizing::Fixed => false,
@@ -276,12 +206,12 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             });
             let parent = self.item(p);
             let affects_parent = match parent.auto_layout() {
-                Some(al) if item.in_flow() => {
-                    let m = main_axis(al);
+                Some(al) if item.node.in_flow() => {
+                    let m = al.main_axis();
                     changed
-                        || (hugs(al, 1 - m) && stretches(item))
-                        || (hugs(al, m) && grows(item))
-                        || cross_align(al, item) == "BASELINE"
+                        || (al.hugs(1 - m) && item.node.fills_cross_axis())
+                        || (al.hugs(m) && item.node.fills_main_axis())
+                        || item.node.cross_align(al) == "BASELINE"
                 }
                 _ => parent.kind == Kind::Group && changed,
             };
@@ -298,13 +228,13 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let mut forced = [None, None];
         if let Some(p) = item.parent
             && let Some(al) = self.item(p).auto_layout()
-            && item.in_flow()
+            && item.node.in_flow()
         {
-            let m = main_axis(al);
-            if grows(item) && !hugs(al, m) {
+            let m = al.main_axis();
+            if item.node.fills_main_axis() && !al.hugs(m) {
                 forced[m] = Some(self.size[i][m]);
             }
-            if stretches(item) {
+            if item.node.fills_cross_axis() {
                 forced[1 - m] = Some(self.size[i][1 - m]);
             }
         } else if self.fixed[i].is_none()
@@ -361,7 +291,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
 
     fn text_size(&mut self, i: usize, forced: Forced) -> Pair {
         let item = self.item(i);
-        let sizing = text_sizing(item.node);
+        let sizing = item.node.text_sizing();
         let own = self.own(i);
         let stored = self.stored(i);
         let free_width =
@@ -397,7 +327,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
     fn content_size(&mut self, i: usize, axis: usize, forced: Forced) -> Option<f32> {
         match self.item(i).kind {
             Kind::Flex => Some(self.size_of(i, forced, true)[axis]),
-            Kind::Text if axis == 1 && text_sizing(self.item(i).node) != TextSizing::Fixed => {
+            Kind::Text if axis == 1 && self.item(i).node.text_sizing() != TextSizing::Fixed => {
                 Some(self.size_of(i, forced, false)[1])
             }
             _ => None,
@@ -414,9 +344,9 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
                 items: Vec::new(),
             };
         };
-        let m = main_axis(al);
+        let m = al.main_axis();
         let c = 1 - m;
-        let stroke = stroke_inset(item);
+        let stroke = item.node.stroke_inset();
         let [top, right, bottom, left] = al.padding;
         let lead = [left + stroke, top + stroke];
         let pads = [left + right + 2.0 * stroke, top + bottom + 2.0 * stroke];
@@ -424,7 +354,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let mut outer = forced;
         for a in 0..2 {
             if outer[a].is_none() && !hug {
-                outer[a] = (!hugs(al, a)).then(|| clamp(item, a, own[a]));
+                outer[a] = (!al.hugs(a)).then(|| clamp(item, a, own[a]));
             }
         }
         let inner = |o: Option<f32>, a: usize| o.map(|v| (v - pads[a]).max(0.0));
@@ -433,12 +363,12 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             .children
             .iter()
             .copied()
-            .filter(|k| self.item(*k).in_flow())
+            .filter(|k| self.item(*k).node.in_flow())
             .collect();
-        let auto_gap = space_between(al.primary_align.as_deref());
+        let auto_gap = al.has_auto_spacing();
         let gap = if auto_gap { 0.0 } else { al.spacing };
 
-        let wrap = wraps(al);
+        let wrap = al.wraps();
         let mut lines = self.solve_lines(al, &kids, inner(outer[m], m), inner(outer[c], c), gap, hug);
         let line_gap = if wrap { al.counter_spacing } else { 0.0 };
         let lines_cross = |lines: &[Line]| {
@@ -467,8 +397,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
 
         let inner_size: Pair = [0, 1].map(|a| (size[a] - pads[a]).max(0.0));
         let cross_free = inner_size[c] - lines_cross(&lines);
-        let spread_lines =
-            wrap && lines.len() > 1 && space_between(al.counter_align_content.as_deref());
+        let spread_lines = wrap && lines.len() > 1 && al.has_auto_line_spacing();
         let (mut line_pos, line_gap) = if spread_lines {
             (0.0, line_gap + cross_free.max(0.0) / (lines.len() - 1) as f32)
         } else if wrap {
@@ -496,8 +425,8 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
                 let (min, bounds) = ([min_x, min_y], [w, h]);
                 let cross_pos = match line.ascents[n] {
                     Some(ascent) => line_ascent - ascent,
-                    None if stretches(kid) => 0.0,
-                    None => aligned_offset(Some(cross_align(al, kid)), extent - bounds[c]),
+                    None if kid.node.fills_cross_axis() => 0.0,
+                    None => aligned_offset(Some(kid.node.cross_align(al)), extent - bounds[c]),
                 };
                 let mut pos = [0.0; 2];
                 pos[m] = lead[m] + main_pos - min[m];
@@ -524,9 +453,9 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         hug: bool,
     ) -> Vec<Line> {
         let limit = match inner_main {
-            Some(limit) if wraps(al) => limit,
+            Some(limit) if al.wraps() => limit,
             _ => {
-                let cross = if wraps(al) { None } else { inner_cross };
+                let cross = if al.wraps() { None } else { inner_cross };
                 return vec![self.solve_line(al, kids.to_vec(), inner_main, cross, gap, hug)];
             }
         };
@@ -567,7 +496,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         gap: f32,
         hug: bool,
     ) -> Line {
-        let m = main_axis(al);
+        let m = al.main_axis();
         let c = 1 - m;
         // In a column, widths do not depend on heights, so the width can be settled first and
         // text in filling children wraps correctly.
@@ -588,8 +517,8 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let mut used = gaps;
         for (n, &k) in kids.iter().enumerate() {
             let kid = self.item(k);
-            let kid_cross = cross.filter(|_| stretches(kid)).map(|v| clamp(kid, c, v));
-            if grows(kid) {
+            let kid_cross = cross.filter(|_| kid.node.fills_cross_axis()).map(|v| clamp(kid, c, v));
+            if kid.node.fills_main_axis() {
                 if inner_main.is_some() {
                     growing.push(n);
                     continue;
@@ -607,7 +536,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             for (&n, share) in growing.iter().zip(shares) {
                 let k = kids[n];
                 let kid = self.item(k);
-                let kid_cross = cross.filter(|_| stretches(kid)).map(|v| clamp(kid, c, v));
+                let kid_cross = cross.filter(|_| kid.node.fills_cross_axis()).map(|v| clamp(kid, c, v));
                 main_forced[n] = Some(share);
                 sizes[n] = self.size_of(k, along(m, Some(share), kid_cross), false);
                 used += self.outer(k, sizes[n])[m];
@@ -619,7 +548,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             .zip(&sizes)
             .map(|(&k, &size)| {
                 let kid = self.item(k);
-                (m == 0 && !stretches(kid) && cross_align(al, kid) == "BASELINE")
+                (m == 0 && !kid.node.fills_cross_axis() && kid.node.cross_align(al) == "BASELINE")
                     .then(|| self.baseline(k, size))
             })
             .collect();
@@ -642,7 +571,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             }
             for (n, &k) in kids.iter().enumerate() {
                 let kid = self.item(k);
-                if stretches(kid) {
+                if kid.node.fills_cross_axis() {
                     let forced = along(m, main_forced[n], Some(clamp(kid, c, extent)));
                     sizes[n] = self.size_of(k, forced, false);
                 }
@@ -665,11 +594,11 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let mut extent: Option<f32> = None;
         for &(k, size, forced) in kids {
             let kid = self.item(k);
-            let needed = if stretches(kid) {
+            let needed = if kid.node.fills_cross_axis() {
                 match self.content_size(k, axis, forced) {
                     Some(v) => Some(clamp(kid, axis, v)),
                     // Even a child without content cannot get smaller than its minimum.
-                    None => limits(kid, axis).0,
+                    None => kid.node.size_limits(axis).0,
                 }
             } else {
                 Some(size)
@@ -724,12 +653,12 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
     fn baseline(&mut self, i: usize, size: Pair) -> f32 {
         let item = self.item(i);
         let bottom = self.outer(i, size)[1];
-        if !item.axis_aligned() {
+        if !item.node.axis_aligned() {
             return bottom;
         }
         match item.kind {
             Kind::Text => {
-                let auto_width = text_sizing(item.node) == TextSizing::AutoWidth;
+                let auto_width = item.node.text_sizing() == TextSizing::AutoWidth;
                 let wrap_at = (!auto_width).then_some(size[0]);
                 measure_node(self.measurer, item.node, wrap_at).baseline
             }
@@ -808,7 +737,7 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
                     LayoutConstraint::Scale => None,
                 };
                 if let Some(v) = resized
-                    && kid.axis_aligned()
+                    && kid.node.axis_aligned()
                     && forced[a].is_some()
                 {
                     let scale = [transform.m00, transform.m11][a].abs().max(1e-6);

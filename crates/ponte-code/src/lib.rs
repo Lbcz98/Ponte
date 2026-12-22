@@ -1,4 +1,5 @@
 pub mod adapters;
+mod box_model;
 pub mod code_connect;
 pub mod codegen;
 pub mod matcher;
@@ -12,6 +13,7 @@ pub use code_connect::{
     load_code_connect, normalize_component_key, try_load_default_code_connect, CodeConnectConfig,
     CodeConnectRule,
 };
+pub use box_model::NodeLookup;
 pub use codegen::{generate_node_snippets, NodeCodeSnippets};
 pub use matcher::{
     delta_e_2000, delta_e_2000_lab, match_color, match_dimension, parse_color, parse_dimension_px,

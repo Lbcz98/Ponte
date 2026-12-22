@@ -13,7 +13,7 @@ use ponte_fig::{
     apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap,
     FigDocument, InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
 };
-use ponte_layout::{is_main_axis, reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
+use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::derive::{self, Outline};
 
@@ -258,7 +258,7 @@ pub(crate) fn fit(
     expansion.nodes.insert(root_guid, DesignNode::empty(root_guid, "NONE"));
     let mut root = expansion.frame(root, &[], &chain, &props)?;
     if let Some(ref mut al) = root.auto_layout {
-        let main = usize::from(!is_main_axis(al, 0));
+        let main = al.main_axis();
         let sizing = |follows: bool| Some(if follows { "RESIZE_TO_FIT" } else { "FIXED" }.to_string());
         al.primary_sizing = sizing(hug[main]);
         al.counter_sizing = sizing(hug[1 - main]);
