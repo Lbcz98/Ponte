@@ -464,7 +464,7 @@ mod tests {
         let natural = metrics.descent - metrics.ascent + metrics.leading;
         let height = SkiaTextMeasurer.measure("a\nb", &auto, None).height;
         assert!((height - 2.0 * natural).abs() <= 1.0, "{height} {natural}");
-        assert!(height > 40.0, "more than the size of the letters");
+        assert_eq!(height.fract(), 0.0);
     }
 
     #[test]
