@@ -12,8 +12,11 @@ use std::sync::Arc;
 use super::project::{Found, Project};
 use super::syntax::{self, Expr, Function, Key, Kind, Pattern, Span, Step};
 
-/// Work for one component. Large pages need about a tenth of it.
+/// Work for one component, or for one value at the top of a file. Large pages need about a tenth
+/// of it.
 const MAX_STEPS: u32 = 400_000;
+/// Copying this many values is as much work as reading one expression.
+const COPIES_PER_STEP: usize = 4;
 /// Calls and components inside each other.
 const MAX_DEPTH: u32 = 60;
 /// Expressions inside each other, through all calls and variables. One alone can have 2,000.
@@ -298,6 +301,7 @@ pub struct Eval<'p> {
     steps: Cell<u32>,
     depth: Cell<u32>,
     levels: Cell<u32>,
+    is_too_deep: Cell<bool>,
 }
 
 impl Drop for Eval<'_> {
@@ -319,6 +323,7 @@ impl<'p> Eval<'p> {
             steps: Cell::new(0),
             depth: Cell::new(0),
             levels: Cell::new(0),
+            is_too_deep: Cell::new(false),
         }
     }
 
@@ -328,6 +333,7 @@ impl<'p> Eval<'p> {
         self.steps.set(0);
         self.depth.set(0);
         self.levels.set(0);
+        self.is_too_deep.set(false);
         let props = Object { is_open: true, ..Object::default() };
         let shown = match self.global(file, name) {
             Value::Function(closure) => self.invoke(&closure, &[Value::Object(Rc::new(props))]),
@@ -335,7 +341,7 @@ impl<'p> Eval<'p> {
         };
         let has_nodes = |v: &Value| matches!(v, Value::Nodes(nodes) if !nodes.is_empty());
         let is_component = shown.each().iter().any(has_nodes);
-        (is_component && self.steps.get() < MAX_STEPS).then(|| shown.nodes())
+        (is_component && !self.is_stopped()).then(|| shown.nodes())
     }
 
     fn scope(&self, file: usize, parent: Option<Rc<Scope>>) -> Rc<Scope> {
@@ -356,8 +362,14 @@ impl<'p> Eval<'p> {
             return Value::Unknown;
         }
         let value = if let Some(expr) = module.values.get(name) {
+            // It is the same for all that use it, so it does not matter how much they did before.
+            let (steps, depth) = (self.steps.replace(0), self.depth.replace(0));
             let scope = self.scope(file, None);
-            self.eval(expr, &scope)
+            let value = self.eval(expr, &scope);
+            let is_too_large = self.is_stopped();
+            self.steps.set(steps);
+            self.depth.set(depth);
+            if is_too_large { Value::Unknown } else { value }
         } else if let Some((from, taken)) = module.imports.get(name) {
             match self.project.follow(file, from, taken) {
                 Some(Found::Value(file, name)) => self.global(file, &name),
@@ -374,8 +386,8 @@ impl<'p> Eval<'p> {
             Value::Outside(name.into())
         };
         self.open.borrow_mut().remove(&key);
-        // Without this limit it could be something else.
-        if self.steps.get() < MAX_STEPS {
+        // How deep it is depends on what uses it.
+        if !self.is_too_deep.get() {
             self.known.borrow_mut().insert(key, value.clone());
         }
         value
@@ -422,6 +434,7 @@ impl<'p> Eval<'p> {
                             Value::Text(t) => Some((name.clone(), t.text.clone())),
                             _ => None,
                         });
+                        self.copy(table.fields.len());
                         text.chosen = Some(Arc::new(Chosen { key: key.clone(), options: options.collect() }));
                         Value::Text(text)
                     }
@@ -434,22 +447,39 @@ impl<'p> Eval<'p> {
         })
     }
 
-    /// The component is too large, so nothing more of it is worked out.
+    /// Too much work. Nothing more is worked out.
+    fn is_stopped(&self) -> bool {
+        self.steps.get() >= MAX_STEPS || self.is_too_deep.get()
+    }
+
     fn stop(&self) {
         self.steps.set(MAX_STEPS);
+    }
+
+    /// Counts the work for `count` values that are copied.
+    fn copy(&self, count: usize) {
+        let steps = u32::try_from(count / COPIES_PER_STEP).unwrap_or(MAX_STEPS);
+        self.steps.set(self.steps.get().saturating_add(steps));
     }
 
     fn eval(&self, expr: &Expr, scope: &Rc<Scope>) -> Value {
         self.steps.set(self.steps.get() + 1);
         if self.levels.get() >= MAX_LEVELS {
-            self.stop();
+            self.is_too_deep.set(true);
         }
-        if self.steps.get() >= MAX_STEPS {
+        if self.is_stopped() {
             return Value::Unknown;
         }
         self.levels.set(self.levels.get() + 1);
         let value = self.eval_inner(expr, scope);
         self.levels.set(self.levels.get() - 1);
+        if matches!(expr.kind, Kind::Join(_) | Kind::List(_) | Kind::Object(_) | Kind::Call(..)) {
+            self.copy(match &value {
+                Value::Join(values) | Value::OneOf(values) | Value::List(values) => values.len(),
+                Value::Object(object) => object.fields.len(),
+                _ => 0,
+            });
+        }
         value
     }
 
@@ -701,6 +731,7 @@ impl<'p> Eval<'p> {
                         Value::Object(object) => {
                             let is_taken = |name: &str| fields.iter().any(|(field, ..)| field == name);
                             let others = object.fields.iter().filter(|(name, _)| !is_taken(name)).cloned();
+                            self.copy(object.fields.len());
                             Value::Object(Rc::new(Object {
                                 fields: others.collect(),
                                 missing: object.missing.clone(),
@@ -760,7 +791,9 @@ impl<'p> Eval<'p> {
         let children = || {
             let mut nodes = Vec::new();
             for child in &element.children {
-                nodes.extend(self.eval(child, scope).nodes());
+                let shown = self.eval(child, scope).nodes();
+                self.copy(shown.len());
+                nodes.extend(shown);
                 if nodes.len() > MAX_WEIGHT {
                     self.stop();
                     return Vec::new();
@@ -784,7 +817,10 @@ impl<'p> Eval<'p> {
                     }
                     props.fields.push((prop.clone(), value));
                 }
-                None => props.spread(&value),
+                None => {
+                    props.spread(&value);
+                    self.copy(props.fields.len());
+                }
             }
         }
         let is_html = !name.contains('.') && name.starts_with(|c: char| c.is_ascii_lowercase());
@@ -827,6 +863,10 @@ impl<'p> Eval<'p> {
 impl Object {
     fn spread(&mut self, value: &Value) {
         match value {
+            Value::Object(other) if self.fields.len() + other.fields.len() > MAX_WEIGHT => {
+                self.fields.clear();
+                self.is_open = true;
+            }
             Value::Object(other) => {
                 self.fields.extend(other.fields.iter().cloned());
                 self.missing.extend(other.missing.iter().cloned());
@@ -1017,24 +1057,104 @@ mod tests {
             ("maybe", "<b />", "const $1 = on ? <>{$0}{$0}</> : <i />;", "<div>{$n}</div>", false),
             ("words", "'a'", "const $1 = on ? <>{$0}{$0}</> : 'b';", "<div>{$n}</div>", false),
             ("loaded", "on", "const $1 = on ? <>{$0}{$0}</> : on;", "<>{$n}<b /></>", false),
+            ("copied", "{ look: 'p-2' }", "const $1 = { ...$0, ...$0 };", "<div className={$n.look}>a</div>", true),
             ("repeated", "<b />", "const $1 = <>{on.map(() => $0)}{on.map(() => $0)}</>;", "<div>{$n}</div>", false),
         ] {
             assert_eq!(is_shown(name, &chain(first, line, 40, shown)), is_read, "{name}");
         }
     }
 
-    #[test]
-    fn a_component_that_is_too_large_does_not_spoil_the_others() {
-        let lines: String = (1..=40).map(|i| format!("const a{i} = <>{{a{}}}{{a{}}}</>;\n", i - 1, i - 1)).collect();
-        let src = format!("const a0 = <b />;\n{lines}export const Big = () => <p>{{a40}}</p>;\nexport const X = () => <p>{{a3}}</p>;");
-        let root = std::env::temp_dir().join(format!("ponte-eval-spoil-{}", std::process::id()));
+    /// The components of a file that can be shown, as text.
+    fn shown(name: &str, src: &str) -> Vec<(String, String)> {
+        let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.tsx"), src).unwrap();
         let project = Project::read(&root, &Theme::new(&DesignSystemWorkspace::new())).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
-        let eval = Eval::new(&project);
-        assert!(eval.component(0, "Big").is_none());
-        let nodes = eval.component(0, "X").unwrap();
-        assert_eq!(nodes.iter().map(|n| write(n, &project)).collect::<String>().matches("<b >").count(), 8);
+        let mut names: Vec<&String> = project.files[0].module.as_ref().unwrap().values.keys().collect();
+        names.sort();
+        let show = || {
+            let eval = Eval::new(&project);
+            let found = names.into_iter().filter_map(|name| Some((name.clone(), eval.component(0, name)?)));
+            found.map(|(name, nodes)| (name, nodes.iter().map(|n| write(n, &project)).collect())).collect()
+        };
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, show).unwrap();
+            thread.join().unwrap()
+        })
+    }
+
+    fn named(all: &[(&str, &str)]) -> Vec<(String, String)> {
+        all.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+    }
+
+    /// `Big` comes first and uses the same value at the top of the file, when it is close to a limit.
+    #[test]
+    fn a_component_that_is_too_large_does_not_spoil_the_others() {
+        let lines = |count: usize, line: &dyn Fn(usize, usize) -> String| (1..=count).map(|i| line(i, i - 1)).collect::<String>();
+        // Every one of these takes twice as long as the one before.
+        let work = lines(16, &|i, before| format!("const f{i} = () => [f{before}(), f{before}()]; "));
+        let looks = lines(2_000, &|i, before| format!("const look{i} = true ? look{before} : 'm-1'; "));
+        let deep = lines(5, &|i, before| format!("const g{i} = () => {}g{before}(); ", "!".repeat(1_900)));
+        let calls = lines(58, &|i, before| format!("const h{i} = () => h{before}(); "));
+        let start = format!("const f0 = () => 'a'; {work}const look0 = 'p-2'; {looks}const look = (() => look2000)();\n\
+                             const g0 = () => look; {deep}const h0 = () => look; {calls}\nexport const X = () => <p className={{look}}>a</p>;\n");
+        let x = named(&[("X", "<p p-2@a.tsx:1>a@a.tsx:3</>")]);
+        let mut has_been_shown = Vec::new();
+        // The limit is between two of these.
+        for more in 0..4 {
+            let big = format!("const Big = () => {{ const all = [f16(), {}]; return <p className={{look}}>a</p>; }};", "f10(),".repeat(more));
+            let found = shown(&format!("spoil-{more}"), &(start.clone() + &big));
+            assert!(found.ends_with(&x), "{more}: {found:?}");
+            has_been_shown.push(found.len() == 2);
+        }
+        assert!(has_been_shown.contains(&true) && has_been_shown.contains(&false));
+        for (last, is_shown) in [("g5()", false), ("h58()", true)] {
+            let found = shown("spoil-deep", &format!("{start}const Big = () => <p className={{{last}}}>a</p>;"));
+            assert!(found.ends_with(&x), "{last}: {found:?}");
+            assert_eq!(found.len() == 2, is_shown, "{last}: {found:?}");
+        }
+        // Too many elements are not the same as none.
+        let many = lines(15, &|i, before| format!("const a{i} = <>{{a{before}}}{{a{before}}}</>; "));
+        let found = shown("spoil-many", &format!("const a0 = <b />; {many}\nexport const X = () => <p>{{a15}}</p>;"));
+        assert_eq!(found, named(&[("X", "<p >…</>")]));
+    }
+
+    /// Data that is larger than a component may be is only unknown, and only looked at once.
+    #[test]
+    fn a_very_long_list_of_data_leaves_the_components_that_use_it() {
+        let src = format!("const data = [{}];\nexport const A = () => <p>{{data.length}}</p>;\nexport const B = () => <p>{{data[0]}}</p>;", "0,".repeat(420_000));
+        assert_eq!(shown("data", &src), named(&[("A", "<p >…</>"), ("B", "<p >…</>")]));
+    }
+
+    /// A few lines can ask for more copies of a long list or table than there is memory.
+    #[test]
+    fn copies_count_as_work() {
+        let items = "'a',".repeat(19_000);
+        let options: String = (0..19_000).map(|i| format!("o{i}: 'p-{i}',")).collect();
+        for (name, first, line) in [
+            ("filter", format!("[{items}]"), "const $1 = a0.filter(Boolean);"),
+            ("join", format!("[{}]", &items[..36_000]), "const $1 = a0.join(' ');"),
+            ("map", format!("[{items}]"), "const $1 = [a0.reverse(), a0.filter(on)];"),
+            ("spread", format!("{{{options}}}"), "const $1 = { ...a0 };"),
+            ("props", format!("{{{options}}}"), "const $1 = <b {...a0} />;"),
+            ("options", format!("{{{options}}}"), "const $1 = a0['o1'];"),
+        ] {
+            assert!(is_shown(name, &chain(&first, line, 3, "<div>a</div>")), "{name}");
+            assert!(!is_shown(name, &chain(&first, line, 8_000, "<div>a</div>")), "{name}");
+        }
+    }
+
+    /// Thousands of elements that all have the same thousands of classes.
+    #[test]
+    fn many_elements_with_many_classes_are_too_large() {
+        let page = |doubled: usize| {
+            let line = |i: usize| format!("const a{i} = `${{a{}}} ${{a{}}}`;\nconst b{i} = <>{{b{}}}{{b{}}}</>;\n", i - 1, i - 1, i - 1, i - 1);
+            let classes: String = (1..=doubled).map(|i| line(i).lines().next().unwrap().to_string() + "\n").collect();
+            let elements: String = (1..=doubled).map(|i| line(i).lines().nth(1).unwrap().to_string() + "\n").collect();
+            format!("export function X() {{ const a0 = 'p-2';\n{classes}const b0 = <p className={{a{doubled}}}>a</p>;\n{elements}return <div>{{b{doubled}}}</div>; }}")
+        };
+        assert!(is_shown("few-classes", &page(4)));
+        assert!(!is_shown("many-classes", &page(12)));
     }
 }

@@ -11,6 +11,8 @@ use super::syntax::Span;
 const MAX_PARTS: usize = 6_000;
 /// Lists of parts. Each part has one, and each possibility.
 const MAX_LISTS: usize = 10 * MAX_PARTS;
+/// Classes and what they set, for all parts together.
+const MAX_SETS: usize = 200_000;
 
 /// Which of several declarations wins: the later one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,6 +77,8 @@ pub enum Item {
 pub struct Parts {
     pub parts: Vec<Part>,
     pub lists: Vec<Vec<Item>>,
+    /// How many classes and values there are in all of them.
+    sets_seen: usize,
 }
 
 /// The pieces of a text, or `None` if there is something else in it, or more than are `left`.
@@ -136,7 +140,7 @@ impl Builder<'_> {
     fn items(&self, nodes: &[Node], parent: Option<usize>, is_certain: bool, parts: &mut Parts) -> Option<Vec<Item>> {
         let mut items = Vec::new();
         for node in nodes {
-            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS {
+            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS || parts.sets_seen >= MAX_SETS {
                 return None;
             }
             let index = parts.parts.len();
@@ -146,7 +150,7 @@ impl Builder<'_> {
                         continue;
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
-                    let (sets, is_open) = self.sets(tag, props);
+                    let (sets, is_open) = self.sets(tag, props, &mut parts.sets_seen);
                     // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
                     let has = |property| sets.iter().any(|s| s.property == property);
                     let is_loaded = !children.is_empty() && children.iter().all(|c| matches!(c, Node::Data));
@@ -219,12 +223,13 @@ impl Builder<'_> {
         Some(items)
     }
 
-    fn sets(&self, tag: &str, props: &Object) -> (Vec<Set>, bool) {
+    fn sets(&self, tag: &str, props: &Object, seen: &mut usize) -> (Vec<Set>, bool) {
         let mut sets = Vec::new();
         let mut is_open = props.is_open;
         for name in ["className", "class"] {
             let mut classes = Vec::new();
             is_open |= !self.classes(&props.get(name), true, &mut classes);
+            *seen += classes.len();
             for (text, is_sure) in classes {
                 let mut add = |property, setting, kind, text| sets.push(Set { property, setting, kind, text, is_sure });
                 for (property, setting) in self.theme.class(&text.text) {
@@ -261,6 +266,7 @@ impl Builder<'_> {
                 }
             }
         }
+        *seen += sets.len();
         (sets, is_open)
     }
 
