@@ -16,6 +16,12 @@ use super::syntax::{self, Expr, Function, Key, Kind, Pattern, Span, Step};
 const MAX_STEPS: u32 = 400_000;
 /// Calls and components inside each other.
 const MAX_DEPTH: u32 = 60;
+/// Expressions inside each other, through all calls and variables. One alone can have 2,000.
+const MAX_LEVELS: u32 = 10_000;
+/// Values or elements inside one value. More are not looked at.
+const MAX_WEIGHT: usize = 20_000;
+/// Possibilities for one value.
+const MAX_CHOICES: usize = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Place {
@@ -59,19 +65,41 @@ pub enum Value {
     Bool(bool),
     Nothing,
     /// Texts next to each other.
-    Join(Rc<Vec<Value>>),
+    Join(Rc<Many>),
     /// One of these, decided while the page runs.
-    OneOf(Rc<Vec<Value>>),
+    OneOf(Rc<Many>),
     /// The same thing for each item of a list.
     Repeat(Rc<Value>),
     Object(Rc<Object>),
-    List(Rc<Vec<Value>>),
+    List(Rc<Many>),
     Function(Rc<Closure>),
     /// Something from outside the project, by its name.
     Outside(Rc<str>),
     Module(usize),
     Nodes(Rc<Vec<Node>>),
     Unknown,
+}
+
+/// Several values, and how many there are in them. The same list can be in others many times
+/// without taking more room, but going through it would take forever.
+#[derive(Debug)]
+pub struct Many {
+    values: Vec<Value>,
+    weight: usize,
+}
+
+impl std::ops::Deref for Many {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        &self.values
+    }
+}
+
+/// Packs values. Unknown if there are too many in them.
+fn many(values: Vec<Value>, pack: fn(Rc<Many>) -> Value) -> Value {
+    let weight = values.iter().fold(1usize, |sum, value| sum.saturating_add(value.weight()));
+    if weight > MAX_WEIGHT { Value::Unknown } else { pack(Rc::new(Many { values, weight })) }
 }
 
 #[derive(Debug, Default)]
@@ -106,8 +134,8 @@ pub enum Node {
     Text(Text),
     /// Text that is calculated or loaded.
     Data,
-    OneOf(Vec<Vec<Node>>),
-    Repeat(Vec<Node>),
+    OneOf(Rc<Vec<Vec<Node>>>),
+    Repeat(Rc<Vec<Node>>),
 }
 
 impl Object {
@@ -144,16 +172,29 @@ fn one_of(values: Vec<Value>) -> Value {
             flat.push(value);
         }
     };
+    let count: usize = values.iter().map(|value| value.each().len()).sum();
+    if count > MAX_CHOICES {
+        return Value::Unknown;
+    }
     for value in values {
         match value {
             Value::OneOf(inner) => inner.iter().cloned().for_each(&mut add),
             other => add(other),
         }
     }
-    if flat.len() == 1 { flat.remove(0) } else { Value::OneOf(Rc::new(flat)) }
+    if flat.len() == 1 { flat.remove(0) } else { many(flat, Value::OneOf) }
 }
 
 impl Value {
+    fn weight(&self) -> usize {
+        match self {
+            Value::Join(values) | Value::OneOf(values) | Value::List(values) => values.weight,
+            Value::Repeat(value) => value.weight().saturating_add(1),
+            Value::Nodes(nodes) => nodes.len().max(1),
+            _ => 1,
+        }
+    }
+
     /// The possibilities, or the value itself.
     pub fn each(&self) -> &[Value] {
         match self {
@@ -200,11 +241,11 @@ impl Value {
                 {
                     return vec![Node::Data];
                 }
-                vec![Node::OneOf(choices)]
+                vec![Node::OneOf(Rc::new(choices))]
             }
             Value::Repeat(value) => match value.nodes() {
                 nodes if nodes.is_empty() => nodes,
-                nodes => vec![Node::Repeat(nodes)],
+                nodes => vec![Node::Repeat(Rc::new(nodes))],
             },
             Value::Unknown | Value::Outside(_) => vec![Node::Data],
             Value::Bool(_) | Value::Nothing | Value::Object(_) | Value::Function(_) | Value::Module(_) => Vec::new(),
@@ -239,6 +280,7 @@ pub struct Eval<'p> {
     scopes: RefCell<Vec<Rc<Scope>>>,
     steps: Cell<u32>,
     depth: Cell<u32>,
+    levels: Cell<u32>,
 }
 
 impl Drop for Eval<'_> {
@@ -259,6 +301,7 @@ impl<'p> Eval<'p> {
             scopes: RefCell::default(),
             steps: Cell::new(0),
             depth: Cell::new(0),
+            levels: Cell::new(0),
         }
     }
 
@@ -267,6 +310,7 @@ impl<'p> Eval<'p> {
     pub fn component(&self, file: usize, name: &str) -> Option<Vec<Node>> {
         self.steps.set(0);
         self.depth.set(0);
+        self.levels.set(0);
         let props = Object { is_open: true, ..Object::default() };
         let shown = match self.global(file, name) {
             Value::Function(closure) => self.invoke(&closure, &[Value::Object(Rc::new(props))]),
@@ -313,7 +357,10 @@ impl<'p> Eval<'p> {
             Value::Outside(name.into())
         };
         self.open.borrow_mut().remove(&key);
-        self.known.borrow_mut().insert(key, value.clone());
+        // Without this limit it could be something else.
+        if self.steps.get() < MAX_STEPS {
+            self.known.borrow_mut().insert(key, value.clone());
+        }
         value
     }
 
@@ -363,11 +410,26 @@ impl<'p> Eval<'p> {
         })
     }
 
+    /// The component is too large, so nothing more of it is worked out.
+    fn stop(&self) {
+        self.steps.set(MAX_STEPS);
+    }
+
     fn eval(&self, expr: &Expr, scope: &Rc<Scope>) -> Value {
         self.steps.set(self.steps.get() + 1);
+        if self.levels.get() >= MAX_LEVELS {
+            self.stop();
+        }
         if self.steps.get() >= MAX_STEPS {
             return Value::Unknown;
         }
+        self.levels.set(self.levels.get() + 1);
+        let value = self.eval_inner(expr, scope);
+        self.levels.set(self.levels.get() - 1);
+        value
+    }
+
+    fn eval_inner(&self, expr: &Expr, scope: &Rc<Scope>) -> Value {
         let eval = |expr: &Expr| self.eval(expr, scope);
         let place = Some(Place { file: scope.file, at: expr.at });
         match &expr.kind {
@@ -376,7 +438,7 @@ impl<'p> Eval<'p> {
             Kind::Bool(b) => Value::Bool(*b),
             Kind::Nothing => Value::Nothing,
             Kind::Other => Value::Unknown,
-            Kind::Join(parts) => Value::Join(Rc::new(parts.iter().map(eval).collect())),
+            Kind::Join(parts) => many(parts.iter().map(eval).collect(), Value::Join),
             Kind::Choose(parts) => match eval(&parts[0]).truth() {
                 Some(true) => eval(&parts[1]),
                 Some(false) => eval(&parts[2]),
@@ -414,7 +476,7 @@ impl<'p> Eval<'p> {
                 }
                 Value::Object(Rc::new(object))
             }
-            Kind::List(items) => Value::List(Rc::new(items.iter().map(eval).collect())),
+            Kind::List(items) => many(items.iter().map(eval).collect(), Value::List),
             Kind::Name(name) => self.lookup(scope, name),
             Kind::Member(object, name) => self.member(&eval(object), name),
             Kind::Index(sides) => self.index(&eval(&sides[0]), &eval(&sides[1])),
@@ -487,7 +549,7 @@ impl<'p> Eval<'p> {
             (Value::List(list), "filter", Some(test)) => {
                 let is_boolean = matches!(test, Value::Outside(name) if &**name == "Boolean");
                 let is_kept = |v: &&Value| !is_boolean || v.truth() != Some(false);
-                Value::List(Rc::new(list.iter().filter(is_kept).cloned().collect()))
+                many(list.iter().filter(is_kept).cloned().collect(), Value::List)
             }
             (Value::List(list), "join", separator) => {
                 let mut parts = Vec::new();
@@ -497,14 +559,14 @@ impl<'p> Eval<'p> {
                     }
                     parts.push(value.clone());
                 }
-                Value::Join(Rc::new(parts))
+                many(parts, Value::Join)
             }
             (Value::List(list), "map" | "flatMap", Some(Value::Function(f))) => {
                 let shown = list.iter().enumerate().map(|(i, item)| {
                     let index = Text { is_number: true, ..Text::plain(&i.to_string()) };
                     self.invoke(f, &[item.clone(), Value::Text(index)])
                 });
-                Value::List(Rc::new(shown.collect()))
+                many(shown.collect(), Value::List)
             }
             (_, "map" | "flatMap", Some(Value::Function(f))) => {
                 Value::Repeat(Rc::new(self.invoke(f, &[Value::Unknown, Value::Unknown])))
@@ -550,7 +612,7 @@ impl<'p> Eval<'p> {
                 _ => parts.push(self.eval(argument, scope)),
             }
         }
-        Value::Join(Rc::new(parts))
+        many(parts, Value::Join)
     }
 
     fn invoke(&self, closure: &Closure, arguments: &[Value]) -> Value {
@@ -662,7 +724,17 @@ impl<'p> Eval<'p> {
     }
 
     fn element(&self, element: &syntax::Element, scope: &Rc<Scope>) -> Vec<Node> {
-        let children = || element.children.iter().flat_map(|c| self.eval(c, scope).nodes()).collect::<Vec<_>>();
+        let children = || {
+            let mut nodes = Vec::new();
+            for child in &element.children {
+                nodes.extend(self.eval(child, scope).nodes());
+                if nodes.len() > MAX_WEIGHT {
+                    self.stop();
+                    return Vec::new();
+                }
+            }
+            nodes
+        };
         let Some(name) = element.name.as_deref().filter(|n| !matches!(*n, "Fragment" | "React.Fragment")) else {
             return children();
         };
@@ -686,7 +758,7 @@ impl<'p> Eval<'p> {
         }
         if !element.children.is_empty() {
             let values: Vec<Value> = element.children.iter().map(|c| self.eval(c, scope)).collect();
-            let value = if values.len() == 1 { values[0].clone() } else { Value::List(Rc::new(values)) };
+            let value = if values.len() == 1 { values[0].clone() } else { many(values, Value::List) };
             props.fields.push(("children".into(), value));
         }
         let mut parts = name.split('.');
@@ -846,5 +918,82 @@ mod tests {
         let project = files.map(|(p, s)| (p, s.replace("<Tree /><Tree />", "<Tree />")));
         let project: Vec<(&str, &str)> = project.iter().map(|(p, s)| (*p, s.as_str())).collect();
         assert!(show("tree", &project, ("a.jsx", "Tree")).starts_with("<div >Tree{<div "));
+    }
+
+    /// A component after `lines` lines that each use the one before, `$0`, to make the next, `$1`.
+    fn chain(first: &str, line: &str, lines: usize, shown: &str) -> String {
+        let line = |i: usize| line.replace("$1", &format!("a{i}")).replace("$0", &format!("a{}", i - 1));
+        let lines: Vec<String> = (1..=lines).map(line).collect();
+        let last = format!("a{}", lines.len());
+        format!("export function X({{ on }}) {{ const a0 = {first};\n{}\nreturn {}; }}", lines.join("\n"), shown.replace("$n", &last))
+    }
+
+    /// Whether the component `X` of a file can be shown. The stack is smaller than the one it has.
+    fn is_shown(name: &str, src: &str) -> bool {
+        let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.tsx"), src).unwrap();
+        let theme = Theme::new(&DesignSystemWorkspace::new());
+        let project = Project::read(&root, &theme).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let show = || {
+            let nodes = Eval::new(&project).component(0, "X")?;
+            super::super::parts::Builder { project: &project, theme: &theme }.build(&nodes)
+        };
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, show).unwrap();
+            thread.join().unwrap().is_some()
+        })
+    }
+
+    /// Programs without optimization need several times as much.
+    const STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 16 << 20 };
+
+    /// Each function is within the limits for calls and for one expression, but not all together.
+    #[test]
+    fn deep_values_in_many_functions_have_enough_stack() {
+        for (name, before, after) in [("dots", "(", format!("){}", ".b".repeat(1_900))), ("nots", &*"!".repeat(1_900), String::new())] {
+            let line = |i: usize| format!("const f{i} = () => {before}f{}(){after};\n", i - 1);
+            for (functions, is_read) in [(4, true), (50, false)] {
+                let lines: String = (1..=functions).map(line).collect();
+                let shown = format!("export function X() {{ return <div className={{f{functions}()}}>a</div>; }}");
+                assert_eq!(is_shown(name, &format!("const f0 = () => \"p-2\";\n{lines}{shown}")), is_read, "{name}");
+            }
+        }
+    }
+
+    /// 40 lines that each use the one before twice stand for a million million values.
+    #[test]
+    fn values_that_double_with_every_line_end() {
+        let class = "<div className={$n}>a</div>";
+        for (name, first, line, shown, is_read) in [
+            ("texts", "'p-2'", "const $1 = `${$0} ${$0}`;", class, true),
+            ("choices", "'p-2'", "const $1 = on ? `${$0} b` : `${$0} c`;", class, true),
+            ("lists", "<b />", "const $1 = [$0, $0];", "<div>{$n}</div>", true),
+            ("joined", "'a'", "const $1 = [$0, $0].join(' ');", "<div>{$n}</div>", true),
+            ("elements", "<b />", "const $1 = <>{$0}{$0}</>;", "<div>{$n}</div>", false),
+            ("inside", "<b />", "const $1 = <p>{$0}{$0}</p>;", "<div>{$n}</div>", false),
+            ("maybe", "<b />", "const $1 = on ? <>{$0}{$0}</> : <i />;", "<div>{$n}</div>", false),
+            ("words", "'a'", "const $1 = on ? <>{$0}{$0}</> : 'b';", "<div>{$n}</div>", false),
+            ("loaded", "on", "const $1 = on ? <>{$0}{$0}</> : on;", "<>{$n}<b /></>", false),
+            ("repeated", "<b />", "const $1 = <>{on.map(() => $0)}{on.map(() => $0)}</>;", "<div>{$n}</div>", false),
+        ] {
+            assert_eq!(is_shown(name, &chain(first, line, 40, shown)), is_read, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_component_that_is_too_large_does_not_spoil_the_others() {
+        let lines: String = (1..=40).map(|i| format!("const a{i} = <>{{a{}}}{{a{}}}</>;\n", i - 1, i - 1)).collect();
+        let src = format!("const a0 = <b />;\n{lines}export const Big = () => <p>{{a40}}</p>;\nexport const X = () => <p>{{a3}}</p>;");
+        let root = std::env::temp_dir().join(format!("ponte-eval-spoil-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.tsx"), src).unwrap();
+        let project = Project::read(&root, &Theme::new(&DesignSystemWorkspace::new())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let eval = Eval::new(&project);
+        assert!(eval.component(0, "Big").is_none());
+        let nodes = eval.component(0, "X").unwrap();
+        assert_eq!(nodes.iter().map(|n| write(n, &project)).collect::<String>().matches("<b >").count(), 8);
     }
 }

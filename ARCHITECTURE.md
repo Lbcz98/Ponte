@@ -88,7 +88,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 ## Untrusted Inputs and Outputs
 
-- **Code scanning** follows no link that leaves the repository root, and refuses sources that are too large or too deeply nested before parsing them. The parser gets a stack for everything in the file that could nest, so nothing in it can hide code from the check. The reader takes values that are more than 2,000 levels deep, such as in endless chains (`a.b.b…`), as unknown.
+- **Code scanning** follows no link that leaves the repository root, and refuses sources that are too large or too deeply nested before parsing them. The parser gets a stack for everything in the file that could nest, so nothing in it can hide code from the check. The reader takes values that are more than 2,000 levels deep, such as in endless chains (`a.b.b…`), as unknown. The same value can be used many times without taking more room, so the reader also counts what is in a value: more than 20,000 values in one are unknown, and a component is left out if it has more elements than that in one place or needs more than 10,000 expressions inside each other.
 - **Exports and pictures** never replace a file that the command read, under any name, nor any `.fig` or `.ponte` file. A picture only replaces another picture. All commands and MCP tools ask `ponte_core::check_output` before they start.
 
 ## Native Rendering Pipeline (`ponte-render`)

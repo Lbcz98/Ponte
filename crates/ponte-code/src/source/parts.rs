@@ -9,6 +9,8 @@ use super::syntax::Span;
 
 /// More parts than this are not compared with a design.
 const MAX_PARTS: usize = 6_000;
+/// Lists of parts. Each part has one, and each possibility.
+const MAX_LISTS: usize = 10 * MAX_PARTS;
 
 /// Which of several declarations wins: the later one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,15 +75,16 @@ pub struct Parts {
     pub lists: Vec<Vec<Item>>,
 }
 
-/// The pieces of a text, or `None` if there is something else in it.
-fn text_pieces(nodes: &[Node]) -> Option<Vec<Option<Text>>> {
+/// The pieces of a text, or `None` if there is something else in it, or more than are `left`.
+fn text_pieces(nodes: &[Node], left: &mut usize) -> Option<Vec<Option<Text>>> {
     let mut pieces = Vec::new();
     for node in nodes {
+        *left = left.checked_sub(1)?;
         match node {
             Node::Text(text) => pieces.push(Some(text.clone())),
             Node::Data => pieces.push(None),
             Node::OneOf(choices) => {
-                choices.iter().try_for_each(|c| text_pieces(c).map(|_| ()))?;
+                choices.iter().try_for_each(|c| text_pieces(c, left).map(|_| ()))?;
                 pieces.push(None);
             }
             Node::Element { .. } | Node::Component { .. } | Node::Repeat(_) => return None,
@@ -92,16 +95,18 @@ fn text_pieces(nodes: &[Node]) -> Option<Vec<Option<Text>>> {
 
 /// The possible texts of an element that has nothing else in it.
 fn texts(nodes: &[Node]) -> Option<Vec<Vec<Option<Text>>>> {
+    let mut left = MAX_PARTS;
+    let left = &mut left;
     match nodes {
         [] => None,
         [Node::OneOf(choices)] => {
             let mut texts = Vec::new();
             for choice in choices.iter().filter(|c| !c.is_empty()) {
-                texts.push(text_pieces(choice)?);
+                texts.push(text_pieces(choice, left)?);
             }
             (!texts.is_empty()).then_some(texts)
         }
-        nodes => Some(vec![text_pieces(nodes)?]),
+        nodes => Some(vec![text_pieces(nodes, left)?]),
     }
 }
 
@@ -129,7 +134,7 @@ impl Builder<'_> {
     fn items(&self, nodes: &[Node], parent: Option<usize>, parts: &mut Parts) -> Option<Vec<Item>> {
         let mut items = Vec::new();
         for node in nodes {
-            if parts.parts.len() >= MAX_PARTS {
+            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS {
                 return None;
             }
             let index = parts.parts.len();
