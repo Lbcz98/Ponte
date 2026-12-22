@@ -60,9 +60,8 @@ pub enum CodeCommands {
 }
 
 /// What to do with the result of `ponte code change`.
-const SUGGESTION: &str = "This is a suggestion, and nothing was written. Check it first: \
-    what overrides a value elsewhere, such as `md:p-6` or `!p-2`, can be missed, a text can be matched with an unrelated one, and \
-    a constant that components share can change others without being named here.";
+const SUGGESTION: &str = "This is a suggestion, and nothing was written. Check it first: the code was read, not run, so \
+    what a script or another package does to the page is not known, and a text can be matched with an unrelated one.";
 
 /// The values that can change.
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]

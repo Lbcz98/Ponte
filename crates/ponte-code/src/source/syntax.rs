@@ -175,8 +175,14 @@ impl Module {
                 let with_defaults: HashSet<String> = changed.iter().flat_map(|c| &c.with_defaults).cloned().collect();
                 for (statement, mut changed) in parsed.program.body.iter().zip(changed) {
                     module.loads.append(&mut changed.required);
-                    changed.names.extend(everywhere.iter().cloned());
-                    module.read(statement, &Reader { src, changed: changed.names, with_defaults: &with_defaults, depth: Cell::new(0), in_cases: Cell::new(0) });
+                    module.read(statement, &Reader {
+                        src,
+                        changed: changed.names,
+                        changed_everywhere: &everywhere,
+                        with_defaults: &with_defaults,
+                        depth: Cell::new(0),
+                        in_cases: Cell::new(0),
+                    });
                 }
                 module
             })
@@ -417,6 +423,8 @@ struct Reader<'s> {
     src: &'s str,
     /// Names whose value changes while the page runs.
     changed: HashSet<String>,
+    /// The same for those of the whole file.
+    changed_everywhere: &'s HashSet<String>,
     with_defaults: &'s HashSet<String>,
     /// How many elements, expressions and statements are around the one that is read.
     depth: Cell<usize>,
@@ -436,6 +444,10 @@ impl Reader<'_> {
         let found = read();
         self.depth.set(self.depth.get() - 1);
         Some(found)
+    }
+
+    fn is_changed(&self, name: &str) -> bool {
+        self.changed.contains(name) || self.changed_everywhere.contains(name)
     }
 
     /// Remembers that a component has `defaultProps`, also inside `memo(…)`.
@@ -643,7 +655,7 @@ impl Reader<'_> {
             Expression::BooleanLiteral(b) => Kind::Bool(b.value),
             Expression::NullLiteral(_) => Kind::Nothing,
             Expression::Identifier(id) if id.name == "undefined" => Kind::Nothing,
-            Expression::Identifier(id) if self.changed.contains(id.name.as_str()) => Kind::Other,
+            Expression::Identifier(id) if self.is_changed(id.name.as_str()) => Kind::Other,
             Expression::Identifier(id) => Kind::Name(id.name.to_string()),
             Expression::TemplateLiteral(t) => {
                 let mut parts = Vec::new();
@@ -886,6 +898,16 @@ mod tests {
                 assert!(Module::parse(&src, SourceType::tsx()).is_some() || is_refused, "{link}: {}", &src[..60]);
             }
         }
+    }
+
+    #[test]
+    fn a_file_with_many_values_that_change_is_read_quickly() {
+        let lines: String = (0..20_000).map(|i| format!("let a{i} = 1; a{i} = 2;\n")).collect();
+        let started = std::time::Instant::now();
+        let module = Module::parse(&format!("{lines}const b = 1; const c = [a1, b];"), SourceType::tsx()).unwrap();
+        assert!(matches!(&module.values["c"].kind, Kind::List(items) if matches!(items[..], [Expr { kind: Kind::Other, .. }, Expr { kind: Kind::Name(_), .. }])));
+        // Before, it took minutes.
+        assert!(started.elapsed().as_secs() < 20);
     }
 
     #[test]
