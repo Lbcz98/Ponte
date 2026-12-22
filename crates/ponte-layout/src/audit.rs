@@ -16,10 +16,28 @@ pub struct AuditReport {
     /// Worst first.
     pub mismatches: Vec<AuditMismatch>,
     pub unsupported: Vec<Guid>,
-    /// Container axes with no sizing mode in the file. The solver treats them as fixed.
-    pub unspecified_axes: usize,
-    /// How many of those axes happen to fit their content exactly, which hints at hugging.
-    pub unspecified_axes_fitting_content: usize,
+    /// Main axes with no sizing mode in the file. The solver treats them as fixed.
+    pub unspecified_main: UnspecifiedAxes,
+    /// Cross axes with no sizing mode in the file. The solver treats them as fixed.
+    pub unspecified_cross: UnspecifiedAxes,
+}
+
+/// A fixed axis matches its stored size by definition, so these counts are the only evidence of
+/// whether "no sizing mode" really means fixed: a hugging axis would always fit its content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UnspecifiedAxes {
+    pub total: usize,
+    pub fitting_content: usize,
+    /// Axes smaller than their content.
+    pub overflowing: usize,
+}
+
+impl UnspecifiedAxes {
+    fn add(&mut self, other: Self) {
+        self.total += other.total;
+        self.fitting_content += other.fitting_content;
+        self.overflowing += other.overflowing;
+    }
 }
 
 impl AuditReport {
@@ -27,8 +45,8 @@ impl AuditReport {
     pub fn merge(&mut self, other: AuditReport) {
         self.containers += other.containers;
         self.matched += other.matched;
-        self.unspecified_axes += other.unspecified_axes;
-        self.unspecified_axes_fitting_content += other.unspecified_axes_fitting_content;
+        self.unspecified_main.add(other.unspecified_main);
+        self.unspecified_cross.add(other.unspecified_cross);
         self.unsupported.extend(other.unsupported);
         self.mismatches.extend(other.mismatches);
         self.mismatches
@@ -93,13 +111,20 @@ pub fn audit(
             if hugs(al, axis) && !filled {
                 outer[axis] = None;
             } else if sizing_unspecified(al, axis) && !filled {
-                report.unspecified_axes += 1;
                 let mut open = stored.map(Some);
                 open[axis] = None;
                 let content = solver.arrange(i, open, true).size[axis];
-                if same(content, stored[axis]) {
-                    report.unspecified_axes_fitting_content += 1;
-                }
+                let fits = same(content, stored[axis]);
+                let counts = if axis == main_axis(al) {
+                    &mut report.unspecified_main
+                } else {
+                    &mut report.unspecified_cross
+                };
+                counts.add(UnspecifiedAxes {
+                    total: 1,
+                    fitting_content: usize::from(fits),
+                    overflowing: usize::from(!fits && content > stored[axis]),
+                });
             }
         }
 

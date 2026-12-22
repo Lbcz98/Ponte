@@ -232,10 +232,16 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
         report.matched, report.containers
     );
     println!("  Unsupported: {} grid containers", report.unsupported.len());
-    println!(
-        "  Sizing:      {} container axes without a sizing mode, {} of them fit their content exactly",
-        report.unspecified_axes, report.unspecified_axes_fitting_content
-    );
+    println!("  No sizing mode (treated as fixed):");
+    for (axis, n) in [
+        ("main", report.unspecified_main),
+        ("cross", report.unspecified_cross),
+    ] {
+        println!(
+            "    {axis:<5}  {} axes: {} fit their content exactly, {} overflow",
+            n.total, n.fitting_content, n.overflowing
+        );
+    }
     if total_mismatches > 0 {
         println!("  Mismatches:  {total_mismatches} (worst {} shown)", report.mismatches.len());
     }

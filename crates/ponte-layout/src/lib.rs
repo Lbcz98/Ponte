@@ -16,7 +16,7 @@ mod tree;
 use ponte_core::{Guid, LayoutMode};
 use serde::Serialize;
 
-pub use audit::{audit, AuditMismatch, AuditReport};
+pub use audit::{audit, AuditMismatch, AuditReport, UnspecifiedAxes};
 pub use measure::{TextMeasurer, TextMetrics};
 pub use tree::{LayoutTree, MAX_LAYOUT_DEPTH};
 
