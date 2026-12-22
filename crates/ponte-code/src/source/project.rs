@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use oxc_span::SourceType;
 use ponte_core::{PonteError, Result};
 use walkdir::WalkDir;
 
-use super::classes::{css_rules, CssRule, Theme};
+use super::classes::{css_imports, css_rules, CssRule, Themes};
 use super::syntax::{Expr, Kind, Module, Step, Taken, Span};
 use crate::guard::is_inside;
 
@@ -17,7 +17,7 @@ use crate::guard::is_inside;
 const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// How many modules may pass on an export before it is given up.
-const MAX_STEPS: usize = 32;
+const MAX_STEPS: usize = 1_000;
 
 #[derive(Clone)]
 pub struct SourceFile {
@@ -33,8 +33,13 @@ pub struct Project {
     by_path: HashMap<String, usize>,
     /// Name of a package of the workspace to its folder and its main file.
     packages: BTreeMap<String, (String, Option<String>)>,
-    /// Declarations of plain CSS classes, with their file.
-    pub css: HashMap<String, Vec<(usize, CssRule)>>,
+    /// What CSS files set for a class, with the file.
+    css: HashMap<String, Vec<(usize, CssRule)>>,
+    /// For every file, those that import it.
+    loaded_by: Vec<Vec<usize>>,
+    loads: Vec<Vec<usize>>,
+    /// For every CSS file, those that are on a page together with it: a bit for each file.
+    together: HashMap<usize, OnceLock<Vec<u64>>>,
     /// Where each value is used as an element.
     uses: HashMap<Named, Vec<(usize, Span)>>,
     /// Values made from another one, such as `const Card = withFocus(CardBase)`, by the other one.
@@ -58,7 +63,7 @@ fn is_source(name: &str) -> bool {
 }
 
 impl Project {
-    pub fn read(root: &Path, theme: &Theme) -> Result<Self> {
+    pub fn read(root: &Path, themes: &Themes) -> Result<Self> {
         let failed = |e: std::io::Error| PonteError::DesignSystem(format!("Cannot read {}: {e}", root.display()));
         let real_root = fs::canonicalize(root).map_err(failed)?;
         let mut project = Self::default();
@@ -92,35 +97,124 @@ impl Project {
             if project.files.len() == MAX_FILES {
                 break;
             }
-            project.add(path, src, theme);
+            project.add(path, src, themes);
         }
+        project.link();
         project.count_uses();
         Ok(project)
     }
 
     /// The same project with other text in some files.
-    pub fn with(&self, changed: &BTreeMap<usize, String>, theme: &Theme) -> Self {
+    pub fn with(&self, changed: &BTreeMap<usize, String>, themes: &Themes) -> Self {
         let mut project = Self { packages: self.packages.clone(), ..Self::default() };
         for (index, file) in self.files.iter().enumerate() {
             match changed.get(&index) {
-                Some(src) => project.add(file.path.clone(), src.clone(), theme),
-                None => project.add_file(file.clone(), theme),
+                Some(src) => project.add(file.path.clone(), src.clone(), themes),
+                None => project.add_file(file.clone(), themes),
             }
         }
+        project.link();
         project.count_uses();
         project
     }
 
-    fn add(&mut self, path: String, src: String, theme: &Theme) {
-        let source_type = SourceType::from_path(Path::new(&path)).unwrap_or_default();
-        let module = if path.ends_with(".css") { None } else { Module::parse(&src, source_type).map(Arc::new) };
-        self.add_file(SourceFile { path, src: src.into(), module }, theme);
+    /// Files that a change of some others can matter for: those which import them, and so on. All
+    /// files if a stylesheet is among them.
+    pub fn affected(&self, changed: impl Iterator<Item = usize> + Clone) -> HashSet<usize> {
+        if changed.clone().any(|file| self.files[file].path.ends_with(".css")) {
+            return (0..self.files.len()).collect();
+        }
+        self.importers(changed)
     }
 
-    fn add_file(&mut self, file: SourceFile, theme: &Theme) {
+    /// Some files with all that import them, directly or not.
+    fn importers(&self, files: impl Iterator<Item = usize>) -> HashSet<usize> {
+        let mut open: Vec<usize> = files.collect();
+        let mut all: HashSet<usize> = open.iter().copied().collect();
+        while let Some(file) = open.pop() {
+            open.extend(self.loaded_by[file].iter().copied().filter(|by| all.insert(*by)));
+        }
+        all
+    }
+
+    /// Finds out which file imports which.
+    fn link(&mut self) {
+        self.loaded_by = vec![Vec::new(); self.files.len()];
+        self.loads = self.loaded_by.clone();
+        for index in 0..self.files.len() {
+            let file = &self.files[index];
+            let loads = match &file.module {
+                Some(module) => module.loads.clone(),
+                None if file.path.ends_with(".css") => css_imports(&file.src),
+                None => Vec::new(),
+            };
+            for name in &loads {
+                let is_css = file.path.ends_with(".css");
+                let near = is_css.then(|| self.resolve(index, &format!("./{name}"))).flatten();
+                if let Some(loaded) = near.or_else(|| self.resolve(index, name)) {
+                    self.loaded_by[loaded].push(index);
+                    self.loads[index].push(loaded);
+                }
+            }
+        }
+        let with_rules: HashSet<usize> = self.css.values().flatten().map(|(file, _)| *file).collect();
+        self.together = with_rules.into_iter().map(|file| (file, OnceLock::new())).collect();
+    }
+
+    /// Whether a page that shows something of `file` also loads the stylesheet `css`.
+    fn is_with(&self, file: usize, css: usize) -> bool {
+        let Some(together) = self.together.get(&css) else {
+            return false;
+        };
+        let bits = together.get_or_init(|| {
+            // Nothing imports it, so it is not known where it counts.
+            if self.loaded_by[css].is_empty() {
+                return Vec::new();
+            }
+            let mut bits = vec![0u64; self.files.len().div_ceil(64)];
+            let mut open: Vec<usize> = self.importers(std::iter::once(css)).into_iter().collect();
+            while let Some(file) = open.pop() {
+                let (word, bit) = (&mut bits[file / 64], 1 << (file % 64));
+                if *word & bit == 0 {
+                    *word |= bit;
+                    open.extend(&self.loads[file]);
+                }
+            }
+            bits
+        });
+        bits.get(file / 64).is_some_and(|word| word >> (file % 64) & 1 == 1)
+    }
+
+    /// What CSS files set for a class on an element that is written in `file`, and whether the
+    /// stylesheet is known to be loaded there. Those of other pages are left out.
+    pub fn css_of(&self, file: usize, class: &str) -> Vec<(usize, &CssRule, bool)> {
+        let Some(rules) = self.css.get(class) else {
+            return Vec::new();
+        };
+        let all = rules.iter().map(|(css, rule)| (*css, rule, self.is_with(file, *css)));
+        let all: Vec<_> = all.collect();
+        let is_known = all.iter().any(|(.., is_loaded)| *is_loaded);
+        let is_orphan = |css: usize| self.loaded_by[css].is_empty();
+        all.into_iter().filter(|(css, _, is_loaded)| *is_loaded || !is_known || is_orphan(*css)).collect()
+    }
+
+    /// What CSS files that are loaded with `file` set for elements without naming a class.
+    pub fn css_without_class(&self, file: usize, names: &[String]) -> impl Iterator<Item = (usize, &CssRule)> {
+        let rules = names.iter().filter_map(|name| self.css.get(name)).flatten();
+        rules.filter(move |(css, _)| self.is_with(file, *css)).map(|(css, rule)| (*css, rule))
+    }
+
+    fn add(&mut self, path: String, src: String, themes: &Themes) {
+        let source_type = SourceType::from_path(Path::new(&path)).unwrap_or_default();
+        let module = if path.ends_with(".css") { None } else { Module::parse(&src, source_type).map(Arc::new) };
+        self.add_file(SourceFile { path, src: src.into(), module }, themes);
+    }
+
+    fn add_file(&mut self, file: SourceFile, themes: &Themes) {
         let index = self.files.len();
-        if file.path.ends_with(".css") {
-            for rule in css_rules(&file.src, theme) {
+        // The classes of a CSS module get other names.
+        if file.path.ends_with(".css") && !file.path.ends_with(".module.css") {
+            for rule in css_rules(&file.src, themes.of(&file.path)) {
                 self.css.entry(rule.class.clone()).or_default().push((index, rule));
             }
         }
@@ -167,6 +261,12 @@ impl Project {
             find_elements(value, &mut elements);
             !elements.is_empty()
         })
+    }
+
+    /// The range of the component that a place is in.
+    pub fn component_around(&self, file: usize, at: Span) -> Option<Span> {
+        let (_, name) = self.holder(file, at).filter(|_| self.is_in_component(file, at))?;
+        self.module(file)?.values.get(&name).map(|value| value.at)
     }
 
     /// The component that shows this place of the code in more than one place, how often it is used
@@ -313,20 +413,31 @@ impl Project {
 
     /// Follows an import. `None` if it leaves the project.
     pub fn follow(&self, from: usize, name: &str, taken: &Taken) -> Option<Found> {
-        self.follow_steps(from, name, taken, &mut 0)
+        self.follow_steps(from, name, taken, &mut HashSet::new())
     }
 
-    fn follow_steps(&self, from: usize, name: &str, taken: &Taken, steps: &mut usize) -> Option<Found> {
+    fn follow_steps(&self, from: usize, name: &str, taken: &Taken, seen: &mut HashSet<Named>) -> Option<Found> {
         let file = self.resolve(from, name)?;
         match taken {
             Taken::All => Some(Found::Module(file)),
-            Taken::Name(name) => self.export(file, name, steps),
+            Taken::Name(name) => self.export(file, name, seen),
         }
     }
 
     /// The file with the value that `name` stands for in `file`, and its name there.
     pub fn definition(&self, file: usize, name: &str) -> Option<(usize, String)> {
         let module = self.module(file)?;
+        // `<UI.Card>` with `import * as UI`.
+        if let Some((group, name)) = name.split_once('.') {
+            let (from, taken) = module.imports.get(group)?;
+            return match self.follow(file, from, taken)? {
+                Found::Module(module) => match self.exported(module, name)? {
+                    Found::Value(file, name) => Some((file, name)),
+                    Found::Module(_) => None,
+                },
+                Found::Value(..) => None,
+            };
+        }
         if module.values.contains_key(name) {
             return Some((file, name.to_string()));
         }
@@ -338,26 +449,28 @@ impl Project {
     }
 
     pub fn exported(&self, file: usize, name: &str) -> Option<Found> {
-        self.export(file, name, &mut 0)
+        self.export(file, name, &mut HashSet::new())
     }
 
-    fn export(&self, file: usize, name: &str, steps: &mut usize) -> Option<Found> {
-        *steps += 1;
-        let module = self.module(file).filter(|_| *steps < MAX_STEPS)?;
+    fn export(&self, file: usize, name: &str, seen: &mut HashSet<Named>) -> Option<Found> {
+        let module = self.module(file)?;
+        if seen.len() >= MAX_STEPS || !seen.insert((file, name.to_string())) {
+            return None;
+        }
         if let Some(local) = module.exports.get(name) {
             // An import can be exported again under its local name.
             return match module.imports.get(local) {
                 Some((from, taken)) if !module.values.contains_key(local) => {
-                    self.follow_steps(file, from, taken, steps)
+                    self.follow_steps(file, from, taken, seen)
                 }
                 _ => Some(Found::Value(file, local.clone())),
             };
         }
         if let Some((from, taken)) = module.passed_on.get(name) {
-            return self.follow_steps(file, from, taken, steps);
+            return self.follow_steps(file, from, taken, seen);
         }
-        let from_all = |from: &String| self.export(self.resolve(file, from)?, name, steps);
-        module.passes_all.iter().find_map(from_all)
+        let mut from_all = |from: &String| self.export(self.resolve(file, from)?, name, seen);
+        module.passes_all.iter().find_map(&mut from_all)
     }
 }
 
@@ -374,6 +487,7 @@ fn find_elements(expr: &Expr, found: &mut Vec<(String, Span)>) {
                     steps.extend(yes.iter().chain(no));
                 }
                 Step::Maybe(inner) => steps.extend(inner),
+                Step::Throw => {}
             }
             continue;
         }

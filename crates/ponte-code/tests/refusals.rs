@@ -1,0 +1,455 @@
+//! Code that looks as if a value could simply be replaced, but where that would do something else.
+
+mod project;
+
+use ponte_code::source::Value;
+use ponte_core::CornerRadii;
+use project::{column, new_lines, padding, planned, read, solid, Design};
+
+const PACKAGE: (&str, &str) = ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#);
+
+/// A page with two white texts, and a padding on all sides.
+fn page(space: f32) -> Design {
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0)).auto_layout = column(0.0, space);
+    design.text(1, "Welcome to the page", 16.0, "#FFFFFF");
+    design.text(1, "Another text here", 16.0, "#FFFFFF");
+    design
+}
+
+/// The code of that page, with these attributes on the element with the padding, and on the first text.
+fn code(root: &str, text: &str) -> String {
+    format!(
+        "import \"./page.css\";\nexport const Page = (props) => (\n  <main {root}>\n    <p {text}>Welcome to the page</p>\n    <p className=\"text-white\">Another text here</p>\n  </main>\n);\n"
+    )
+}
+
+/// What happens to the code for another padding.
+fn pad(name: &str, files: &[(&str, &str)], from: f32, to: f32) -> String {
+    // A file that is there twice counts as it is last.
+    let source = read(name, &[&[PACKAGE, ("src/page.css", "")], files].concat(), Vec::new());
+    planned(&source, &page(from), &[(1, Value::Padding)], |d| padding(d, 1, [to; 4])).0.join("; ")
+}
+
+/// What happens to the code for another color of the first text.
+fn color(name: &str, files: &[(&str, &str)], hex: &str) -> String {
+    // A file that is there twice counts as it is last.
+    let source = read(name, &[&[PACKAGE, ("src/page.css", "")], files].concat(), Vec::new());
+    planned(&source, &page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid(hex)]).0.join("; ")
+}
+
+/// For any reason.
+const UNCLEAR: &str = "no: ";
+const CANNOT_READ: &str = "no: the code also sets it in a way that Ponte cannot read, such as only in some windows";
+
+#[test]
+fn a_value_that_something_else_overrules_stays() {
+    let cases = [
+        ("className=\"p-4\"", "Page.jsx:3 p-4 -> p-6"),
+        ("className=\"p-4 hover:p-2 unknown-thing flex\"", "Page.jsx:3 p-4 -> p-6"),
+        ("className=\"p-4 md:p-6\"", CANNOT_READ),
+        ("className=\"p-4 lg:px-2\"", "no: something else in the code overrules this value"),
+        ("className=\"p-4 !p-2\"", "no: `!p-2` is written so that it overrules everything else"),
+        ("className=\"!p-4\"", "no: `!p-4` is written so that it overrules everything else"),
+        ("className=\"p-4 p-2\"", "no: more than one place could set it"),
+        ("className=\"p-4 px-[calc(1rem+2px)]\"", CANNOT_READ),
+        ("className=\"p-4 pl-[var(--missing)]\"", CANNOT_READ),
+        ("className=\"p-4\" style={{ padding: props.pad }}", CANNOT_READ),
+        ("className=\"p-4\" style={{ paddingLeft: `${props.pad}px` }}", CANNOT_READ),
+        ("className=\"p-4\" style={{ padding: \"calc(1rem + 2px)\" }}", CANNOT_READ),
+        ("className=\"p-4\" style={{ padding: 16, ...props.style }}", CANNOT_READ),
+        // Whoever uses the component may always add something.
+        ("className=\"p-4\" style={props.style}", "Page.jsx:3 p-4 -> p-6"),
+        ("className={`p-4 ${props.className}`}", "Page.jsx:3 p-4 -> p-6"),
+        ("className={`p-4 ${props.isWide ? \"px-8\" : \"\"}`}", "Page.jsx:3 p-4 -> p-6"),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (root, expected)) in cases.into_iter().enumerate() {
+        let found = pad(&format!("overruled-{i}"), &[("src/Page.jsx", &code(root, "className=\"text-white\""))], 16.0, 24.0);
+        if found != expected {
+            wrong.push(format!("{root}: {found}"));
+        }
+        println!("{root}: {found}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // One of two states is what the design shows. That is said.
+    let page = code("className={props.isWide ? \"p-4\" : \"p-8\"}", "className=\"text-white\"");
+    let source = read("states", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &page)], Vec::new());
+    let (lines, plan) = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
+    assert_eq!(lines, ["Page.jsx:3 p-4 -> p-6"]);
+    assert!(plan.changes[0].is_conditional);
+}
+
+#[test]
+fn colors_of_a_text_that_can_look_different_stay() {
+    let theme = r##"module.exports = { theme: { extend: { colors: { "white-30": "rgba(255, 255, 255, 0.3)", "white-60": "rgba(255, 255, 255, 0.6)" } } } };"##;
+    let own = "Page.jsx:4 text-white -> text-white-30";
+    for (i, (css, expected)) in [
+        ("p { color: red }", own), (".page p { color: red }", UNCLEAR), ("#app p { color: red }", UNCLEAR), (".page h1 { color: red }", own),
+        ("p { color: red !important }", UNCLEAR), (".page p:hover { color: red }", own), (".page { p { color: red } }", UNCLEAR),
+        // The text would inherit it, but has its own.
+        (".page main { color: red }", own), ("main { color: red !important }", own),
+    ].into_iter().enumerate() {
+        let page = code("className=\"p-4\"", "className=\"text-white\"");
+        let files = [("tailwind.config.js", theme), ("src/page.css", css), ("src/Page.jsx", &page)];
+        let found = color(&format!("tags-{i}"), &files, "#FFFFFF4D");
+        assert!(found.starts_with(expected), "{css}: {found}");
+    }
+    let cases = [
+        ("className=\"text-white\"", "#FFFFFF4D", "Page.jsx:4 text-white -> text-white-30"),
+        // The element is only transparent sometimes.
+        ("className={`text-white ${props.isOff ? \"opacity-50\" : \"\"}`}", "#FFFFFF4D", "Page.jsx:4 text-white -> text-white-30"),
+        ("className=\"text-white opacity-50\"", "#FFFFFF4D", "Page.jsx:4 text-white -> text-white-60"),
+        ("className={`text-white ${props.isOff ? \"text-opacity-50\" : \"\"}`}", "#000000", UNCLEAR),
+        ("className={twMerge(\"text-white\", \"text-black\")}", "#FFFFFF4D", UNCLEAR),
+        ("className={clsx(\"text-white\", props.isOff && \"text-black\")}", "#FFFFFF4D", "Page.jsx:4 text-white -> text-white-30"),
+        ("className={cx({ \"text-white\": true, \"text-black\": props.isOff })}", "#FFFFFF4D", "Page.jsx:4 text-white -> text-white-30"),
+        ("className=\"text-white dark:text-black\"", "#FFFFFF4D", UNCLEAR),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (text, hex, expected)) in cases.into_iter().enumerate() {
+        let files = [("tailwind.config.js", theme), ("src/Page.jsx", &code("className=\"p-4\"", text))];
+        let found = color(&format!("looks-{i}"), &files, hex);
+        if !found.starts_with(expected) || (expected != UNCLEAR && found != expected) {
+            wrong.push(format!("{text}: {found}"));
+        }
+        println!("{text}: {found}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn values_that_others_use_too_stay() {
+    let page = code("className=\"p-4\"", "className={tone}");
+    let with = |import: &str| format!("{import}\n{page}");
+    let theme = r##"module.exports = { theme: { extend: { colors: { ink: "#112233" } } } };"##;
+    let config = ("tailwind.config.js", theme);
+    // Two files import the same text.
+    let shared = [
+        config,
+        ("src/tone.js", "export const tone = \"text-white\";\n"),
+        ("src/Page.jsx", &with("import { tone } from \"./tone\";")),
+        ("src/Other.jsx", "import { tone } from \"./tone\";\nexport const Other = () => <aside className={tone}>Something else</aside>;\n"),
+    ];
+    assert_eq!(color("shared-1", &shared, "#112233"), "no: it would also change the text color of Other");
+    assert_eq!(color("shared-2", &shared[..3], "#112233"), "tone.js:1 text-white -> text-ink");
+    // Twice in the same component.
+    let twice = page.replace("<p className=\"text-white\">", "<p className={tone}>");
+    let own = [config, ("src/Page.jsx", &format!("const tone = \"text-white\";\n{twice}"))];
+    assert_eq!(color("shared-3", &own, "#112233"), "no: it would also change the text color of Page");
+
+    // One option sets the padding, and in another table a shadow, a border and capital letters.
+    let box_file = r#"const pads = { a: "p-4", b: "p-6" };
+const looks = { a: "shadow-sm", b: "LOOK" };
+export const Box = ({ size = "a", children }) => <section className={`${pads[size]} ${looks[size]}`}>{children}</section>;
+"#;
+    let page = "import { Box } from \"./Box\";\nexport const Page = () => <Box><p className=\"text-white\">Welcome to the page</p><p className=\"text-white\">Another text here</p></Box>;\n";
+    for (i, look) in ["shadow-lg", "shadow-sm border-2", "shadow-sm uppercase", "shadow-sm md:flex", "shadow-sm custom"].iter().enumerate() {
+        let files = [("src/Box.jsx", &*box_file.replace("LOOK", look)), ("src/Page.jsx", page)];
+        assert_eq!(pad(&format!("mates-{i}"), &files, 16.0, 24.0), "no: it would also change the look of Page", "{look}");
+    }
+    let files = [("src/Box.jsx", &*box_file.replace("LOOK", "shadow-sm")), ("src/Page.jsx", page)];
+    assert_eq!(pad("mates", &files, 16.0, 24.0), "Page.jsx:2 `a` by default -> size=\"b\"");
+    // It also sets something that is not a style.
+    let other = box_file.replace("LOOK", "shadow-sm").replace("<section ", "<section aria-label={size} ");
+    let files = [("src/Box.jsx", &*other), ("src/Page.jsx", page)];
+    assert_eq!(pad("mates-other", &files, 16.0, 24.0), "no: it would also change the behaviour of Page");
+}
+
+#[test]
+fn styles_of_other_packages_are_not_those_of_a_component() {
+    let page = "import \"./page.css\";\nexport const Page = () => <main className=\"card\"><p>Welcome to the page</p><p>Another text here</p></main>;\n";
+    let css = ".card { padding: 16px; }";
+    let run = |name: &str, more: &[(&str, &str)]| pad(name, &[&[("src/Page.jsx", page)], more].concat(), 16.0, 24.0);
+    assert_eq!(run("css-own", &[("src/page.css", css)]), "page.css:1 16px -> 24px");
+    // The same name in a file that only another page loads.
+    let own = ("src/page.css", css);
+    let other = ("other/src/Other.jsx", "import \"./other.css\";\nexport const Other = () => <p className=\"card\">Other</p>;\n");
+    let its = ("other/src/other.css", ".card { padding: 16px; }");
+    assert_eq!(run("css-other", &[own, other, its]), "page.css:1 16px -> 24px");
+    // One that nothing loads could come from a page outside the code.
+    for (name, files) in [("css-page", &[own, its][..]), ("css-page-only", &[its]), ("css-lost", &[other, its])] {
+        assert!(run(name, files).starts_with("no: "), "{name}: {}", run(name, files));
+    }
+    assert!(run("css-module", &[("src/page.module.css", css)]).starts_with("no: nothing sets this in the code"));
+    // The one that counts is changed.
+    assert_eq!(run("css-wins", &[("src/page.css", &format!("{css}\n.card {{ padding: 8px !important }}"))]), "page.css:2 8px -> 24px");
+    assert_eq!(run("css-later", &[("src/page.css", &format!("{css}\n.card {{ padding: 8px }}"))]), "page.css:2 8px -> 24px");
+    // A class wins over these.
+    for (i, more) in ["main { padding: 8px }", "* { padding: 0 }", "p { padding: 8px !important }", "#app p { padding: 8px }"].iter().enumerate() {
+        let found = run(&format!("css-less-{i}"), &[("src/page.css", &format!("{css}\n{more}"))]);
+        assert_eq!(found, "page.css:1 16px -> 24px", "{more}");
+    }
+    // Something more special, or only for some screens.
+    for (i, more) in [
+        "main .card { padding: 8px; }", ".card.card { padding: 8px }", "@media (min-width: 9px) { .card { padding: 8px } }",
+        ".card { padding: calc(1px + 2px) }", "main { padding: 8px !important }",
+        ".page main { padding: 8px }", "#app main { padding: 8px }", "* { padding: 0 !important }", ".list > .card { padding: 8px }", ".card:not(.x) { padding: 8px }",
+    ].iter().enumerate() {
+        let found = run(&format!("css-more-{i}"), &[("src/page.css", &format!("{css}\n{more}"))]);
+        println!("{more}: {found}");
+        assert!(found.starts_with("no: "), "{more}: {found}");
+    }
+}
+
+#[test]
+fn the_design_system_is_the_one_of_the_file() {
+    let page = code("className=\"p-4\"", "className=\"text-white\"");
+    let package = |version: &str| format!(r#"{{"name":"demo","devDependencies":{{"tailwindcss":"{version}"}}}}"#);
+    let text = |name: &str, version: &str, hex: &str| {
+        color(name, &[("package.json", &*package(version)), ("src/Page.jsx", &page)], hex)
+    };
+    assert_eq!(text("v2", "2.2.16", "#10B981"), "Page.jsx:4 text-white -> text-green-500");
+    assert_eq!(text("v3", "3.4.1", "#10B981"), "Page.jsx:4 text-white -> text-emerald-500");
+    assert_eq!(text("v3-range", "^3.4.1", "#22C55E"), "Page.jsx:4 text-white -> text-green-500");
+    assert_eq!(text("v3-alias", "npm:tailwindcss@3.4.1", "#10B981"), "Page.jsx:4 text-white -> text-emerald-500");
+    for (name, version) in [("v4", "4.1.0"), ("v-any", "*"), ("v1", "1.9.6")] {
+        assert!(text(name, version, "#10B981").starts_with("no: "), "{version}: {}", text(name, version, "#10B981"));
+    }
+
+    // Two packages with an own theme each, and one that takes most of it from elsewhere.
+    let config = |steps: &str| format!("module.exports = {{ theme: {{ spacing: {{ {steps} }} }} }};");
+    let (a, b) = (config("4: \"16px\", 6: \"24px\""), config("4: \"16px\", 9: \"24px\""));
+    let two = [("a/package.json", PACKAGE.1), ("a/tailwind.config.js", &*a), ("b/package.json", PACKAGE.1), ("b/tailwind.config.js", &*b)];
+    for (folder, expected) in [("a", "Page.jsx:3 p-4 -> p-6"), ("b", "Page.jsx:3 p-4 -> p-9")] {
+        let own = ["Page.jsx", "page.css"].map(|file| format!("{folder}/src/{file}"));
+        let files = [&two[..], &[(&*own[0], &*page), (&*own[1], "")]].concat();
+        assert_eq!(pad(&format!("theme-{folder}"), &files, 16.0, 24.0), expected);
+    }
+    let preset = "module.exports = { presets: [require(\"elsewhere\")] };";
+    let found = pad("preset", &[("tailwind.config.js", preset), ("src/Page.jsx", &page)], 16.0, 24.0);
+    assert!(found.starts_with("no: "), "{found}");
+}
+
+#[test]
+fn the_size_of_a_rem_is_the_one_of_the_page() {
+    let page = code("className=\"p-4\"", "className=\"text-white\"");
+    let run = |name: &str, css: &str, from: f32, to: f32| pad(name, &[("src/page.css", css), ("src/Page.jsx", &page)], from, to);
+    for (i, css) in ["html { font-size: 62.5%; }", "html { font: 62.5%/1.5 sans-serif; }", ":root { font: normal 10px Arial }"].iter().enumerate() {
+        assert_eq!(run(&format!("rem-{i}"), css, 10.0, 20.0), "Page.jsx:3 p-4 -> p-8", "{css}");
+    }
+    let found = run("rem-unclear", "html { font-size: calc(10px + 1vw); }", 16.0, 24.0);
+    assert!(found.starts_with("no: "), "{found}");
+    // Tailwind 4 has one variable for all steps.
+    let v4 = ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"4.1.0"}}"#);
+    let css = "@import \"tailwindcss\";\n@theme { --spacing: 5px; }";
+    let files = [v4, ("src/page.css", css), ("src/Page.jsx", &page)];
+    assert_eq!(pad("spacing", &files, 20.0, 30.0), "Page.jsx:3 p-4 -> p-6");
+}
+
+/// A text of the design that has other words than any in the code.
+#[test]
+fn other_texts_are_only_the_same_if_nothing_else_fits() {
+    let run = |name: &str, body: &str| {
+        let page = format!("export const Page = ({{ error, items }}) => (\n<main className=\"p-4\">\n<h1 className=\"text-xl\">Welcome to the page</h1>\n{body}\n<p className=\"text-sm\">All rights reserved</p>\n</main>\n);\n");
+        let source = read(name, &[PACKAGE, ("src/Page.jsx", &page)], Vec::new());
+        let mut design = Design(Vec::new());
+        design.add(None, "FRAME", "Page", (400.0, 300.0)).auto_layout = column(0.0, 16.0);
+        design.text(1, "Welcome to the page", 20.0, "#FFFFFF");
+        design.text(1, "New: weekly report", 16.0, "#FFFFFF");
+        design.text(1, "All rights reserved", 14.0, "#FFFFFF");
+        planned(&source, &design, &[(3, Value::Text)], |_| ()).0.join("; ")
+    };
+    assert_eq!(run("words-one", "<p>Old: monthly report</p>"), "Page.jsx:4 Old: monthly report -> New: weekly report");
+    for (i, body) in [
+        "{error && <p>Something went wrong</p>}",
+        "{error ? <p>Something went wrong</p> : null}",
+        "{items.map((item) => <p>Something went wrong</p>)}",
+        "<button>Delete account</button>",
+        "<a href=\"/\">Delete account</a>",
+        "<label>Delete account</label>",
+        "<p className=\"sr-only\">Only for readers</p>",
+        "<p className=\"hidden\">Only for readers</p>",
+        "<div className=\"opacity-0\"><p>Only for readers</p></div>",
+        "<p>One line</p><p>Two lines</p>",
+        "<p className=\"text-xs\">Much smaller</p>",
+        "<p>Hello {items.length}</p>",
+    ].iter().enumerate() {
+        let found = run(&format!("words-{i}"), body);
+        assert!(found.starts_with("no: "), "{body}: {found}");
+    }
+}
+
+#[test]
+fn texts_with_characters_that_nobody_sees_are_not_written() {
+    let source = read("unseen", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &code("className=\"p-4\"", ""))], Vec::new());
+    for hidden in ['\u{1b}', '\u{7f}', '\u{200b}', '\u{202e}', '\u{2066}', '\u{feff}', '\u{e0041}', '\0'] {
+        let words = format!("Welcome{hidden} back");
+        let (lines, plan) = planned(&source, &page(16.0), &[(2, Value::Text)], |d| d.0[1].text = Some(words));
+        assert_eq!(lines, ["no: it has characters that cannot be seen"], "{hidden:?}");
+        assert!(plan.files.is_empty());
+    }
+    let (_, plan) = planned(&source, &page(16.0), &[(2, Value::Text)], |d| d.0[1].text = Some("Olá, coração 👋".into()));
+    assert_eq!(new_lines(&plan, "Page.jsx"), ["<p >Olá, coração 👋</p>"]);
+}
+
+#[test]
+fn code_that_changes_its_own_values_is_not_guessed() {
+    let page = |before: &str, root: &str| {
+        format!("{before}\nexport const Page = (props) => {{\n  return <main className={root}><p>Welcome to the page</p><p>Another text here</p></main>;\n}};\n")
+    };
+    for (i, (before, root)) in [
+        ("let pad = \"p-4\";\nif (window.isWide) pad = \"p-8\";", "{pad}"),
+        ("const pads = { a: \"p-4\" };\npads.a = window.pad;", "{pads.a}"),
+        ("const pads = { a: \"p-4\" };\nObject.assign(pads, window.pads);", "{pads.a}"),
+    ].iter().enumerate() {
+        let found = pad(&format!("changed-{i}"), &[("src/Page.jsx", &page(before, root))], 16.0, 24.0);
+        assert!(found.starts_with("no: "), "{before}: {found}");
+    }
+    // One of several values is what the design shows. That is said.
+    for (i, (before, root)) in [
+        ("const pads = { a: \"p-4\", ...window.pads };", "{pads.a}"),
+        ("const pick = (x) => { switch (x) { case 1: return \"p-4\"; default: return \"p-8\"; } };", "{pick(props.x)}"),
+        ("const pick = (x) => { switch (x) { case 1: case 2: return \"p-4\"; } return \"p-8\"; };", "{pick(props.x)}"),
+    ].iter().enumerate() {
+        let files = [PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &page(before, root))];
+        let source = read(&format!("changed-one-{i}"), &files, Vec::new());
+        let (lines, plan) = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
+        assert_eq!(lines, ["Page.jsx:1 p-4 -> p-6"], "{before}");
+        assert!(plan.changes[0].is_conditional, "{before}");
+    }
+}
+
+#[test]
+fn sides_without_a_padding_count() {
+    let page = code("className=\"p-4 pt-0\"", "className=\"text-white\"");
+    let source = read("zero", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &page)], Vec::new());
+    let mut design = page_with([0.0, 16.0, 16.0, 16.0]);
+    let sides = |d: &Design, sides| planned(&source, d, &[(1, Value::Padding)], |d| padding(d, 1, sides)).0.join("; ");
+    assert_eq!(sides(&design, [0.0, 16.0, 16.0, 16.0]), "same: Padding");
+    let found = sides(&design, [16.0; 4]);
+    assert!(found.contains("pt-0 -> pt-4") || found.starts_with("no: "), "{found}");
+    // The corners as well.
+    design.0[0].corner_radii = CornerRadii::uniform(8.0);
+    let found = planned(&source, &design, &[(1, Value::CornerRadius)], |_| ()).0.join("; ");
+    assert!(found.starts_with("no: "), "{found}");
+}
+
+fn page_with(sides: [f32; 4]) -> Design {
+    let mut design = page(16.0);
+    padding(&mut design, 1, sides);
+    design
+}
+
+#[test]
+fn each_refusal_says_why() {
+    let tables = |body: &str| format!("const pads = {{ a: \"p-4\", b: \"p-6\" }};\nconst Box = ({{ size = \"a\", children }}) => (\n  {body}\n);\nexport const Page = () => <Box><p>Welcome to the page</p><p>Another text here</p></Box>;\n");
+    // The option also decides about something else.
+    for (i, (body, why)) in [
+        ("<main className={pads[size]}>{children}</main>", "Page.jsx:5 `a` by default -> size=\"b\""),
+        ("<main className={pads[size]}>{size === \"a\" && <hr />}{children}</main>", "no: it would also change what else Page shows"),
+        ("<main className={pads[size]}><i>{size}</i>{children}</main>", "no: it would also change the text of Page"),
+        ("<main className={pads[size]} title={size}>{children}</main>", "no: it would also change the behaviour of Page"),
+        ("<main className={pads[size]}>{children}<hr className={pads[size]} /></main>", "no: it would also change the padding top of Page"),
+    ].into_iter().enumerate() {
+        let found = pad(&format!("why-{i}"), &[("src/Page.jsx", &tables(body))], 16.0, 24.0);
+        assert_eq!(found, why, "{body}");
+    }
+    let plain = code("className=\"p-4\"", "className=\"text-white\"");
+    let run = |name: &str, page: &str, value: Value, edit: &dyn Fn(&mut Design)| {
+        let source = read(name, &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", page)], Vec::new());
+        let layer = if matches!(value, Value::Text | Value::TextColor) { 2 } else { 1 };
+        planned(&source, &page_with([16.0; 4]), &[(layer, value)], edit).0.join("; ")
+    };
+    let say = |words: &'static str| move |d: &mut Design| d.0[1].text = Some(words.into());
+    for (i, (page, words, why)) in [
+        (&*plain, "", "no: an empty text cannot be written"),
+        (&*plain, "Welcome\nback", "no: it has more than one line"),
+        (&*plain, "Welcome &amp; hello", "no: it has characters with a meaning of their own in code"),
+        (&*plain, "Welcome {you}", "no: `Welcome {you}` has characters with a meaning of their own in code"),
+        (&*plain, "WELCOME  to the page", "same: Text"),
+        (&*plain.replace("Welcome to the page", "{\"Welcome\\u0020to the page\"}"), "Hello", "no: it is written in another form in the code"),
+    ].into_iter().enumerate() {
+        assert_eq!(run(&format!("words-why-{i}"), page, Value::Text, &say(words)), why, "{words}");
+    }
+    let calculated = "no: it is calculated or loaded while the page runs";
+    let open = code("className={props.look}", "className=\"text-white\"");
+    assert_eq!(run("why-open", &open, Value::Padding, &|d| padding(d, 1, [24.0; 4])), calculated);
+    let closed = code("", "className=\"text-white\"");
+    let nothing = "no: nothing sets this in the code, see src/Page.jsx:3";
+    assert_eq!(run("why-none", &closed, Value::Padding, &|d| padding(d, 1, [24.0; 4])), nothing);
+    let gradient = |d: &mut Design| d.0[1].fills = vec![solid("#FFFFFF"), solid("#112233")];
+    assert_eq!(run("why-fills", &plain, Value::TextColor, &gradient), "no: it is a gradient, a picture or several fills");
+    let sizes = code("className=\"p-4 space-y-2\"", "className=\"text-white\"");
+    let source = read("why-gap", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &sizes)], Vec::new());
+    let mut design = page(16.0);
+    design.0[0].auto_layout = column(8.0, 16.0);
+    let (lines, _) = planned(&source, &design, &[(1, Value::Spacing)], |d| d.0[0].auto_layout = column(16.0, 16.0));
+    assert_eq!(lines, ["no: only texts, colours, corners and padding can be written so far"]);
+}
+
+#[test]
+fn an_opacity_from_a_table_and_two_wishes_for_one_place_are_refused() {
+    let page = "const looks = { a: \"text-opacity-50\", b: \"text-opacity-75\" };\nconst Words = ({ look = \"a\", children }) => <p className={`text-white ${looks[look]}`}>{children}</p>;\nexport const Page = () => <main className=\"p-4\"><Words>Welcome to the page</Words><p className=\"text-white\">Another text here</p></main>;\n";
+    let source = read("table-opacity", &[PACKAGE, ("src/Page.jsx", page)], Vec::new());
+    let mut design = self::page(16.0);
+    design.0[1].fills = vec![solid("#FFFFFF80")];
+    let (lines, _) = planned(&source, &design, &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#FFFFFFBF")]);
+    assert_eq!(lines, ["no: its opacity is not a plain class"]);
+
+    // Both texts are the same element of the code.
+    let page = "export const Page = ({ items }) => <main className=\"p-4\">{items.map((item) => <p className=\"text-white\">{item.name}</p>)}<h1>Welcome to the page</h1><h2>Another text here</h2></main>;\n";
+    let source = read("two-wishes", &[PACKAGE, ("src/Page.jsx", page)], Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0)).auto_layout = column(0.0, 16.0);
+    for words in ["Monday", "Tuesday", "Welcome to the page", "Another text here"] {
+        design.text(1, words, 16.0, "#FFFFFF");
+    }
+    let (lines, _) = planned(&source, &design, &[(2, Value::TextColor), (3, Value::TextColor)], |d| {
+        d.0[1].fills = vec![solid("#000000")];
+        d.0[2].fills = vec![solid("#EF4444")];
+    });
+    assert_eq!(lines, ["Page.jsx:1 text-white -> text-black", "no: another layer wants a different value at the same place of the code"]);
+}
+
+#[test]
+fn few_common_words_do_not_make_a_component() {
+    let page = "export const Dialog = () => <div className=\"p-4\"><p className=\"text-white\">OK</p></div>;\n";
+    let source = read("few", &[PACKAGE, ("src/Dialog.jsx", page)], Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Something", (400.0, 300.0)).auto_layout = column(0.0, 16.0);
+    design.text(1, "OK", 16.0, "#FFFFFF");
+    let (lines, _) = planned(&source, &design, &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4]));
+    assert_eq!(lines, ["no: no component in the code shows this part of the design"]);
+}
+
+#[test]
+fn similar_looks_alone_do_not_say_which_element_it_is() {
+    // In the design the first text has other words, and nothing next to it is in the code either.
+    let find = |name: &str, body: &str, words: &[&str]| {
+        let page = format!("export const Page = ({{ title }}) => <main className=\"p-4\">{body}</main>;\n");
+        let source = read(name, &[PACKAGE, ("src/Page.jsx", &page)], Vec::new());
+        let mut design = Design(Vec::new());
+        design.add(None, "FRAME", "Page", (400.0, 300.0)).auto_layout = column(0.0, 16.0);
+        words.iter().for_each(|words| { design.text(1, words, 16.0, "#FFFFFF"); });
+        planned(&source, &design, &[(2, Value::Text)], |d| d.0[1].text = Some("Changed".into())).0.join("; ")
+    };
+    let element = "no: the component is known, but not which of its elements this is";
+    let calculated = "no: it is calculated or loaded while the page runs";
+    let rest = "<p>Welcome to the page</p>";
+    assert_eq!(find("near-1", &format!("<p>First of all</p>{rest}"), &["Something", "Welcome to the page"]), "Page.jsx:1 First of all -> Changed");
+    // A text that is loaded can say anything, but not in another size.
+    assert_eq!(find("near-2", &format!("<p className=\"text-base\">{{title}}</p>{rest}"), &["Something", "Welcome to the page"]), calculated);
+    assert_eq!(find("near-3", &format!("<p className=\"text-4xl\">{{title}}</p>{rest}"), &["Something", "Welcome to the page"]), element);
+    // Scripts and styles show nothing.
+    assert_eq!(find("near-4", &format!("<style>First of all</style>{rest}"), &["Something", "Welcome to the page"]), element);
+    // Numbers and single letters are everywhere.
+    let few = "no: no component in the code shows this part of the design";
+    assert_eq!(find("near-5", "<p>1</p><p>22</p><p>AB</p>", &["1", "22", "AB"]), few);
+}
+
+#[test]
+fn a_class_of_a_shared_text_and_large_files_are_known() {
+    // The same text goes into two templates, so one of its classes is not where the text starts.
+    let page = "const both = \"text-white p-4\";\nexport const Page = () => <main className={both}><p>Welcome to the page</p><p>Another text here</p></main>;\n";
+    assert_eq!(pad("inner-class", &[("src/Page.jsx", page)], 16.0, 24.0), "Page.jsx:1 p-4 -> p-6");
+    // Half of a class comes from somewhere else.
+    let page = "const step = \"4\";\nexport const Page = () => <main className={`p-${step}`}><p>Welcome to the page</p><p>Another text here</p></main>;\n";
+    let found = pad("half-class", &[("src/Page.jsx", page)], 16.0, 24.0);
+    assert!(found.starts_with("no: "), "{found}");
+    // Files that no person wrote are not read.
+    let page = code("className=\"p-4\"", "className=\"text-white\"");
+    let large = format!("{page}// {}\n", "x".repeat(2 * 1024 * 1024));
+    assert_eq!(pad("large", &[("src/Page.jsx", &large)], 16.0, 24.0), "no: no component in the code shows this part of the design");
+}

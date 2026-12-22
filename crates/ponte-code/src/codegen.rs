@@ -477,7 +477,7 @@ mod tests {
             root_scale: vec![(1920, 24.0), (3840, 48.0)],
             modes: vec!["dark".into()],
             picture_backdrop: Some("#ffffff".into()),
-            tailwind: None,
+            ..PlatformRules::default()
         };
         let mut node = DesignNode::empty(Guid::new(1, 1), "FRAME");
         node.width = 240.0;
@@ -509,7 +509,7 @@ mod tests {
         assert!(sn.tailwind.contains("w-[13px]"), "{}", sn.tailwind);
 
         ws.platform.tailwind =
-            Some(TailwindRules { arbitrary_values: false, replaced: Default::default() });
+            Some(TailwindRules::default());
         let sn = generate_node_snippets(&node, &|_| None, None, &ws);
         assert_eq!(sn.tailwind, "h-12");
         assert!(sn.css.contains("width: 13px;"), "{}", sn.css);

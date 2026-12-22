@@ -895,19 +895,45 @@ pub enum CssBaseline {
 }
 
 /// What the project's Tailwind generates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailwindRules {
     /// Whether classes such as `w-[13px]` work: Tailwind 3 and later, or 2 in JIT mode.
     pub arbitrary_values: bool,
     /// Sections of the theme that the project replaces, so Tailwind's own steps do not exist.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub replaced: BTreeSet<String>,
+    /// The lowest major version in use. `None` if it cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<TailwindConfig>,
+}
+
+/// One `tailwind.config.js` of a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailwindConfig {
+    /// Relative to the repository, with `/`.
+    pub path: String,
+    pub version: Option<u32>,
+    pub is_jit: bool,
+    /// Other configurations that it takes everything from, as paths without an extension.
+    pub based_on: Vec<String>,
+    /// Sections and steps such as `colors` or `colors.gray` that Tailwind's own theme no longer
+    /// decides.
+    pub replaced: BTreeSet<String>,
+    /// It is built on something that cannot be read, such as a preset of a package.
+    pub is_unclear: bool,
+    /// Its classes have other names, such as with a prefix, or other effects.
+    pub is_unusual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformRules {
     pub css_baseline: CssBaseline,
     pub root_font_size: f32,
+    /// The project sets the size of a rem in a way that cannot be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_is_unclear: bool,
     pub dimension_unit: String,
     /// Breakpoint scaling pairs `(min_width_px, root_font_size_px)`.
     pub root_scale: Vec<(u32, f32)>,
@@ -924,6 +950,7 @@ impl Default for PlatformRules {
         Self {
             css_baseline: CssBaseline::Modern,
             root_font_size: 16.0,
+            root_is_unclear: false,
             dimension_unit: "px".to_string(),
             root_scale: Vec::new(),
             modes: vec!["default".to_string()],

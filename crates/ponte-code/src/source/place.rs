@@ -4,15 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ponte_core::{AutoLayoutDirection, DesignNode, Guid, Result, TextSizing};
 use serde::Serialize;
 
-use super::classes::{color_name, Property, Setting, Theme};
+use super::classes::{color_name, Property, Setting, Theme, Themes};
 use super::eval::{Eval, Place, Text};
 use super::fit::{fit, plain_fill, plain_text, Layers};
-use super::parts::{Builder, Kind, Parts, Set, Shape};
+use super::parts::{is_same, opacity_of, Builder, Kind, Parts, Set, Shape};
 use super::project::Project;
 use crate::box_model::NodeLookup;
 use crate::code_connect::normalize_component_key;
@@ -108,6 +108,8 @@ pub enum Refusal {
     Follows,
     /// Gradients, pictures and several fills.
     NotPlain,
+    /// The code also sets it in a way that is not known.
+    Unclear,
 }
 
 impl Refusal {
@@ -119,6 +121,7 @@ impl Refusal {
             Refusal::Ambiguous => "more than one place could set it",
             Refusal::Follows => "the code lets it follow from its content or the space around it",
             Refusal::NotPlain => "it is a gradient, a picture or several fills",
+            Refusal::Unclear => "the code also sets it in a way that Ponte cannot read, such as only in some windows",
         }
     }
 }
@@ -156,6 +159,8 @@ pub(super) struct Hit {
     pub spot: Spot,
     /// Set on an element around the layer, so that others have it too.
     pub is_inherited: bool,
+    /// The value is there, but something unknown may overrule it.
+    pub is_unclear: bool,
 }
 
 /// Which component shows a part of the design.
@@ -180,13 +185,13 @@ pub struct Places {
 pub(super) struct Component {
     pub name: String,
     pub file: usize,
-    pub parts: Parts,
+    pub parts: Arc<Parts>,
 }
 
 /// The components of a project, read once.
 pub struct Source {
     pub(super) project: Project,
-    pub(super) theme: Theme,
+    pub(super) themes: Themes,
     pub(super) components: Vec<Component>,
     /// Text that is written in the code, and components that others use, to the ones with it.
     by_text: HashMap<String, BTreeSet<usize>>,
@@ -213,14 +218,14 @@ fn with_stack<R: Send>(work: impl FnOnce() -> R + Send) -> Result<R> {
 impl Source {
     /// Reads the source files in `root`. Nothing is written.
     pub fn read(root: &Path, ws: &DesignSystemWorkspace) -> Result<Self> {
-        let theme = Theme::new(ws);
-        let project = Project::read(root, &theme)?;
+        let themes = Themes::new(ws);
+        let project = Project::read(root, &themes)?;
         let rules = ws.code_connect.rules.iter().map(|r| (&r.figma_component, &r.code_component));
         let links = rules.chain(&ws.code_connect.aliases);
         let links = links.map(|(a, b)| (normalize_component_key(a), normalize_component_key(b))).collect();
-        let components = with_stack(|| components(&project, &theme))?;
+        let components = with_stack(|| components(&project, &themes, |_| None))?;
         let mut source =
-            Self { project, theme, components, by_text: HashMap::new(), by_name: HashMap::new(), links };
+            Self { project, themes, components, by_text: HashMap::new(), by_name: HashMap::new(), links };
         for (i, component) in source.components.iter().enumerate() {
             source.by_name.entry(normalize_component_key(&component.name)).or_default().insert(i);
             for part in &component.parts.parts {
@@ -240,11 +245,25 @@ impl Source {
     }
 
     /// The same project with other text in some files. It is only good for looking at its components.
+    /// Those that have nothing to do with these files are shared with this one.
     pub(super) fn with(&self, changed: &BTreeMap<usize, String>) -> Result<Self> {
-        let project = self.project.with(changed, &self.theme);
-        let components = with_stack(|| components(&project, &self.theme))?;
+        let project = self.project.with(changed, &self.themes);
+        // An import can also be new.
+        let mut affected = self.project.affected(changed.keys().copied());
+        affected.extend(project.affected(changed.keys().copied()));
+        let mut known: BTreeMap<usize, Vec<&Component>> = BTreeMap::new();
+        for component in self.components.iter().filter(|c| !affected.contains(&c.file)) {
+            known.entry(component.file).or_default().push(component);
+        }
+        let same = |file: usize| (!affected.contains(&file)).then(|| known.get(&file).cloned().unwrap_or_default());
+        let components = with_stack(|| components(&project, &self.themes, same))?;
         let (by_text, by_name, links) = Default::default();
-        Ok(Self { project, theme: self.theme.clone(), components, by_text, by_name, links })
+        Ok(Self { project, themes: self.themes.clone(), components, by_text, by_name, links })
+    }
+
+    /// The classes at a place of the code.
+    pub(super) fn theme_at(&self, file: usize) -> &Theme {
+        self.themes.of(&self.project.files[file].path)
     }
 
     pub fn components(&self) -> usize {
@@ -262,7 +281,8 @@ impl Source {
             layers.add(root, None, get, &self.links, 0);
         }
         let mut found = keep_tightest(self.fits(&layers)?, &layers);
-        found.sort_by(|a, b| b.score.total_cmp(&a.score).then((a.layer, a.component).cmp(&(b.layer, b.component))));
+        let order = |f: &OneFit| (f.layer, !f.is_named, f.component);
+        found.sort_by(|a, b| b.score.total_cmp(&a.score).then(order(a).cmp(&order(b))));
         let mut places = Places::default();
         // A layer belongs to the component that fits best as a whole.
         let mut owner: Vec<Option<(usize, Option<usize>)>> = vec![None; layers.all.len()];
@@ -292,6 +312,7 @@ impl Source {
                 layers: shown,
             });
         }
+        let is_tied = self.ties(&found, &owner);
         for (i, layer) in layers.all.iter().enumerate() {
             for (value, wanted) in values(layer.node, layer.parent.map(|p| layers.all[p].node), &layer.children, &layers) {
                 let mut set_by = Vec::new();
@@ -299,6 +320,7 @@ impl Source {
                     _ if wanted.is_empty() => Answer::Refused { why: Refusal::NotPlain },
                     None => Answer::Refused { why: Refusal::NoComponent },
                     Some((_, None)) => Answer::Refused { why: Refusal::NoElement },
+                    Some(_) if is_tied[i] => Answer::Refused { why: Refusal::Ambiguous },
                     Some((index, Some(part))) => {
                         let children = layer.children.iter().map(|c| match owner[*c] {
                             Some((other, Some(part))) if other == index => Some(part),
@@ -325,6 +347,25 @@ impl Source {
             }
         }
         Ok(places)
+    }
+
+    /// For every layer, whether another component with other elements shows it just as well.
+    fn ties(&self, found: &[OneFit], owner: &[Option<(usize, Option<usize>)>]) -> Vec<bool> {
+        let mut is_tied = vec![false; owner.len()];
+        let place = |fit: &OneFit, part: usize| self.components[fit.component].parts.parts[part].place;
+        for (index, one) in found.iter().enumerate() {
+            let is_equal = |other: &&OneFit| (other.score - one.score).abs() < 0.001 && other.is_named == one.is_named;
+            let rest = found[index + 1..].iter().take_while(is_equal);
+            for other in rest.filter(|other| other.layer == one.layer && other.component != one.component) {
+                let parts: HashMap<usize, usize> = other.pairs.iter().copied().collect();
+                for (layer, part) in &one.pairs {
+                    let is_own = matches!(owner[*layer], Some((o, Some(_))) if o == index);
+                    let is_other = parts.get(layer).is_some_and(|p| place(other, *p) != place(one, *part));
+                    is_tied[*layer] |= is_own && is_other;
+                }
+            }
+        }
+        is_tied
     }
 
     fn fits(&self, layers: &Layers<'_>) -> Result<Vec<OneFit>> {
@@ -394,7 +435,9 @@ impl Source {
                 let is_linked = vote >= 5.0;
                 if is_linked || (fit.has_proof && fit.score >= MIN_SCORE) {
                     let score = if is_linked { fit.score + 5.0 } else { fit.score };
-                    let one = OneFit { layer, component, score, own: fit.own, shown: fit.shown, pairs: fit.pairs };
+                    let is_named = normalize_component_key(&layers.all[layer].node.name)
+                        == normalize_component_key(&self.components[component].name);
+                    let one = OneFit { layer, component, score, is_named, own: fit.own, shown: fit.shown, pairs: fit.pairs };
                     found.lock().unwrap_or_else(|e| e.into_inner()).push(one);
                 }
             }
@@ -454,16 +497,32 @@ impl Source {
             });
             let hit = same_look.unwrap_or(hit);
             // `bg-white bg-opacity-10` are one color.
-            let opacity = match (opacity_of(*property), setting) {
-                (Some(opacity), Setting::Color(color)) => {
-                    self.set_in(parts, stack, opacity, &Setting::Number(color.a)).ok().flatten()
+            let giver = parts.giver(hit.part, *property);
+            let opacity = opacity_of(*property).zip(giver).filter(|(opacity, giver)| parts.giver(*giver, *opacity) == Some(*giver));
+            let opacity = match (opacity, setting) {
+                (Some((opacity, giver)), Setting::Color(color)) => {
+                    let set = self.set(parts, giver, opacity, &Setting::Number(color.a));
+                    set.or_else(|_| self.set(parts, giver, opacity, &Setting::Number(1.0))).ok().flatten()
                 }
                 _ => None,
             };
             // The color already counts with its opacity.
-            let opacity = opacity.map(|opacity| Hit { agrees: hit.agrees, ..opacity });
+            let opacity = opacity.map(|opacity| Hit { agrees: hit.agrees, part: hit.part, ..opacity });
             hits.push(hit);
             hits.extend(opacity);
+        }
+        // A side without a value in the design may have one in the code: `p-4` sets all four.
+        let mut places: Vec<usize> = hits.iter().map(|hit| hit.part).collect();
+        places.dedup();
+        let sides = full_values(value, node).into_iter().filter(|(property, _)| !wanted.iter().any(|(p, _)| p == property));
+        for (property, setting) in sides {
+            for part in &places {
+                match self.set(parts, *part, property, &setting) {
+                    Ok(Some(hit)) if !hit.agrees => hits.push(hit),
+                    Err(why) => return Answer::Refused { why },
+                    Ok(_) => {}
+                }
+            }
         }
         found(hits, set_by)
     }
@@ -475,7 +534,9 @@ impl Source {
             match self.set(parts, *part, property, wanted) {
                 Ok(Some(hit)) if hit.agrees => return Ok(Some(hit)),
                 Ok(None) => {}
-                found @ Ok(Some(_)) if !matches!(best, Ok(Some(_))) => best = found,
+                // What is not known could be the value of the design.
+                Err(Refusal::Unclear) => best = Err(Refusal::Unclear),
+                found @ Ok(Some(_)) if !matches!(best, Ok(Some(_)) | Err(Refusal::Unclear)) => best = found,
                 Err(why) if matches!(best, Ok(None)) => best = Err(why),
                 _ => {}
             }
@@ -523,15 +584,25 @@ impl Source {
 
     /// The one place that sets a property of a part, and whether it sets it as the design does.
     pub(super) fn set(&self, parts: &Parts, part: usize, property: Property, wanted: &Setting) -> SetBy {
-        let mut sets = parts.sets(part, property);
-        let Some(strongest) = sets.iter().filter(|s| s.is_sure).map(|s| s.kind).max().or(sets.iter().map(|s| s.kind).max())
-        else {
+        let sets = parts.strongest(part, property);
+        if sets.is_empty() {
             return Ok(None);
-        };
-        // What is always overruled does not count.
-        sets.retain(|s| s.kind >= strongest);
+        }
+        let sure: Vec<&Set> = sets.iter().copied().filter(|s| s.is_sure).collect();
+        if sure.iter().any(|s| s.setting == Setting::Unknown) {
+            return Err(Refusal::Unclear);
+        }
+        // `text-white text-black`: which one wins is up to the order of the stylesheet.
+        let is_other = |set: &&Set| !is_same(&set.setting, &sure[0].setting) && set.setting != sure[0].setting;
+        if sure.iter().any(is_other) {
+            return Err(Refusal::Ambiguous);
+        }
         let as_wanted: Vec<&Set> = sets.iter().copied().filter(|s| parts.is_set_to(part, s, wanted)).collect();
         let agrees = !as_wanted.is_empty();
+        let is_unclear = parts.is_unclear(part, property);
+        if is_unclear && !agrees {
+            return Err(Refusal::Unclear);
+        }
         let mut choice = if agrees { as_wanted } else { sets };
         if choice.len() > 1 && choice.iter().any(|s| s.is_sure) {
             choice.retain(|s| s.is_sure);
@@ -550,7 +621,8 @@ impl Source {
                         set: Some((*one).clone()),
                         text: one.text.clone(),
                         spot,
-                        is_inherited: !parts.parts[part].sets.iter().any(|s| s.property == property),
+                        is_inherited: parts.giver(part, property) != Some(part),
+                        is_unclear,
                     })),
                     None => Err(Refusal::Calculated),
                 },
@@ -617,6 +689,7 @@ impl Source {
                     text: (*one).clone(),
                     spot,
                     is_inherited: false,
+                    is_unclear: false,
                 })
             }
             [] | [_] => Err(Refusal::Calculated),
@@ -738,15 +811,6 @@ impl Stack {
 /// `None` if nothing sets it.
 type SetBy = std::result::Result<Option<Hit>, Refusal>;
 
-/// The class that makes a color transparent, such as `bg-opacity-10`.
-pub(super) fn opacity_of(color: Property) -> Option<Property> {
-    match color {
-        Property::Background => Some(Property::BackgroundOpacity),
-        Property::TextColor => Some(Property::TextOpacity),
-        _ => None,
-    }
-}
-
 fn found(hits: Vec<Hit>, set_by: &mut Vec<Hit>) -> Answer {
     let mut spots: Vec<Spot> = Vec::new();
     for hit in &hits {
@@ -763,19 +827,26 @@ struct OneFit {
     layer: usize,
     component: usize,
     score: f32,
+    /// The layer has the name of the component.
+    is_named: bool,
     own: f32,
     shown: f32,
     pairs: Vec<(usize, usize)>,
 }
 
-fn components(project: &Project, theme: &Theme) -> Vec<Component> {
+/// The components in all files. `known` are those of a file that did not change.
+fn components<'c>(project: &Project, themes: &Themes, known: impl Fn(usize) -> Option<Vec<&'c Component>>) -> Vec<Component> {
     let eval = Eval::new(project);
-    let builder = Builder { project, theme };
+    let builder = Builder { project, themes };
     let mut components = Vec::new();
     for (file, source) in project.files.iter().enumerate() {
         let Some(module) = &source.module else {
             continue;
         };
+        if let Some(known) = known(file) {
+            components.extend(known.into_iter().map(|c| Component { name: c.name.clone(), file, parts: c.parts.clone() }));
+            continue;
+        }
         let mut names: Vec<&String> = module.values.keys().collect();
         names.sort();
         for name in names {
@@ -786,7 +857,7 @@ fn components(project: &Project, theme: &Theme) -> Vec<Component> {
             let parts = eval.component(file, name).and_then(|nodes| builder.build(&nodes));
             if let Some(parts) = parts.filter(|p| !p.parts.is_empty()) {
                 let name = project.shown_name(&(file, name.clone()));
-                components.push(Component { name, file, parts });
+                components.push(Component { name, file, parts: Arc::new(parts) });
             }
         }
     }

@@ -253,7 +253,8 @@ fn counterpart(layers: &Layers<'_>, parts: &Parts, pairs: &[(usize, usize)], aro
     let is_plain = |p: usize| {
         let part = &parts.parts[p];
         let is_action = matches!(part.name.as_str(), "a" | "button" | "label" | "option" | "input" | "select" | "textarea");
-        part.is_certain && !is_action
+        let is_hidden = part.tokens.iter().any(|t| matches!(&*t.text, "sr-only" | "hidden" | "invisible" | "opacity-0" | "display: none"));
+        part.is_certain && !is_action && !is_hidden
     };
     let mut between = parts.around(part).take_while(|p| *p != around.1 && !used.contains(p));
     let is_written = matches!(parts.parts[part].texts.as_slice(), [text] if text.iter().all(Option::is_some));

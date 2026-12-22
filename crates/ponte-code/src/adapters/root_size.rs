@@ -17,7 +17,11 @@ enum From {
 
 /// Sizes that one stylesheet gives to the root element.
 #[derive(Debug, Default)]
-pub(super) struct RootSizes(Vec<(From, f32)>);
+pub(super) struct RootSizes {
+    sizes: Vec<(From, f32)>,
+    /// One of them cannot be read, such as `calc(…)`.
+    is_unclear: bool,
+}
 
 impl RootSizes {
     /// Reads one declaration. `rules` are the selectors and at-rules around it.
@@ -25,10 +29,12 @@ impl RootSizes {
         let Some((name, value)) = declaration.split_once(':') else {
             return;
         };
-        if !name.trim().eq_ignore_ascii_case("font-size") {
-            return;
-        }
-        let Some(px) = root_px(value) else {
+        let name = name.trim();
+        let px = if name.eq_ignore_ascii_case("font-size") {
+            root_px(value)
+        } else if name.eq_ignore_ascii_case("font") {
+            font_size(value).and_then(root_px)
+        } else {
             return;
         };
         let mut from = From::Always;
@@ -51,10 +57,24 @@ impl RootSizes {
                 return;
             }
         }
-        if is_root {
-            self.0.push((from, px));
+        match px.filter(|_| is_root) {
+            Some(px) => self.sizes.push((from, px)),
+            None if !is_root || is_keyword(value) => {}
+            None => self.is_unclear = true,
         }
     }
+}
+
+/// `inherit` and the like leave the size of the browser.
+fn is_keyword(value: &str) -> bool {
+    let value = value.trim().trim_end_matches("!important").trim_end().to_ascii_lowercase();
+    matches!(value.as_str(), "inherit" | "initial" | "unset" | "revert" | "medium")
+}
+
+/// The size in a `font` such as `italic 62.5%/1.5 sans-serif`: the first word with a unit.
+fn font_size(value: &str) -> Option<&str> {
+    let sizes = value.split_whitespace().map(|word| word.split('/').next().unwrap_or(word));
+    sizes.into_iter().find(|word| root_px(word).is_some())
 }
 
 fn root_px(value: &str) -> Option<f32> {
@@ -92,11 +112,12 @@ pub(super) fn apply(
     if platform.root_font_size != 16.0 || !platform.root_scale.is_empty() {
         return;
     }
+    platform.root_is_unclear = sheets.iter().any(|sheet| sheet.is_unclear);
     let mut best: Option<(Option<f32>, BTreeMap<u32, f32>)> = None;
     for sheet in sheets {
         let mut base = None;
         let mut scale = BTreeMap::new();
-        for (from, px) in sheet.0 {
+        for (from, px) in sheet.sizes {
             let width = match from {
                 From::Always => {
                     base = Some(px);
