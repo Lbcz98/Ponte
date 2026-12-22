@@ -10,6 +10,7 @@ const own = { title: "Example", isFocused: false, onPress: () => {} };
 const stories = {
   "components-button--default": { initialArgs: own, argTypes: props, moduleExport: {} },
   "components-button--broken": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
+  "components-button--dot": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
   "components-button--moving": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },
 };
 
@@ -30,6 +31,7 @@ function render(args) {
   button.classList.toggle("focus", args.isFocused);
   button.classList.toggle("moving", id.endsWith("--moving"));
   if (args.size === "lg") button.style.height = "4rem";
+  if (id.endsWith("--dot")) button.innerHTML = "<span class=dot></span>";
   root.replaceChildren(button);
   return "storyRendered";
 }

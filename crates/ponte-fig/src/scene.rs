@@ -252,7 +252,7 @@ impl FigDocument {
         let index_ms = t_index.elapsed().as_millis() as u64;
         let total_ms = t_total.elapsed().as_millis() as u64;
 
-        let doc = Self {
+        let mut doc = Self {
             path: path.as_ref().display().to_string(),
             meta,
             version: raw.version,
@@ -280,6 +280,7 @@ impl FigDocument {
             instances_resolved_locally,
             instances_via_internal_canvas,
         };
+        crate::fitted::fit_instances(&mut doc);
         Ok((doc, archive))
     }
 

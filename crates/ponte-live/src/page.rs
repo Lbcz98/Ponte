@@ -307,8 +307,9 @@ impl LivePage {
 
 /// Names a picture. Copies that look the same share one, at any scale.
 fn key(shot: &Shot) -> String {
-    let PictureOptions { window, width, .. } = &shot.options;
-    format!("{} {window:?} {width:?} {}", shot.story, serde_json::Value::Object(shot.args.clone()))
+    let PictureOptions { window, width, height, .. } = &shot.options;
+    let args = serde_json::Value::Object(shot.args.clone());
+    format!("{} {window:?} {width:?} {height:?} {args}", shot.story)
 }
 
 /// The visible copies of components on a page, without those inside other copies.

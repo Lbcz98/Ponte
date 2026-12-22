@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod diff;
 pub mod evidence;
+mod fitted;
 pub mod instance;
 pub mod kiwi;
 pub mod library;

@@ -673,6 +673,25 @@ pub struct ComponentPropAssignment {
 }
 
 /// Compact normalized design node extracted from `.fig` or native documents.
+/// What a mask layer lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskType {
+    /// As much as the mask itself is opaque.
+    #[default]
+    Alpha,
+    /// Everything inside the mask's outline.
+    Outline,
+    /// As much as the mask is bright.
+    Luminance,
+}
+
+impl MaskType {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesignNode {
     pub guid: Guid,
@@ -694,6 +713,8 @@ pub struct DesignNode {
     pub abs_bounds: Rect,
     pub clips_content: bool,
     pub is_mask: bool,
+    #[serde(default, skip_serializing_if = "MaskType::is_default")]
+    pub mask_type: MaskType,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fills: Vec<Paint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -717,6 +738,9 @@ pub struct DesignNode {
     pub text_style: Option<TextStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_id: Option<Guid>,
+    /// How much Figma's scale tool changed everything inside an instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_scale: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overridden_symbol_id: Option<Guid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -777,6 +801,7 @@ impl DesignNode {
             abs_bounds: Rect::default(),
             clips_content: false,
             is_mask: false,
+            mask_type: MaskType::Alpha,
             fills: Vec::new(),
             strokes: Vec::new(),
             stroke_weight: 0.0,
@@ -789,6 +814,7 @@ impl DesignNode {
             text: None,
             text_style: None,
             symbol_id: None,
+            instance_scale: None,
             overridden_symbol_id: None,
             override_key: None,
             component_key: None,

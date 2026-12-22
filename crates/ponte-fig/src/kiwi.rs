@@ -5,7 +5,7 @@ use flate2::read::{DeflateDecoder, ZlibDecoder};
 use ponte_core::{
     AutoLayout, AutoLayoutDirection, Color, ColorStop, ComponentPropAssignment, ComponentPropField,
     ComponentPropRef, ComponentPropVal, CornerRadii, DesignNode, Effect, GeometryRef, GlyphRun,
-    Guid, LayoutConstraint, Matrix2D, Paint, PonteError, Result, SymbolOverride, TextStyle, VectorNetworkRef,
+    Guid, LayoutConstraint, MaskType, Matrix2D, Paint, PonteError, Result, SymbolOverride, TextStyle, VectorNetworkRef,
 };
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -2171,6 +2171,20 @@ fn decode_node_change(
             "mask" => {
                 node.is_mask = r.read_bool()?;
             }
+            // Older files only have this switch.
+            "maskIsOutline" => {
+                if r.read_bool()? {
+                    node.mask_type = MaskType::Outline;
+                }
+            }
+            "maskType" if field.type_id >= 0 => {
+                let value = r.read_varuint()?;
+                node.mask_type = match schema.enum_name(field.type_id as usize, value).as_str() {
+                    "OUTLINE" => MaskType::Outline,
+                    "LUMINANCE" => MaskType::Luminance,
+                    _ => MaskType::Alpha,
+                };
+            }
             "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;
                 check_array_limit(r, n, MAX_PER_NODE_ITEMS, "fillPaints")?;
@@ -2382,6 +2396,7 @@ fn decode_node_change(
                             node.symbol_id =
                                 Some(decode_guid_struct(r, schema, sf.type_id as usize)?);
                         }
+                        "uniformScaleFactor" => node.instance_scale = Some(r.read_varfloat()?),
                         "symbolOverrides" if sf.is_array && sf.type_id >= 0 => {
                             let count = r.read_varuint()? as usize;
                             node.raw_overrides_count = count;

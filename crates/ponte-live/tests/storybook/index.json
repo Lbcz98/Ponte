@@ -4,6 +4,7 @@
     "components-button--docs": { "id": "components-button--docs", "title": "Components/Button", "name": "Docs", "importPath": "./src/Button.stories.tsx", "type": "docs" },
     "components-button--default": { "id": "components-button--default", "title": "Components/Button", "name": "Default", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
     "components-button--broken": { "id": "components-button--broken", "title": "Components/Button", "name": "Broken", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
+    "components-button--dot": { "id": "components-button--dot", "title": "Components/Button", "name": "Dot", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
     "components-button--moving": { "id": "components-button--moving", "title": "Components/Button", "name": "Moving", "importPath": "./src/Button.stories.tsx", "componentPath": "./src/Button.tsx", "type": "story", "subtype": "story" },
     "components-card-list--default": { "id": "components-card-list--default", "title": "Components/Card List", "name": "Default", "importPath": "./src/CardList.stories.tsx", "type": "story" }
   }

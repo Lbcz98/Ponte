@@ -3,7 +3,7 @@ use ponte_fig::FigArchive;
 use skia_safe::gradient::{self, Colors, Gradient, Interpolation};
 use skia_safe::{
     image_filters, BlendMode, Color as SkColor, Color4f, FilterMode, Image, ImageFilter, Matrix,
-    MipmapMode, Paint, PaintStyle, Point, SamplingOptions, TileMode,
+    MipmapMode, Paint, PaintStyle, Point, Rect, SamplingOptions, TileMode,
 };
 
 use crate::image_cache::ImageCache;
@@ -279,6 +279,19 @@ pub fn build_sk_paint(
     }
 }
 
+/// How a picture placed by `m` goes on beyond its edges, across and down: not at all where it
+/// leaves part of the box empty.
+fn edges(m: &Matrix, (iw, ih): (f32, f32), (w, h): (f32, f32)) -> (TileMode, TileMode) {
+    let (at, is_upright) = m.map_rect(Rect::from_wh(iw, ih));
+    let mode = |start: f32, end: f32, size: f32| {
+        let covers = is_upright && start <= 0.01 && end >= size - 0.01;
+        if covers { TileMode::Clamp } else { TileMode::Decal }
+    };
+    let (across, down) = (mode(at.left, at.right, w), mode(at.top, at.bottom, h));
+    // A quarter turn swaps the picture's own sides.
+    if m.scale_x() == 0.0 { (down, across) } else { (across, down) }
+}
+
 fn image_paint(
     mut paint: Paint,
     img: &Image,
@@ -299,10 +312,8 @@ fn image_paint(
             let s = (w / iw).min(h / ih);
             let tx = (w - iw * s) * 0.5;
             let ty = (h - ih * s) * 0.5;
-            (
-                (TileMode::Clamp, TileMode::Clamp),
-                Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]),
-            )
+            let m = Matrix::from_affine(&[s, 0.0, 0.0, s, tx, ty]);
+            (edges(&m, (iw, ih), (w, h)), m)
         }
         "CROP" | "STRETCH" => {
             let m = if let Some(xf) = transform {
@@ -310,7 +321,7 @@ fn image_paint(
             } else {
                 Matrix::from_affine(&[w / iw, 0.0, 0.0, h / ih, 0.0, 0.0])
             };
-            ((TileMode::Clamp, TileMode::Clamp), m)
+            (edges(&m, (iw, ih), (w, h)), m)
         }
         "TILE" => {
             let m = transform
@@ -439,5 +450,31 @@ mod tests {
         assert_eq!(positions, vec![0.2, 0.8]);
         assert!((colors[0].b - 1.0).abs() < 1e-4);
         assert!((colors[1].r - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_picture_that_leaves_room_is_not_smeared_over_it() {
+        let info = skia_safe::ImageInfo::new_n32_premul((10, 20), None);
+        let img = skia_safe::images::raster_from_data(
+            &info,
+            skia_safe::Data::new_copy(&[255; 10 * 20 * 4]),
+            10 * 4,
+        )
+        .unwrap();
+        // The alpha at some places in a 40 x 40 box that holds the picture.
+        let alpha = |mode: &str, transform: Option<Matrix2D>, places: [(i32, i32); 3]| {
+            let paint =
+                image_paint(Paint::default(), &img, Some(mode), transform, 1.0, 40.0, 40.0).unwrap();
+            let mut surface = skia_safe::surfaces::raster_n32_premul((40, 40)).unwrap();
+            surface.canvas().draw_rect(Rect::from_wh(40.0, 40.0), &paint);
+            let pixels = surface.peek_pixels().unwrap();
+            places.map(|at| pixels.get_color(at).a())
+        };
+        assert_eq!(alpha("FIT", None, [(2, 20), (20, 0), (37, 20)]), [0, 255, 0]);
+        assert_eq!(alpha("FILL", None, [(0, 0), (20, 20), (39, 39)]), [255; 3]);
+        assert_eq!(alpha("STRETCH", None, [(0, 0), (20, 20), (39, 39)]), [255; 3]);
+        // Shows twice the picture's height, so half of the box stays empty.
+        let zoomed_out = Matrix2D { m11: 2.0, m12: -0.5, ..Matrix2D::identity() };
+        assert_eq!(alpha("CROP", Some(zoomed_out), [(20, 3), (0, 20), (20, 36)]), [0, 255, 0]);
     }
 }

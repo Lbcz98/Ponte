@@ -145,6 +145,17 @@ fn typed(prop: &Prop, own: Option<&Value>, value: &str) -> Option<Value> {
     }
 }
 
+/// Whether the story's name says that it shows `value`, as "With Icon" does for `Icon`.
+fn is_named_after(story: &StoryDetails, value: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        words.map(stem).collect()
+    };
+    let (name, wanted) = (words(&story.name), words(value));
+    key(value) == key(&story.name)
+        || !wanted.is_empty() && wanted.iter().all(|word| name.contains(word))
+}
+
 struct Attempt {
     choice: Choice,
     rank: (bool, usize, bool, usize),
@@ -193,7 +204,7 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
         );
         if let (Some((name, value)), None) = (accepting.next(), accepting.next()) {
             args.entry(name).or_insert(value);
-        } else if key(value) != key(&story.name) {
+        } else if !is_named_after(story, value) {
             unmatched.insert(property.clone(), value.clone());
         }
     }
@@ -215,6 +226,11 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
         .collect();
     if let ([(_, text)], [name]) = (wanted.texts.as_slice(), texts.as_slice()) {
         args.entry((*name).clone()).or_insert(text.as_str().into());
+    } else if wanted.texts.is_empty() {
+        // The story's sample text would show where the design has none.
+        for name in texts {
+            args.entry(name.clone()).or_insert("".into());
+        }
     } else {
         for name in texts {
             let layer = wanted.texts.iter().find(|(layer, _)| key(layer) == key(name));
@@ -266,7 +282,8 @@ mod tests {
 
     fn wanted(variants: &[(&str, &str)]) -> Wanted {
         let variants = variants.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Wanted { variants, ..Wanted::default() }
+        let texts = vec![("Title".into(), "A".into())];
+        Wanted { variants, texts, ..Wanted::default() }
     }
 
     fn args(choice: &Choice) -> Value {
@@ -318,6 +335,20 @@ mod tests {
     }
 
     #[test]
+    fn a_story_is_found_by_a_word_in_its_name() {
+        let stories = [
+            story("b--default", "Default", json!({ "title": "A", "isFocused": false })),
+            story("b--with-picture", "With Picture", json!({ "title": "A", "isFocused": false })),
+            story("b--focused-picture", "Focused Picture", json!({ "title": "A", "isFocused": true })),
+        ];
+        let pick = |v: &[(&str, &str)]| choose(&wanted(v), &stories).unwrap();
+        assert_eq!(pick(&[("Style", "Picture"), ("Focus", "off")]).story, "b--with-picture");
+        assert_eq!(pick(&[("Style", "Picture"), ("Focus", "on")]).story, "b--focused-picture");
+        let other = pick(&[("Style", "Pictures Only"), ("Focus", "off")]);
+        assert_eq!((other.story.as_str(), other.unmatched.len()), ("b--default", 1));
+    }
+
+    #[test]
     fn the_design_provides_the_text() {
         let stories = [story("b--default", "Default", json!({ "title": "A", "isFocused": false }))];
         let mut wanted = wanted(&[]);
@@ -326,6 +357,9 @@ mod tests {
         // With several texts, only the name tells.
         wanted.texts.push(("Title".into(), "Hoje".into()));
         assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "Hoje" }));
+        // Without any, the story's sample text would be wrong.
+        wanted.texts.clear();
+        assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "" }));
         // A rule wins over a guess.
         wanted.props = BTreeMap::from([("title".into(), "Rule".into()), ("gone".into(), "x".into())]);
         assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "Rule" }));

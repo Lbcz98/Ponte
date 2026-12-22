@@ -96,17 +96,32 @@
     return [...element.children].flatMap(boxes);
   };
 
-  const settle = async (width) => {
+  // The box around everything that the story shows, or null.
+  const around = () => {
+    const found = [...root().children].flatMap(boxes);
+    if (!found.length) return null;
+    const edge = (i, pick) => pick(...found.map((b) => b[i]));
+    const [left, top] = [edge(0, Math.min), edge(1, Math.min)];
+    return [left + scrollX, top + scrollY, edge(2, Math.max) - left, edge(3, Math.max) - top];
+  };
+
+  // How far a box is from the shape of another one. 0 is the same shape.
+  const bend = (box, width, height) => Math.abs(Math.log((box[2] * height) / (box[3] * width)));
+
+  // `width` is the one that the component gets. With a `height` too, a component that has the
+  // shape of the two by itself keeps its own size: a round button would turn into an oval.
+  const settle = async (width, height) => {
     const style = document.createElement("style");
     style.textContent =
       "html, html body, html body.sb-show-main, html body #storybook-root, html body #root" +
       "{ background: transparent !important; transition: none !important }";
     document.head.append(style);
-    if (width) {
+    const resize = (width) => {
       // The root may have padding of its own, which is not part of the component.
-      const size = { width: `${width}px`, "max-width": "none", flex: "none", "box-sizing": "content-box" };
+      const size = { width, "max-width": "none", flex: "none", "box-sizing": "content-box" };
       for (const [name, value] of Object.entries(size)) root().style.setProperty(name, value, "important");
-    }
+    };
+    if (width) resize(`${width}px`);
     await frame();
     const loaded = [document.fonts.ready, ...[...document.images].map((i) => i.decode().catch(() => {}))];
     await Promise.race([Promise.all(loaded), wait(10000)]);
@@ -129,11 +144,15 @@
     for (const video of document.querySelectorAll("video")) video.pause();
     await frame();
     await frame();
-    const found = [...root().children].flatMap(boxes);
-    if (!found.length) return null;
-    const edge = (i, pick) => pick(...found.map((b) => b[i]));
-    const [left, top] = [edge(0, Math.min), edge(1, Math.min)];
-    return [left + scrollX, top + scrollY, edge(2, Math.max) - left, edge(3, Math.max) - top];
+    const given = around();
+    if (!given || !width || !height || bend(given, width, height) < 0.1) return given;
+    resize("fit-content");
+    await frame();
+    const own = around();
+    if (own && bend(own, width, height) < 0.03) return own;
+    resize(`${width}px`);
+    await frame();
+    return around();
   };
 
   window.__ponte = { problem, details, setProps, settle, version };

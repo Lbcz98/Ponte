@@ -14,8 +14,8 @@ use ponte_render::{
 use skia_safe::{surfaces, Color as SkColor, EncodedImageFormat, Paint as SkPaint, Rect as SkRect};
 
 /// A blue component at 20,20 with a red layer over its lower half.
-fn design() -> FigDocument {
-    let path = fig::temp_fig_path("render-live");
+fn design(name: &str) -> FigDocument {
+    let path = fig::temp_fig_path(name);
     write_fig(
         &path,
         vec![
@@ -67,7 +67,7 @@ fn green() -> LivePicture {
 
 #[test]
 fn a_live_picture_takes_the_place_of_its_copy() {
-    let mut doc = design();
+    let mut doc = design("render-live");
     let mut live = LivePictures::default();
     live.pictures.insert(Guid::new(1, 4), Rc::new(green()));
     let draw = |doc: &FigDocument, live: Option<&LivePictures>| {
@@ -115,4 +115,37 @@ fn a_live_picture_takes_the_place_of_its_copy() {
     let pixel = draw(&doc, Some(&live))(25, 25);
     assert!((120..=136).contains(&pixel[1]) && pixel[2] == 0, "{pixel:?}");
     assert!(DecodedPicture::new(b"not a png", Rect::new(0.0, 0.0, 1.0, 1.0), 1.0).is_none());
+}
+
+#[test]
+fn a_picture_of_the_same_shape_goes_in_the_middle() {
+    let mut doc = design("render-live-shape");
+    doc.nodes.retain(|n| n.guid.local_id != 5);
+    doc.guid_to_idx = doc.nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect();
+    let mut live = LivePictures::default();
+    live.pictures.insert(Guid::new(1, 4), Rc::new(green()));
+    // Where the green of 60 x 40 starts on the page.
+    let corner = |doc: &mut FigDocument, size: (f32, f32)| {
+        let copy = doc.nodes.iter_mut().find(|n| n.guid.local_id == 4).unwrap();
+        (copy.width, copy.height) = size;
+        (copy.transform.m02, copy.transform.m12) = (0.0, 0.0);
+        let (pixels, _) = render_live_viewport_rgba(
+            doc,
+            None,
+            &mut ImageCache::new(),
+            &mut GlyphPathCache::default(),
+            Guid::new(1, 1),
+            Camera2D::default(),
+            100,
+            100,
+            1.0,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+            Some(&live),
+        )
+        .unwrap();
+        let first = pixels.chunks(4).position(|p| p[1] > 128).unwrap();
+        (first % 100, first / 100)
+    };
+    assert_eq!(corner(&mut doc, (90.0, 60.0)), (15, 10));
+    assert_eq!(corner(&mut doc, (90.0, 40.0)), (0, 0));
 }

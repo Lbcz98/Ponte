@@ -340,6 +340,11 @@ fn glyph_path(doc: &FigDocument, g: &GlyphRun, cache: &mut GlyphPathCache) -> Op
     Some(path.make_transform(&m))
 }
 
+/// Whether the file has a glyph without a shape, such as a space.
+fn is_blank(doc: &FigDocument, g: &GlyphRun) -> bool {
+    doc.blobs.get(g.blob_index as usize).is_some_and(|blob| blob.iter().all(|op| *op == 0))
+}
+
 /// The letter shapes of a TEXT layer, for use as a mask.
 pub(crate) fn text_outlines(
     doc: &FigDocument,
@@ -405,7 +410,7 @@ pub fn draw_text_node(
         for g in glyphs {
             if let Some(path) = glyph_path(doc, g, glyph_cache) {
                 canvas.draw_path(&path, &paint);
-            } else {
+            } else if !is_blank(doc, g) {
                 glyph_failures += 1;
             }
         }

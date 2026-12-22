@@ -191,7 +191,9 @@ pub fn run(command: LiveCommands) -> Result<()> {
             };
             args.extend(props);
             options.window = window.unwrap_or(options.window);
-            options.width = width.or(options.width);
+            if width.is_some() {
+                (options.width, options.height) = (width, None);
+            }
             let picture = storybook.picture(&mut browser, &id, &args, &options)?;
             fs::write(&out, &picture.png)?;
             println!("{} ({})", out.display(), describe(&id, &args));
