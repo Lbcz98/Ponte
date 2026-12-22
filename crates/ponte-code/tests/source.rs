@@ -785,3 +785,30 @@ fn a_transparent_element_makes_its_color_transparent() {
     let color = shown.values.iter().find(|p| p.guid.local_id == 2 && p.value == Value::TextColor).unwrap();
     assert!(matches!(color.answer, Answer::Found { agrees: true, .. }), "{:?}", color.answer);
 }
+
+#[test]
+fn an_element_that_is_only_sometimes_transparent_does_not_change_its_color() {
+    let page = |opacity: &str| {
+        format!("export const Page = ({{ off }}) => (\n  <main><p {opacity}>Paid for by others</p><p className=\"text-white\">Nothing else here</p></main>\n);\n")
+    };
+    let config = r##"module.exports = { theme: { extend: { colors: { "white-30": "rgba(255, 255, 255, 0.3)", "white-60": "rgba(255, 255, 255, 0.6)" } } } };"##;
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Page", (400.0, 300.0));
+    design.text(1, "Paid for by others", 16.0, "#FFFFFF");
+    design.text(1, "Nothing else here", 16.0, "#FFFFFF");
+    for opacity in [
+        "className={`text-white ${off ? 'opacity-50' : ''}`}",
+        "className=\"text-white\" style={{ opacity: off ? 0.5 : 1 }}",
+        "className=\"text-white\" style={off ? { opacity: 0.5 } : {}}",
+    ] {
+        let page = page(opacity);
+        let files = [
+            ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#),
+            ("tailwind.config.js", config),
+            ("src/Page.jsx", page.as_str()),
+        ];
+        let source = read("sometimes", &files, Vec::new());
+        let change = planned(&source, &design, &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#FFFFFF4D")]).0;
+        assert_eq!(change, ["Page.jsx:2 text-white -> text-white-30"], "{opacity}");
+    }
+}

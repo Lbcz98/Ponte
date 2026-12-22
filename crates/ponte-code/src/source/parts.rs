@@ -392,9 +392,10 @@ impl Parts {
     }
 
     /// The colors that look like `wanted` in a layer with `opacity`, because the element of the code
-    /// is more or less transparent as a whole. Empty if both are the same.
+    /// is more or less transparent as a whole. Empty if both are the same, or if the element is only
+    /// transparent in some states.
     pub fn seen_through(&self, part: usize, wanted: Color, opacity: f32) -> Vec<Color> {
-        let own = self.sets(part, Property::Opacity).into_iter().filter_map(|s| match s.setting {
+        let own = self.sets(part, Property::Opacity).into_iter().filter(|s| s.is_sure).filter_map(|s| match s.setting {
             Setting::Number(own) => Some(own),
             _ => None,
         });
