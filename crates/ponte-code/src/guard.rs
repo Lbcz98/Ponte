@@ -141,7 +141,7 @@ fn string_end(bytes: &[u8], from: usize) -> Option<usize> {
 /// because only the parser knows for sure what is one.
 fn most_levels(src: &str) -> usize {
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-    let opens = |b: &&u8| b"([{<!~-+?:=*&|^".contains(b);
+    let opens = |b: &&u8| b"([{<!~-+?:=*&|^@".contains(b);
     // Words that nest without punctuation, such as `typeof typeof x` or `class extends class`.
     let nests = |word: &&[u8]| {
         matches!(
@@ -206,7 +206,7 @@ mod tests {
             ("async()=>", "a", ""), ("a[", "a", "]"), ("if(a);else ", "a", ""), ("do ", "a", ";while(0)"), ("type A=(", "a", ")"),
             ("type A={a:", "a", "}"), ("type A=a<", "a", ">"), ("type A=a extends b?a:", "a", ""), ("type A=keyof ", "a", ""),
             ("type A=()=>", "a", ""), ("class extends ", "a", ""), ("typeo\\u0066 ", "a", ""), ("d\\u006f ", "a", ""),
-            ("type A=()=>asserts a is ", "a", ""), ("let {a:", "a", "}"), ("let [", "a", "]"), ("for(;;)", "a", ""), ("try{", "", "}catch{}"), ("switch(a){case 1:", "", "}"),
+            ("type A=()=>asserts a is ", "a", ""), ("@", " class A{}", ""), ("@a ", "class A{}", ""), ("let {a:", "a", "}"), ("let [", "a", "]"), ("for(;;)", "a", ""), ("try{", "", "}catch{}"), ("switch(a){case 1:", "", "}"),
         ] {
             // What only starts the first level is not repeated.
             let (start, open) = match open.split_once('=').filter(|(start, _)| start.starts_with("type ") || *start == "x") {
@@ -241,7 +241,7 @@ mod tests {
         ] {
             assert!(!parses(&format!("{before}{deep}{after}")), "{before}");
         }
-        for word in ["typeof ", "typeof\t", "void\n", "new/**/", "class extends ", "asserts a is ", "typeo\\u0066 "] {
+        for word in ["typeof ", "typeof\t", "void\n", "new/**/", "class extends ", "asserts a is ", "typeo\\u0066 ", "@"] {
             assert!(!parses(&format!("x = {}a", word.repeat(MAX_LEVELS + 1))), "{word:?}");
         }
     }

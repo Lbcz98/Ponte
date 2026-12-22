@@ -9,6 +9,10 @@ use super::syntax::Span;
 
 /// More parts than this are not compared with a design.
 const MAX_PARTS: usize = 6_000;
+/// Lists of parts. Each part has one, and each possibility.
+const MAX_LISTS: usize = 10 * MAX_PARTS;
+/// Classes and what they set, for all parts together.
+const MAX_SETS: usize = 200_000;
 
 /// Which of several declarations wins: the later one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,17 +77,20 @@ pub enum Item {
 pub struct Parts {
     pub parts: Vec<Part>,
     pub lists: Vec<Vec<Item>>,
+    /// How many classes and values there are in all of them.
+    sets_seen: usize,
 }
 
-/// The pieces of a text, or `None` if there is something else in it.
-fn text_pieces(nodes: &[Node]) -> Option<Vec<Option<Text>>> {
+/// The pieces of a text, or `None` if there is something else in it, or more than are `left`.
+fn text_pieces(nodes: &[Node], left: &mut usize) -> Option<Vec<Option<Text>>> {
     let mut pieces = Vec::new();
     for node in nodes {
+        *left = left.checked_sub(1)?;
         match node {
             Node::Text(text) => pieces.push(Some(text.clone())),
             Node::Data => pieces.push(None),
             Node::OneOf(choices) => {
-                choices.iter().try_for_each(|c| text_pieces(c).map(|_| ()))?;
+                choices.iter().try_for_each(|c| text_pieces(c, left).map(|_| ()))?;
                 pieces.push(None);
             }
             Node::Element { .. } | Node::Component { .. } | Node::Repeat(_) => return None,
@@ -94,16 +101,18 @@ fn text_pieces(nodes: &[Node]) -> Option<Vec<Option<Text>>> {
 
 /// The possible texts of an element that has nothing else in it.
 fn texts(nodes: &[Node]) -> Option<Vec<Vec<Option<Text>>>> {
+    let mut left = MAX_PARTS;
+    let left = &mut left;
     match nodes {
         [] => None,
         [Node::OneOf(choices)] => {
             let mut texts = Vec::new();
             for choice in choices.iter().filter(|c| !c.is_empty()) {
-                texts.push(text_pieces(choice)?);
+                texts.push(text_pieces(choice, left)?);
             }
             (!texts.is_empty()).then_some(texts)
         }
-        nodes => Some(vec![text_pieces(nodes)?]),
+        nodes => Some(vec![text_pieces(nodes, left)?]),
     }
 }
 
@@ -131,7 +140,7 @@ impl Builder<'_> {
     fn items(&self, nodes: &[Node], parent: Option<usize>, is_certain: bool, parts: &mut Parts) -> Option<Vec<Item>> {
         let mut items = Vec::new();
         for node in nodes {
-            if parts.parts.len() >= MAX_PARTS {
+            if parts.parts.len() >= MAX_PARTS || parts.lists.len() >= MAX_LISTS || parts.sets_seen >= MAX_SETS {
                 return None;
             }
             let index = parts.parts.len();
@@ -141,7 +150,7 @@ impl Builder<'_> {
                         continue;
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
-                    let (sets, is_open) = self.sets(tag, props);
+                    let (sets, is_open) = self.sets(tag, props, &mut parts.sets_seen);
                     // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
                     let has = |property| sets.iter().any(|s| s.property == property);
                     let is_loaded = !children.is_empty() && children.iter().all(|c| matches!(c, Node::Data));
@@ -214,12 +223,13 @@ impl Builder<'_> {
         Some(items)
     }
 
-    fn sets(&self, tag: &str, props: &Object) -> (Vec<Set>, bool) {
+    fn sets(&self, tag: &str, props: &Object, seen: &mut usize) -> (Vec<Set>, bool) {
         let mut sets = Vec::new();
         let mut is_open = props.is_open;
         for name in ["className", "class"] {
             let mut classes = Vec::new();
             is_open |= !self.classes(&props.get(name), true, &mut classes);
+            *seen += classes.len();
             for (text, is_sure) in classes {
                 let mut add = |property, setting, kind, text| sets.push(Set { property, setting, kind, text, is_sure });
                 for (property, setting) in self.theme.class(&text.text) {
@@ -256,6 +266,7 @@ impl Builder<'_> {
                 }
             }
         }
+        *seen += sets.len();
         (sets, is_open)
     }
 
@@ -282,37 +293,56 @@ impl Builder<'_> {
 
     /// Splits a `className` into classes, each with its own place. Whether all of it is known.
     fn classes(&self, value: &Value, is_sure: bool, classes: &mut Vec<(Text, bool)>) -> bool {
+        self.classes_and_edges(value, is_sure, classes).0
+    }
+
+    /// The same, and how the value starts and ends.
+    fn classes_and_edges(&self, value: &Value, is_sure: bool, classes: &mut Vec<(Text, bool)>) -> (bool, Edges) {
         match value {
             Value::Text(text) => {
                 self.split(text, is_sure, classes);
-                true
+                let is_part = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+                let edges = Edges {
+                    starts: is_part(text.text.chars().next()),
+                    ends: is_part(text.text.chars().next_back()),
+                    is_empty: text.text.is_empty(),
+                };
+                (true, edges)
             }
             Value::OneOf(values) => {
                 let mut is_known = true;
+                let mut edges = Edges::default();
                 for value in values.iter() {
-                    is_known &= self.classes(value, false, classes);
+                    let (is_this_known, these) = self.classes_and_edges(value, false, classes);
+                    is_known &= is_this_known;
+                    edges.starts |= these.starts;
+                    edges.ends |= these.ends;
                 }
-                is_known
+                (is_known, edges)
             }
             Value::Join(parts) => {
                 let mut is_known = true;
-                let mut is_open_end = false;
+                let mut edges = Edges { is_empty: true, ..Edges::default() };
                 for part in parts.iter() {
                     let before = classes.len();
-                    is_known &= self.classes(part, is_sure, classes);
-                    let (starts, ends) = edges(part);
+                    let (is_this_known, these) = self.classes_and_edges(part, is_sure, classes);
+                    is_known &= is_this_known;
+                    if these.is_empty {
+                        continue;
+                    }
                     // `w-${size}` is one class made of two pieces: neither of them says which.
-                    if is_open_end && starts && before > 0 {
+                    if edges.ends && these.starts && before > 0 {
                         classes.drain(before..classes.len().min(before + 1));
                         classes.remove(before - 1);
                         is_known = false;
                     }
-                    is_open_end = if starts || ends { ends } else { is_open_end && is_empty(part) };
+                    let starts = if edges.is_empty { these.starts } else { edges.starts };
+                    edges = Edges { starts, ..these };
                 }
-                is_known
+                (is_known, edges)
             }
-            Value::Nothing | Value::Bool(_) => true,
-            _ => false,
+            Value::Nothing | Value::Bool(_) => (true, Edges { is_empty: true, ..Edges::default() }),
+            _ => (false, Edges { starts: true, ends: true, is_empty: false }),
         }
     }
 
@@ -334,32 +364,12 @@ impl Builder<'_> {
     }
 }
 
-fn is_empty(value: &Value) -> bool {
-    match value {
-        Value::Text(t) => t.text.is_empty(),
-        Value::Nothing | Value::Bool(_) => true,
-        Value::Join(parts) => parts.iter().all(is_empty),
-        _ => false,
-    }
-}
-
 /// Whether a value starts and ends with something other than a space.
-fn edges(value: &Value) -> (bool, bool) {
-    match value {
-        Value::Text(t) => (
-            t.text.chars().next().is_some_and(|c| !c.is_whitespace()),
-            t.text.chars().next_back().is_some_and(|c| !c.is_whitespace()),
-        ),
-        Value::Join(parts) => {
-            let mut parts = parts.iter().filter(|p| !is_empty(p));
-            let first = parts.next().map(edges);
-            let last = parts.next_back().map(edges).or(first);
-            (first.is_some_and(|e| e.0), last.is_some_and(|e| e.1))
-        }
-        Value::OneOf(values) => values.iter().map(edges).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
-        Value::Nothing | Value::Bool(_) => (false, false),
-        _ => (true, true),
-    }
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    starts: bool,
+    ends: bool,
+    is_empty: bool,
 }
 
 impl Parts {
