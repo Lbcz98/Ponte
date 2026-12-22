@@ -20,6 +20,13 @@ ponte-cli  (binary: `ponte`)
   │     │     └── ponte-core
   │     ├── ponte-fig    (streaming .fig ZIP, Kiwi decoder, overrides, vector networks, library linker, SVG, evidence, diff)
   │     │     └── ponte-core
+  │     ├── ponte-agent  (an agent's edits: design-system manifest, propose, apply, undo)
+  │     │     ├── ponte-doc
+  │     │     ├── ponte-git
+  │     │     ├── ponte-lint
+  │     │     ├── ponte-code
+  │     │     └── ponte-core
+  │     ├── ponte-doc
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
   ├── ponte-git     (checkpoints of files in a git repository of its own)
@@ -47,10 +54,6 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
   ├── ponte-code
   └── ponte-core
 ```
-
-Planned Milestone 2+ crates:
-
-- `ponte-agent` — MCP-first design-system agent support: cached manifest and propose -> lint -> checkpoint -> apply, driven by Claude Code or Cursor with no API key (a direct API provider can follow later)
 
 Dependency boundaries are enforced automatically by `crates/ponte-core/tests/architecture_gates.rs`.
 
@@ -104,12 +107,12 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 A `Document` wraps a decoded `.fig` and is the only place that changes it. It depends on `ponte-core`, `ponte-fig` and `ponte-layout`; the font measurer is passed in.
 
-- **Edits:** `Edit` describes an outcome (move, resize, reorder, text, visibility, opacity, radius, fills, spacing, padding) and serializes to JSON, so the later agent tools can propose the same edits. Moving a child that auto-layout places is refused; it is reordered instead. Resizing an axis stops it from hugging or filling.
+- **Edits:** `Edit` describes an outcome (move, resize, reorder, text, visibility, opacity, radius, fills, spacing, padding) and serializes to JSON, so agents propose the same edits. Moving a child that auto-layout places is refused; it is reordered instead. Resizing an axis stops it from hugging or filling.
 - **Reflow:** every edit runs the `Figma-Exact` solver from the outermost layer, and the resulting geometry belongs to the same undo step.
 - **Undo:** a step is a list of property values that are swapped with the document's, so undo and redo are the same operation. A drag or slider movement (`edit_live`) becomes one step. History holds 500 steps.
 - **Glyphs and outlines:** Figma's precomputed glyphs and shapes are always derived again from the original layer, never from an earlier edit. Editing a value back restores exactly what Figma drew.
 - **Instances:** a resized instance is expanded into ordinary layers, solved, and written back as overrides. Editing a main component updates the instances that showed the old value. An instance with its own text or size keeps those, and its content is not laid out again until the instance itself is resized.
-- **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file or one that changed since it was read, and never writes the `.fig`. A number too large for its field is refused.
+- **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If another program changes the file, `reload` follows it. If the design changed, opening fails until the `.fig` is named with `--fig`; edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file or one that changed since it was read, and never writes the `.fig`. A number too large for its field is refused.
 
 ## Checks (`ponte-lint`)
 
@@ -144,6 +147,17 @@ A checkpoint saves the current state of named files before something changes the
 - **Compared with** the geometry in the file, or with Ponte's CSS-Native layout (`--css-native`). Each box is compared relative to the nearest layer around it, so a shift is reported once, where it happens.
 - **Limits:** contents of instances are not compared. Text needs its font on this machine; the report counts layers without it. Legacy wrapped rows that need an inner element are counted, not built.
 - `tungstenite` (WebSocket) is only allowed in this crate. Tests that need a browser fail on CI if there is none, and are skipped with a message elsewhere.
+
+## Edits by an Agent (`ponte-agent`)
+
+`ponte mcp --fig design.fig --edits design.ponte` lets Claude Code, Cursor or another MCP client change the design. It needs no API key. Without `--edits`, the server only reads and does not offer the tools below.
+
+- **Read:** `ponte_get_design_system` gives the rules, semantic tokens and components on one page of at most about 25,000 characters. The same design system always gives the same text, so prompt caches keep it.
+- **Propose:** `ponte_propose_edits` tries up to 100 edits in order, checks each one and the finished layout, and takes them back. The answer has the problems per edit, the layout problems that are not there now, and the layers that would change. Only a proposal without errors gets an id. Warnings do not block it.
+- **Apply:** `ponte_apply_edits` saves a checkpoint of the `.ponte` file, makes the edits, and saves. It refuses a proposal if the design changed since the check. If anything fails, the document and the file stay as they were.
+- **Undo:** `ponte_undo_edits` takes back the latest applied proposal, unless someone else changed the file since. Earlier states are in `ponte checkpoint --root <folder> list`.
+- **Together with the app:** the server and `ponte-app` can have the same `.ponte` file open. Each follows what the other saves; the app only while it has no unsaved edits.
+- The `.fig` is never written. Edits only change existing layers: they cannot add or delete any.
 
 ## Native Desktop Application (`ponte-app`)
 
@@ -192,6 +206,8 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 | `ponte_resolve_components` | Summarize mapped `.fig` instances -> code components, variants & stories | compact |
 | `ponte_export_asset` | Export clean SVG geometry or extract lazy embedded raster media | on-demand |
 | `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
+| `ponte_get_design_system` | Rules, tokens and components of the design system, to read once | < 25,000 chars |
+| `ponte_propose_edits`, `ponte_apply_edits`, `ponte_undo_edits` | Change the design; only with `--edits` | bounded lists with totals |
 | `ponte_render_image` | Render any node GUID to PNG via Skia (`out_path` file and/or base64 MCP image block) | on-demand |
 
 ## Roadmap

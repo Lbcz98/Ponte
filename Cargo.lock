@@ -2672,6 +2672,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ponte-agent"
+version = "0.1.0"
+dependencies = [
+ "ponte-code",
+ "ponte-core",
+ "ponte-doc",
+ "ponte-git",
+ "ponte-layout",
+ "ponte-lint",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ponte-app"
 version = "0.1.0"
 dependencies = [
@@ -2785,8 +2799,10 @@ name = "ponte-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ponte-agent",
  "ponte-code",
  "ponte-core",
+ "ponte-doc",
  "ponte-fig",
  "ponte-render",
  "serde",

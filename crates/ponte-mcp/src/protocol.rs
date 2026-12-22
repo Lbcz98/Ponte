@@ -5,18 +5,8 @@ use crate::tools::{call_tool_content, tool_definitions};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
-const KNOWN_TOOLS: &[&str] = &[
-    "ponte_workspace_overview",
-    "ponte_get_outline",
-    "ponte_find_nodes",
-    "ponte_get_node_spec",
-    "ponte_measure",
-    "ponte_get_tokens",
-    "ponte_resolve_components",
-    "ponte_export_asset",
-    "ponte_get_design_diff",
-    "ponte_render_image",
-];
+const INSTRUCTIONS: &str = "Ponte serves offline .fig design files linked with design-system tokens, Storybook stories, and platform CSS baseline rules. Start with ponte_workspace_overview, then ponte_get_outline, then ponte_get_node_spec or ponte_render_image on specific GUIDs.";
+const EDIT_INSTRUCTIONS: &str = " To change the design, read ponte_get_design_system once, check the edits with ponte_propose_edits, then make them with ponte_apply_edits. ponte_undo_edits takes them back.";
 
 fn invalid_request(id: Value, msg: &str) -> Value {
     json!({
@@ -74,6 +64,10 @@ fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
     };
     let params = req.get("params").unwrap_or(&Value::Null);
 
+    let mut instructions = INSTRUCTIONS.to_string();
+    if state.can_edit() {
+        instructions.push_str(EDIT_INSTRUCTIONS);
+    }
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -82,16 +76,16 @@ fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
                 "name": "ponte-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Ponte serves offline .fig design files linked with design-system tokens, Storybook stories, and platform CSS baseline rules. Start with ponte_workspace_overview, then ponte_get_outline, then ponte_get_node_spec or ponte_render_image on specific GUIDs."
+            "instructions": instructions
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => Ok(json!({ "tools": tool_definitions(state.can_edit()) })),
         "tools/call" => {
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !KNOWN_TOOLS.contains(&name) {
+            if !tool_definitions(state.can_edit()).iter().any(|t| t["name"] == name) {
                 Err((-32602, format!("Invalid params: unknown tool '{name}'")))
             } else {
                 let args = params.get("arguments").unwrap_or(&Value::Null);
@@ -194,7 +188,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         let spec = handle_jsonrpc(
             &state,

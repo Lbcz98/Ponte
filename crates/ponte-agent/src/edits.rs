@@ -1,0 +1,66 @@
+use ponte_code::parse_color;
+use ponte_core::{Color, Edit, Paint, PonteError, Result};
+use serde_json::{json, Value};
+
+use crate::session::MAX_EDITS;
+
+/// Read a list of edits. Besides the fields of [`Edit`], `fills` accepts a `color` such as
+/// `#1e1e1e` in place of a list of paints, and `corner_radius` one `radius` for all corners.
+pub fn parse_edits(value: &Value) -> Result<Vec<Edit>> {
+    let items = value.as_array().ok_or_else(|| {
+        PonteError::InvalidArgument("'edits' must be a list of edits".into())
+    })?;
+    if items.is_empty() {
+        return Err(PonteError::InvalidArgument("'edits' is empty".into()));
+    }
+    if items.len() > MAX_EDITS {
+        return Err(PonteError::LimitExceeded(format!("at most {MAX_EDITS} edits in one proposal")));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            parse_edit(item).map_err(|e| {
+                let why = match e {
+                    PonteError::Json(e) => e.to_string(),
+                    e => e.to_string(),
+                };
+                PonteError::InvalidArgument(format!("edit {i}: {why}"))
+            })
+        })
+        .collect()
+}
+
+fn parse_edit(item: &Value) -> Result<Edit> {
+    let mut item = item.clone();
+    if let Some(fields) = item.as_object_mut() {
+        match fields.get("op").and_then(Value::as_str) {
+            Some("fills") if !fields.contains_key("fills") => {
+                if let Some(color) = fields.remove("color") {
+                    fields.insert("fills".into(), serde_json::to_value([solid(&color)?])?);
+                }
+            }
+            Some("corner_radius") if !fields.contains_key("radii") => {
+                if let Some(r) = fields.remove("radius") {
+                    let radii = json!({ "top_left": r, "top_right": r, "bottom_right": r, "bottom_left": r });
+                    fields.insert("radii".into(), radii);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(serde_json::from_value(item)?)
+}
+
+/// Figma keeps transparency in the paint, not in its color.
+fn solid(color: &Value) -> Result<Paint> {
+    let text = color.as_str().unwrap_or_default();
+    let c = parse_color(text).ok_or_else(|| PonteError::InvalidColor(color.to_string()))?;
+    Ok(Paint::Solid {
+        color: Color::new(c.r, c.g, c.b, 1.0),
+        opacity: c.a,
+        visible: true,
+        blend_mode: None,
+        variable_ref: None,
+    })
+}

@@ -193,3 +193,56 @@ fn damaged_files_are_refused() {
     fs::write(&path, good.replace("\"width\": 81.3", "\"width\": -5")).unwrap();
     assert_eq!(rect(&open(&path).unwrap().document, 3)[2], 0.0);
 }
+
+#[test]
+fn edits_start_in_a_file_that_does_not_exist_yet() {
+    let dir = Folder::new("with-edits");
+    let (fig, path) = (dir.path("design.fig"), dir.path("edits/new.ponte"));
+    let open = || Document::open_with_edits(&fig, &path, Box::new(Mono));
+    let mut first = open().unwrap().document;
+    assert_eq!(first.path(), Some(path.as_path()));
+    assert!(!path.exists());
+    first.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
+    first.save(&path).unwrap();
+    assert_same(&state(&open().unwrap().document), &state(&first));
+
+    assert!(Document::open_with_edits(&path, &fig, Box::new(Mono)).is_err());
+}
+
+#[test]
+fn reloading_follows_the_file() {
+    let dir = Folder::new("reload");
+    let (fig, path) = (dir.path("design.fig"), dir.path("edits/a.ponte"));
+    let open = || Document::open_with_edits(&fig, &path, Box::new(Mono)).unwrap().document;
+    let mut ours = open();
+    let original = state(&ours);
+    assert!(!ours.changed_on_disk().unwrap());
+
+    // Someone else creates the file.
+    let mut theirs = open();
+    theirs.edit(&Edit::Resize { guid: id(3), width: 90.0, height: 40.0 }).unwrap();
+    theirs.save(&path).unwrap();
+    ours.edit(&Edit::Spacing { guid: id(2), spacing: 5.0 }).unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    assert!(ours.save(&path).is_err());
+    assert_eq!(ours.reload().unwrap(), []);
+    assert_same(&state(&ours), &state(&theirs));
+    assert!(!ours.changed_on_disk().unwrap() && !ours.has_unsaved_changes() && !ours.can_undo());
+
+    // A broken file changes nothing.
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, "{").unwrap();
+    assert!(ours.reload().is_err());
+    assert_same(&state(&ours), &state(&theirs));
+    fs::write(&path, good).unwrap();
+
+    // Without the file there are no edits, and saving starts it again.
+    fs::remove_file(&path).unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    ours.reload().unwrap();
+    assert_same(&state(&ours), &original);
+    ours.edit(&Edit::Spacing { guid: id(2), spacing: 5.0 }).unwrap();
+    assert_eq!(ours.changed_layers(1).into_iter().collect::<Vec<_>>(), [id(2), id(4)]);
+    ours.save(&path).unwrap();
+    assert_same(&state(&open()), &state(&ours));
+}

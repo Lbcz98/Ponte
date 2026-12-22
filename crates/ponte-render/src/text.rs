@@ -86,6 +86,21 @@ thread_local! {
     static FONT_CACHE: RefCell<FontCache> = RefCell::new(FontCache::new());
 }
 
+/// The size `node`'s text needs at `width`, for layout checks. `None` without its font: another
+/// one would report text that fits in the real one.
+pub fn text_fit(node: &DesignNode, width: f32) -> Option<TextMetrics> {
+    let (text, style) = (node.text.as_deref()?, node.text_style.as_ref()?);
+    if !font_installed(style) {
+        return None;
+    }
+    // Figma and Skia round glyph widths differently.
+    let mut needed = SkiaTextMeasurer.measure(text, style, Some(width + 1.0));
+    if needed.width <= width + 1.0 {
+        needed.width = needed.width.min(width);
+    }
+    Some(needed)
+}
+
 /// Whether this machine has the font family of `style`, rather than a stand-in for it.
 pub fn font_installed(style: &TextStyle) -> bool {
     style.font_family.as_deref().is_some_and(|family| {

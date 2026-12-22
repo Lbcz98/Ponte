@@ -18,6 +18,7 @@ ponte-lint = { path = "crates/ponte-lint" }
 ponte-render = { path = "crates/ponte-render" }
 ponte-verify = { path = "crates/ponte-verify" }
 ponte-mcp = { path = "crates/ponte-mcp" }
+ponte-agent = { path = "crates/ponte-agent" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
