@@ -248,7 +248,7 @@ Ponte stays general-purpose by composing up to three optional Design System adap
    - **Not set:** the element is known, but nothing sets this there.
    - **Refused:** with the reason, such as no component, calculated, overruled in a way that is not understood, or more than one place. Ponte does not guess between places.
 
-Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` are not read. A component with more than one possible code match gets the one that fits best.
+Limits: values from `calc()`, `@apply` and units other than `px`, `rem` and `%` are not read. It is only known that they set something. A component with more than one possible code match gets the one that fits best.
 
 ### Suggesting Changes of the Source
 
@@ -261,7 +261,7 @@ Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` a
 
 What it still cannot see, and why it does not write yet:
 - The code is not run. Classes and styles that a script or another package adds while the page runs are not known.
-- `@apply`, `@layer`, classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
+- Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
 - A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.
 - There is no undo, and no check in a browser.
 
