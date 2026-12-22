@@ -12,14 +12,15 @@ use std::sync::Arc;
 use super::project::{Found, Project};
 use super::syntax::{self, Expr, Function, Key, Kind, Pattern, Span, Step};
 
-/// Work for one component, or for one value at the top of a file. Large pages need about a tenth
-/// of it.
+/// Work for one component, or for one value at the top of a file. Large pages need up to a
+/// quarter of it.
 const MAX_STEPS: u32 = 400_000;
 /// Copying this many values is as much work as reading one expression.
 const COPIES_PER_STEP: usize = 4;
 /// Calls and components inside each other.
 const MAX_DEPTH: u32 = 60;
-/// Expressions inside each other, through all calls and variables. One alone can have 2,000.
+/// Expressions, statements and patterns inside each other, through all calls and variables. One
+/// alone can have 2,000.
 const MAX_LEVELS: u32 = 10_000;
 /// Values or elements inside one value. More are not looked at.
 const MAX_WEIGHT: usize = 20_000;
@@ -462,17 +463,29 @@ impl<'p> Eval<'p> {
         self.steps.set(self.steps.get().saturating_add(steps));
     }
 
+    /// Goes one level deeper. Everything that calls itself for what is inside has to ask, because
+    /// the limit for calls starts again with each value at the top of a file.
+    fn enter(&self) -> bool {
+        let is_too_deep = self.levels.get() >= MAX_LEVELS;
+        if is_too_deep {
+            self.is_too_deep.set(true);
+        } else {
+            self.levels.set(self.levels.get() + 1);
+        }
+        !is_too_deep
+    }
+
+    fn leave(&self) {
+        self.levels.set(self.levels.get() - 1);
+    }
+
     fn eval(&self, expr: &Expr, scope: &Rc<Scope>) -> Value {
         self.steps.set(self.steps.get() + 1);
-        if self.levels.get() >= MAX_LEVELS {
-            self.is_too_deep.set(true);
-        }
-        if self.is_stopped() {
+        if self.is_stopped() || !self.enter() {
             return Value::Unknown;
         }
-        self.levels.set(self.levels.get() + 1);
         let value = self.eval_inner(expr, scope);
-        self.levels.set(self.levels.get() - 1);
+        self.leave();
         if matches!(expr.kind, Kind::Join(_) | Kind::List(_) | Kind::Object(_) | Kind::Call(..)) {
             self.copy(match &value {
                 Value::Join(values) | Value::OneOf(values) | Value::List(values) => values.len(),
@@ -662,7 +675,13 @@ impl<'p> Eval<'p> {
                         }
                     }
                 }
-                Kind::List(items) => parts.push(self.class_names(items, scope)),
+                Kind::List(items) => {
+                    if !self.enter() {
+                        return Value::Unknown;
+                    }
+                    parts.push(self.class_names(items, scope));
+                    self.leave();
+                }
                 _ => parts.push(self.eval(argument, scope)),
             }
         }
@@ -693,6 +712,9 @@ impl<'p> Eval<'p> {
     }
 
     fn bind(&self, pattern: &Pattern, value: &Value, scope: &Rc<Scope>) {
+        if !self.enter() {
+            return;
+        }
         match pattern {
             Pattern::Name(name) => {
                 scope.names.borrow_mut().insert(name.clone(), value.clone());
@@ -744,10 +766,20 @@ impl<'p> Eval<'p> {
                 }
             }
         }
+        self.leave();
     }
 
     /// Runs statements and collects what they may return. Whether they always return.
     fn run(&self, steps: &[Step], scope: &Rc<Scope>, returned: &mut Vec<Value>) -> bool {
+        if !self.enter() {
+            return true;
+        }
+        let is_done = self.run_inner(steps, scope, returned);
+        self.leave();
+        is_done
+    }
+
+    fn run_inner(&self, steps: &[Step], scope: &Rc<Scope>, returned: &mut Vec<Value>) -> bool {
         // Functions can be used before they are declared.
         for step in steps {
             if let Step::Let(Pattern::Name(name), Some(value @ Expr { kind: Kind::Function(_), .. })) = step {
@@ -1011,14 +1043,20 @@ mod tests {
 
     /// Whether the component `X` of a file can be shown. The stack is smaller than the one it has.
     fn is_shown(name: &str, src: &str) -> bool {
+        is_shown_with(name, &[("a.tsx".to_string(), src.to_string())])
+    }
+
+    /// The same for a component in the first of several files.
+    fn is_shown_with(name: &str, files: &[(String, String)]) -> bool {
         let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a.tsx"), src).unwrap();
+        files.iter().for_each(|(file, src)| std::fs::write(root.join(file), src).unwrap());
         let theme = Theme::new(&DesignSystemWorkspace::new());
         let project = Project::read(&root, &theme).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let show = || {
-            let nodes = Eval::new(&project).component(0, "X")?;
+            let file = project.files.iter().position(|f| f.path == files[0].0)?;
+            let nodes = Eval::new(&project).component(file, "X")?;
             super::super::parts::Builder { project: &project, theme: &theme }.build(&nodes)
         };
         std::thread::scope(|scope| {
@@ -1041,6 +1079,50 @@ mod tests {
                 assert_eq!(is_shown(name, &format!("const f0 = () => \"p-2\";\n{lines}{shown}")), is_read, "{name}");
             }
         }
+    }
+
+    /// Values at the top of several files. Each is within the limit for one expression, and uses the one before.
+    #[test]
+    fn deep_values_in_several_files_have_enough_stack() {
+        let deep = |start: &str, before: &str, value: &str, after: &str, end: &str| {
+            let (before, after) = (before.repeat(1_900), after.repeat(1_900));
+            [start, &before, value, &after, end].concat()
+        };
+        for (name, line) in [
+            ("classes", deep("clsx(", "[", "$0", "]", ")")),
+            ("pattern", deep("(() => { const ", "[", "{ a: x = $0 }", "]", " = u; return x; })()")),
+            ("ifs", deep("(() => { ", "if (u) ", "return $0;", "", " })()")),
+        ] {
+            for (files, is_read) in [(1, true), (4, false)] {
+                // The first file only has a few of them.
+                let count = if files == 1 { 2 } else { 75 };
+                let mut all = vec![("a.tsx".to_string(), format!(
+                    "import {{ g{} }} from './m{}';\nexport function X() {{ return <div className={{g{}}}>a</div>; }}",
+                    files * count, files - 1, files * count
+                ))];
+                for file in 0..files {
+                    let first = file * count;
+                    let mut src = match file {
+                        0 => "export const g0 = 'p-2';\n".to_string(),
+                        _ => format!("import {{ g{first} }} from './m{}';\n", file - 1),
+                    };
+                    for i in first + 1..=first + count {
+                        src += &format!("export const g{i} = {};\n", line.replace("$0", &format!("g{}", i - 1)));
+                    }
+                    all.push((format!("m{file}.tsx"), src));
+                }
+                assert_eq!(is_shown_with(name, &all), is_read, "{name} {files}");
+            }
+        }
+    }
+
+    /// Each of 3,000 texts has the one before in it. Where a class starts and ends is only looked at once.
+    #[test]
+    fn a_long_chain_of_joined_classes_is_read_quickly() {
+        let started = std::time::Instant::now();
+        assert!(is_shown("joined", &chain("'p-2'", "const $1 = `${$0} b`;", 3_000, "<div className={$n}>a</div>")));
+        // Before, it took minutes.
+        assert!(started.elapsed().as_secs() < 20);
     }
 
     /// 40 lines that each use the one before twice stand for a million million values.
