@@ -1,3 +1,4 @@
+mod code;
 mod live;
 mod verify;
 
@@ -47,6 +48,11 @@ enum Commands {
     Live {
         #[command(subcommand)]
         action: live::LiveCommands,
+    },
+    /// Find where the source code sets what a design shows
+    Code {
+        #[command(subcommand)]
+        action: code::CodeCommands,
     },
     /// Save files before a change, and bring them back
     Checkpoint {
@@ -647,6 +653,7 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Live { action } => live::run(action)?,
+        Commands::Code { action } => code::run(action)?,
         Commands::Fig { action } => match action {
             FigCommands::Summary { file, libs, json } => {
                 let doc = FigDocument::open(&file)?;

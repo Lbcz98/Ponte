@@ -234,6 +234,21 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 - Grids are not translated: their children are positioned absolutely.
 - Code snippet generation enforces `PlatformRules.css_baseline`: when set to `legacy`, emitted CSS and Tailwind avoid `gap`, `row-gap`, `column-gap`, `inset`, `@layer`, `color-mix()`, and `:has()`, falling back to sibling margins / `space-x-*` / `space-y-*`, and reports clean trailing-zero-stripped `rem` values (e.g. `5.5rem`) with computed px at each `rootScale` viewport breakpoint.
 
+### Finding Values in the Source (`ponte-code/src/source`)
+
+`ponte code places design.fig --repo FOLDER` answers, for every value of the design that can be edited, which file and line sets it. It only reads. `--node` lists every value of one layer, `--out` draws the layer with its parts marked, and `--json` has everything.
+
+1. `syntax` parses JavaScript and TypeScript with OXC into a small tree with byte ranges. `project` follows imports, `export *` and the packages of a monorepo. Tests, stories, configuration, `node_modules` and build output are skipped.
+2. `eval` works out what each component shows without running it: props, defaults, tables of options, templates, `clsx`, conditions, lists and wrappers. Each text keeps the place it was written. It has a limit of steps and depth.
+3. `parts` turns this into boxes with their styles from Tailwind classes, inline styles and plain CSS.
+4. `fit` lays the design over the parts. Both sides may wrap things differently. Texts, sizes, colors and the links of Code Connect give the score, and a low score means no component.
+5. `place` answers for each value:
+   - **Found:** file, line, column, byte range and what stands there, whether the code has the design's value, the options of a prop, or the prop to add. If the component is used more than once, its name and number of uses are given.
+   - **Not set:** the element is known, but nothing sets this there.
+   - **Refused:** with the reason, such as no component, calculated, or more than one place. Ponte does not guess between places.
+
+Limits: `calc()`, `@apply`, `@layer`, and units other than `px`, `rem` and `%` are not read. A component with more than one possible code match gets the one that fits best.
+
 ## Local MCP Server Contract (`ponte-mcp`)
 
 `ponte mcp` speaks MCP JSON-RPC 2.0 (`protocolVersion: "2025-03-26"`) over:
@@ -262,5 +277,5 @@ Ponte stays general-purpose by composing up to three optional Design System adap
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads.
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

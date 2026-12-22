@@ -1,5 +1,6 @@
 pub mod image_cache;
 mod live;
+mod marks;
 pub mod paint;
 pub mod path;
 pub mod renderer;
@@ -10,6 +11,7 @@ mod video;
 
 pub use image_cache::ImageCache;
 pub use live::{DecodedPicture, LivePicture, LivePictures};
+pub use marks::mark_boxes;
 pub use renderer::{
     hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png, render_viewport_rgba,
     Camera2D, RenderStats,

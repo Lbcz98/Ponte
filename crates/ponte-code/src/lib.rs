@@ -6,6 +6,7 @@ mod guard;
 pub mod matcher;
 mod preview;
 pub mod resolver;
+pub mod source;
 mod tailwind;
 pub mod workspace;
 

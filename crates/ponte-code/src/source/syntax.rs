@@ -1,0 +1,664 @@
+//! The part of a TypeScript or JavaScript module that decides what a component shows, with the
+//! place of every value in the file.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    self, Argument, ArrayExpressionElement, ArrowFunctionBody, BindingPattern, ChainElement,
+    Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
+    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElementName, JSXExpression,
+    JSXMemberExpressionObject, ModuleExportName, ObjectPropertyKind, PropertyKey, Statement,
+    VariableDeclarationKind,
+};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+
+use crate::guard::parse_bounded;
+
+/// A range of bytes in a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl From<oxc_span::Span> for Span {
+    fn from(span: oxc_span::Span) -> Self {
+        Self { start: span.start, end: span.end }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    /// Of a text: what is between the quotes.
+    pub at: Span,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone)]
+pub enum Kind {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    /// `null`, `undefined`, or an empty `{}` between tags.
+    Nothing,
+    /// A template literal, or texts added with `+`.
+    Join(Vec<Expr>),
+    /// `test ? yes : no`
+    Choose(Box<[Expr; 3]>),
+    /// `a && b`
+    And(Box<[Expr; 2]>),
+    /// `a || b`
+    Or(Box<[Expr; 2]>),
+    /// `a ?? b`
+    Else(Box<[Expr; 2]>),
+    Not(Box<Expr>),
+    /// `a === b`, or `a !== b` when `false`.
+    Equal(Box<[Expr; 2]>, bool),
+    Object(Vec<(Key, Expr)>),
+    List(Vec<Expr>),
+    Name(String),
+    /// `object.name`
+    Member(Box<Expr>, String),
+    /// `object[key]`
+    Index(Box<[Expr; 2]>),
+    Call(Box<Expr>, Vec<Expr>),
+    Function(Arc<Function>),
+    Element(Arc<Element>),
+    /// Something that is calculated while the page runs.
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub enum Key {
+    Name(String, Span),
+    Computed(Expr),
+    Spread,
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub params: Vec<(Pattern, Option<Expr>)>,
+    pub body: Vec<Step>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Name(String),
+    Object { fields: Vec<(String, Pattern, Option<Expr>)>, rest: Option<String> },
+    List(Vec<Option<Pattern>>),
+}
+
+/// A statement.
+#[derive(Debug)]
+pub enum Step {
+    /// The value is `None` when it is assigned later.
+    Let(Pattern, Option<Expr>),
+    Return(Option<Expr>),
+    If(Expr, Vec<Step>, Vec<Step>),
+    /// May or may not run, such as a loop.
+    Maybe(Vec<Step>),
+}
+
+/// A JSX element.
+#[derive(Debug)]
+pub struct Element {
+    /// `None` for `<>`.
+    pub name: Option<String>,
+    /// The opening tag.
+    pub at: Span,
+    /// In order. A spread has no name.
+    pub props: Vec<(Option<String>, Expr)>,
+    pub children: Vec<Expr>,
+}
+
+/// What an import or a re-export takes from another module.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Taken {
+    Name(String),
+    All,
+}
+
+/// The name under which a default export is found.
+pub const DEFAULT: &str = "default";
+
+#[derive(Debug, Default)]
+pub struct Module {
+    pub values: HashMap<String, Arc<Expr>>,
+    /// Local name to module and what is taken from it.
+    pub imports: HashMap<String, (String, Taken)>,
+    /// Exported name to local name.
+    pub exports: HashMap<String, String>,
+    /// Exported name to another module.
+    pub passed_on: HashMap<String, (String, Taken)>,
+    /// Modules of `export * from`.
+    pub passes_all: Vec<String>,
+}
+
+impl Module {
+    /// `None` if the file cannot be read as JavaScript or TypeScript.
+    pub fn parse(src: &str, source_type: SourceType) -> Option<Self> {
+        parse_bounded(src, || {
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, src, source_type).parse();
+            (!parsed.program.body.is_empty() || parsed.diagnostics.is_empty()).then(|| {
+                let mut module = Module::default();
+                for statement in &parsed.program.body {
+                    module.read(statement, &Reader { src });
+                }
+                module
+            })
+        })?
+    }
+
+    fn read(&mut self, statement: &Statement<'_>, reader: &Reader<'_>) {
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                let Some(from) = import.source.value.as_str() else {
+                    return;
+                };
+                for specifier in import.specifiers.iter().flatten() {
+                    let (local, taken) = match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            let Some(name) = export_name(&s.imported) else {
+                                continue;
+                            };
+                            (s.local.name.to_string(), Taken::Name(name))
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            (s.local.name.to_string(), Taken::Name(DEFAULT.into()))
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            (s.local.name.to_string(), Taken::All)
+                        }
+                    };
+                    self.imports.insert(local, (from.to_string(), taken));
+                }
+            }
+            Statement::ExportAllDeclaration(export) => {
+                let Some(from) = export.source.value.as_str().map(str::to_string) else {
+                    return;
+                };
+                match export.exported.as_ref() {
+                    Some(name) => {
+                        if let Some(name) = export_name(name) {
+                            self.passed_on.insert(name, (from, Taken::All));
+                        }
+                    }
+                    None => self.passes_all.push(from),
+                }
+            }
+            Statement::ExportFromDeclaration(export) => {
+                let Some(from) = export.source.value.as_str() else {
+                    return;
+                };
+                for s in &export.specifiers {
+                    if let (Some(local), Some(exported)) = (export_name(&s.local), export_name(&s.exported)) {
+                        self.passed_on.insert(exported, (from.to_string(), Taken::Name(local)));
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(export) => {
+                for s in &export.specifiers {
+                    if let (Some(local), Some(exported)) = (export_name(&s.local), export_name(&s.exported)) {
+                        self.exports.insert(exported, local);
+                    }
+                }
+            }
+            Statement::ExportDeclaration(export) => {
+                for name in self.declare(&export.declaration, reader) {
+                    self.exports.insert(name.clone(), name);
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                let value = match &export.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        let value = reader.function(f);
+                        if let Some(id) = &f.id {
+                            self.values.insert(id.name.to_string(), Arc::new(value));
+                            self.exports.insert(DEFAULT.into(), id.name.to_string());
+                            return;
+                        }
+                        value
+                    }
+                    other => match other.as_expression() {
+                        Some(expression) => reader.expr(expression),
+                        None => return,
+                    },
+                };
+                self.values.insert(DEFAULT.into(), Arc::new(value));
+                self.exports.insert(DEFAULT.into(), DEFAULT.into());
+            }
+            other => {
+                if let Some(declaration) = other.as_declaration() {
+                    self.declare(declaration, reader);
+                }
+            }
+        }
+    }
+
+    /// Adds what is declared, and returns the names.
+    fn declare(&mut self, declaration: &Declaration<'_>, reader: &Reader<'_>) -> Vec<String> {
+        let mut names = Vec::new();
+        for step in reader.declaration(declaration) {
+            if let Step::Let(Pattern::Name(name), value) = step {
+                let at = Span { start: 0, end: 0 };
+                let value = value.unwrap_or(Expr { at, kind: Kind::Other });
+                self.values.insert(name.clone(), Arc::new(value));
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+fn export_name(name: &ModuleExportName<'_>) -> Option<String> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.to_string()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.to_string()),
+        ModuleExportName::StringLiteral(text) => text.value.as_str().map(str::to_string),
+    }
+}
+
+struct Reader<'s> {
+    src: &'s str,
+}
+
+impl Reader<'_> {
+    fn declaration(&self, declaration: &Declaration<'_>) -> Vec<Step> {
+        match declaration {
+            Declaration::VariableDeclaration(variables) => variables
+                .declarations
+                .iter()
+                .map(|d| {
+                    // What a `let` holds in the end depends on what runs.
+                    let is_fixed = variables.kind == VariableDeclarationKind::Const;
+                    let value = d.init.as_ref().filter(|_| is_fixed).map(|init| self.expr(init));
+                    Step::Let(self.pattern(&d.id), value)
+                })
+                .collect(),
+            Declaration::FunctionDeclaration(f) => match &f.id {
+                Some(id) => vec![Step::Let(Pattern::Name(id.name.to_string()), Some(self.function(f)))],
+                None => Vec::new(),
+            },
+            Declaration::ClassDeclaration(class) => match &class.id {
+                Some(id) => vec![Step::Let(Pattern::Name(id.name.to_string()), None)],
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn pattern(&self, pattern: &BindingPattern<'_>) -> Pattern {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => Pattern::Name(id.name.to_string()),
+            BindingPattern::AssignmentPattern(assigned) => self.pattern(&assigned.left),
+            BindingPattern::ArrayPattern(list) => {
+                Pattern::List(list.elements.iter().map(|e| e.as_binding_pattern().map(|e| self.pattern(e))).collect())
+            }
+            BindingPattern::ObjectPattern(object) => {
+                let fields = object.properties.iter().filter_map(|p| {
+                    let default = match &p.value {
+                        BindingPattern::AssignmentPattern(a) => Some(self.expr(&a.right)),
+                        _ => None,
+                    };
+                    match self.key(&p.key) {
+                        Key::Name(name, _) => Some((name, self.pattern(&p.value), default)),
+                        _ => None,
+                    }
+                });
+                let rest = object.rest.as_ref().and_then(|rest| match &rest.argument {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                    _ => None,
+                });
+                Pattern::Object { fields: fields.collect(), rest }
+            }
+        }
+    }
+
+    fn params(&self, params: &ast::FormalParameters<'_>) -> Vec<(Pattern, Option<Expr>)> {
+        let param = |p: &ast::FormalParameter<'_>| {
+            (self.pattern(&p.pattern), p.initializer.as_ref().map(|i| self.expr(i)))
+        };
+        params.items.iter().map(param).collect()
+    }
+
+    fn function(&self, f: &ast::Function<'_>) -> Expr {
+        let body = f.body.as_ref().map(|b| self.steps(&b.statements)).unwrap_or_default();
+        let function = Function { params: self.params(&f.params), body };
+        Expr { at: f.span.into(), kind: Kind::Function(Arc::new(function)) }
+    }
+
+    fn steps(&self, statements: &[Statement<'_>]) -> Vec<Step> {
+        statements.iter().flat_map(|s| self.step(s)).collect()
+    }
+
+    fn step(&self, statement: &Statement<'_>) -> Vec<Step> {
+        match statement {
+            Statement::ReturnStatement(r) => vec![Step::Return(r.argument.as_ref().map(|a| self.expr(a)))],
+            Statement::BlockStatement(block) => self.steps(&block.body),
+            Statement::IfStatement(s) => {
+                let otherwise = s.alternate.as_ref().map(|a| self.step(a)).unwrap_or_default();
+                vec![Step::If(self.expr(&s.test), self.step(&s.consequent), otherwise)]
+            }
+            // Each case on its own, as code that falls through is rare.
+            Statement::SwitchStatement(s) => {
+                let mut steps = Vec::new();
+                let mut last = Vec::new();
+                for case in &s.cases {
+                    let body = self.steps(&case.consequent);
+                    match &case.test {
+                        Some(test) => {
+                            let sides = Box::new([self.expr(&s.discriminant), self.expr(test)]);
+                            let test = Expr { at: case.span.into(), kind: Kind::Equal(sides, true) };
+                            steps.push(Step::If(test, body, Vec::new()));
+                        }
+                        None => last = body,
+                    }
+                }
+                steps.extend(last);
+                steps
+            }
+            Statement::TryStatement(s) => vec![Step::Maybe(self.steps(&s.block.body))],
+            Statement::ForStatement(s) => vec![Step::Maybe(self.step(&s.body))],
+            Statement::ForOfStatement(s) => vec![Step::Maybe(self.step(&s.body))],
+            Statement::ForInStatement(s) => vec![Step::Maybe(self.step(&s.body))],
+            Statement::WhileStatement(s) => vec![Step::Maybe(self.step(&s.body))],
+            other => other.as_declaration().map(|d| self.declaration(d)).unwrap_or_default(),
+        }
+    }
+
+    fn key(&self, key: &PropertyKey<'_>) -> Key {
+        let at = key.span().into();
+        match key {
+            PropertyKey::StaticIdentifier(id) => Key::Name(id.name.to_string(), at),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => match self.text(s) {
+                Expr { at, kind: Kind::Text(text) } => Key::Name(text, at),
+                other => Key::Computed(other),
+            },
+            PropertyKey::StaticNumericLiteral(n) | PropertyKey::NumericLiteral(n) => {
+                Key::Name(n.value.to_string(), at)
+            }
+            other => other.as_expression().map_or(Key::Spread, |e| Key::Computed(self.expr(e))),
+        }
+    }
+
+    fn text(&self, literal: &ast::StringLiteral<'_>) -> Expr {
+        let at = Span { start: literal.span.start + 1, end: literal.span.end.saturating_sub(1) };
+        let kind = literal.value.as_str().map_or(Kind::Other, |s| Kind::Text(s.to_string()));
+        Expr { at, kind }
+    }
+
+    fn exprs(&self, sides: [&Expression<'_>; 2]) -> Box<[Expr; 2]> {
+        Box::new(sides.map(|e| self.expr(e)))
+    }
+
+    fn arguments(&self, arguments: &[Argument<'_>]) -> Vec<Expr> {
+        let argument = |a: &Argument<'_>| match a.as_expression() {
+            Some(e) => self.expr(e),
+            None => Expr { at: a.span().into(), kind: Kind::Other },
+        };
+        arguments.iter().map(argument).collect()
+    }
+
+    fn call(&self, call: &ast::CallExpression<'_>) -> Kind {
+        Kind::Call(Box::new(self.expr(&call.callee)), self.arguments(&call.arguments))
+    }
+
+    fn expr(&self, expression: &Expression<'_>) -> Expr {
+        let kind = match expression {
+            Expression::StringLiteral(s) => return self.text(s),
+            Expression::NumericLiteral(n) => Kind::Number(n.value),
+            Expression::BooleanLiteral(b) => Kind::Bool(b.value),
+            Expression::NullLiteral(_) => Kind::Nothing,
+            Expression::Identifier(id) if id.name == "undefined" => Kind::Nothing,
+            Expression::Identifier(id) => Kind::Name(id.name.to_string()),
+            Expression::TemplateLiteral(t) => {
+                let mut parts = Vec::new();
+                for (i, quasi) in t.quasis.iter().enumerate() {
+                    let text = quasi.value.cooked.as_ref().and_then(|c| c.as_str());
+                    let text = text.unwrap_or(quasi.value.raw.as_str());
+                    if !text.is_empty() {
+                        parts.push(Expr { at: self.quasi(quasi), kind: Kind::Text(text.to_string()) });
+                    }
+                    parts.extend(t.expressions.get(i).map(|e| self.expr(e)));
+                }
+                Kind::Join(parts)
+            }
+            Expression::ConditionalExpression(c) => {
+                Kind::Choose(Box::new([&c.test, &c.consequent, &c.alternate].map(|e| self.expr(e))))
+            }
+            Expression::LogicalExpression(l) => {
+                let sides = self.exprs([&l.left, &l.right]);
+                match l.operator.as_str() {
+                    "&&" => Kind::And(sides),
+                    "||" => Kind::Or(sides),
+                    _ => Kind::Else(sides),
+                }
+            }
+            Expression::UnaryExpression(u) => match (u.operator.as_str(), &u.argument) {
+                ("!", argument) => Kind::Not(Box::new(self.expr(argument))),
+                ("-", Expression::NumericLiteral(n)) => Kind::Number(-n.value),
+                _ => Kind::Other,
+            },
+            Expression::BinaryExpression(b) => match b.operator.as_str() {
+                "===" | "==" => Kind::Equal(self.exprs([&b.left, &b.right]), true),
+                "!==" | "!=" => Kind::Equal(self.exprs([&b.left, &b.right]), false),
+                "+" => Kind::Join(self.exprs([&b.left, &b.right]).to_vec()),
+                _ => Kind::Other,
+            },
+            Expression::ObjectExpression(o) => Kind::Object(
+                o.properties
+                    .iter()
+                    .map(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => (self.key(&p.key), self.expr(&p.value)),
+                        ObjectPropertyKind::MethodProperty(p) => {
+                            (self.key(&p.key), Expr { at: p.span.into(), kind: Kind::Other })
+                        }
+                        ObjectPropertyKind::SpreadProperty(s) => (Key::Spread, self.expr(&s.argument)),
+                    })
+                    .collect(),
+            ),
+            Expression::ArrayExpression(a) => Kind::List(
+                a.elements
+                    .iter()
+                    .map(|e| match (e, e.as_expression()) {
+                        (_, Some(e)) => self.expr(e),
+                        (ArrayExpressionElement::Elision(e), _) => Expr { at: e.span.into(), kind: Kind::Nothing },
+                        _ => Expr { at: e.span().into(), kind: Kind::Other },
+                    })
+                    .collect(),
+            ),
+            Expression::CallExpression(call) => self.call(call),
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => self.call(call),
+                ChainElement::TSNonNullExpression(e) => return self.expr(&e.expression),
+                other => other.as_member_expression().map_or(Kind::Other, |m| self.member(m)),
+            },
+            Expression::ArrowFunctionExpression(f) => {
+                let body = match &f.body {
+                    ArrowFunctionBody::FunctionBody(body) => self.steps(&body.statements),
+                    other => vec![Step::Return(other.as_expression().map(|e| self.expr(e)))],
+                };
+                Kind::Function(Arc::new(Function { params: self.params(&f.params), body }))
+            }
+            Expression::FunctionExpression(f) => return self.function(f),
+            Expression::ParenthesizedExpression(e) => return self.expr(&e.expression),
+            Expression::TSAsExpression(e) => return self.expr(&e.expression),
+            Expression::TSSatisfiesExpression(e) => return self.expr(&e.expression),
+            Expression::TSNonNullExpression(e) => return self.expr(&e.expression),
+            Expression::TSTypeAssertion(e) => return self.expr(&e.expression),
+            Expression::TSInstantiationExpression(e) => return self.expr(&e.expression),
+            Expression::JSXElement(e) => self.element(e),
+            Expression::JSXFragment(f) => Kind::Element(Arc::new(Element {
+                name: None,
+                at: f.opening_fragment.span.into(),
+                props: Vec::new(),
+                children: self.children(&f.children),
+            })),
+            other => other.as_member_expression().map_or(Kind::Other, |m| self.member(m)),
+        };
+        Expr { at: expression.span().into(), kind }
+    }
+
+    /// The text of a template between two `${}`, without the marks around it.
+    fn quasi(&self, quasi: &ast::TemplateElement<'_>) -> Span {
+        let (start, end) = (quasi.span.start as usize, quasi.span.end as usize);
+        let raw = quasi.value.raw.as_str();
+        // Whether the span holds the marks depends on the version of the parser.
+        let offset = self.src.get(start..end).and_then(|s| s.find(raw)).unwrap_or(0);
+        Span { start: (start + offset) as u32, end: (start + offset + raw.len()) as u32 }
+    }
+
+    fn member(&self, member: &ast::MemberExpression<'_>) -> Kind {
+        match member {
+            ast::MemberExpression::StaticMemberExpression(m) => {
+                Kind::Member(Box::new(self.expr(&m.object)), m.property.name.to_string())
+            }
+            ast::MemberExpression::ComputedMemberExpression(m) => {
+                Kind::Index(self.exprs([&m.object, &m.expression]))
+            }
+            ast::MemberExpression::PrivateFieldExpression(_) => Kind::Other,
+        }
+    }
+
+    fn element(&self, element: &ast::JSXElement<'_>) -> Kind {
+        let opening = &element.opening_element;
+        let name = match &opening.name {
+            JSXElementName::Identifier(id) => id.name.to_string(),
+            JSXElementName::IdentifierReference(id) => id.name.to_string(),
+            JSXElementName::MemberExpression(m) => {
+                let object = match &m.object {
+                    JSXMemberExpressionObject::IdentifierReference(id) => id.name.to_string(),
+                    _ => return Kind::Other,
+                };
+                format!("{object}.{}", m.property.name)
+            }
+            JSXElementName::NamespacedName(n) => format!("{}:{}", n.namespace.name, n.name.name),
+            JSXElementName::ThisExpression(_) => return Kind::Other,
+        };
+        let props = opening.attributes.iter().map(|attribute| match attribute {
+            JSXAttributeItem::SpreadAttribute(s) => (None, self.expr(&s.argument)),
+            JSXAttributeItem::Attribute(a) => {
+                let name = match &a.name {
+                    JSXAttributeName::Identifier(id) => id.name.to_string(),
+                    JSXAttributeName::NamespacedName(n) => format!("{}:{}", n.namespace.name, n.name.name),
+                };
+                let at = a.span.into();
+                let value = match &a.value {
+                    None => Expr { at, kind: Kind::Bool(true) },
+                    Some(JSXAttributeValue::StringLiteral(s)) => self.text(s),
+                    Some(JSXAttributeValue::ExpressionContainer(c)) => self.contained(&c.expression, at),
+                    Some(JSXAttributeValue::Element(e)) => Expr { at, kind: self.element(e) },
+                    Some(JSXAttributeValue::Fragment(_)) => Expr { at, kind: Kind::Other },
+                };
+                (Some(name), value)
+            }
+        });
+        Kind::Element(Arc::new(Element {
+            name: Some(name),
+            at: opening.span.into(),
+            props: props.collect(),
+            children: self.children(&element.children),
+        }))
+    }
+
+    fn contained(&self, expression: &JSXExpression<'_>, at: Span) -> Expr {
+        expression.as_expression().map_or(Expr { at, kind: Kind::Nothing }, |e| self.expr(e))
+    }
+
+    fn children(&self, children: &[JSXChild<'_>]) -> Vec<Expr> {
+        let child = |child: &JSXChild<'_>| {
+            let at = child.span().into();
+            Some(match child {
+                JSXChild::Text(text) => return self.jsx_text(text),
+                JSXChild::Element(e) => Expr { at, kind: self.element(e) },
+                JSXChild::Fragment(f) => {
+                    let (name, props, children) = (None, Vec::new(), self.children(&f.children));
+                    Expr { at, kind: Kind::Element(Arc::new(Element { name, at, props, children })) }
+                }
+                JSXChild::ExpressionContainer(c) => self.contained(&c.expression, at),
+                JSXChild::Spread(_) => Expr { at, kind: Kind::Other },
+            })
+        };
+        children.iter().filter_map(child).collect()
+    }
+
+    /// Text between tags. Line breaks and the spaces around them do not count.
+    fn jsx_text(&self, text: &ast::JSXText<'_>) -> Option<Expr> {
+        let raw = self.src.get(text.span.start as usize..text.span.end as usize)?;
+        let mut lines = raw.lines().peekable();
+        let mut shown = String::new();
+        let mut is_first = true;
+        while let Some(line) = lines.next() {
+            let mut line = if is_first { line } else { line.trim_start() };
+            if lines.peek().is_some() || raw.ends_with('\n') {
+                line = line.trim_end();
+            }
+            if !shown.is_empty() && !line.is_empty() && !is_first {
+                shown.push(' ');
+            }
+            shown.push_str(line);
+            is_first = false;
+        }
+        if shown.is_empty() {
+            return None;
+        }
+        // Spaces next to a line break are layout of the code, others are text.
+        let start = raw.len() - raw.trim_start().len();
+        let start = if raw[..start].contains('\n') { start } else { 0 };
+        let tail = raw.trim_end().len();
+        let end = if raw[tail..].contains('\n') { tail } else { raw.len() };
+        let at = Span { start: text.span.start + start as u32, end: text.span.start + end.max(start) as u32 };
+        // The parser has already replaced entities such as `&nbsp;`.
+        let kind = if shown.contains('&') { Kind::Text(text.value.trim().to_string()) } else { Kind::Text(shown) };
+        Some(Expr { at, kind })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(src: &str) -> Module {
+        Module::parse(src, SourceType::tsx()).unwrap()
+    }
+
+    fn slice(src: &str, at: Span) -> &str {
+        &src[at.start as usize..at.end as usize]
+    }
+
+    #[test]
+    fn values_know_their_place() {
+        let src = "export const sizes = { small: \"w-60\" };\nconst t = (a: string) => `p-2 ${a} m-1`;\n\
+                   export function Card() { return <div className=\"p-7\">\n  Fonte: X\n  </div>; }";
+        let module = parse(src);
+        let Kind::Object(sizes) = &module.values["sizes"].kind else { panic!() };
+        assert_eq!(slice(src, sizes[0].1.at), "w-60");
+        let Kind::Function(t) = &module.values["t"].kind else { panic!() };
+        let Step::Return(Some(Expr { kind: Kind::Join(parts), .. })) = &t.body[0] else { panic!() };
+        assert_eq!((slice(src, parts[0].at), slice(src, parts[2].at)), ("p-2 ", " m-1"));
+        let Kind::Function(card) = &module.values["Card"].kind else { panic!() };
+        let Step::Return(Some(Expr { kind: Kind::Element(div), .. })) = &card.body[0] else { panic!() };
+        assert_eq!(slice(src, div.props[0].1.at), "p-7");
+        assert_eq!(slice(src, div.children[0].at), "Fonte: X");
+        assert!(matches!(&div.children[0].kind, Kind::Text(t) if t == "Fonte: X"));
+        assert_eq!(module.exports["Card"], "Card");
+    }
+
+    #[test]
+    fn imports_and_exports_are_followed_by_name() {
+        let module = parse(
+            "import A, { B as C } from './a'; import * as D from 'd'; export * from './e';\n\
+             export { F as G } from './f'; export { C as H }; export default () => null;",
+        );
+        assert_eq!(module.imports["A"], ("./a".into(), Taken::Name(DEFAULT.into())));
+        assert_eq!(module.imports["C"], ("./a".into(), Taken::Name("B".into())));
+        assert_eq!(module.imports["D"], ("d".into(), Taken::All));
+        assert_eq!(module.passes_all, ["./e"]);
+        assert_eq!(module.passed_on["G"], ("./f".into(), Taken::Name("F".into())));
+        assert_eq!((&*module.exports["H"], &*module.exports[DEFAULT]), ("C", DEFAULT));
+    }
+}
