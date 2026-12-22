@@ -104,25 +104,21 @@ pub struct PonteApp {
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
+    open_requested: bool,
 }
+
+/// The shortcut to open a design.
+pub const OPEN: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::O);
 
 impl PonteApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
         doc: Document,
         archive: FigArchive,
         lib_idx: LibraryIndex,
         ws: DesignSystemWorkspace,
         status_msg: Option<String>,
     ) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(30, 30, 32);
-        visuals.window_fill = Color32::from_rgb(34, 34, 38);
-        visuals.extreme_bg_color = Color32::from_rgb(20, 20, 22);
-        cc.egui_ctx.set_visuals(visuals);
-        // Reserve Cmd/Ctrl +/-/0 for canvas zoom rather than scaling the entire UI.
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-
         let current_page = doc.visible_pages().first().map(|p| p.guid);
         let mut modes_set = BTreeSet::new();
         for set in &doc.variables.sets {
@@ -141,7 +137,7 @@ impl PonteApp {
             archive,
             lib_idx,
             ws,
-            image_cache: ImageCache::new(),
+            image_cache: ImageCache::new().read_videos_in_background(),
             glyph_cache: GlyphPathCache::default(),
             history_gen: 0,
             mode: AppMode::Inspect,
@@ -171,6 +167,38 @@ impl PonteApp {
             status_msg,
             confirm_close: false,
             close_anyway: false,
+            open_requested: false,
+        }
+    }
+
+    /// Whether the user asked for another design since the last call.
+    pub fn take_open_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_requested)
+    }
+
+    /// Whether another design can take the place of this one. Says why if not.
+    pub fn can_be_replaced(&mut self) -> bool {
+        let ok = !self.doc.has_unsaved_changes();
+        if !ok {
+            self.status_msg = Some("Save your edits before opening another design".into());
+        }
+        ok
+    }
+
+    pub fn show_message(&mut self, message: String) {
+        self.status_msg = Some(message);
+    }
+
+    /// Draw again when the first frames of videos have been read.
+    fn follow_videos(&mut self, ctx: &egui::Context) {
+        if self.image_cache.new_frames() {
+            self.dirty = true;
+        }
+        if self.image_cache.is_reading_videos() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.image_cache.needs_ffmpeg() && self.status_msg.is_none() {
+            self.status_msg = Some("Install ffmpeg to see videos (brew install ffmpeg)".into());
         }
     }
 
@@ -465,6 +493,9 @@ impl PonteApp {
         if ctx.input_mut(|i| i.consume_shortcut(&save)) {
             self.save();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
+            self.open_requested = true;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -502,6 +533,10 @@ impl PonteApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
+            if ui.button("Open…").clicked() {
+                self.open_requested = true;
+            }
+            ui.separator();
             ui.selectable_value(&mut self.mode, AppMode::Inspect, "Inspect");
             ui.selectable_value(&mut self.mode, AppMode::Edit, "Edit (0 tokens)");
             ui.separator();
@@ -1520,6 +1555,7 @@ impl eframe::App for PonteApp {
         }
         self.guard_close(&ctx);
         self.follow_file(&ctx);
+        self.follow_videos(&ctx);
 
         egui::Panel::top("ponte_top_bar")
             .exact_size(40.0)
