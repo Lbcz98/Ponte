@@ -13,7 +13,9 @@ const MAX_LEVELS: usize = 160_000;
 /// without optimization.
 const STACK_BYTES_PER_LEVEL: usize = if cfg!(debug_assertions) { 10 * 1024 } else { 4 * 1024 };
 /// For what is done with the result of the parser, on the same stack.
-const STACK_BYTES: usize = 64 * 1024 * 1024;
+const STACK_BYTES: usize = 256 * 1024 * 1024;
+/// Every name in `namespace a.b.c` is one in the one before. Dots are too common to limit them.
+const STACK_BYTES_PER_DOT: usize = if cfg!(debug_assertions) { 2 * 1024 } else { 512 };
 
 /// Whether `path`, with links followed, stays inside the already canonical `root`.
 pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
@@ -38,9 +40,10 @@ fn parse_with_enough_stack<R: Send>(src: &str, parse: impl FnOnce() -> R + Send)
     if levels > MAX_LEVELS {
         return None;
     }
+    let dots = src.bytes().filter(|b| *b == b'.').count();
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
-            .stack_size(STACK_BYTES + levels * STACK_BYTES_PER_LEVEL)
+            .stack_size(STACK_BYTES + levels * STACK_BYTES_PER_LEVEL + dots * STACK_BYTES_PER_DOT)
             .spawn_scoped(scope, parse)
             .ok()?;
         thread.join().ok()
@@ -138,12 +141,14 @@ fn string_end(bytes: &[u8], from: usize) -> Option<usize> {
 /// because only the parser knows for sure what is one.
 fn most_levels(src: &str) -> usize {
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-    let opens = |b: &&u8| b"([{<!~-+?:=*&|^".contains(b);
-    // Words that nest without punctuation, such as `typeof typeof x`.
+    // `\` because a keyword can be written as `typeo\u0066`.
+    let opens = |b: &&u8| b"([{<!~-+?:=*&|^\\".contains(b);
+    // Words that nest without punctuation, such as `typeof typeof x` or `class extends class`.
     let nests = |word: &&[u8]| {
         matches!(
             *word,
-            b"typeof" | b"void" | b"delete" | b"await" | b"yield" | b"new" | b"else" | b"do" | b"keyof" | b"readonly" | b"unique" | b"infer"
+            b"typeof" | b"void" | b"delete" | b"await" | b"yield" | b"new" | b"else" | b"do" | b"class" | b"keyof" | b"readonly" | b"unique"
+                | b"infer" | b"asserts" | b"is"
         )
     };
     let bytes = src.as_bytes();
@@ -199,7 +204,8 @@ mod tests {
             ("<a b={", "1", "}/>"), ("(a=", "1", ")=>1"), ("class A{a=", "1", "}"), ("x:", "a", ""), ("await ", "a", ""), ("- ", "a", ""),
             ("async()=>", "a", ""), ("a[", "a", "]"), ("if(a);else ", "a", ""), ("do ", "a", ";while(0)"), ("type A=(", "a", ")"),
             ("type A={a:", "a", "}"), ("type A=a<", "a", ">"), ("type A=a extends b?a:", "a", ""), ("type A=keyof ", "a", ""),
-            ("type A=()=>", "a", ""), ("let {a:", "a", "}"), ("let [", "a", "]"), ("for(;;)", "a", ""), ("try{", "", "}catch{}"), ("switch(a){case 1:", "", "}"),
+            ("type A=()=>", "a", ""), ("class extends ", "a", ""), ("typeo\\u0066 ", "a", ""), ("d\\u006f ", "a", ""),
+            ("type A=()=>asserts a is ", "a", ""), ("let {a:", "a", "}"), ("let [", "a", "]"), ("for(;;)", "a", ""), ("try{", "", "}catch{}"), ("switch(a){case 1:", "", "}"),
         ] {
             // What only starts the first level is not repeated.
             let (start, open) = match open.split_once('=').filter(|(start, _)| start.starts_with("type ") || *start == "x") {
@@ -219,6 +225,13 @@ mod tests {
     }
 
     #[test]
+    fn dots_have_a_stack_too() {
+        for (start, end) in [("namespace a", "{}"), ("module a", "{}"), ("x=a", ""), ("x=<a", "/>"), ("type A=a", ""), ("import x=a", "")] {
+            assert!(parses(&format!("{start}{}{end}", ".b".repeat(MAX_SOURCE_BYTES / 2 - 100))), "{start}");
+        }
+    }
+
+    #[test]
     fn nothing_hides_deep_nesting() {
         let deep = "(".repeat(MAX_LEVELS + 1);
         for (before, after) in [
@@ -227,7 +240,7 @@ mod tests {
         ] {
             assert!(!parses(&format!("{before}{deep}{after}")), "{before}");
         }
-        for word in ["typeof ", "typeof\t", "void\n", "new/**/"] {
+        for word in ["typeof ", "typeof\t", "void\n", "new/**/", "class extends ", "asserts a is ", "typeo\\u0066 "] {
             assert!(!parses(&format!("x = {}a", word.repeat(MAX_LEVELS + 1))), "{word:?}");
         }
     }
