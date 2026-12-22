@@ -6,8 +6,8 @@ use std::path::Path;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// Brackets plus chained operators that one expression may open, as far as [`nesting`] sees it.
 const MAX_NESTING: usize = 2_000;
-/// Characters and words that can put one thing into another. Written source files of this size have
-/// a fifth of it.
+/// Characters and words that can put one thing into another. The most in 12,702 files of npm
+/// packages is 115,000, in a bundle.
 const MAX_LEVELS: usize = 160_000;
 /// `oxc_parser` recurses once per level. The most it was seen to use for one is 1.7 KB, or 6.6 KB
 /// without optimization.
@@ -141,8 +141,7 @@ fn string_end(bytes: &[u8], from: usize) -> Option<usize> {
 /// because only the parser knows for sure what is one.
 fn most_levels(src: &str) -> usize {
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-    // `\` because a keyword can be written as `typeo\u0066`.
-    let opens = |b: &&u8| b"([{<!~-+?:=*&|^\\".contains(b);
+    let opens = |b: &&u8| b"([{<!~-+?:=*&|^".contains(b);
     // Words that nest without punctuation, such as `typeof typeof x` or `class extends class`.
     let nests = |word: &&[u8]| {
         matches!(
@@ -152,7 +151,9 @@ fn most_levels(src: &str) -> usize {
         )
     };
     let bytes = src.as_bytes();
-    bytes.iter().filter(opens).count() + bytes.split(|b| !is_part(b)).filter(nests).count()
+    // A keyword can also be written as `typeo\u0066`.
+    let escapes = src.matches("\\u").count();
+    bytes.iter().filter(opens).count() + bytes.split(|b| !is_part(b)).filter(nests).count() + escapes
 }
 
 #[cfg(test)]
