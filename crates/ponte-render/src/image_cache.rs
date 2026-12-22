@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use ponte_fig::FigArchive;
 use skia_safe::{Data, Image};
+
+use crate::video::{find_ffmpeg, first_frame, Worker};
 
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGE_DIM: i32 = 16_384;
@@ -21,6 +24,11 @@ pub struct ImageCache {
     max_bytes: usize,
     tick: u64,
     pub decoded_count: usize,
+    ffmpeg: Option<PathBuf>,
+    /// Whether a video could not be shown because there is no ffmpeg.
+    needs_ffmpeg: bool,
+    read_in_background: bool,
+    worker: Option<Worker>,
 }
 
 impl Default for ImageCache {
@@ -42,7 +50,84 @@ impl ImageCache {
             max_bytes: max_bytes.max(1),
             tick: 0,
             decoded_count: 0,
+            ffmpeg: find_ffmpeg(),
+            needs_ffmpeg: false,
+            read_in_background: false,
+            worker: None,
         }
+    }
+
+    /// Do not wait for the frames of videos: draw a stand-in until [`ImageCache::new_frames`].
+    pub fn read_videos_in_background(mut self) -> Self {
+        self.read_in_background = true;
+        self
+    }
+
+    /// Whether a video was drawn as a stand-in because ffmpeg is not installed.
+    pub fn needs_ffmpeg(&self) -> bool {
+        self.needs_ffmpeg
+    }
+
+    /// Whether frames are still being read in the background.
+    pub fn is_reading_videos(&self) -> bool {
+        self.worker.as_ref().is_some_and(Worker::is_busy)
+    }
+
+    /// Take in the frames that were read in the background. Returns whether there were any, and
+    /// the design should be drawn again.
+    pub fn new_frames(&mut self) -> bool {
+        let done = self.worker.as_mut().map(Worker::finished).unwrap_or_default();
+        let mut any = false;
+        for (hash, frame) in done {
+            any |= self.insert_frame(&hash, frame.ok()).is_some();
+        }
+        any
+    }
+
+    /// The first frame of a video, if it is known or can be read now.
+    pub fn video_frame(&mut self, hash: &str, archive: Option<&mut FigArchive>) -> Option<Image> {
+        let key = video_key(hash);
+        if let Some(image) = self.cached(&key) {
+            return Some(image);
+        }
+        if self.decode_failures.contains(&key) {
+            return None;
+        }
+        let archive = archive.filter(|a| a.videos.contains_key(hash))?;
+        let Some(ffmpeg) = &self.ffmpeg else {
+            self.needs_ffmpeg = true;
+            return None;
+        };
+        if self.read_in_background {
+            let worker = self.worker.get_or_insert_with(|| Worker::start(ffmpeg.clone()));
+            worker.request(&archive.path, hash);
+            return None;
+        }
+        let frame = first_frame(ffmpeg, archive, hash).ok();
+        self.insert_frame(hash, frame)
+    }
+
+    fn insert_frame(&mut self, hash: &str, png: Option<Vec<u8>>) -> Option<Image> {
+        let key = video_key(hash);
+        let image = png.as_deref().and_then(decode);
+        match (&image, png) {
+            (Some(image), Some(png)) => {
+                self.decoded_count += 1;
+                self.insert_image(key, image.clone(), png.len());
+            }
+            // Trying again would take as long and fail again.
+            _ => {
+                self.decode_failures.insert(key);
+            }
+        }
+        image
+    }
+
+    fn cached(&mut self, key: &str) -> Option<Image> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.image.clone())
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -87,12 +172,8 @@ impl ImageCache {
     }
 
     pub fn get_or_load(&mut self, hash: &str, archive: Option<&mut FigArchive>) -> Option<Image> {
-        if self.entries.contains_key(hash) {
-            let tick = self.next_tick();
-            if let Some(entry) = self.entries.get_mut(hash) {
-                entry.last_used = tick;
-                return Some(entry.image.clone());
-            }
+        if let Some(image) = self.cached(hash) {
+            return Some(image);
         }
         if self.decode_failures.contains(hash) {
             return None;
@@ -103,22 +184,27 @@ impl ImageCache {
             return None;
         };
         let encoded_len = bytes.len();
-        let data = Data::new_copy(&bytes);
-        let Some(img) = Image::from_encoded(data) else {
+        let Some(img) = decode(&bytes) else {
             self.decode_failures.insert(hash.to_string());
             return None;
         };
-        let w = img.width();
-        let h = img.height();
-        let pixels = (w.max(0) as u64).saturating_mul(h.max(0) as u64);
-        if w <= 0 || h <= 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || pixels > MAX_IMAGE_PIXELS {
-            self.decode_failures.insert(hash.to_string());
-            return None;
-        }
         self.decoded_count += 1;
         self.insert_image(hash.to_string(), img.clone(), encoded_len);
         Some(img)
     }
+}
+
+/// Images and videos are named by separate hashes.
+fn video_key(hash: &str) -> String {
+    format!("video:{hash}")
+}
+
+fn decode(bytes: &[u8]) -> Option<Image> {
+    let img = Image::from_encoded(Data::new_copy(bytes))?;
+    let (w, h) = (img.width(), img.height());
+    let pixels = (w.max(0) as u64).saturating_mul(h.max(0) as u64);
+    let fits = w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && pixels <= MAX_IMAGE_PIXELS;
+    fits.then_some(img)
 }
 
 #[cfg(test)]

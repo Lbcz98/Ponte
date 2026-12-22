@@ -76,19 +76,7 @@ impl Checkpoints {
 
     /// Where checkpoints go by default: `PONTE_DATA_DIR`, or the user's folder for app data.
     pub fn default_store() -> Result<PathBuf> {
-        let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let base = if let Some(dir) = var("PONTE_DATA_DIR") {
-            dir
-        } else if cfg!(target_os = "macos") {
-            home(var("HOME"))?.join("Library/Application Support/Ponte")
-        } else if cfg!(windows) {
-            home(var("LOCALAPPDATA"))?.join("Ponte")
-        } else if let Some(dir) = var("XDG_DATA_HOME").filter(|d| d.is_absolute()) {
-            dir.join("ponte")
-        } else {
-            home(var("HOME"))?.join(".local/share/ponte")
-        };
-        Ok(base.join("checkpoints"))
+        Ok(ponte_core::data_dir()?.join("checkpoints"))
     }
 
     /// Saves the current state of exactly these files. One that does not exist is remembered as
@@ -341,12 +329,6 @@ struct Entry {
     path: String,
     blob: String,
     executable: bool,
-}
-
-fn home(dir: Option<PathBuf>) -> Result<PathBuf> {
-    dir.ok_or_else(|| {
-        PonteError::InvalidArgument("no home folder is set: name a folder in PONTE_DATA_DIR".into())
-    })
 }
 
 /// A hash that stays the same between versions. The store names its folder, so that two folders

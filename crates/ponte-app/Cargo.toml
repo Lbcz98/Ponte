@@ -17,6 +17,8 @@ ponte-render.workspace = true
 clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

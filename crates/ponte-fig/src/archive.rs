@@ -194,6 +194,21 @@ impl FigArchive {
         Ok((entry_path, bytes))
     }
 
+    /// Write an embedded video to `out` without holding it in memory.
+    pub fn copy_video(&mut self, hash: &str, out: &mut impl std::io::Write) -> Result<()> {
+        const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let missing = || PonteError::AssetNotFound(format!("video '{hash}'"));
+        let path = self.videos.get(hash).ok_or_else(missing)?.path.clone();
+        let entry = self.archive.by_name(&path).map_err(|_| missing())?;
+        let copied = std::io::copy(&mut entry.take(MAX_VIDEO_BYTES + 1), out)?;
+        if copied > MAX_VIDEO_BYTES {
+            return Err(PonteError::LimitExceeded(format!(
+                "video '{hash}' exceeds {MAX_VIDEO_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn compute_media_stats(&self, nodes: &[DesignNode]) -> MediaStats {
         let mut img_refs = HashSet::new();
         let mut vid_refs = HashSet::new();

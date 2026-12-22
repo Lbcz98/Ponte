@@ -7,6 +7,7 @@ use std::path::Path;
 use super::*;
 
 const BOOL: i32 = -1;
+const BYTE: i32 = -2;
 const UINT: i32 = -3;
 const FLOAT: i32 = -5;
 const STRING: i32 = -6;
@@ -17,7 +18,11 @@ const OPTIONAL_VECTOR: i32 = 2;
 const PARENT_INDEX: i32 = 3;
 const FIRST_ENUM: i32 = 4;
 
-const ENUMS: [(&str, &[&str]); 9] = [
+const IMAGE: i32 = FIRST_ENUM + ENUMS.len() as i32;
+const PAINT: i32 = IMAGE + 1;
+const NODE_CHANGE: i32 = PAINT + 1;
+
+const ENUMS: [(&str, &[&str]); 11] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT"]),
     ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
     ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
@@ -27,10 +32,14 @@ const ENUMS: [(&str, &[&str]); 9] = [
     ("TextAutoResize", &["NONE", "WIDTH_AND_HEIGHT", "HEIGHT"]),
     ("StackCounterAlignContent", &["AUTO", "SPACE_BETWEEN"]),
     ("TextTruncation", &["DISABLED", "ENDING"]),
+    ("PaintType", &["SOLID", "VIDEO"]),
+    ("ImageScaleMode", &SCALE_MODES),
 ];
 
+const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
+
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 22] = [
+const FIELDS: [(&str, i32); 23] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -53,6 +62,7 @@ const FIELDS: [(&str, i32); 22] = [
     ("stackCounterSizing", FIRST_ENUM + 2),
     ("textTruncation", FIRST_ENUM + 8),
     ("maxLines", UINT),
+    ("fillPaints", PAINT),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
@@ -68,9 +78,8 @@ fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)
 }
 
 fn schema() -> Vec<u8> {
-    let node_change = FIRST_ENUM + ENUMS.len() as i32;
     let mut s = Vec::new();
-    encode_varuint(node_change as u32 + 2, &mut s);
+    encode_varuint(NODE_CHANGE as u32 + 2, &mut s);
     def(&mut s, "GUID", 1, &[("sessionID", UINT, false, 1), ("localID", UINT, false, 2)]);
     def(&mut s, "Vector", 1, &[("x", FLOAT, false, 1), ("y", FLOAT, false, 2)]);
     def(&mut s, "OptionalVector", 2, &[("value", VECTOR, false, 1)]);
@@ -79,9 +88,17 @@ fn schema() -> Vec<u8> {
         let fields: Vec<_> = (0u32..).zip(values).map(|(v, n)| (*n, 0, false, v)).collect();
         def(&mut s, name, 0, &fields);
     }
-    let fields: Vec<_> = (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, false, v)).collect();
+    def(&mut s, "Image", 2, &[("hash", BYTE, true, 1)]);
+    let paint = [
+        ("type", FIRST_ENUM + 9, false, 1),
+        ("video", IMAGE, false, 2),
+        ("imageScaleMode", FIRST_ENUM + 10, false, 3),
+    ];
+    def(&mut s, "Paint", 2, &paint);
+    let fields: Vec<_> =
+        (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, t == PAINT, v)).collect();
     def(&mut s, "NodeChange", 2, &fields);
-    def(&mut s, "Message", 2, &[("nodeChanges", node_change, true, 1)]);
+    def(&mut s, "Message", 2, &[("nodeChanges", NODE_CHANGE, true, 1)]);
     s
 }
 
@@ -128,6 +145,19 @@ impl Node {
         self.raw(field, |o| encode_varuint(v as u32, o))
     }
 
+    /// Fill the layer with the video `videos/<hash in hex>`.
+    pub fn video(self, hash: &[u8], scale_mode: &str) -> Self {
+        let mode = SCALE_MODES.iter().position(|m| *m == scale_mode).unwrap() as u32;
+        self.raw("fillPaints", |o| {
+            o.extend([1, 1, 1, 2, 1]);
+            encode_varuint(hash.len() as u32, o);
+            o.extend(hash);
+            o.extend([0, 3]);
+            encode_varuint(mode, o);
+            o.push(0);
+        })
+    }
+
     pub fn float(self, field: &str, v: f32) -> Self {
         self.raw(field, |o| float(v, o))
     }
@@ -149,6 +179,11 @@ impl Node {
 
 /// Write a `.fig` file with these layers.
 pub fn write_fig(path: &Path, nodes: Vec<Node>) {
+    write_fig_with(path, nodes, &[]);
+}
+
+/// Like [`write_fig`], with more files in the archive.
+pub fn write_fig_with(path: &Path, nodes: Vec<Node>, files: &[(&str, &[u8])]) {
     let mut m = Vec::new();
     encode_varuint(1, &mut m);
     encode_varuint(nodes.len() as u32, &mut m);
@@ -158,5 +193,7 @@ pub fn write_fig(path: &Path, nodes: Vec<Node>) {
     }
     m.push(0);
     let canvas = build_canvas_fig(&schema(), &m);
-    fs::write(path, build_zip(&[("canvas.fig", &canvas), ("meta.json", b"{}")])).unwrap();
+    let mut entries: Vec<(&str, &[u8])> = vec![("canvas.fig", &canvas), ("meta.json", b"{}")];
+    entries.extend(files);
+    fs::write(path, build_zip(&entries)).unwrap();
 }

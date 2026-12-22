@@ -154,7 +154,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                     "{dep_name} is only allowed in ponte-render, found in {name}"
                 );
             }
-            if matches!(dep_name, "eframe" | "egui" | "egui_extras" | "wgpu") {
+            if matches!(dep_name, "eframe" | "egui" | "egui_extras" | "wgpu" | "rfd") {
                 assert_eq!(
                     name, "ponte-app",
                     "{dep_name} is only allowed in ponte-app, found in {name}"

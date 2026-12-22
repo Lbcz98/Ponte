@@ -90,7 +90,8 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 - **Zero-Font-Drift Text Rendering:** Prefers pre-shaped `derivedTextData.glyphs[].commandsBlob` outlines rendered in Y-up em-space (`translate(x, y)` + `scale(font_size, -font_size)`), producing pixel-faithful typography even on headless machines without proprietary brand fonts. Edited text falls back to system fonts, with the alignment and letter spacing of the layer.
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` clipping layers and container `clips_content` rounded-rect clips.
-- **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, broadcast placeholders for embedded video paints, drop/inner shadows, layer blur, and backdrop blur.
+- **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, the first frame of embedded videos, drop/inner shadows, layer blur, and backdrop blur.
+- **Videos:** the first frame is read by an installed `ffmpeg` (`PONTE_FFMPEG` to choose one); without it, a plain gradient stands in. Only MP4, MOV and WebM reach it, by their content, and it may open nothing but that one temporary file. It has 20 seconds per video. The app reads frames in the background and draws them as they arrive; `ponte fig render` and MCP wait for them. Frames are kept in memory only.
 - **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
 
 ## Auto-Layout Reflow (`ponte-layout`)
@@ -169,6 +170,15 @@ A checkpoint saves the current state of named files before something changes the
 - **Right Inspector / Editor Panel:**
   - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
   - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), and primary `Solid` fill hex.
+- **Opening designs:** without a file, the window shows a start screen with **Open** (`Cmd/Ctrl+O`), recent designs (`recent.json` in the app data folder), and room to drop a `.fig` or `.ponte` file. Another design can be opened any time there are no unsaved edits; the design system from the command line stays.
+
+### macOS App
+
+`packaging/macos/build.sh` builds `target/macos/Ponte.app` and `Ponte.zip` for the kind of Mac it runs on (macOS 11 or later). The app also contains the command line tool, at `Ponte.app/Contents/MacOS/ponte`.
+
+- By default it is signed for the Mac that built it. On other Macs, macOS warns and has to be told to open it.
+- For others without a warning: set `PONTE_SIGN_IDENTITY` to a Developer ID certificate and `PONTE_NOTARY_PROFILE` to a stored `notarytool` profile. Both come from an Apple Developer account and stay in the keychain, not in the repository.
+- Double-clicking a design in the Finder does not open it: receiving that event takes `unsafe` code, which the workspace forbids.
 
 ## Pluggable Design System Providers (`ponte-code`)
 

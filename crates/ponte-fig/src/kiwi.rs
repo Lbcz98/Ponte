@@ -1212,6 +1212,8 @@ fn decode_paint(r: &mut ByteReader<'_>, schema: &KiwiSchema, def_idx: usize) -> 
             hash: video_hash,
             opacity,
             visible,
+            scale_mode,
+            transform,
         },
         _ => Paint::Other {
             paint_type,

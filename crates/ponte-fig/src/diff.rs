@@ -650,13 +650,23 @@ fn paint_differs(a: &Paint, b: &Paint) -> bool {
                 hash: ha,
                 opacity: oa,
                 visible: va,
+                scale_mode: sma,
+                transform: ta,
             },
             Paint::Video {
                 hash: hb,
                 opacity: ob,
                 visible: vb,
+                scale_mode: smb,
+                transform: tb,
             },
-        ) => va != vb || ha != hb || f32_differs(*oa, *ob, 0.004),
+        ) => {
+            va != vb
+                || ha != hb
+                || sma != smb
+                || f32_differs(*oa, *ob, 0.004)
+                || matrix_differs(*ta, *tb)
+        }
         (
             Paint::Other {
                 paint_type: ta,

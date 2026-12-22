@@ -328,6 +328,10 @@ pub enum Paint {
         hash: Option<String>,
         opacity: f32,
         visible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<Matrix2D>,
     },
     Other {
         paint_type: String,

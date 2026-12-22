@@ -810,6 +810,9 @@ async fn run() -> Result<()> {
                     stats.images_decoded,
                     out.display()
                 );
+                if cache.needs_ffmpeg() {
+                    eprintln!("warning: install ffmpeg to see videos");
+                }
                 if stats.nodes_skipped_depth > 0
                     || stats.missing_symbols > 0
                     || stats.paint_failures > 0

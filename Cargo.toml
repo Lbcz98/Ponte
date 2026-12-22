@@ -39,6 +39,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 skia-safe = { version = "0.159", features = ["textlayout"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = "0.38"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
