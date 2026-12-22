@@ -18,7 +18,8 @@ fn no_command_replaces_a_design_or_source_code() {
         (format!("live variants design.fig {live}"), &files),
         (format!("live picture design.fig {live}"), &files),
         ("fig render design.fig 1:1".to_string(), &files),
-        ("fig export-svg design.fig 1:1".to_string(), &files[..3]),
+        ("fig export-svg design.fig 1:1".to_string(), &files),
+        ("fig export-evidence design.fig".to_string(), &files),
     ];
     for (command, protected) in commands {
         for out in protected.iter().chain(&["same.png"]) {

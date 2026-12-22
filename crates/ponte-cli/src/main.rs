@@ -13,7 +13,7 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    check_output, check_png_output, Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
+    check_evidence_output, check_png_output, check_svg_output, Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
 };
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
@@ -836,7 +836,7 @@ async fn run() -> Result<()> {
             }
             FigCommands::ExportSvg { file, guid, out } => {
                 if let Some(path) = &out {
-                    check_output(path, [file.as_path()])?;
+                    check_svg_output(path, [file.as_path()])?;
                 }
                 let doc = FigDocument::open(&file)?;
                 let g: Guid = guid.parse()?;
@@ -850,7 +850,7 @@ async fn run() -> Result<()> {
             }
             FigCommands::ExportEvidence { file, id, out } => {
                 if let Some(path) = &out {
-                    check_output(path, [file.as_path()])?;
+                    check_evidence_output(path, [file.as_path()])?;
                 }
                 let doc = FigDocument::open(&file)?;
                 let ev = export_chroma_evidence(&doc, &id);

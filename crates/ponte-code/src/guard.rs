@@ -4,13 +4,16 @@ use std::path::Path;
 
 /// Source files larger than this are not parsed.
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-/// Brackets plus chained operators that one expression may open.
+/// Brackets plus chained operators that one expression may open, as far as [`nesting`] sees it.
 const MAX_NESTING: usize = 2_000;
-/// Links of one chain such as `a.b().c as D`. The parser reads them in a loop, but every link holds
-/// the ones before it, so going through the result recurses.
-const MAX_CHAIN: usize = 20_000;
-/// `oxc_parser` recurses once per level, so give it far more than `MAX_NESTING` needs.
-const PARSER_STACK_BYTES: usize = 256 * 1024 * 1024;
+/// Characters and words that can put one thing into another. Written source files of this size have
+/// a fifth of it.
+const MAX_LEVELS: usize = 160_000;
+/// `oxc_parser` recurses once per level. The most it was seen to use for one is 1.7 KB, or 6.6 KB
+/// without optimization.
+const STACK_BYTES_PER_LEVEL: usize = if cfg!(debug_assertions) { 10 * 1024 } else { 4 * 1024 };
+/// For what is done with the result of the parser, on the same stack.
+const STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether `path`, with links followed, stays inside the already canonical `root`.
 pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
@@ -23,31 +26,37 @@ pub(crate) fn parse_bounded<R: Send>(src: &str, parse: impl FnOnce() -> R + Send
     if src.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    let (nesting, chain) = nesting(src);
-    if nesting > MAX_NESTING || chain > MAX_CHAIN {
+    // Many brackets in each other take the parser very long.
+    if nesting(src) > MAX_NESTING {
+        return None;
+    }
+    parse_with_enough_stack(src, parse)
+}
+
+fn parse_with_enough_stack<R: Send>(src: &str, parse: impl FnOnce() -> R + Send) -> Option<R> {
+    let levels = most_levels(src);
+    if levels > MAX_LEVELS {
         return None;
     }
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
-            .stack_size(PARSER_STACK_BYTES)
+            .stack_size(STACK_BYTES + levels * STACK_BYTES_PER_LEVEL)
             .spawn_scoped(scope, parse)
             .ok()?;
         thread.join().ok()
     })
 }
 
-/// An upper estimate of how deep a JavaScript parser recurses: open brackets, plus operators
+/// An estimate of how deep a JavaScript parser recurses: open brackets, plus operators
 /// since the last `,` or `;`, each of which can open a level (`!!!x`, `a=>b=>c`, `<a><b>`).
 ///
 /// Strings and comments are skipped. A quote only starts a string where an expression can
 /// start, so an apostrophe in JSX text does not hide the code after it.
 ///
-/// The second number is an estimate for the longest chain of `.b`, `[b]`, `()`, `!` and `as B`.
-fn nesting(src: &str) -> (usize, usize) {
+/// This only saves time. A file made on purpose can hide code from it, see [`most_levels`].
+fn nesting(src: &str) -> usize {
     let bytes = src.as_bytes();
     let (mut depth, mut chain, mut deepest) = (0usize, 0usize, 0usize);
-    // What is in brackets does not end the chain around them.
-    let (mut links, mut longest, mut around) = (0usize, 0usize, Vec::new());
     let mut previous = b';';
     let mut i = 0;
     while i < bytes.len() {
@@ -79,11 +88,7 @@ fn nesting(src: &str) -> (usize, usize) {
                 chain = 0;
             }
             b',' | b';' => chain = 0,
-            b'!' | b'~' | b'-' | b'+' | b'?' | b':' | b'=' | b'<' | b'*' | b'&' | b'|' | b'^' => {
-                chain += 1;
-                links += usize::from(b == b'!');
-            }
-            b'.' | b'`' => links += 1,
+            b'!' | b'~' | b'-' | b'+' | b'?' | b':' | b'=' | b'<' | b'*' | b'&' | b'|' | b'^' => chain += 1,
             // Keywords that nest without punctuation.
             b' ' | b'\n' => {
                 let head = &bytes[..i];
@@ -103,30 +108,13 @@ fn nesting(src: &str) -> (usize, usize) {
             }
             _ => {}
         }
-        match b {
-            b'(' | b'[' | b'{' => {
-                around.push(links);
-                links += 1;
-            }
-            b')' | b']' | b'}' => links = around.pop().unwrap_or(links) + 1,
-            b',' | b';' => links = around.last().copied().unwrap_or(0),
-            b'a' | b's' if is_word(bytes, i, b"as") || is_word(bytes, i, b"satisfies") => links += 1,
-            _ => {}
-        }
         deepest = deepest.max(depth + chain);
-        longest = longest.max(links);
         if !b.is_ascii_whitespace() {
             previous = b;
         }
         i += 1;
     }
-    (deepest, longest)
-}
-
-/// Whether this word starts at `i`.
-fn is_word(bytes: &[u8], i: usize, word: &[u8]) -> bool {
-    let is_part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
-    bytes[i..].starts_with(word) && !is_part(bytes.get(i + word.len())) && !is_part(i.checked_sub(1).map(|i| &bytes[i]))
+    deepest
 }
 
 /// The closing quote of the string that starts at `from`, if it closes on the same line.
@@ -145,17 +133,37 @@ fn string_end(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// More than a JavaScript parser can recurse: everything that could open a level, wherever it
+/// stands. What is in a string, a comment, a regular expression or a text between tags counts, too,
+/// because only the parser knows for sure what is one.
+fn most_levels(src: &str) -> usize {
+    let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+    let opens = |b: &&u8| b"([{<!~-+?:=*&|^".contains(b);
+    // Words that nest without punctuation, such as `typeof typeof x`.
+    let nests = |word: &&[u8]| {
+        matches!(
+            *word,
+            b"typeof" | b"void" | b"delete" | b"await" | b"yield" | b"new" | b"else" | b"do" | b"keyof" | b"readonly" | b"unique" | b"infer"
+        )
+    };
+    let bytes = src.as_bytes();
+    bytes.iter().filter(opens).count() + bytes.split(|b| !is_part(b)).filter(nests).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parses(src: &str) -> bool {
-        parse_bounded(src, || {
+        parse_bounded(src, parse(src)).is_some()
+    }
+
+    fn parse(src: &str) -> impl FnOnce() -> usize {
+        || {
             let alloc = oxc_allocator::Allocator::default();
             let source_type = oxc_span::SourceType::from_path("a.tsx").unwrap_or_default();
             oxc_parser::Parser::new(&alloc, src, source_type).parse().program.body.len()
-        })
-        .is_some()
+        }
     }
 
     #[test]
@@ -181,27 +189,67 @@ mod tests {
         assert!(parses(&format!("x = {}1{}", "[".repeat(1_990), "]".repeat(1_990))));
     }
 
+    /// Each form as often as it is allowed, which is the deepest that it can get.
     #[test]
-    fn long_chains_are_refused() {
-        for link in [
-            ".b", "()", "[0]", "!", " as any", " satisfies A", "?.b", "`a`", "\nas any", "({})", "(1, 2)", ".b({ c: 1, d: [2, 3] })",
-            "/* */.b", ".then(() => { a.b(); c; })",
+    fn the_parser_has_a_stack_for_every_source_that_is_not_refused() {
+        for (open, middle, close) in [
+            ("x=(", "a", ")"), ("x=[", "", "]"), ("x={a:", "1", "}"), ("!", "a", ""), ("typeof ", "a", ""), ("a=>", "a", ""),
+            ("new ", "a", ""), ("a?a:", "a", ""), ("a=", "a", ""), ("a**", "a", ""), ("<a>", "", "</a>"), ("<a>{", "a", "}</a>"), ("{", "", "}"),
+            ("if(a)", "a", ""), ("if(a){", "", "}"), ("()=>{", "", "}"), ("function a(){", "", "}"), ("`${", "a", "}`"), ("a(", "a", ")"),
+            ("<a b={", "1", "}/>"), ("(a=", "1", ")=>1"), ("class A{a=", "1", "}"), ("x:", "a", ""), ("await ", "a", ""), ("- ", "a", ""),
+            ("async()=>", "a", ""), ("a[", "a", "]"), ("if(a);else ", "a", ""), ("do ", "a", ";while(0)"), ("type A=(", "a", ")"),
+            ("type A={a:", "a", "}"), ("type A=a<", "a", ">"), ("type A=a extends b?a:", "a", ""), ("type A=keyof ", "a", ""),
+            ("type A=()=>", "a", ""), ("let {a:", "a", "}"), ("let [", "a", "]"), ("for(;;)", "a", ""), ("try{", "", "}catch{}"), ("switch(a){case 1:", "", "}"),
         ] {
-            assert!(!parses(&format!("export const x = a{};", link.repeat(21_000))), "{link}");
+            // What only starts the first level is not repeated.
+            let (start, open) = match open.split_once('=').filter(|(start, _)| start.starts_with("type ") || *start == "x") {
+                Some((start, open)) => (format!("{start}="), open),
+                None if open.starts_with("let ") => ("let ".to_string(), &open[4..]),
+                None => (String::new(), open),
+            };
+            let end = if start == "let " { "=1" } else { "" };
+            let build = |levels: usize| format!("{start}{}{middle}{}{end}", open.repeat(levels), close.repeat(levels));
+            let per_level = most_levels(&build(2)) - most_levels(&build(1));
+            // These take the parser very long.
+            let most = if open == "(" { 20_000 } else { MAX_LEVELS - 100 };
+            let levels = most / per_level.max(1);
+            let src = build(levels.min((MAX_SOURCE_BYTES - 100) / (open.len() + close.len())));
+            assert!(parse_with_enough_stack(&src, parse(&src)).is_some(), "{open}: {per_level} per level");
         }
-        // Many short ones are fine.
-        for line in ["a.b().c;\n", "a.b(c.d, { e: f.g });\n", "f(() => { a.b(); });\n"] {
-            assert!(parses(&line.repeat(30_000)), "{line}");
+    }
+
+    #[test]
+    fn nothing_hides_deep_nesting() {
+        let deep = "(".repeat(MAX_LEVELS + 1);
+        for (before, after) in [
+            ("const r = /[/*]/; x = ", ""), ("x = <p>http://{", "}</p>"), ("x = <p>so: '{", "}'</p>"), ("const r = /='/; x = ", " // '"),
+            ("x = `", "`"), ("// ", ""), ("x = (`)`", ""),
+        ] {
+            assert!(!parses(&format!("{before}{deep}{after}")), "{before}");
         }
-        assert!(parses(&format!("f(() => {{{}}})", "a.b.c(d.e);".repeat(30_000))));
+        for word in ["typeof ", "typeof\t", "void\n", "new/**/"] {
+            assert!(!parses(&format!("x = {}a", word.repeat(MAX_LEVELS + 1))), "{word:?}");
+        }
     }
 
     #[test]
     fn strings_comments_and_long_flat_files_are_not_nesting() {
         let data = "+/=".repeat(5_000);
-        assert_eq!(nesting(&format!("const a = '{data}'; // {data}\n/* {data} */")).0, 1);
-        assert!(nesting(&"export const A = { args: { a: 1, b: 2 } };\n".repeat(500)).0 < 20);
+        assert_eq!(nesting(&format!("const a = '{data}'; // {data}\n/* {data} */")), 1);
+        assert!(nesting(&"export const A = { args: { a: 1, b: 2 } };\n".repeat(500)) < 20);
         // An apostrophe in JSX text must not hide what follows.
-        assert!(nesting("<p>Don't {[[[[1]]]]}</p>").0 >= 5);
+        assert!(nesting("<p>Don't {[[[[1]]]]}</p>") >= 5);
+    }
+
+    #[test]
+    fn large_files_that_a_person_wrote_are_read() {
+        for line in ["a.b().c;\n", "a.b(c.d, { e: f.g });\n", "f(() => { a.b(); });\n", "export const A = { args: { a: 1 } };\n"] {
+            assert!(parses(&line.repeat(30_000)), "{line}");
+        }
+        assert!(parses(&format!("f(() => {{{}}})", "a.b.c(d.e);".repeat(30_000))));
+        let data = "+/=".repeat(5_000);
+        assert!(parses(&format!("const a = '{data}'; // {data}\n/* {data} */")));
+        // Words that only look like one of those that nest.
+        assert_eq!(most_levels("newest = doing.typeofs; renew$ do_it anew"), 1);
     }
 }
