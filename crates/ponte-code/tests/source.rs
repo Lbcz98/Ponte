@@ -68,7 +68,7 @@ export default function Rates() {
   const { rates } = useRates();
   return (
     <Card>
-      <div className="mb-4">
+      <div className="mb-4 rounded-xl p-3">
         <Text level="title" color="white">Exchange rates</Text>
       </div>
       <div>
@@ -425,27 +425,96 @@ fn a_component_with_the_same_buttons_is_not_enough() {
     assert!(answers.iter().all(|a| **a == Answer::Refused { why: Refusal::NoComponent }), "{answers:?}");
 }
 
-#[test]
-fn notes_and_frames_around_a_card_are_not_the_card() {
-    let source = read("notes", FILES, Vec::new());
-    let mut design = Design(Vec::new());
-    design.add(None, "FRAME", "Handoff", (1200.0, 900.0)).corner_radii = CornerRadii::uniform(48.0);
-    design.text(1, "The order of the rates never changes", 24.0, "#FFFFFF");
-    // The card of the other tests, moved into the frame.
+/// Puts a design into the first layer of another one. Returns the number of its first layer.
+fn put_into(design: &mut Design, inner: Design, x: f32) -> u32 {
     let first = design.0.len() as u32;
     let moved = |guid: Guid| Guid::new(1, guid.local_id + first);
-    for mut node in self::design().0 {
+    for mut node in inner.0 {
         node.guid = moved(node.guid);
         node.parent = Some(node.parent.map_or(Guid::new(1, 1), moved));
         node.children = node.children.into_iter().map(moved).collect();
         design.0.push(node);
     }
     design.0[0].children.push(Guid::new(1, first + 1));
-    design.0[first as usize].transform.m12 = 100.0;
-    let places = places(&source, &design);
-    assert_eq!(answer(&places, first + 1, Value::CornerRadius), "= Card.tsx:6 rounded-card");
-    assert_eq!(answer(&places, first + 2, Value::Text), "= Rates.tsx:15 Exchange rates");
-    for (id, value) in [(1, Value::CornerRadius), (2, Value::Text), (2, Value::TextColor)] {
-        assert_eq!(answer(&places, id, value), "NoComponent");
+    (design.0[first as usize].transform.m02, design.0[first as usize].transform.m12) = (x, 100.0);
+    first
+}
+
+/// The card with its title in a box, that and the rows in one more frame, and with other values
+/// than the code. Only the box is just like it.
+fn edited_card() -> Design {
+    let mut card = design();
+    let (title, rows, source) = (Guid::new(1, 2), Guid::new(1, 3), card.0.len() as u32);
+    let content = card.add(None, "FRAME", "Content", (224.0, 260.0));
+    content.auto_layout = column(12.0, 0.0);
+    content.parent = Some(Guid::new(1, 1));
+    let content = content.guid;
+    let title_box = card.add(None, "FRAME", "Box", (224.0, 60.0));
+    title_box.auto_layout = column(0.0, 12.0);
+    title_box.corner_radii = CornerRadii::uniform(12.0);
+    title_box.children = vec![title];
+    title_box.parent = Some(content);
+    let title_box = title_box.guid;
+    card.0[1].parent = Some(title_box);
+    card.0[2].parent = Some(content);
+    card.0[content.local_id as usize - 1].children = vec![title_box, rows];
+    card.0[0].children = vec![content, Guid::new(1, source)];
+    card.0[0].auto_layout = column(4.0, 32.0);
+    card.0[0].fills = vec![solid("#FF0000")];
+    card
+}
+
+#[test]
+fn notes_and_frames_around_a_card_are_not_the_card() {
+    let source = read("notes", FILES, Vec::new());
+    for card in [design(), edited_card()] {
+        let mut design = Design(Vec::new());
+        design.add(None, "FRAME", "Handoff", (1200.0, 900.0)).corner_radii = CornerRadii::uniform(48.0);
+        design.text(1, "The order of the rates never changes", 24.0, "#FFFFFF");
+        let first = put_into(&mut design, card, 0.0);
+        let places = places(&source, &design);
+        assert_eq!(answer(&places, first + 1, Value::CornerRadius), "= Card.tsx:6 rounded-card");
+        assert_eq!(answer(&places, first + 2, Value::Text), "= Rates.tsx:15 Exchange rates");
+        for (id, value) in [(1, Value::CornerRadius), (2, Value::Text), (2, Value::TextColor)] {
+            assert_eq!(answer(&places, id, value), "NoComponent");
+        }
     }
+}
+
+#[test]
+fn an_edited_card_is_still_the_card() {
+    let source = read("edited", FILES, Vec::new());
+    let mut card = edited_card();
+    let places_of_card = places(&source, &card);
+    assert_eq!(answer(&places_of_card, 1, Value::Fill), "≠ Card.tsx:6 bg-panel");
+    assert_eq!(answer(&places_of_card, 1, Value::Padding), "≠ Card.tsx:7 p-7");
+    assert_eq!(answer(&places_of_card, 1, Value::CornerRadius), "= Card.tsx:6 rounded-card");
+    assert_eq!(answer(&places_of_card, 2, Value::TextColor), "= Rates.tsx:15 white");
+    assert_eq!(answer(&places_of_card, 6, Value::TextColor), "= Rates.tsx:6 white");
+
+    let title_box = card.0.last().unwrap().guid.local_id;
+    assert_eq!(answer(&places_of_card, title_box, Value::Padding), "= Rates.tsx:14 p-3");
+
+    // Even if there is nothing else in it than that frame.
+    let source_text = card.0[0].children.pop().unwrap();
+    card.0.retain(|n| n.guid != source_text);
+    let places = places(&source, &card);
+    assert_eq!(answer(&places, 1, Value::Fill), "≠ Card.tsx:6 bg-panel");
+    assert_eq!(answer(&places, 1, Value::Padding), "≠ Card.tsx:7 p-7");
+}
+
+#[test]
+fn a_page_with_several_copies_of_a_card_is_not_the_card() {
+    let source = read("copies", FILES, Vec::new());
+    let mut page = Design(Vec::new());
+    page.add(None, "FRAME", "Page", (1280.0, 720.0)).corner_radii = CornerRadii::uniform(48.0);
+    let cards = [put_into(&mut page, design(), 0.0), put_into(&mut page, edited_card(), 400.0)];
+    let places = places(&source, &page);
+    assert_eq!(answer(&places, 1, Value::CornerRadius), "NoComponent");
+    for first in cards {
+        assert_eq!(answer(&places, first + 1, Value::CornerRadius), "= Card.tsx:6 rounded-card");
+        assert_eq!(answer(&places, first + 2, Value::Text), "= Rates.tsx:15 Exchange rates");
+        assert_eq!(answer(&places, first + 6, Value::TextColor), "= Rates.tsx:6 white");
+    }
+    assert_eq!(answer(&places, cards[1] + 1, Value::Fill), "≠ Card.tsx:6 bg-panel");
 }

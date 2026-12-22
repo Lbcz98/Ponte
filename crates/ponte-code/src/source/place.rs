@@ -357,7 +357,7 @@ impl Source {
                 let is_linked = vote >= 5.0;
                 if is_linked || (fit.has_proof && fit.score >= MIN_SCORE) {
                     let score = if is_linked { fit.score + 5.0 } else { fit.score };
-                    let one = OneFit { layer, component, score, own: fit.own, pairs: fit.pairs };
+                    let one = OneFit { layer, component, score, own: fit.own, shown: fit.shown, pairs: fit.pairs };
                     found.lock().unwrap_or_else(|e| e.into_inner()).push(one);
                 }
             }
@@ -599,17 +599,33 @@ impl Source {
     }
 }
 
-/// A frame around a card has everything that the card has. The card is the component, not the frame.
+/// A frame around a card has everything that the card has. The card is the component, not the frame
+/// or the page with notes and further copies of it.
 fn keep_tightest(found: Vec<OneFit>, layers: &Layers<'_>) -> Vec<OneFit> {
-    let is_better = |inner: &OneFit, outer: &OneFit| {
-        inner.component == outer.component
-            && inner.layer != outer.layer
-            && inner.own > outer.own + 0.25
-            // Not only a detail of it.
-            && inner.score > outer.score * 0.25
-            && layers.around(inner.layer).any(|l| l == outer.layer)
+    let is_in = |layer: usize, outer: usize| layers.around(layer).any(|l| l == outer);
+    let is_text = |layer: usize| layers.all[layer].node.node_type == "TEXT";
+    let is_page = |outer: &OneFit| {
+        let inside: Vec<&OneFit> = found
+            .iter()
+            .filter(|f| f.component == outer.component && f.layer != outer.layer && is_in(f.layer, outer.layer))
+            .collect();
+        // Two parts of one card cannot both be more than half of it.
+        let copies: Vec<&&OneFit> = inside.iter().filter(|f| f.shown > outer.shown * 0.5).collect();
+        let is_apart = |a: &OneFit, b: &OneFit| !is_in(a.layer, b.layer) && !is_in(b.layer, a.layer);
+        if copies.iter().any(|a| copies.iter().any(|b| is_apart(a, b))) {
+            return true;
+        }
+        let paired: BTreeSet<usize> = outer.pairs.iter().map(|(layer, _)| *layer).collect();
+        inside.iter().any(|inner| {
+            let has_more = outer.shown > inner.shown + 1.0;
+            // A card can have only one frame in it and differ from the code, so its own looks are
+            // not enough: the inner one looks like the card, or there are notes around it.
+            let looks_like_it = inner.own > outer.own + 0.25;
+            let is_note = |l: usize| is_text(l) && !paired.contains(&l) && is_in(l, outer.layer) && !is_in(l, inner.layer);
+            !has_more && looks_like_it && (inner.own >= 0.5 || (0..layers.all.len()).any(is_note))
+        })
     };
-    let keep: Vec<bool> = found.iter().map(|outer| !found.iter().any(|inner| is_better(inner, outer))).collect();
+    let keep: Vec<bool> = found.iter().map(|outer| !is_page(outer)).collect();
     found.into_iter().zip(keep).filter_map(|(fit, keep)| keep.then_some(fit)).collect()
 }
 
@@ -662,6 +678,7 @@ struct OneFit {
     component: usize,
     score: f32,
     own: f32,
+    shown: f32,
     pairs: Vec<(usize, usize)>,
 }
 

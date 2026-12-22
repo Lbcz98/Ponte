@@ -148,6 +148,8 @@ pub struct Found {
     pub score: f32,
     /// How well the layer itself fits, without what is in it.
     pub own: f32,
+    /// How much of the component it shows: every part counts once, however often it is repeated.
+    pub shown: f32,
     pub pairs: Vec<(usize, usize)>,
     /// A text or a link says that this is the right component, not only its looks.
     pub has_proof: bool,
@@ -189,8 +191,14 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
     let mut pairs = Pairs::default();
     fit.collect(start, &mut pairs);
     let own = pairs.all.iter().find(|p| p.layer == layer).map_or(0.0, |p| p.score);
+    let mut shown: HashMap<usize, f32> = HashMap::new();
+    for pair in &pairs.all {
+        let best = shown.entry(pair.part).or_insert(pair.score);
+        *best = best.max(pair.score);
+    }
+    let shown = shown.values().sum();
     let (pairs, has_proof) = pairs.sure(layers_of_design, layer);
-    Some(Found { score, own, pairs, has_proof })
+    Some(Found { score, own, shown, pairs, has_proof })
 }
 
 impl Fit<'_> {
@@ -406,7 +414,8 @@ impl Pairs {
         }
     }
 
-    /// Only the pairs that something speaks for: a text or a linked component in them, enough values that are the same, or their place in a row. Others only came along.
+    /// Only the pairs that something speaks for: a text or a linked component in them, enough values
+    /// that are the same, or their place in a row. Others only came along.
     fn sure(self, layers: &Layers<'_>, root: usize) -> (Vec<(usize, usize)>, bool) {
         let mut proven = HashSet::new();
         let mut support: HashMap<usize, f32> = HashMap::new();
