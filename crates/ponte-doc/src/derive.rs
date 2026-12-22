@@ -32,6 +32,14 @@ pub(crate) fn glyphs(
     if !one_line || !(top || same_height) {
         return Vec::new();
     }
+    if style.truncate {
+        // Where the ellipsis goes depends on the width.
+        let text = node.text.as_deref().unwrap_or("");
+        let whole = TextStyle { truncate: false, ..style.clone() };
+        if measurer.measure(text, &whole, None).width > base.width.min(node.width) + EPSILON {
+            return Vec::new();
+        }
+    }
     if node.width < base.width {
         let text = node.text.as_deref().unwrap_or("");
         let natural = measurer.measure(text, style, None).height;

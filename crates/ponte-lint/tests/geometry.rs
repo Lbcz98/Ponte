@@ -61,6 +61,8 @@ fn collapsed_layers_with_content() {
     d.add(2, Some(1), "LINE", [0.0, 0.0, 50.0, 0.0]).strokes = vec![paint("#ff0000", 1.0)];
     d.add(3, Some(1), "FRAME", [0.0, 0.0, 50.0, 0.0]);
     d.text(4, 1, "", "WIDTH_AND_HEIGHT", [0.0, 0.0, 0.0, 20.0]);
+    // An empty result of combining shapes.
+    d.add(5, Some(1), "BOOLEAN_OPERATION", [0.0, 0.0, 0.0, 0.0]).fills = vec![paint("#ff0000", 1.0)];
     expect(&d, &[]);
 }
 
@@ -89,6 +91,16 @@ fn text_larger_than_its_box() {
     let found = expect(&d, &[(Rule::Overflow, 2)]);
     assert!(found[0].message.contains("20px too high"), "{}", found[0].message);
 
+    // A box slightly lower than its lines still shows every letter.
+    d.at(2).text_style.as_mut().unwrap().line_height_px = Some(20.0);
+    d.at(2).height = 37.0;
+    expect(&d, &[]);
+    d.at(2).height = 20.0;
+    // Text that ends in an ellipsis is cut on purpose.
+    d.at(2).text_style.as_mut().unwrap().truncate = true;
+    expect(&d, &[]);
+    d.at(2).text_style.as_mut().unwrap().truncate = false;
+
     // An unbreakable word can be wider than a box that grows in height.
     d.at(2).text_style.as_mut().unwrap().auto_resize = Some("HEIGHT".into());
     d.at(2).width = 40.0;
@@ -115,6 +127,13 @@ fn text_cut_off_by_any_layer_around_it() {
     d.text(3, 2, "label", "WIDTH_AND_HEIGHT", [20.0, 0.0, 50.0, 20.0]);
     let found = expect(&d, &[(Rule::Clipped, 3)]);
     assert!(found[0].message.starts_with("20px"), "{}", found[0].message);
+
+    // Only the empty edge of a centered label is cut off.
+    d.text(4, 2, "ab", "NONE", [15.0, 40.0, 40.0, 20.0]);
+    d.at(3).transform.m02 = 0.0;
+    expect(&d, &[(Rule::Clipped, 4)]);
+    d.at(4).text_style.as_mut().unwrap().align_horizontal = Some("CENTER".into());
+    expect(&d, &[]);
 
     // Fully out of view, as in a scrolling list, and fully in view.
     for x in [60.0, 0.0] {

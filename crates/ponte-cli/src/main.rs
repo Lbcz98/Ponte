@@ -15,7 +15,7 @@ use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
 };
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
-use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule};
+use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpState};
 use ponte_render::{font_installed, render_node_to_png, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
@@ -169,7 +169,7 @@ enum FigCommands {
         edit: Option<String>,
         #[command(flatten)]
         ds: DsArgs,
-        /// Number of findings to list per rule
+        /// Number of findings to list per rule. Without --json, equal ones count as one
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
@@ -349,19 +349,36 @@ fn lint_layers(
     Ok(findings)
 }
 
+/// Findings that say the same, most common first, with at most `limit` groups per rule.
+fn group_findings(findings: &[Finding], limit: usize) -> Vec<Vec<&Finding>> {
+    let mut groups: BTreeMap<(Severity, Rule, &str), Vec<&Finding>> = BTreeMap::new();
+    for f in findings {
+        groups.entry((f.severity, f.rule, &f.message)).or_default().push(f);
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_key(|g| (g[0].severity, g[0].rule, std::cmp::Reverse(g.len())));
+    let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
+    groups.retain(|g| {
+        let n = listed.entry(g[0].rule).or_default();
+        *n += 1;
+        *n <= limit
+    });
+    groups
+}
+
 fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Result<()> {
     findings.sort_by_key(|f| (f.severity, f.rule));
     let mut counts: BTreeMap<Rule, usize> = BTreeMap::new();
     for f in &findings {
         *counts.entry(f.rule).or_default() += 1;
     }
-    let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
-    findings.retain(|f| {
-        let n = listed.entry(f.rule).or_default();
-        *n += 1;
-        *n <= limit
-    });
     if json {
+        let mut listed: BTreeMap<Rule, usize> = BTreeMap::new();
+        findings.retain(|f| {
+            let n = listed.entry(f.rule).or_default();
+            *n += 1;
+            *n <= limit
+        });
         let out = json!({ "counts": counts, "findings": findings });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -377,9 +394,17 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
         println!("{:<16} {count}", name(*rule)?);
     }
     println!();
-    for f in &findings {
-        let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
-        println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+    for group in group_findings(&findings, limit) {
+        let f = group[0];
+        if group.len() == 1 {
+            let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
+            println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+            continue;
+        }
+        println!("{:<16} {:<12} {}", name(f.rule)?, format!("{} layers", group.len()), f.message);
+        let guids: Vec<_> = group.iter().take(5).map(|f| f.guid.to_string()).collect();
+        let more = if group.len() > 5 { ", ..." } else { "" };
+        println!("{:<16} {:<12} {}{more}", "", "", guids.join(", "));
     }
     Ok(())
 }
@@ -859,4 +884,25 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_findings_are_listed_once() {
+        let finding = |n: u32, message: &str| Finding {
+            rule: Rule::LowContrast,
+            severity: Severity::Warning,
+            guid: Guid::new(1, n),
+            related: None,
+            message: message.into(),
+        };
+        let all = [finding(1, "a"), finding(2, "b"), finding(3, "b"), finding(4, "c")];
+        let sizes = |limit| group_findings(&all, limit).iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(10), [2, 1, 1]);
+        // The limit counts groups, and keeps the largest.
+        assert_eq!(sizes(1), [2]);
+    }
 }
