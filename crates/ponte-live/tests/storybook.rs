@@ -144,12 +144,20 @@ fn pictures_show_the_component_alone_and_at_rest() {
     let Some((mut browser, storybook)) = launch() else { return };
     let args = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
     let options =
-        PictureOptions { window: [1920, 1080], scale: 2.0, width: Some(300.0), margin: 10.0 };
+        PictureOptions { window: [1920, 1080], scale: 2.0, width: Some(300.0), height: None, margin: 10.0 };
     let focused = args(json!({ "isFocused": true }));
     let picture =
         storybook.picture(&mut browser, "components-button--default", &focused, &options).unwrap();
     // 2rem at this window width.
     assert_eq!(picture.component, Rect::new(10.0, 10.0, 300.0, 48.0));
+
+    // A round button stays round, whatever the size in the design. Others get their width.
+    for (height, shown) in [(300.0, [48.0, 48.0]), (48.0, [300.0, 48.0])] {
+        let options = PictureOptions { height: Some(height), ..options.clone() };
+        let dot = storybook.picture(&mut browser, "components-button--dot", &focused, &options);
+        let component = dot.unwrap().component;
+        assert_eq!([component.width, component.height], shown);
+    }
 
     // The corner, the focus ring and the button.
     let script = format!(

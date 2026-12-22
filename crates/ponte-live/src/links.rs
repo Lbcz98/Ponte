@@ -344,9 +344,11 @@ pub fn is_shown(doc: &FigDocument, node: &DesignNode) -> bool {
     parents(doc, node).all(|n| n.visible)
 }
 
-/// A window as large as the screen around a copy, and the copy's width.
+/// A window as large as the screen around a copy, and the copy's size.
 pub fn design_options(doc: &FigDocument, node: &DesignNode) -> PictureOptions {
-    let mut options = PictureOptions { width: design_width(doc, node), ..PictureOptions::default() };
+    let width = design_width(doc, node);
+    let height = width.map(|_| node.height).filter(|h| *h > 0.0);
+    let mut options = PictureOptions { width, height, ..PictureOptions::default() };
     let screen = parents(doc, node)
         .skip(1)
         .take_while(|n| !matches!(n.node_type.as_str(), "CANVAS" | "SECTION" | "DOCUMENT"))

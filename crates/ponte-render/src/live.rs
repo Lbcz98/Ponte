@@ -13,12 +13,15 @@ pub struct LivePicture {
     image: Image,
     /// Where the image goes, seen from the top left corner of the component.
     place: SkRect,
+    /// The component's size.
+    size: (f32, f32),
 }
 
 /// A [`LivePicture`] on its way from the thread that decoded it. Large ones take a while.
 pub struct DecodedPicture {
     image: Sendable<Image>,
     place: SkRect,
+    size: (f32, f32),
 }
 
 impl DecodedPicture {
@@ -31,20 +34,27 @@ impl DecodedPicture {
         let image = image.with_default_mipmaps().unwrap_or(image);
         let [width, height] = [image.width(), image.height()].map(|side| side as f32 / scale);
         let place = SkRect::from_xywh(-component.x, -component.y, width, height);
-        Some(Self { image: image.wrap_send().ok()?, place })
+        let size = (component.width, component.height);
+        Some(Self { image: image.wrap_send().ok()?, place, size })
     }
 }
 
 impl From<DecodedPicture> for LivePicture {
     fn from(decoded: DecodedPicture) -> Self {
-        Self { image: decoded.image.into_inner(), place: decoded.place }
+        Self { image: decoded.image.into_inner(), place: decoded.place, size: decoded.size }
     }
 }
 
 impl LivePicture {
-    pub(crate) fn draw(&self, canvas: &Canvas, paint: &Paint) {
+    /// Draws it in place of a copy that is `w` by `h`: from the same corner, or in the middle if it
+    /// is the same shape in another size.
+    pub(crate) fn draw(&self, canvas: &Canvas, (w, h): (f32, f32), paint: &Paint) {
+        let (own_w, own_h) = self.size;
+        let is_same_shape = (own_w * h - own_h * w).abs() <= 0.05 * own_h * w;
+        let middle = ((w - own_w) * 0.5, (h - own_h) * 0.5);
+        let place = if is_same_shape { self.place.with_offset(middle) } else { self.place };
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
-        canvas.draw_image_rect_with_sampling_options(&self.image, None, self.place, sampling, paint);
+        canvas.draw_image_rect_with_sampling_options(&self.image, None, place, sampling, paint);
     }
 }
 

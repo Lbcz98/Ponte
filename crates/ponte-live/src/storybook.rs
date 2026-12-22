@@ -104,13 +104,16 @@ pub struct PictureOptions {
     pub scale: f32,
     /// The width that the design gives the component. Without it, the component decides.
     pub width: Option<f32>,
+    /// The height in the design. A component that has the same shape at its own size keeps that
+    /// size, because the width alone would distort it.
+    pub height: Option<f32>,
     /// Space around the component in CSS pixels, for shadows and focus rings outside its box.
     pub margin: f32,
 }
 
 impl Default for PictureOptions {
     fn default() -> Self {
-        Self { window: [1280, 720], scale: 2.0, width: None, margin: 32.0 }
+        Self { window: [1280, 720], scale: 2.0, width: None, height: None, margin: 32.0 }
     }
 }
 
@@ -494,7 +497,7 @@ fn take_picture(
     if let Some(why) = problem {
         return Err(failed(why));
     }
-    let shown = browser.evaluate(tab, &format!("__ponte.settle({})", json!(options.width)))?;
+    let shown = browser.evaluate(tab, &format!("__ponte.settle({}, {})", json!(options.width), json!(options.height)))?;
     let shown = shown.unwrap_or_default();
     let number = |i: usize| shown[i].as_f64().map(|n| n as f32);
     let (Some(x), Some(y), Some(width), Some(height)) = (number(0), number(1), number(2), number(3))

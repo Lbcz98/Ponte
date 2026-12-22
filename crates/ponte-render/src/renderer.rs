@@ -271,13 +271,13 @@ fn draw_node_recursive(
         paint.set_blend_mode(to_sk_blend_mode(node.blend_mode.as_deref()));
         ctx.nodes_drawn += 1;
         let Some(edge) = live.right_of.map(|x| x * ctx.dpr) else {
-            picture.draw(canvas, &paint);
+            picture.draw(canvas, (w, h), &paint);
             canvas.restore();
             return;
         };
         canvas.save();
         clip_device(canvas, edge, f32::MAX);
-        picture.draw(canvas, &paint);
+        picture.draw(canvas, (w, h), &paint);
         canvas.restore();
         // The rest of this function draws the design.
         clip_device(canvas, f32::MIN, edge);
