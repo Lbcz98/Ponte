@@ -108,6 +108,7 @@ pub fn stack(direction: AutoLayoutDirection, spacing: f32, padding: f32) -> Auto
         direction,
         spacing,
         padding: [padding; 4],
+        primary_sizing: Some("FIXED".into()),
         ..AutoLayout::default()
     }
 }

@@ -232,13 +232,13 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
         report.matched, report.containers
     );
     println!("  Unsupported: {} grid containers", report.unsupported.len());
-    println!("  No sizing mode (treated as fixed):");
+    println!("  No sizing mode in the file:");
     for (axis, n) in [
-        ("main", report.unspecified_main),
-        ("cross", report.unspecified_cross),
+        ("main (hugs)", report.unspecified_main),
+        ("cross (fixed)", report.unspecified_cross),
     ] {
         println!(
-            "    {axis:<5}  {} axes: {} fit their content exactly, {} overflow",
+            "    {axis:<13}  {} axes: {} fit their content exactly, {} overflow",
             n.total, n.fitting_content, n.overflowing
         );
     }

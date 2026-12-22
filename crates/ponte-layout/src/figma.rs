@@ -104,9 +104,10 @@ fn axis_sizing(al: &AutoLayout, axis: usize) -> Option<&str> {
     }
 }
 
-/// Whether the container hugs its content on `axis`. Files that omit the setting mean `FIXED`.
+/// Whether the container hugs its content on `axis`. When the file omits the setting, the main axis
+/// hugs and the cross axis is fixed.
 pub(crate) fn hugs(al: &AutoLayout, axis: usize) -> bool {
-    axis_sizing(al, axis).is_some_and(|s| s.starts_with("RESIZE_TO_FIT"))
+    axis_sizing(al, axis).map_or(axis == main_axis(al), |s| s.starts_with("RESIZE_TO_FIT"))
 }
 
 pub(crate) fn sizing_unspecified(al: &AutoLayout, axis: usize) -> bool {

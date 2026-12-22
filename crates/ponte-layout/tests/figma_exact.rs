@@ -180,6 +180,17 @@ fn constraints_follow_the_resized_edges() {
 }
 
 #[test]
+fn missing_sizing_mode_hugs_the_main_axis_and_fixes_the_cross_axis() {
+    let mut d = Doc::default();
+    let mut al = row(0.0, 5.0);
+    al.primary_sizing = None;
+    d.add(1, None, "FRAME", [0.0, 0.0, 30.0, 80.0]).auto_layout = Some(al);
+    d.add(2, Some(1), "RECTANGLE", [5.0, 5.0, 60.0, 20.0]);
+    d.apply(1, &[LayoutEdit::Container(id(1))]);
+    assert_rect(d.rect(1), [0.0, 0.0, 70.0, 80.0]);
+}
+
+#[test]
 fn several_edits_keep_constraint_sizes_and_rewrap_text() {
     let mut d = Doc::default();
     d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 100.0]);

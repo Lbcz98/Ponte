@@ -16,14 +16,14 @@ pub struct AuditReport {
     /// Worst first.
     pub mismatches: Vec<AuditMismatch>,
     pub unsupported: Vec<Guid>,
-    /// Main axes with no sizing mode in the file. The solver treats them as fixed.
+    /// Main axes with no sizing mode in the file. The solver treats them as hugging.
     pub unspecified_main: UnspecifiedAxes,
     /// Cross axes with no sizing mode in the file. The solver treats them as fixed.
     pub unspecified_cross: UnspecifiedAxes,
 }
 
-/// A fixed axis matches its stored size by definition, so these counts are the only evidence of
-/// whether "no sizing mode" really means fixed: a hugging axis would always fit its content.
+/// Evidence for what a missing sizing mode means: a hugging axis always fits its content. The match
+/// rate cannot show this for axes treated as fixed, which match their stored size by definition.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct UnspecifiedAxes {
     pub total: usize,
@@ -108,9 +108,13 @@ pub fn audit(
                     stretches(item)
                 }
             });
-            if hugs(al, axis) && !filled {
+            if filled {
+                continue;
+            }
+            if hugs(al, axis) {
                 outer[axis] = None;
-            } else if sizing_unspecified(al, axis) && !filled {
+            }
+            if sizing_unspecified(al, axis) {
                 let mut open = stored.map(Some);
                 open[axis] = None;
                 let content = solver.arrange(i, open, true).size[axis];

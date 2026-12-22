@@ -82,7 +82,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **`CSS-Native`:** solves the whole tree as nested flexboxes with `taffy`. The mapping in `css.rs` is the one generated code is expected to follow.
 - **Known differences:** CSS keeps a filling child at least as large as its content, limits a hugging row that wraps to its parent's width, counts the natural width of filling text in a hugging column, collapses a hugging axis when every child fills it, and handles negative spacing next to an empty filling child differently. Outside these cases seeded random documents must agree within 0.5 px.
 - **Not covered yet:** grid containers are reported as unsupported and left as stored. Instances are sized from outside; reflowing their expanded content comes with `ponte-doc`. Per-side border weights are not decoded.
-- **Checking real files:** `ponte fig layout-check <file>` re-solves every visible container and compares it with the stored geometry. It prints GUIDs, layout settings and numbers only, never names or text. A container axis without a sizing mode is treated as fixed; the report counts those axes and how many fit their content exactly.
+- **Checking real files:** `ponte fig layout-check <file>` re-solves every visible container and compares it with the stored geometry. It prints GUIDs, layout settings and numbers only, never names or text. When a container has no sizing mode, its main axis hugs and its cross axis is fixed. A real file confirmed this: every such main axis fit its content exactly, and many cross axes did not. The report keeps counting both, so other files can be checked too.
 
 ## Native Desktop Application (`ponte-app`)
 
