@@ -55,6 +55,13 @@ pub fn load_code_connect(
     workspace: &mut DesignSystemWorkspace,
 ) -> Result<()> {
     let path = path.as_ref();
+    let cfg = read_code_connect(path)?;
+    workspace.sources.push(format!("code-connect:{}", path.display()));
+    workspace.code_connect.merge(cfg);
+    Ok(())
+}
+
+pub fn read_code_connect(path: &Path) -> Result<CodeConnectConfig> {
     let raw = fs::read_to_string(path).map_err(|e| {
         ponte_core::PonteError::DesignSystem(format!(
             "Failed to read code-connect config {}: {e}",
@@ -75,9 +82,7 @@ pub fn load_code_connect(
             path.display()
         )));
     }
-    workspace.sources.push(format!("code-connect:{}", path.display()));
-    workspace.code_connect.merge(cfg);
-    Ok(())
+    Ok(cfg)
 }
 
 /// Auto-load `<root>/.ponte/code-connect.json` if present without erroring when absent.

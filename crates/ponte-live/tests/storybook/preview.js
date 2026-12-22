@@ -1,4 +1,5 @@
 // The parts of Storybook's preview that Ponte uses.
+new EventSource("events");
 const props = {
   title: { type: { name: "string" } },
   isFocused: { type: { name: "boolean" } },

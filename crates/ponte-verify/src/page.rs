@@ -64,7 +64,9 @@ impl Browser {
     /// Opens an empty page in a window of the given size. `scale` is the number of picture pixels
     /// per CSS pixel.
     pub fn open_tab(&mut self, [width, height]: [u32; 2], scale: f32) -> Result<Tab> {
-        let target = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
+        // Browsers stop drawing the pages behind the front one of a window.
+        let own_window = json!({ "url": "about:blank", "newWindow": true });
+        let target = self.call(None, "Target.createTarget", own_window)?;
         let target = text(&target, "targetId")?;
         let session = self.call(
             None,

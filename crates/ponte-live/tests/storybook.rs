@@ -1,7 +1,12 @@
 //! From a design to pictures of components, with a small stand-in for a built Storybook.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod common;
@@ -11,22 +16,24 @@ use ponte_code::{CodeConnectRule, DesignSystemWorkspace};
 use ponte_core::{Guid, Rect};
 use ponte_fig::{instance_texts, FigDocument, LibraryIndex};
 use ponte_live::{
-    design_options, is_shown, link_report, suggested_config, DesignComponent, LinkStatus, Location,
-    PictureOptions, Sizes, Storybook,
+    design_options, is_shown, link_report, suggested_config, CopyState, DesignComponent, LinkStatus,
+    LivePage, Location, PictureOptions, Sizes, Storybook,
 };
 use ponte_verify::{find_browser, Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
 
 /// `None` on a developer's machine without a browser. CI must have one.
-fn launch() -> Option<(Browser, Storybook)> {
+fn launch_options() -> Option<LaunchOptions> {
     if find_browser().is_none() && std::env::var_os("CI").is_none() {
         eprintln!("NOT TESTED: no browser found, name one in PONTE_CHROME");
         return None;
     }
-    let options = LaunchOptions {
-        no_sandbox: std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some(),
-        ..LaunchOptions::default()
-    };
+    let no_sandbox = std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some();
+    Some(LaunchOptions { no_sandbox, ..LaunchOptions::default() })
+}
+
+fn launch() -> Option<(Browser, Storybook)> {
+    let options = launch_options()?;
     let mut browser = Browser::launch(&options).unwrap();
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/storybook");
     let location: Location = folder.to_str().unwrap().parse().unwrap();
@@ -61,7 +68,7 @@ fn design(name: &str) -> FigDocument {
         ],
     );
     let doc = FigDocument::open(&path);
-    let _ = std::fs::remove_file(&path);
+    let _ = fs::remove_file(&path);
     doc.unwrap()
 }
 
@@ -83,7 +90,7 @@ fn every_copy_gets_a_story_or_a_reason() {
     assert!(!is_shown(&doc, doc.get_node(&Guid::new(1, 37)).unwrap()), "in a hidden layer");
 
     let mut ws = DesignSystemWorkspace::new();
-    let links = link_report(&doc, copies(&doc), &storybook, &mut browser, &mut ws).unwrap();
+    let links = link_report(&doc, &copies(&doc), &storybook, &mut browser, &mut ws).unwrap();
     let button = &links[0];
     assert_eq!((button.design.as_str(), button.count), ("Button", 3));
     assert!(matches!(&button.status, LinkStatus::Linked { component, .. } if component == "Button"));
@@ -121,7 +128,7 @@ fn every_copy_gets_a_story_or_a_reason() {
         prop_map: BTreeMap::from([("Shape".into(), "title".into())]),
         default_props: BTreeMap::new(),
     });
-    let links = link_report(&doc, copies(&doc), &storybook, &mut browser, &mut ws).unwrap();
+    let links = link_report(&doc, &copies(&doc), &storybook, &mut browser, &mut ws).unwrap();
     let list = links.iter().find(|l| l.design == "Lista de Cards").unwrap();
     assert!(
         matches!(&list.status, LinkStatus::Broken { reason, .. } if reason.contains("cannot load")),
@@ -177,4 +184,152 @@ fn pictures_show_the_component_alone_and_at_rest() {
     assert!(error.ends_with("components-button--broken: broken on purpose"), "{error}");
     assert!(broken(&mut browser, "Now it works").is_ok());
     assert!(storybook.picture(&mut browser, "gone--default", &Map::new(), &options).is_err());
+}
+
+/// A copy of the stand-in that a test may change.
+fn own_storybook(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("ponte-{name}-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/storybook");
+    for file in ["iframe.html", "index.json", "preview.js"] {
+        fs::copy(source.join(file), folder.join(file)).unwrap();
+    }
+    folder
+}
+
+/// The page of the design as the app would show it.
+struct Shown {
+    doc: FigDocument,
+    ws: DesignSystemWorkspace,
+    page: LivePage,
+}
+
+impl Shown {
+    fn new(name: &str, location: &str, launch: LaunchOptions) -> Self {
+        let page = LivePage::start_with(location.parse().unwrap(), launch, || {});
+        Self { doc: design(name), ws: DesignSystemWorkspace::new(), page }
+    }
+
+    fn state(&self, id: u32) -> CopyState {
+        self.page.copy(Guid::new(1, id)).map_or(CopyState::Loading, |c| self.page.state(c))
+    }
+
+    fn height(&self, id: u32) -> Option<f32> {
+        let (picture, _) = self.page.picture(self.page.copy(Guid::new(1, id))?)?;
+        Some(picture.component.height)
+    }
+
+    /// Draws frames, each without waiting, until `done`.
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "{what}: {:?} {:?}", self.state(31), self.height(31));
+            let update = self.page.update();
+            assert_eq!(update.stopped, None);
+            self.page.find_stories(&self.doc, &LibraryIndex::new(), &mut self.ws, Guid::new(1, 1));
+            self.page.show(&self.doc, Rect::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn replace(file: &Path, from: &str, to: &str) {
+    let text = fs::read_to_string(file).unwrap();
+    assert!(text.contains(from));
+    fs::write(file, text.replace(from, to)).unwrap();
+}
+
+#[test]
+fn a_page_shows_the_components_of_a_folder_that_is_built_again() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-page");
+    let mut shown = Shown::new("live-page", folder.to_str().unwrap(), launch);
+    shown.until("first pictures", |s| s.state(31) == CopyState::Live && s.state(33) == CopyState::Live);
+    let ids: Vec<u32> = shown.page.copies().iter().map(|c| c.guid.local_id).collect();
+    assert_eq!(ids, [31, 32, 33, 34, 35], "without the hidden one");
+    assert_eq!(shown.height(31), Some(96.0));
+    let sizes = shown.page.sizes(&shown.doc, shown.page.copy(Guid::new(1, 31)).unwrap()).unwrap();
+    assert!(sizes.differ());
+    assert!(matches!(shown.state(34), CopyState::Unlinked(why) if why.contains("CardList")));
+
+    // Building removes everything first. Meanwhile, the old pictures stay.
+    fs::remove_file(folder.join("index.json")).unwrap();
+    replace(&folder.join("preview.js"), "4rem", "5rem");
+    let quiet = Instant::now() + Duration::from_millis(700);
+    shown.until("while building", |_| Instant::now() > quiet);
+    assert_eq!((shown.state(31), shown.height(31)), (CopyState::Live, Some(96.0)));
+    let index = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/storybook/index.json");
+    fs::copy(index, folder.join("index.json")).unwrap();
+    replace(&folder.join("iframe.html"), "<body>", "<body >");
+    shown.until("the new build", |s| s.state(31) == CopyState::Live && s.height(31) == Some(120.0));
+
+    // A mistake in the code says so, next to the last picture that worked.
+    replace(&folder.join("preview.js"), "function render(args) {", "function render(args) { oops();");
+    replace(&folder.join("preview.js"), "render(own);\n", "document.body.className = 'sb-show-errordisplay';\n");
+    replace(&folder.join("iframe.html"), "<body >", "<body>");
+    shown.until("the mistake", |s| matches!(s.state(31), CopyState::Failed(_)));
+    assert_eq!(shown.height(31), Some(120.0));
+
+    // Closing does not wait for stories that are still loading.
+    shown.page.design_changed();
+    let start = Instant::now();
+    drop(shown);
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Serves a folder like a development server, which tells its pages about saved files.
+fn development_server(folder: PathBuf) -> (String, Arc<Mutex<Vec<TcpStream>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let told = pages.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            let path = request.split(' ').nth(1).unwrap_or("/").split('?').next().unwrap_or("/");
+            let file = fs::read(folder.join(path.trim_start_matches('/')));
+            let (kind, body) = match (path, file) {
+                ("/events", _) => {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                    told.lock().unwrap().push(stream);
+                    continue;
+                }
+                (p, Ok(body)) if p.ends_with(".js") => ("text/javascript", body),
+                (p, Ok(body)) if p.ends_with(".json") => ("application/json", body),
+                (_, Ok(body)) => ("text/html", body),
+                (_, Err(_)) => ("text/plain", Vec::new()),
+            };
+            let length = body.len();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&body);
+        }
+    });
+    (address, pages)
+}
+
+#[test]
+fn a_page_follows_a_running_storybook() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-server");
+    let (address, pages) = development_server(folder.clone());
+    let tell = |message: &str| {
+        for page in &mut *pages.lock().unwrap() {
+            let _ = write!(page, "data: {message}\n\n").and_then(|()| page.flush());
+        }
+    };
+    let mut shown = Shown::new("live-server", &address, launch);
+    shown.until("first pictures", |s| s.height(31) == Some(96.0) && s.state(33) == CopyState::Live);
+
+    replace(&folder.join("preview.js"), "4rem", "5rem");
+    tell(r#"{"type":"ping"}"#);
+    let quiet = Instant::now() + Duration::from_millis(700);
+    shown.until("nothing saved", |_| Instant::now() > quiet);
+    assert_eq!(shown.height(31), Some(96.0));
+    tell(r#"{"type":"update","updates":[]}"#);
+    shown.until("the saved change", |s| s.height(31) == Some(120.0) && s.state(31) == CopyState::Live);
+    drop(shown);
+    fs::remove_dir_all(&folder).unwrap();
 }

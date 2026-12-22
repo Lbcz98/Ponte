@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{CodeComponent, PonteError, Rect, Result, StoryRef};
@@ -20,7 +20,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest side of a picture in pixels.
 const MAX_PICTURE: f32 = 8192.0;
 
-fn failed(what: impl Into<String>) -> PonteError {
+pub(crate) fn failed(what: impl Into<String>) -> PonteError {
     PonteError::Browser(what.into())
 }
 
@@ -69,10 +69,34 @@ impl FromStr for Location {
 pub struct Storybook {
     url: String,
     pub stories: Vec<Story>,
-    _server: Option<FolderServer>,
+    folder: Option<(PathBuf, FolderServer)>,
 }
 
-#[derive(Debug, Clone)]
+/// Notices that the code behind a Storybook changed.
+pub(crate) struct Watch {
+    /// A page of the running Storybook, which is told about saved files.
+    tab: Option<Tab>,
+    seen: Option<String>,
+    /// Seen once: more may still follow.
+    changing: Option<String>,
+}
+
+/// What to take a picture of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub story: String,
+    /// Values that replace the story's own.
+    pub args: Map<String, Value>,
+    pub options: PictureOptions,
+}
+
+/// A picture whose story is still loading.
+pub(crate) struct Loading {
+    tab: Tab,
+    since: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PictureOptions {
     /// Size of the browser window, which breakpoints and the size of a rem depend on.
     pub window: [u32; 2],
@@ -90,6 +114,7 @@ impl Default for PictureOptions {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Picture {
     /// Transparent where the component does not paint.
     pub png: Vec<u8>,
@@ -185,17 +210,74 @@ fn built_folder(folder: &Path) -> Result<PathBuf> {
 
 impl Storybook {
     pub fn open(browser: &mut Browser, location: &Location) -> Result<Self> {
-        let (url, server) = match location {
+        let (url, folder) = match location {
             Location::Url(url) => (url.clone(), None),
             Location::Folder(folder) => {
                 let server = FolderServer::start(folder)?;
-                (server.url(), Some(server))
+                (server.url(), Some((folder.clone(), server)))
             }
         };
+        let mut storybook = Self { url, stories: Vec::new(), folder };
+        storybook.read_stories(browser)?;
+        Ok(storybook)
+    }
+
+    /// Reads the list of stories again. It stays as it was if that fails.
+    pub(crate) fn read_stories(&mut self, browser: &mut Browser) -> Result<()> {
         let tab = browser.open_tab([800, 600], 1.0)?;
-        let index = read_index(browser, &tab, &url);
+        let index = read_index(browser, &tab, &self.url);
         browser.close_tab(tab)?;
-        Ok(Self { stories: stories(&index?)?, url, _server: server })
+        self.stories = stories(&index?)?;
+        Ok(())
+    }
+
+    pub(crate) fn watch(&self, browser: &mut Browser) -> Result<Watch> {
+        let tab = match self.folder {
+            Some(_) => None,
+            None => Some(self.open_page(browser, "", [800, 600], 1.0)?),
+        };
+        let mut watch = Watch { tab, seen: None, changing: None };
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        while watch.seen.is_none() && Instant::now() < deadline {
+            watch.seen = self.version(browser, &watch)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(watch)
+    }
+
+    /// Whether the code changed since the last time that the answer was yes, and is quiet since
+    /// the last call.
+    pub(crate) fn changed(&self, browser: &mut Browser, watch: &mut Watch) -> Result<bool> {
+        // There is none while a folder is being built.
+        let Some(now) = self.version(browser, watch)? else {
+            return Ok(false);
+        };
+        if watch.seen.as_ref() == Some(&now) {
+            return Ok(false);
+        }
+        if watch.changing.as_ref() != Some(&now) {
+            watch.changing = Some(now);
+            return Ok(false);
+        }
+        watch.seen = watch.changing.take();
+        Ok(true)
+    }
+
+    /// Differs after every change of the code.
+    fn version(&self, browser: &mut Browser, watch: &Watch) -> Result<Option<String>> {
+        if let Some(tab) = &watch.tab {
+            let version = browser.evaluate(tab, "window.__ponte?.version() ?? null")?;
+            return Ok(version.and_then(|v| v.as_str().map(String::from)));
+        }
+        let Some((folder, _)) = &self.folder else {
+            return Ok(None);
+        };
+        let state = |file: &str| -> Option<(SystemTime, u64)> {
+            let about = std::fs::metadata(folder.join(file)).ok()?;
+            Some((about.modified().ok()?, about.len()))
+        };
+        let files = [state("index.json"), state("iframe.html")];
+        Ok(files.iter().all(Option::is_some).then(|| format!("{files:?}")))
     }
 
     pub fn story(&self, id: &str) -> Result<&Story> {
@@ -203,46 +285,6 @@ impl Storybook {
             .iter()
             .find(|s| s.id == id)
             .ok_or_else(|| PonteError::InvalidArgument(format!("this Storybook has no story {id}")))
-    }
-
-    /// The stories of each component, by the name that `ws` uses for it. A component that is only
-    /// known from this Storybook is added to `ws`.
-    pub fn by_component(&self, ws: &mut DesignSystemWorkspace) -> BTreeMap<String, Vec<&Story>> {
-        let mut files: Vec<(String, String)> = Vec::new();
-        for component in ws.components.values() {
-            for story in &component.stories {
-                files.push((story.file.clone(), component.name.clone()));
-            }
-        }
-        let mut found: BTreeMap<String, Vec<&Story>> = BTreeMap::new();
-        for story in &self.stories {
-            let known = files.iter().filter(|(f, _)| same_file(f, &story.file));
-            let name = known.max_by_key(|(f, _)| f.len()).map(|(_, name)| name.clone());
-            let name = name.unwrap_or_else(|| component_name(story));
-            if !ws.components.contains_key(&name) {
-                ws.upsert_component(CodeComponent {
-                    name: name.clone(),
-                    file: story.component_file.clone(),
-                    styles: None,
-                    summary: Some(format!("Storybook: {}", story.title)),
-                    when_to_use: Vec::new(),
-                    when_not_to_use: Vec::new(),
-                    props: Vec::new(),
-                    states: Vec::new(),
-                    stories: vec![StoryRef {
-                        name: story.name.clone(),
-                        title: story.title.clone(),
-                        file: story.file.clone(),
-                        figma_node_ids: Vec::new(),
-                        figma_file_key: None,
-                    }],
-                    anti_patterns: Vec::new(),
-                    source: "storybook".into(),
-                });
-            }
-            found.entry(name).or_default().push(story);
-        }
-        found
     }
 
     /// Props and values of the given stories. Stories that do not load are listed
@@ -258,7 +300,7 @@ impl Storybook {
         let tab = self.open_story(browser, first, [1280, 720], 1.0)?;
         // Which story is shown does not matter here, nor whether it works.
         let answer = wait_for_story(browser, &tab)
-            .and_then(|_| browser.evaluate(&tab, &format!("__ponte.details({})", json!(ids))));
+            .and_then(|()| browser.evaluate(&tab, &format!("__ponte.details({})", json!(ids))));
         browser.close_tab(tab)?;
         let answer = answer?.unwrap_or_default();
         let Value::Array(list) = answer else {
@@ -290,14 +332,25 @@ impl Storybook {
         args: &Map<String, Value>,
         options: &PictureOptions,
     ) -> Result<Picture> {
-        self.story(id)?;
-        let tab = self.open_story(browser, id, options.window, options.scale)?;
-        let picture = take_picture(browser, &tab, id, args, options);
-        browser.close_tab(tab)?;
+        let shot = Shot { story: id.into(), args: args.clone(), options: options.clone() };
+        let loading = self.start_picture(browser, &shot)?;
+        let picture = loop {
+            if let Some(picture) = finish_picture(browser, &loading, &shot) {
+                break picture;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        loading.close(browser)?;
         picture.map_err(|e| match e {
             PonteError::Browser(why) => failed(format!("{id}: {why}")),
             other => other,
         })
+    }
+
+    pub(crate) fn start_picture(&self, browser: &mut Browser, shot: &Shot) -> Result<Loading> {
+        self.story(&shot.story)?;
+        let tab = self.open_story(browser, &shot.story, shot.options.window, shot.options.scale)?;
+        Ok(Loading { tab, since: Instant::now() })
     }
 
     fn open_story(&self, browser: &mut Browser, id: &str, window: [u32; 2], scale: f32) -> Result<Tab> {
@@ -309,11 +362,69 @@ impl Storybook {
                 query.push_str(&format!("%{b:02X}"));
             }
         }
+        self.open_page(browser, &format!("&id={query}"), window, scale)
+    }
+
+    fn open_page(&self, browser: &mut Browser, query: &str, window: [u32; 2], scale: f32) -> Result<Tab> {
         let tab = browser.open_tab(window, scale)?;
         browser.run_first(&tab, include_str!("first.js"))?;
-        browser.go_to(&tab, &format!("{}/iframe.html?viewMode=story&id={query}", self.url))?;
-        Ok(tab)
+        match browser.go_to(&tab, &format!("{}/iframe.html?viewMode=story{query}", self.url)) {
+            Ok(()) => Ok(tab),
+            Err(e) => {
+                browser.close_tab(tab)?;
+                Err(e)
+            }
+        }
     }
+}
+
+impl Loading {
+    pub fn close(self, browser: &mut Browser) -> Result<()> {
+        browser.close_tab(self.tab)
+    }
+}
+
+/// The stories of each component, by the name that `ws` uses for it. A component that is only
+/// known from the stories is added to `ws`.
+pub fn by_component<'a>(
+    stories: &'a [Story],
+    ws: &mut DesignSystemWorkspace,
+) -> BTreeMap<String, Vec<&'a Story>> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for component in ws.components.values() {
+        for story in &component.stories {
+            files.push((story.file.clone(), component.name.clone()));
+        }
+    }
+    let mut found: BTreeMap<String, Vec<&Story>> = BTreeMap::new();
+    for story in stories {
+        let known = files.iter().filter(|(f, _)| same_file(f, &story.file));
+        let name = known.max_by_key(|(f, _)| f.len()).map(|(_, name)| name.clone());
+        let name = name.unwrap_or_else(|| component_name(story));
+        if !ws.components.contains_key(&name) {
+            ws.upsert_component(CodeComponent {
+                name: name.clone(),
+                file: story.component_file.clone(),
+                styles: None,
+                summary: Some(format!("Storybook: {}", story.title)),
+                when_to_use: Vec::new(),
+                when_not_to_use: Vec::new(),
+                props: Vec::new(),
+                states: Vec::new(),
+                stories: vec![StoryRef {
+                    name: story.name.clone(),
+                    title: story.title.clone(),
+                    file: story.file.clone(),
+                    figma_node_ids: Vec::new(),
+                    figma_file_key: None,
+                }],
+                anti_patterns: Vec::new(),
+                source: "storybook".into(),
+            });
+        }
+        found.entry(name).or_default().push(story);
+    }
+    found
 }
 
 fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
@@ -335,29 +446,41 @@ fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
     }
 }
 
-/// Waits until the story is shown. The answer is what went wrong with it, if anything.
-fn wait_for_story(browser: &mut Browser, tab: &Tab) -> Result<Option<String>> {
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    loop {
-        let state = browser.evaluate(tab, "window.__ponte?.problem() ?? null")?;
-        if let Some(problem) = state.as_ref().and_then(Value::as_str) {
-            return Ok((!problem.is_empty()).then(|| first_line(problem)));
-        }
-        if Instant::now() > deadline {
-            return Err(failed("the story did not finish loading"));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// Whether the story is shown yet, and then what went wrong with it, if anything.
+fn story_state(browser: &mut Browser, tab: &Tab, since: Instant) -> Result<Option<Option<String>>> {
+    let state = browser.evaluate(tab, "window.__ponte?.problem() ?? null")?;
+    if let Some(problem) = state.as_ref().and_then(Value::as_str) {
+        return Ok(Some((!problem.is_empty()).then(|| first_line(problem))));
+    }
+    if since.elapsed() > LOAD_TIMEOUT {
+        return Err(failed("the story did not finish loading"));
+    }
+    Ok(None)
+}
+
+fn wait_for_story(browser: &mut Browser, tab: &Tab) -> Result<()> {
+    let since = Instant::now();
+    while story_state(browser, tab, since)?.is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// The picture, once the story is shown.
+pub(crate) fn finish_picture(browser: &mut Browser, loading: &Loading, shot: &Shot) -> Option<Result<Picture>> {
+    match story_state(browser, &loading.tab, loading.since) {
+        Ok(None) => None,
+        Ok(Some(problem)) => Some(take_picture(browser, &loading.tab, shot, problem)),
+        Err(e) => Some(Err(e)),
     }
 }
 
 fn take_picture(
     browser: &mut Browser,
     tab: &Tab,
-    id: &str,
-    args: &Map<String, Value>,
-    options: &PictureOptions,
+    Shot { story: id, args, options }: &Shot,
+    mut problem: Option<String>,
 ) -> Result<Picture> {
-    let mut problem = wait_for_story(browser, tab)?;
     // A story may only work with the props of the design.
     if !args.is_empty() {
         let script = format!("__ponte.setProps({}, {})", json!(id), json!(args));

@@ -17,10 +17,11 @@ use ponte_core::{
 use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{export_node_svg, FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
-    font_installed, hit_test_with_slop, render_node_to_png, render_viewport_rgba, Camera2D, GlyphPathCache,
-    ImageCache,
+    font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png, Camera2D,
+    GlyphPathCache, ImageCache,
 };
 
+use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,7 @@ pub struct PonteApp {
     open_requested: bool,
     /// Another program saved while there are edits that are not saved.
     conflict: bool,
+    live: LiveView,
 }
 
 /// The shortcut to open a design.
@@ -122,8 +124,10 @@ impl PonteApp {
         archive: FigArchive,
         lib_idx: LibraryIndex,
         ws: DesignSystemWorkspace,
+        live: LiveSettings,
         status_msg: Option<String>,
     ) -> Self {
+        let live = LiveView::new(live, &ws);
         let current_page = doc.visible_pages().first().map(|p| p.guid);
         let mut modes_set = BTreeSet::new();
         for set in &doc.variables.sets {
@@ -176,6 +180,7 @@ impl PonteApp {
             close_anyway: false,
             open_requested: false,
             conflict: false,
+            live,
         }
     }
 
@@ -203,6 +208,40 @@ impl PonteApp {
     /// Whether something was typed in a field and not applied.
     fn has_typing(&self) -> bool {
         self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from
+    }
+
+    /// What another design in this window is to keep.
+    pub fn live_settings(&self) -> LiveSettings {
+        self.live.settings()
+    }
+
+    /// Follow the code behind the live components.
+    fn follow_code(&mut self, ctx: &egui::Context) {
+        let [w, h] = self.canvas_size_px.map(|side| side as f32);
+        let shown = self.current_page.map(|page| {
+            let (x0, y0) = self.camera.screen_to_world(0.0, 0.0);
+            let (x1, y1) = self.camera.screen_to_world(w, h);
+            // Pictures just outside are ready when the canvas moves.
+            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
+            Shown {
+                page,
+                view: Rect::new(x0 - mx, y0 - my, x1 - x0 + 2.0 * mx, y1 - y0 + 2.0 * my),
+                scale: self.camera.zoom * ctx.pixels_per_point(),
+                edits: self.history_gen,
+                is_moving: self.drag_move.is_some(),
+            }
+        });
+        let changes = self.live.update(
+            ctx,
+            &self.doc,
+            &self.lib_idx,
+            &mut self.ws,
+            shown.as_ref(),
+        );
+        self.dirty |= changes.redraw && self.live.view != View::Design;
+        if changes.code {
+            self.inspector_cache = None;
+        }
     }
 
     /// Open another export of the design: saving then ties the edits to it.
@@ -527,7 +566,7 @@ impl PonteApp {
             return;
         };
         let bg = Color::new(0.08, 0.08, 0.09, 1.0);
-        match render_viewport_rgba(
+        match render_live_viewport_rgba(
             &self.doc,
             Some(&mut self.archive),
             &mut self.image_cache,
@@ -538,6 +577,7 @@ impl PonteApp {
             h,
             dpr,
             bg,
+            self.live.pictures(w as f32),
         ) {
             Ok((rgba, stats)) => {
                 self.last_draw_ms = stats.draw_ms;
@@ -652,6 +692,15 @@ impl PonteApp {
             ui.separator();
             ui.selectable_value(&mut self.mode, AppMode::Inspect, "Inspect");
             ui.selectable_value(&mut self.mode, AppMode::Edit, "Edit (0 tokens)");
+            ui.separator();
+            for (view, name, about) in [
+                (View::Design, "Design", "The design as it is in Figma"),
+                (View::Live, "Live", "The real components from a Storybook, in their place"),
+                (View::Compare, "Compare", "The design and the real components on two sides of a line"),
+            ] {
+                let choice = ui.selectable_value(&mut self.live.view, view, name);
+                self.dirty |= choice.on_hover_text(about).changed();
+            }
             ui.separator();
 
             // Page switcher
@@ -1101,8 +1150,11 @@ impl PonteApp {
             );
         }
 
+        self.dirty |= self.live.split_line(ui, rect);
+
         // Paint selection, hover, and Alt redline overlays.
         let painter = ui.painter().with_clip_rect(rect);
+        self.live.paint_marks(&painter, &self.doc, |b| self.world_rect_to_screen(rect.min, b));
         if let Some(hov) = self.hovered
             && Some(hov) != self.selected
             && let Some(node) = self.doc.get_node(&hov)
@@ -1225,6 +1277,7 @@ impl PonteApp {
             }
         });
         ui.separator();
+        self.live.inspect(ui, &self.doc, node.guid);
 
         // Populate/reuse inspector cache keyed by (guid, history_gen, selected_mode).
         let cache_hit = self.inspector_cache.as_ref().is_some_and(|c| {
@@ -1681,6 +1734,7 @@ impl eframe::App for PonteApp {
         self.guard_close(&ctx);
         self.follow_file(&ctx);
         self.follow_videos(&ctx);
+        self.follow_code(&ctx);
 
         egui::Panel::top("ponte_top_bar")
             .exact_size(40.0)
@@ -1689,6 +1743,7 @@ impl eframe::App for PonteApp {
             });
 
         self.conflict_bar(ui);
+        self.live.bar(ui);
         egui::Panel::left("ponte_layers")
             .resizable(true)
             .default_size(240.0)
@@ -1722,7 +1777,7 @@ fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32,
     (dlx, dly)
 }
 
-fn draw_pill(painter: &Painter, center: Pos2, text: &str, bg: Color32) {
+pub(crate) fn draw_pill(painter: &Painter, center: Pos2, text: &str, bg: Color32) {
     let font = FontId::proportional(11.0);
     let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
     let pad = Vec2::new(6.0, 2.0);

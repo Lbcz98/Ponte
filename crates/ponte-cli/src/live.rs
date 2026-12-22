@@ -9,8 +9,8 @@ use ponte_code::DesignSystemWorkspace;
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_live::{
-    design_options, is_shown, link_report, suggested_config, DesignComponent, Link, LinkStatus, Location,
-    PictureOptions, Sizes, Storybook,
+    by_component, design_options, is_shown, link_report, suggested_config, DesignComponent, Link,
+    LinkStatus, Location, PictureOptions, Sizes, Storybook,
 };
 use ponte_verify::{Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
@@ -145,7 +145,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
                 .collect();
             let components = DesignComponent::all(&doc, &libs, instances);
             let (mut browser, storybook) = source.open()?;
-            let links = link_report(&doc, components, &storybook, &mut browser, &mut ws)?;
+            let links = link_report(&doc, &components, &storybook, &mut browser, &mut ws)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&links)?);
             } else {
@@ -203,16 +203,11 @@ pub fn run(command: LiveCommands) -> Result<()> {
             if let Some(sizes) = design_size.map(|design| Sizes { design, code })
                 && sizes.differ()
             {
-                eprintln!("{}", different(&sizes));
+                eprintln!("probably not the same component: {sizes}");
             }
             Ok(())
         }
     }
-}
-
-fn different(sizes: &Sizes) -> String {
-    let [design, code] = [sizes.design, sizes.code].map(|[w, h]| format!("{w:.0} × {h:.0}"));
-    format!("probably not the same component: {design} in the design, {code} in the code")
 }
 
 fn find<'a>(doc: &'a FigDocument, node: &str) -> Result<&'a DesignNode> {
@@ -244,9 +239,9 @@ fn choose_story(
     let component = DesignComponent::of(doc, libs, node.guid).ok_or_else(|| {
         PonteError::InvalidArgument(format!("{} is not a copy of a component", node.guid))
     })?;
-    let mut links = link_report(doc, vec![component], storybook, browser, ws)?;
+    let mut links = link_report(doc, &[component], storybook, browser, ws)?;
     let link = links.remove(0);
-    let why = problem(&link);
+    let why = link.problem();
     let pick = link.picks.into_iter().next().ok_or_else(|| {
         PonteError::InvalidArgument(format!("{}: {why}. Name one with --story", link.design))
     })?;
@@ -254,23 +249,6 @@ fn choose_story(
         eprintln!("not in the code: {}", list(&pick.choice.unmatched));
     }
     Ok((pick.choice.story, pick.choice.args))
-}
-
-fn problem(link: &Link) -> String {
-    match &link.status {
-        LinkStatus::Linked { .. } => "no story fits".into(),
-        LinkStatus::NoStory { component } => {
-            format!("{component} is in the code, but has no story here")
-        }
-        LinkStatus::Broken { component, reason } => {
-            format!("the stories of {component} do not load: {reason}")
-        }
-        LinkStatus::NoCode if link.suggestions.is_empty() => "nothing similar in the code".into(),
-        LinkStatus::NoCode => {
-            let names: Vec<&str> = link.suggestions.iter().map(|s| s.component.as_str()).collect();
-            format!("no component of this name in the code, maybe {}", names.join(" or "))
-        }
-    }
 }
 
 fn list(values: &BTreeMap<String, String>) -> String {
@@ -288,7 +266,7 @@ fn describe(story: &str, args: &Map<String, Value>) -> String {
 fn stories(source: &Source, as_json: bool) -> Result<()> {
     let (_browser, storybook) = source.open()?;
     let mut ws = DesignSystemWorkspace::new();
-    let components = storybook.by_component(&mut ws);
+    let components = by_component(&storybook.stories, &mut ws);
     if as_json {
         let ids: BTreeMap<_, Vec<_>> =
             components.iter().map(|(name, s)| (name, s.iter().map(|s| &s.id).collect())).collect();
@@ -320,7 +298,7 @@ fn print_links(links: &[Link]) {
         };
         println!("\n{} ×{} -> {component} [{reason}]", link.design, link.count);
         if let Some(sizes) = link.sizes.filter(Sizes::differ) {
-            println!("  {}", different(&sizes));
+            println!("  probably not the same component: {sizes}");
         }
         for pick in &link.picks {
             println!("  {} ×{} -> {}", pick.node, pick.count, describe(&pick.choice.story, &pick.choice.args));
@@ -332,7 +310,7 @@ fn print_links(links: &[Link]) {
     if linked.len() < links.len() {
         println!("\nWithout a story:");
         for link in links.iter().filter(|l| l.picks.is_empty()) {
-            println!("  {} ×{}: {}", link.design, link.count, problem(link));
+            println!("  {} ×{}: {}", link.design, link.count, link.problem());
         }
     }
 }

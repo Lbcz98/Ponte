@@ -13,6 +13,7 @@ ponte-core.workspace = true
 ponte-fig.workspace = true
 ponte-doc.workspace = true
 ponte-code.workspace = true
+ponte-live.workspace = true
 ponte-render.workspace = true
 clap.workspace = true
 eframe.workspace = true

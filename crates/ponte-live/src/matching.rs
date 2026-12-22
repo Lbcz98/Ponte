@@ -235,8 +235,11 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
 
 /// The story that needs the fewest changes to show what the design shows. Earlier stories win
 /// a tie.
-pub fn choose(wanted: &Wanted, stories: &[StoryDetails]) -> Option<Choice> {
-    let attempts = stories.iter().map(|story| attempt(wanted, story));
+pub fn choose<'a>(
+    wanted: &Wanted,
+    stories: impl IntoIterator<Item = &'a StoryDetails>,
+) -> Option<Choice> {
+    let attempts = stories.into_iter().map(|story| attempt(wanted, story));
     attempts.min_by_key(|a| a.rank).map(|a| a.choice)
 }
 

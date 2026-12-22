@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
@@ -33,14 +34,30 @@ pub struct Browser {
 }
 
 struct Process {
-    child: Child,
+    child: Stopper,
     profile: PathBuf,
+}
+
+/// Ends a browser from another thread. Whatever that browser was asked then fails at once.
+#[derive(Clone)]
+pub struct Stopper(Arc<Mutex<Child>>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn has_ended(&self) -> bool {
+        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        !matches!(child.try_wait(), Ok(None))
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.stop();
         // Helper processes may still be writing for a moment.
         for _ in 0..20 {
             if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
@@ -132,7 +149,7 @@ impl Browser {
                 .spawn()
         });
         let mut process = match child {
-            Ok(child) => Process { child, profile },
+            Ok(child) => Process { child: Stopper(Arc::new(Mutex::new(child))), profile },
             Err(e) => {
                 let _ = fs::remove_dir_all(&profile);
                 return Err(failed(format!("{} did not start: {e}", executable.display())));
@@ -154,6 +171,14 @@ impl Browser {
             socket,
             next_id: 0,
         })
+    }
+
+    pub fn stopper(&self) -> Stopper {
+        self.process.child.clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.process.child.has_ended()
     }
 
     /// Calls a DevTools method and waits for its result.
@@ -191,7 +216,7 @@ impl Drop for Browser {
         // Lets the browser stop its helper processes. `Process` ends it if it does not.
         if self.call(None, "Browser.close", json!({})).is_ok() {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && matches!(self.process.child.try_wait(), Ok(None)) {
+            while Instant::now() < deadline && self.is_running() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -227,11 +252,11 @@ fn wait_for_port(process: &mut Process, log: &Path) -> Result<(u16, String)> {
         {
             return Ok((port, path.trim().to_string()));
         }
-        let ended = process.child.try_wait()?;
-        if ended.is_some() || Instant::now() > deadline {
+        let ended = process.child.has_ended();
+        if ended || Instant::now() > deadline {
             let log = fs::read_to_string(log).unwrap_or_default();
             let last = log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no message");
-            let what = if ended.is_some() { "stopped right away" } else { "did not get ready" };
+            let what = if ended { "stopped right away" } else { "did not get ready" };
             return Err(failed(format!("the browser {what}: {last}")));
         }
         std::thread::sleep(Duration::from_millis(20));
