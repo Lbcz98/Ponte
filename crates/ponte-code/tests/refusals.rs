@@ -75,6 +75,17 @@ fn a_value_that_something_else_overrules_stays() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
+    // Props that are not known could set what the code does not.
+    let nothing = "no: nothing sets this in the code";
+    for (i, (root, is_open)) in [
+        ("id=\"a\"", false), ("{...(props.isWide ? { id: \"a\" } : {})}", false),
+        ("{...window.more}", true), ("{...(props.isWide ? window.more : {})}", true),
+    ].into_iter().enumerate() {
+        let found = pad(&format!("open-{i}"), &[("src/Page.jsx", &code(root, "className=\"text-white\""))], 16.0, 24.0);
+        assert!(found.starts_with("no: "), "{root}: {found}");
+        assert_eq!(!found.starts_with(nothing), is_open, "{root}: {found}");
+    }
+
     // One of two states is what the design shows. That is said.
     let page = code("className={props.isWide ? \"p-4\" : \"p-8\"}", "className=\"text-white\"");
     let source = read("states", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &page)], Vec::new());
