@@ -22,8 +22,9 @@ pub fn check_png_output<'a>(out: &Path, inputs: impl IntoIterator<Item = &'a Pat
 
     check_output(out, inputs)?;
     let mut start = Vec::new();
-    // What cannot be opened is not there, or fails when it is written.
-    if let Ok(file) = fs::File::open(out) {
+    // Reading a pipe or a terminal, such as `/dev/stdout`, would wait forever. What cannot be opened
+    // is not there, or fails when it is written.
+    if fs::metadata(out).is_ok_and(|m| m.is_file()) && let Ok(file) = fs::File::open(out) {
         let _ = file.take(8).read_to_end(&mut start);
     }
     if !start.is_empty() && start != b"\x89PNG\r\n\x1a\n" {
@@ -82,5 +83,19 @@ mod tests {
             assert!(check_output(&out, inputs).is_ok());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_read() {
+        let pipe = std::env::temp_dir().join(format!("ponte-pipe-{}", std::process::id()));
+        let _ = fs::remove_file(&pipe);
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (send, receive) = std::sync::mpsc::channel();
+        let out = pipe.clone();
+        std::thread::spawn(move || send.send(check_png_output(&out, [Path::new("design.fig")]).is_ok()));
+        let is_ok = receive.recv_timeout(std::time::Duration::from_secs(5));
+        fs::remove_file(&pipe).unwrap();
+        assert_eq!(is_ok, Ok(true), "it waited for somebody to write to the pipe");
     }
 }
