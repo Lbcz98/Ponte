@@ -168,7 +168,9 @@ impl Module {
                 module.loads.sort();
                 // Values that change while the page runs, in the whole file and in each statement.
                 let changed: Vec<Changed> = parsed.program.body.iter().map(Changed::of).collect();
-                let all: HashSet<&String> = changed.iter().flat_map(|c| &c.names).collect();
+                let tables: HashSet<&String> = changed.iter().flat_map(|c| &c.tables).collect();
+                let extended = changed.iter().flat_map(|c| &c.extended).filter(|name| tables.contains(name));
+                let all: HashSet<&String> = changed.iter().flat_map(|c| &c.names).chain(extended).collect();
                 let own: HashSet<String> = parsed.program.body.iter().flat_map(declared_names).collect();
                 let everywhere = own.iter().filter(|name| all.contains(name));
                 let everywhere: HashSet<String> = everywhere.cloned().collect();
@@ -177,7 +179,7 @@ impl Module {
                     module.loads.append(&mut changed.required);
                     module.read(statement, &Reader {
                         src,
-                        changed: changed.names,
+                        changed: changed.names.into_iter().chain(changed.extended.intersection(&changed.tables).cloned()).collect(),
                         changed_everywhere: &everywhere,
                         with_defaults: &with_defaults,
                         depth: Cell::new(0),
@@ -331,6 +333,11 @@ fn declared_names(statement: &Statement<'_>) -> Vec<String> {
 #[derive(Default)]
 struct Changed {
     names: HashSet<String>,
+    /// Components that get something of their own: `Card.Item = …`. That changes a table with such
+    /// a name, but not what a component shows.
+    extended: HashSet<String>,
+    /// Names for `{ … }` and `[ … ]`.
+    tables: HashSet<String>,
     with_defaults: HashSet<String>,
     /// `require('./a.css')`
     required: Vec<String>,
@@ -349,6 +356,23 @@ fn root_name<'a>(mut expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+/// `Card`, or `_Card`.
+fn is_component_name(name: &str) -> bool {
+    name.trim_start_matches(['_', '$']).starts_with(char::is_uppercase)
+}
+
+/// Whether these are props of a component by their name: `{ Item, displayName: "Card" }`, but not
+/// `{ defaultProps }` or something that is not written there.
+fn has_no_default_props(value: &ast::Argument<'_>) -> bool {
+    let Some(Expression::ObjectExpression(object)) = value.as_expression() else {
+        return false;
+    };
+    object.properties.iter().all(|property| match property {
+        ast::ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().is_some_and(|name| name != "defaultProps"),
+        _ => false,
+    })
+}
+
 impl Changed {
     fn of(statement: &Statement<'_>) -> Self {
         let mut changed = Self::default();
@@ -363,8 +387,9 @@ impl Changed {
     fn add_member(&mut self, member: &ast::MemberExpression<'_>) {
         // `Card.displayName = "Card"` says nothing about what the card shows.
         if let (Expression::Identifier(object), Some(name)) = (member.object(), member.static_property_name())
-            && object.name.starts_with(|c: char| c.is_uppercase())
+            && is_component_name(&object.name)
         {
+            self.extended.insert(object.name.to_string());
             if name.as_str() == Some("defaultProps") {
                 self.with_defaults.insert(object.name.to_string());
             }
@@ -397,11 +422,27 @@ impl<'a> Visit<'a> for Changed {
         walk::walk_unary_expression(self, e);
     }
 
+    fn visit_variable_declarator(&mut self, variable: &ast::VariableDeclarator<'a>) {
+        let init = variable.init.as_ref().map(|init| init.get_inner_expression());
+        if let (Some(id), Some(Expression::ObjectExpression(_) | Expression::ArrayExpression(_))) = (variable.id.get_binding_identifier(), init) {
+            self.tables.insert(id.name.to_string());
+        }
+        walk::walk_variable_declarator(self, variable);
+    }
+
     fn visit_call_expression(&mut self, call: &ast::CallExpression<'a>) {
         let first = call.arguments.first().and_then(|a| a.as_expression());
         if let Some(member) = call.callee.as_member_expression() {
             let is_object = matches!(member.object(), Expression::Identifier(id) if id.name == "Object" || id.name == "Reflect");
             match member.static_property_name().and_then(|name| name.as_str()).unwrap_or("") {
+                // `Object.assign(Card, { Item })`
+                "assign" if is_object && matches!(first, Some(Expression::Identifier(id)) if is_component_name(&id.name)) => {
+                    let name = first.and_then(root_name).unwrap_or("").to_string();
+                    if !call.arguments.iter().skip(1).all(has_no_default_props) {
+                        self.with_defaults.insert(name.clone());
+                    }
+                    self.extended.insert(name);
+                }
                 "assign" | "defineProperty" | "defineProperties" | "set" if is_object => {
                     first.into_iter().for_each(|target| self.add(target));
                 }

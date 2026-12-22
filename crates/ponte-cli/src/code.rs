@@ -176,6 +176,9 @@ fn print_plan(plan: &Plan) {
         if change.is_conditional {
             line += "\n    only counts in some states of the component";
         }
+        if let Some(dark) = &change.dark {
+            line += &format!("\n    only the light colour changes: `{dark}` stays for dark mode");
+        }
         if !change.same_value.is_empty() {
             line += &format!("\n    the same value: {}", change.same_value.join(", "));
         }

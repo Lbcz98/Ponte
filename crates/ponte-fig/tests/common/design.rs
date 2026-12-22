@@ -24,7 +24,8 @@ const TEXT_DATA: i32 = PAINT + 1;
 const GUID_PATH: i32 = PAINT + 2;
 const OVERRIDE: i32 = PAINT + 3;
 const SYMBOL_DATA: i32 = PAINT + 4;
-const NODE_CHANGE: i32 = PAINT + 5;
+const COLOR: i32 = PAINT + 5;
+const NODE_CHANGE: i32 = PAINT + 6;
 
 const ENUMS: [(&str, &[&str]); 12] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE"]),
@@ -108,6 +109,7 @@ fn schema() -> Vec<u8> {
         ("type", FIRST_ENUM + 9, false, 1),
         ("video", IMAGE, false, 2),
         ("imageScaleMode", FIRST_ENUM + 10, false, 3),
+        ("color", COLOR, false, 4),
     ];
     def(&mut s, "Paint", 2, &paint);
     def(&mut s, "TextData", 2, &[("characters", STRING, false, 1)]);
@@ -120,6 +122,7 @@ fn schema() -> Vec<u8> {
         ("uniformScaleFactor", FLOAT, false, 3),
     ];
     def(&mut s, "SymbolData", 2, &symbol_data);
+    def(&mut s, "Color", 1, &[("r", FLOAT, false, 1), ("g", FLOAT, false, 2), ("b", FLOAT, false, 3), ("a", FLOAT, false, 4)]);
     let fields: Vec<_> =
         (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, t == PAINT, v)).collect();
     def(&mut s, "NodeChange", 2, &fields);
@@ -179,6 +182,15 @@ impl Node {
             o.extend(hash);
             o.extend([0, 3]);
             encode_varuint(mode, o);
+            o.push(0);
+        })
+    }
+
+    /// Fill the layer with one grey, from black to white.
+    pub fn grey(self, value: f32) -> Self {
+        self.raw("fillPaints", |o| {
+            o.extend([1, 1, 0, 4]);
+            [value, value, value, 1.0].into_iter().for_each(|v| float(v, o));
             o.push(0);
         })
     }

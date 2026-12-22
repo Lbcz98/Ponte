@@ -1,5 +1,6 @@
 //! A component as boxes, texts and pictures, with everything that sets how they look.
 
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ponte_core::Color;
@@ -82,6 +83,8 @@ pub struct Part {
     pub place: Place,
     pub parent: Option<usize>,
     pub sets: Vec<Set>,
+    /// Colours that only count in dark mode.
+    pub dark: Vec<Set>,
     pub tokens: Vec<Token>,
     /// Stands for all its other props.
     pub others: u64,
@@ -156,14 +159,35 @@ pub struct Builder<'a> {
 #[derive(Default)]
 struct Looks {
     sets: Vec<Set>,
+    dark: Vec<Set>,
     tokens: Vec<Token>,
     is_open: bool,
 }
 
+/// Colours for dark mode that are remembered for one property of an element.
+const MAX_DARK: usize = 8;
+
+impl Looks {
+    /// Where something that is set belongs.
+    fn sets_for(&mut self, property: Property, is_dark: bool) -> &mut Vec<Set> {
+        if !is_dark {
+            return &mut self.sets;
+        }
+        // Many stylesheets can have one. The last one is most likely to count.
+        let known = self.dark.iter().filter(|set| set.property == property).count();
+        if known >= MAX_DARK
+            && let Some(first) = self.dark.iter().position(|set| set.property == property)
+        {
+            self.dark.remove(first);
+        }
+        &mut self.dark
+    }
+}
+
 impl Part {
     fn new(shape: Shape, name: &str, place: Place, parent: Option<usize>, is_certain: bool) -> Self {
-        let (sets, tokens, texts) = Default::default();
-        Self { shape, name: name.into(), place, parent, sets, tokens, others: 0, is_certain, is_open: false, texts, children: 0 }
+        let (sets, dark, tokens, texts) = Default::default();
+        Self { shape, name: name.into(), place, parent, sets, dark, tokens, others: 0, is_certain, is_open: false, texts, children: 0 }
     }
 }
 
@@ -196,8 +220,8 @@ impl Builder<'_> {
                         continue;
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
-                    let Looks { sets, tokens, is_open } = self.looks(tag, *place, props);
-                    parts.sets_seen += sets.len() + tokens.len();
+                    let Looks { sets, dark, tokens, is_open } = self.looks(tag, *place, props);
+                    parts.sets_seen += sets.len() + dark.len() + tokens.len();
                     // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
                     let has = |property| sets.iter().any(|s| s.property == property);
                     let is_loaded = !children.is_empty() && children.iter().all(|c| matches!(c, Node::Data));
@@ -212,7 +236,7 @@ impl Builder<'_> {
                     let inner: &[Node] = if shape == Shape::Box { children } else { &[] };
                     let (texts, others) = (texts.unwrap_or_default(), hash_props(props));
                     let part = Part::new(shape, tag, *place, parent, is_certain);
-                    parts.parts.push(Part { sets, tokens, others, is_open, texts, ..part });
+                    parts.parts.push(Part { sets, dark, tokens, others, is_open, texts, ..part });
                     parts.parts[index].children = self.list(inner, Some(index), true, parts)?;
                     items.push(Item::Part(index));
                 }
@@ -250,22 +274,30 @@ impl Builder<'_> {
             let mut classes = Vec::new();
             looks.is_open |= !self.classes(&props.get(name), true, &mut classes);
             for (text, is_sure) in classes {
-                let known = theme.class(&text.text);
-                looks.sets.extend(known.sets.iter().map(|(property, setting)| Set {
-                    property: *property,
-                    setting: setting.clone(),
-                    kind: Kind::Class,
-                    text: text.clone(),
-                    is_sure: is_sure && known.is_always,
-                    is_important: known.is_important,
-                    // A size and a colour both start with `text-`, and neither wins over the other.
-                    breadth: if matches!(property, Property::FontSize | Property::TextColor) { 1 } else { known.sets.len() },
-                }));
+                let mut known = theme.class(&text.text);
+                if known.is_guess && self.project.is_own_class(element.file, &text.text) {
+                    known.sets.clear();
+                }
+                for (property, setting) in &known.sets {
+                    let is_dark = known.is_dark && property.is_color();
+                    let to = looks.sets_for(*property, is_dark);
+                    to.push(Set {
+                        property: *property,
+                        setting: if known.is_always || is_dark { setting.clone() } else { Setting::Unknown },
+                        kind: Kind::Class,
+                        text: text.clone(),
+                        is_sure: is_sure && known.is_always,
+                        is_important: known.is_important,
+                        // A size and a colour both start with `text-`, and neither wins over the other.
+                        breadth: if matches!(property, Property::FontSize | Property::TextColor) { 1 } else { known.sets.len() },
+                    });
+                }
                 for (file, rule, is_loaded) in self.project.css_of(element.file, &text.text) {
                     let at = Span { start: rule.value.start as u32, end: rule.value.end as u32 };
                     let value = self.project.files[file].src.get(rule.value.clone()).unwrap_or("").into();
                     let place = Some(Place { file, at });
-                    looks.sets.push(Set {
+                    let to = looks.sets_for(rule.property, rule.is_dark && is_loaded);
+                    to.push(Set {
                         property: rule.property,
                         setting: if is_loaded { rule.setting.clone() } else { Setting::Unknown },
                         kind: Kind::Css,
@@ -283,13 +315,20 @@ impl Builder<'_> {
             _ => None,
         };
         let names = names_without_class(tag, id.as_deref(), props.fields.iter().map(|(name, _)| name.as_str()));
+        let mut seen = HashSet::new();
         for (file, rule) in self.project.css_without_class(element.file, &names) {
+            // Many stylesheets can say the same: that it is not known.
+            if !rule.is_dark && !seen.insert((rule.property, rule.is_important)) {
+                continue;
+            }
             let place = Some(Place { file, at: Span { start: rule.value.start as u32, end: rule.value.end as u32 } });
-            looks.sets.push(Set {
+            let value = self.project.files[file].src.get(rule.value.clone()).filter(|_| rule.is_dark).unwrap_or("").into();
+            let to = looks.sets_for(rule.property, rule.is_dark);
+            to.push(Set {
                 property: rule.property,
-                setting: Setting::Unknown,
+                setting: if rule.is_dark { rule.setting.clone() } else { Setting::Unknown },
                 kind: Kind::Css,
-                text: Text { text: "".into(), is_number: false, place, chosen: None, default_of: None },
+                text: Text { text: value, is_number: false, place, chosen: None, default_of: None },
                 is_sure: false,
                 is_important: rule.is_important,
                 breadth: 1,
@@ -540,6 +579,26 @@ impl Parts {
         });
         known.chain(is_free.then_some(1.0)).any(|opacity| {
             is_same(&Setting::Color(Color { a: color.a * opacity, ..*color }), wanted)
+        })
+    }
+
+    /// What a part has in dark mode instead of the colour that it has otherwise.
+    pub fn dark(&self, part: usize, color: Property) -> Vec<&Set> {
+        let is_it = |set: &&Set| set.property == color || Some(set.property) == opacity_of(color);
+        self.giver(part, color).into_iter().flat_map(|p| &self.parts[p].dark).filter(is_it).collect()
+    }
+
+    /// Whether a part has this colour in dark mode.
+    pub fn is_dark(&self, part: usize, property: Property, wanted: &Setting) -> bool {
+        let dark = self.dark(part, property);
+        let opacities = dark.iter().copied().chain(self.opacities(part, property)).filter_map(|s| match s.setting {
+            Setting::Number(opacity) => Some(opacity),
+            _ => None,
+        });
+        let opacities: Vec<f32> = opacities.chain([1.0]).collect();
+        dark.iter().any(|set| match &set.setting {
+            Setting::Color(own) => opacities.iter().any(|o| is_same(&Setting::Color(Color { a: own.a * o, ..*own }), wanted)),
+            _ => false,
         })
     }
 

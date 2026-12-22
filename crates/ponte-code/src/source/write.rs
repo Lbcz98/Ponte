@@ -43,6 +43,9 @@ pub struct Change {
     pub shared: Option<Shared>,
     /// It only counts while some condition holds, such as having the focus.
     pub is_conditional: bool,
+    /// The colour that it has in dark mode. That one stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<String>,
     /// Others in the design system with the same value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub same_value: Vec<String>,
@@ -393,6 +396,10 @@ impl Source {
             if done.contains(&place) || parts.is_set_to(hit.part, set, wanted) {
                 continue;
             }
+            let is_shown_dark = |color| parts.is_dark(hit.part, *property, color);
+            if is_shown_dark(wanted) || (!hit.agrees && is_shown_dark(&hit.wanted)) {
+                return Err("the design shows the colour for dark mode, which stays as it is".into());
+            }
             if hit.is_unclear {
                 return Err(Refusal::Unclear.reason().into());
             }
@@ -526,7 +533,8 @@ impl Source {
                 })
                 .any(|known| known.is_none())
             };
-            let sets: Vec<(Property, Setting)> = text.split_whitespace().flat_map(|class| theme.class(class).sets).collect();
+            let sets: Vec<(Property, Setting)> = 
+                text.split_whitespace().map(|class| theme.class(class)).filter(|known| known.is_always).flat_map(|known| known.sets).collect();
             let has_all = wanted.iter().all(|(property, setting)| {
                 sets.iter().rev().find(|(p, _)| p == property).is_some_and(|(_, own)| is_same(own, setting))
             });
@@ -567,6 +575,12 @@ impl Source {
             }
             (Edit { file: place.file, start, end, new: new.into() }, old.text.to_string(), new.to_string())
         };
+        let mut dark: Vec<&str> = Vec::new();
+        for set in self.components[hit.component].parts.dark(hit.part, hit.property) {
+            if hit.set.is_some() && !dark.contains(&&*set.text.text) {
+                dark.push(&set.text.text);
+            }
+        }
         let before_edit = &self.project.files[edit.file].src[..edit.start];
         rewrite.changes.push(Change {
             guid: placed.guid,
@@ -578,6 +592,7 @@ impl Source {
             after,
             shared: hit.spot.shared.clone(),
             is_conditional: hit.set.as_ref().is_some_and(|set| !set.is_sure),
+            dark: (!dark.is_empty()).then(|| dark.join(" ")),
             same_value: same,
         });
         rewrite.edits.push(edit);

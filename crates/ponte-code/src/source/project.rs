@@ -35,6 +35,8 @@ pub struct Project {
     packages: BTreeMap<String, (String, Option<String>)>,
     /// What CSS files set for a class, with the file.
     css: HashMap<String, Vec<(usize, CssRule)>>,
+    /// Classes that a stylesheet has a rule for, whatever it sets.
+    css_classes: HashMap<String, Vec<usize>>,
     /// For every file, those that import it.
     loaded_by: Vec<Vec<usize>>,
     loads: Vec<Vec<usize>>,
@@ -157,7 +159,8 @@ impl Project {
                 }
             }
         }
-        let with_rules: HashSet<usize> = self.css.values().flatten().map(|(file, _)| *file).collect();
+        let with_rules = self.css.values().flatten().map(|(file, _)| *file);
+        let with_rules: HashSet<usize> = with_rules.chain(self.css_classes.values().flatten().copied()).collect();
         self.together = with_rules.into_iter().map(|file| (file, OnceLock::new())).collect();
     }
 
@@ -198,6 +201,11 @@ impl Project {
         all.into_iter().filter(|(css, _, is_loaded)| *is_loaded || !is_known || is_orphan(*css)).collect()
     }
 
+    /// Whether a class is one of the project's own, from a stylesheet that is loaded with `file`.
+    pub fn is_own_class(&self, file: usize, class: &str) -> bool {
+        self.css_classes.get(class).is_some_and(|files| files.iter().any(|css| self.is_with(file, *css)))
+    }
+
     /// What CSS files that are loaded with `file` set for elements without naming a class.
     pub fn css_without_class(&self, file: usize, names: &[String]) -> impl Iterator<Item = (usize, &CssRule)> {
         let rules = names.iter().filter_map(|name| self.css.get(name)).flatten();
@@ -214,8 +222,12 @@ impl Project {
         let index = self.files.len();
         // The classes of a CSS module get other names.
         if file.path.ends_with(".css") && !file.path.ends_with(".module.css") {
-            for rule in css_rules(&file.src, themes.of(&file.path)) {
+            let css = css_rules(&file.src, themes.of(&file.path));
+            for rule in css.rules {
                 self.css.entry(rule.class.clone()).or_default().push((index, rule));
+            }
+            for class in css.classes {
+                self.css_classes.entry(class).or_default().push(index);
             }
         }
         self.by_path.insert(file.path.clone(), index);

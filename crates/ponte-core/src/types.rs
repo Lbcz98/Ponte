@@ -907,6 +907,23 @@ pub struct TailwindRules {
     pub version: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configs: Vec<TailwindConfig>,
+    /// The packages that ask for Tailwind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<TailwindPackage>,
+    /// A stylesheet has `@config`, without which Tailwind 4 reads no configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub css_names_config: bool,
+    /// Dark mode is on in an element with the class `dark`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_dark_class: bool,
+}
+
+/// A `package.json` that asks for Tailwind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailwindPackage {
+    /// Relative to the repository, with `/`.
+    pub folder: String,
+    pub version: Option<u32>,
 }
 
 /// One `tailwind.config.js` of a repository.

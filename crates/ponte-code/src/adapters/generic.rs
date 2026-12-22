@@ -3,10 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement};
+use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use ponte_core::{DesignToken, Result, TailwindConfig, TailwindRules, TokenCategory, TokenTier};
+use ponte_core::{DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
 use super::root_size::{self, RootSizes};
@@ -217,6 +217,8 @@ struct TailwindConfigs {
     replaced: BTreeSet<String>,
     screens: HashMap<String, f32>,
     all: Vec<TailwindConfig>,
+    css_names_config: bool,
+    has_dark_class: bool,
 }
 
 impl TailwindConfigs {
@@ -263,6 +265,14 @@ impl TailwindConfigs {
                 }
                 "mode" => jit = matches!(&p.value, Expression::StringLiteral(s) if s.value.as_str() == Some("jit")),
                 "purge" | "variants" => v2 = true,
+                "darkMode" => {
+                    let mode = match &p.value {
+                        Expression::ArrayExpression(list) if list.elements.len() == 1 => list.elements[0].as_expression(),
+                        other => Some(other),
+                    };
+                    let is_class = |s: &StringLiteral<'_>| matches!(s.value.as_str(), Some("class" | "selector"));
+                    self.has_dark_class |= matches!(mode, Some(Expression::StringLiteral(s)) if is_class(s));
+                }
                 "prefix" => own.is_unusual |= !matches!(&p.value, Expression::StringLiteral(s) if s.value.is_empty()),
                 "important" => own.is_unusual |= !matches!(&p.value, Expression::BooleanLiteral(b) if !b.value),
                 "separator" => own.is_unusual |= !matches!(&p.value, Expression::StringLiteral(s) if s.value.as_str() == Some(":")),
@@ -362,7 +372,15 @@ impl TailwindConfigs {
             self.modes.iter().all(|&(jit, v2)| jit || !old(v2))
         };
         let versions = self.version.into_iter().chain(self.all.iter().filter_map(|c| c.version));
-        Some(TailwindRules { arbitrary_values, replaced: self.replaced, version: versions.min(), configs: self.all })
+        Some(TailwindRules {
+            arbitrary_values,
+            replaced: self.replaced,
+            version: versions.min(),
+            configs: self.all,
+            packages: Vec::new(),
+            css_names_config: self.css_names_config,
+            has_dark_class: self.has_dark_class,
+        })
     }
 }
 
@@ -783,7 +801,7 @@ fn add_css_tokens(vars: Vec<CssVar>, workspace: &mut DesignSystemWorkspace) {
     }
 }
 
-fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>) -> RootSizes {
+fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>, configs: &mut TailwindConfigs) -> RootSizes {
     let Ok(src) = fs::read_to_string(path) else {
         return RootSizes::default();
     };
@@ -792,6 +810,10 @@ fn scan_css_file(path: &Path, root: &Path, vars: &mut Vec<CssVar>) -> RootSizes 
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
+    configs.css_names_config |= src.contains("@config");
+    // `@custom-variant dark (&:where(.dark, .dark *));`
+    let mut variants = src.match_indices("@custom-variant").filter_map(|(at, _)| src[at..].split([';', '{']).next());
+    configs.has_dark_class |= variants.any(|v| v.split_whitespace().nth(1) == Some("dark") && v.contains(".dark"));
     scan_css_src(&src, &rel, vars)
 }
 
@@ -846,7 +868,7 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         {
             parse_tailwind_config(path, root, workspace, &mut configs);
         } else if fname.ends_with(".css") && !fname.ends_with(".min.css") {
-            root_sizes.push(scan_css_file(path, root, &mut css));
+            root_sizes.push(scan_css_file(path, root, &mut css, &mut configs));
         } else if fname == "package.json"
             && let (true, version) = tailwind_version(path, root)
         {
@@ -866,7 +888,8 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     add_css_tokens(css, workspace);
     root_size::apply(root_sizes, &configs.screens, workspace);
     if workspace.platform.tailwind.is_none() {
-        workspace.platform.tailwind = configs.rules();
+        let packages = versions.into_iter().map(|(folder, version)| TailwindPackage { folder, version }).collect();
+        workspace.platform.tailwind = configs.rules().map(|rules| TailwindRules { packages, ..rules });
     }
     crate::code_connect::try_load_default_code_connect(root, workspace)?;
     Ok(())
