@@ -17,7 +17,7 @@ use ponte_core::{Guid, LayoutMode};
 use serde::Serialize;
 
 pub use audit::{audit, AuditMismatch, AuditReport, UnspecifiedAxes};
-pub use measure::{TextMeasurer, TextMetrics};
+pub use measure::{auto_text_width, TextMeasurer, TextMetrics};
 pub use tree::{LayoutTree, MAX_LAYOUT_DEPTH};
 
 /// Geometry differences at or below this many pixels are treated as unchanged.

@@ -1,15 +1,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ponte_core::{DesignNode, GlyphRun, Paint as PontePaint, TextStyle};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_layout::{TextMeasurer, TextMetrics};
 use skia_safe::font_style::{Slant, Weight, Width};
-use skia_safe::{Canvas, Font, FontMgr, FontStyle, Path, Typeface};
+use skia_safe::{Canvas, Font, FontHinting, FontMgr, FontStyle, Path, Shaper, Typeface};
 
 use crate::image_cache::ImageCache;
 use crate::paint::build_sk_paint;
 use crate::path::commands_blob_to_path;
+use crate::shape::Shaped;
 
 /// Cache decoded glyph outline paths across draws to keep frames fast.
 #[derive(Default)]
@@ -30,14 +32,20 @@ impl GlyphPathCache {
 
 struct FontCache {
     mgr: FontMgr,
+    shaper: Shaper,
     typefaces: HashMap<(String, i32, bool), Option<Typeface>>,
     installed: HashMap<String, bool>,
 }
 
 impl FontCache {
     fn new() -> Self {
+        let mgr = FontMgr::new();
+        // Lines are broken here, the way Figma does it, not by the shaper.
+        let shaper = skia_safe::shapers::hb::shape_dont_wrap_or_reorder(mgr.clone())
+            .unwrap_or_else(|| Shaper::new(mgr.clone()));
         Self {
-            mgr: FontMgr::new(),
+            mgr,
+            shaper,
             typefaces: HashMap::new(),
             installed: HashMap::new(),
         }
@@ -108,79 +116,64 @@ fn resolve_font(style: &TextStyle) -> Option<Font> {
     let typeface = FONT_CACHE.with(|cache| cache.borrow_mut().get(family, weight, italic))?;
     let mut font = Font::from_typeface(typeface, font_size(style));
     font.set_subpixel(true);
+    // Figma does not snap letters to the pixel grid, so their widths grow evenly with the size.
+    font.set_hinting(FontHinting::None);
+    font.set_linear_metrics(true);
     Some(font)
 }
 
-struct TextLine<'t> {
-    text: &'t str,
+/// Text split into lines. Every line is a byte range of a paragraph.
+struct TextLines {
+    paragraphs: Vec<Shaped>,
+    lines: Vec<TextLine>,
+}
+
+struct TextLine {
+    paragraph: usize,
+    range: Range<usize>,
     width: f32,
 }
 
 /// Split text into lines, wrapping at spaces when `max_width` is given. Words wider than the limit
 /// are kept whole, and spaces at a wrap point do not count towards the width.
-fn break_lines<'t>(
-    text: &'t str,
-    font: &Font,
-    style: &TextStyle,
-    max_width: Option<f32>,
-) -> Vec<TextLine<'t>> {
+fn break_lines(text: &str, font: &Font, style: &TextStyle, max_width: Option<f32>) -> TextLines {
     let spacing = style.resolved_letter_spacing_px().unwrap_or(0.0);
-    let measure = |s: &str| font.measure_str(s, None).0 + spacing * s.chars().count() as f32;
-    let mut lines = Vec::new();
-    for paragraph in text.split(['\n', '\u{2028}']) {
-        let Some(limit) = max_width else {
-            lines.push(TextLine {
-                text: paragraph,
-                width: measure(paragraph),
+    let mut out = TextLines {
+        paragraphs: Vec::new(),
+        lines: Vec::new(),
+    };
+    for text in text.split(['\n', '\u{2028}']) {
+        let shaped = FONT_CACHE.with(|c| Shaped::new(text, font, spacing, &c.borrow().shaper));
+        let paragraph = out.paragraphs.len();
+        let mut push = |range: Range<usize>| {
+            out.lines.push(TextLine {
+                paragraph,
+                width: shaped.width(range.clone()),
+                range,
             });
-            continue;
         };
-        // Byte offsets of the current line and the running width up to the last word.
-        let (mut start, mut end, mut width, mut offset) = (0, 0, 0.0f32, 0);
-        for chunk in paragraph.split_inclusive(' ') {
-            let word = chunk.trim_end_matches(' ');
-            let word_width = measure(word);
-            let gap = measure(&paragraph[end..offset]);
-            if end > start && !word.is_empty() && width + gap + word_width > limit + 0.01 {
-                lines.push(TextLine {
-                    text: &paragraph[start..end],
-                    width,
-                });
-                (start, width) = (offset, word_width);
-                end = offset + word.len();
-            } else if !word.is_empty() {
-                width += gap + word_width;
-                end = offset + word.len();
+        if let Some(limit) = max_width {
+            // Byte offsets of the current line, up to the end of its last word.
+            let (mut start, mut end, mut offset) = (0, 0, 0);
+            for chunk in text.split_inclusive(' ') {
+                let word = chunk.trim_end_matches(' ');
+                let word_end = offset + word.len();
+                if !word.is_empty() {
+                    if end > start && shaped.width(start..word_end) > limit + 0.01 {
+                        push(start..end);
+                        start = offset;
+                    }
+                    end = word_end;
+                }
+                offset += chunk.len();
             }
-            offset += chunk.len();
+            push(start..end);
+        } else {
+            push(0..text.len());
         }
-        lines.push(TextLine {
-            text: &paragraph[start..end],
-            width,
-        });
+        out.paragraphs.push(shaped);
     }
-    lines
-}
-
-fn draw_line(
-    canvas: &Canvas,
-    text: &str,
-    (mut x, y): (f32, f32),
-    font: &Font,
-    style: &TextStyle,
-    paint: &skia_safe::Paint,
-) {
-    let spacing = style.resolved_letter_spacing_px().unwrap_or(0.0);
-    if spacing.abs() < 1e-3 {
-        canvas.draw_str(text, (x, y), font, paint);
-        return;
-    }
-    let mut utf8 = [0u8; 4];
-    for c in text.chars() {
-        let glyph: &str = c.encode_utf8(&mut utf8);
-        canvas.draw_str(glyph, (x, y), font, paint);
-        x += font.measure_str(glyph, None).0 + spacing;
-    }
+    out
 }
 
 /// Text without stored glyphs, laid out in a layer's box.
@@ -202,7 +195,7 @@ impl TextBox<'_> {
         // Only text known to have a fixed width wraps; auto-width text never does.
         let wrap_at = matches!(style.auto_resize.as_deref(), Some("HEIGHT" | "NONE")).then_some(w);
         let line_h = line_height(style);
-        let lines = break_lines(text, font, style, wrap_at);
+        let TextLines { paragraphs, lines } = break_lines(text, font, style, wrap_at);
         let free_height = (h - line_h * lines.len() as f32).max(0.0);
         let mut y = font_size(style)
             + match style.align_vertical.as_deref() {
@@ -216,7 +209,7 @@ impl TextBox<'_> {
                 Some("RIGHT") => w - line.width,
                 _ => 0.0,
             };
-            draw_line(canvas, line.text, (x, y), font, style, paint);
+            paragraphs[line.paragraph].draw(canvas, line.range, (x, y), paint);
             y += line_h;
             if h > 0.0 && y > h + line_h {
                 break;
@@ -239,7 +232,7 @@ impl TextMeasurer for SkiaTextMeasurer {
                 baseline: font_size(style),
             };
         };
-        let lines = break_lines(text, &font, style, max_width);
+        let lines = break_lines(text, &font, style, max_width).lines;
         TextMetrics {
             width: lines.iter().map(|l| l.width).fold(0.0, f32::max),
             height: line_height(style) * lines.len() as f32,
@@ -385,7 +378,35 @@ mod tests {
         let mut spaced = style();
         spaced.letter_spacing = Some(2.0);
         let delta = m.measure("abcd", &spaced, None).width - m.measure("abcd", &style(), None).width;
-        assert!((delta - 8.0).abs() < 0.01);
+        // Between the four letters, not after the last one.
+        assert!((delta - 6.0).abs() < 0.01, "{delta}");
+    }
+
+    #[test]
+    fn letter_pairs_are_kerned() {
+        let mut m = SkiaTextMeasurer;
+        let kerned = FontMgr::new().family_names().any(|family| {
+            let mut named = style();
+            named.font_family = Some(family);
+            let mut width = |t: &str| m.measure(t, &named, None).width;
+            width("AVAVAV") < 3.0 * width("A") + 3.0 * width("V") - 1.0
+        });
+        assert!(kerned, "the test host needs a font with kerning");
+    }
+
+    #[test]
+    fn characters_outside_ascii_keep_their_place() {
+        let mut m = SkiaTextMeasurer;
+        // Accents take part in one letter, whether written as one character or two.
+        let mut spaced = style();
+        spaced.letter_spacing = Some(10.0);
+        let one = m.measure("\u{e9}a", &spaced, None).width;
+        let two = m.measure("e\u{301}a", &spaced, None).width;
+        assert!((one - two).abs() < 5.0, "{one} {two}");
+        // Wrapping never splits a character, and empty text is fine.
+        let wrapped = m.measure("\u{e9}t\u{e9} \u{4f60}\u{597d} \u{1f600}", &style(), Some(0.0));
+        assert_eq!(wrapped.height, 90.0);
+        assert_eq!(m.measure("  ", &style(), Some(0.0)).height, 30.0);
     }
 
     /// Columns and rows `[left, right, top, bottom]` that text without glyphs paints in a
