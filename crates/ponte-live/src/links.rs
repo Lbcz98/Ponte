@@ -12,7 +12,7 @@ use ponte_verify::Browser;
 use serde::Serialize;
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
-use crate::storybook::{BrokenStory, Story, Storybook};
+use crate::storybook::{BrokenStory, PictureOptions, Story, Storybook};
 
 /// Suggestions per component.
 const MAX_SUGGESTIONS: usize = 3;
@@ -109,8 +109,27 @@ pub struct Link {
     pub status: LinkStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<Pick>,
+    /// How large the first pick is in the design and in the browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Sizes>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<Suggestion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Sizes {
+    pub design: [f32; 2],
+    pub code: [f32; 2],
+}
+
+impl Sizes {
+    /// Whether the two can hardly be the same component, although their names match.
+    pub fn differ(&self) -> bool {
+        self.design.iter().zip(self.code).any(|(&design, code)| {
+            let [small, large] = [design.min(code), design.max(code)];
+            large - small > 8.0 && large > small * 1.5
+        })
+    }
 }
 
 /// Finds the code for every component, most used first.
@@ -156,7 +175,15 @@ pub fn link_report(
             LinkStatus::NoCode => suggest(&component.name, stories.keys()),
             _ => Vec::new(),
         };
-        links.push(Link { design: component.name, count, status, picks, suggestions });
+        let first = picks.first().and_then(|p: &Pick| Some((doc.get_node(&p.node)?, &p.choice)));
+        // A story that cannot be shown says so when its picture is taken.
+        let sizes = first.and_then(|(node, choice)| {
+            let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
+            let picture = storybook.picture(browser, &choice.story, &choice.args, &options).ok()?;
+            let code = [picture.component.width, picture.component.height];
+            Some(Sizes { design: [node.width, node.height], code })
+        });
+        links.push(Link { design: component.name, count, status, picks, sizes, suggestions });
     }
     links.sort_by_key(|l| std::cmp::Reverse(l.count));
     Ok(links)
@@ -233,8 +260,34 @@ fn pick_stories(
     picks
 }
 
+fn parents<'a>(doc: &'a FigDocument, node: &'a DesignNode) -> impl Iterator<Item = &'a DesignNode> {
+    std::iter::successors(Some(node), |n| n.parent.and_then(|p| doc.get_node(&p))).take(1000)
+}
+
+/// Whether the design shows a layer: neither it nor a layer around it is hidden.
+pub fn is_shown(doc: &FigDocument, node: &DesignNode) -> bool {
+    parents(doc, node).all(|n| n.visible)
+}
+
+/// A window as large as the screen around a copy, and the copy's width.
+pub fn design_options(doc: &FigDocument, node: &DesignNode) -> PictureOptions {
+    let mut options = PictureOptions { width: design_width(doc, node), ..PictureOptions::default() };
+    let screen = parents(doc, node)
+        .skip(1)
+        .take_while(|n| !matches!(n.node_type.as_str(), "CANVAS" | "SECTION" | "DOCUMENT"))
+        .last();
+    if let Some(screen) = screen {
+        let sides = [screen.width, screen.height].map(f32::round);
+        // Anything smaller is no screen.
+        if sides[0] >= 320.0 && sides[1] >= 240.0 && sides[0].max(sides[1]) <= 8192.0 {
+            options.window = sides.map(|side| side as u32);
+        }
+    }
+    options
+}
+
 /// The width that the design gives a copy. `None` when it follows the content.
-pub fn design_width(doc: &FigDocument, node: &DesignNode) -> Option<f32> {
+fn design_width(doc: &FigDocument, node: &DesignNode) -> Option<f32> {
     let component = node.overridden_symbol_id.or(node.symbol_id).and_then(|s| doc.get_node(&s));
     let layout = node.auto_layout.as_ref().or_else(|| component?.auto_layout.as_ref());
     let parent = node.parent.and_then(|p| doc.get_node(&p)).and_then(|p| p.auto_layout.as_ref());

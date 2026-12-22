@@ -10,7 +10,8 @@ mod serve;
 mod storybook;
 
 pub use links::{
-    design_width, link_report, suggested_config, DesignComponent, DesignUse, Link, LinkStatus, Pick, Suggestion,
+    design_options, is_shown, link_report, suggested_config, DesignComponent, DesignUse, Link,
+    LinkStatus, Pick, Sizes, Suggestion,
 };
 pub use matching::{choose, Choice, Prop, StoryDetails, Wanted};
 pub use storybook::{BrokenStory, Location, Picture, PictureOptions, Story, Storybook};

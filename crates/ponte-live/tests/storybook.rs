@@ -11,8 +11,8 @@ use ponte_code::{CodeConnectRule, DesignSystemWorkspace};
 use ponte_core::{Guid, Rect};
 use ponte_fig::{instance_texts, FigDocument, LibraryIndex};
 use ponte_live::{
-    design_width, link_report, suggested_config, DesignComponent, LinkStatus, Location,
-    PictureOptions, Storybook,
+    design_options, is_shown, link_report, suggested_config, DesignComponent, LinkStatus, Location,
+    PictureOptions, Sizes, Storybook,
 };
 use ponte_verify::{find_browser, Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
@@ -56,6 +56,8 @@ fn design(name: &str) -> FigDocument {
             named(33, 30, "INSTANCE", "Go").copy_of(11, &[]),
             named(34, 30, "INSTANCE", "Lista de Cards").copy_of(20, &[]),
             named(35, 30, "INSTANCE", "Avatar").copy_of(21, &[]),
+            named(36, 30, "FRAME", "Old").raw("visible", |o| o.push(0)),
+            named(37, 36, "INSTANCE", "Button").copy_of(11, &[]),
         ],
     );
     let doc = FigDocument::open(&path);
@@ -64,7 +66,8 @@ fn design(name: &str) -> FigDocument {
 }
 
 fn copies(doc: &FigDocument) -> Vec<DesignComponent> {
-    let copies = doc.nodes.iter().filter(|n| n.node_type == "INSTANCE").map(|n| n.guid);
+    let copies = doc.nodes.iter().filter(|n| n.node_type == "INSTANCE" && is_shown(doc, n));
+    let copies = copies.map(|n| n.guid);
     DesignComponent::all(doc, &LibraryIndex::new(), copies)
 }
 
@@ -74,7 +77,10 @@ fn every_copy_gets_a_story_or_a_reason() {
     let doc = design("live-links");
     let copy = doc.get_node(&Guid::new(1, 31)).unwrap();
     assert_eq!(instance_texts(&doc, copy), [("Label".to_string(), "Olá, coração".to_string())]);
-    assert_eq!(design_width(&doc, copy), Some(300.0));
+    let options = design_options(&doc, copy);
+    assert_eq!((options.window, options.width), ([1920, 1080], Some(300.0)));
+    assert!(is_shown(&doc, copy));
+    assert!(!is_shown(&doc, doc.get_node(&Guid::new(1, 37)).unwrap()), "in a hidden layer");
 
     let mut ws = DesignSystemWorkspace::new();
     let links = link_report(&doc, copies(&doc), &storybook, &mut browser, &mut ws).unwrap();
@@ -94,6 +100,10 @@ fn every_copy_gets_a_story_or_a_reason() {
             (1, "components-button--default", json!({ "title": "Label" })),
         ]
     );
+    // Size=Large is 4rem, twice the height in the design.
+    let sizes = Sizes { design: [300.0, 48.0], code: [300.0, 96.0] };
+    assert_eq!(button.sizes, Some(sizes));
+    assert!(sizes.differ() && !Sizes { code: [300.0, 60.0], ..sizes }.differ());
     let missing = BTreeMap::from([("Shape".to_string(), "Round".to_string())]);
     assert_eq!(button.picks[0].choice.unmatched, missing);
 

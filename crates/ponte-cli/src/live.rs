@@ -9,8 +9,8 @@ use ponte_code::DesignSystemWorkspace;
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_live::{
-    design_width, link_report, suggested_config, DesignComponent, Link, LinkStatus, Location,
-    PictureOptions, Storybook,
+    design_options, is_shown, link_report, suggested_config, DesignComponent, Link, LinkStatus, Location,
+    PictureOptions, Sizes, Storybook,
 };
 use ponte_verify::{Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
@@ -140,7 +140,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
                 .nodes
                 .iter()
                 .filter(|n| n.node_type == "INSTANCE" && on_page(&doc, n, page.as_deref()))
-                .filter(|n| node.is_none_or(|root| is_inside(&doc, n, root)))
+                .filter(|n| node.is_none_or(|root| is_inside(&doc, n, root)) && is_shown(&doc, n))
                 .map(|n| n.guid)
                 .collect();
             let components = DesignComponent::all(&doc, &libs, instances);
@@ -170,16 +170,15 @@ pub fn run(command: LiveCommands) -> Result<()> {
             ds,
         } => {
             let mut options = PictureOptions { scale, ..PictureOptions::default() };
+            let mut design_size = None;
             let (mut browser, storybook) = source.open()?;
             let (id, mut args) = match (file, node) {
                 (Some(file), Some(node)) => {
                     let doc = FigDocument::open(&file)?;
                     let libs = load_libs(&libs)?;
                     let node = find(&doc, &node)?;
-                    options.width = design_width(&doc, node);
-                    if let Some(screen) = screen_size(&doc, node) {
-                        options.window = screen;
-                    }
+                    options = PictureOptions { scale, ..design_options(&doc, node) };
+                    design_size = Some([node.width, node.height]);
                     match story {
                         Some(story) => (story, Map::new()),
                         None => {
@@ -200,9 +199,20 @@ pub fn run(command: LiveCommands) -> Result<()> {
                 "component: {:.0} × {:.0} px in a {} × {} window",
                 picture.component.width, picture.component.height, options.window[0], options.window[1]
             );
+            let code = [picture.component.width, picture.component.height];
+            if let Some(sizes) = design_size.map(|design| Sizes { design, code })
+                && sizes.differ()
+            {
+                eprintln!("{}", different(&sizes));
+            }
             Ok(())
         }
     }
+}
+
+fn different(sizes: &Sizes) -> String {
+    let [design, code] = [sizes.design, sizes.code].map(|[w, h]| format!("{w:.0} × {h:.0}"));
+    format!("probably not the same component: {design} in the design, {code} in the code")
 }
 
 fn find<'a>(doc: &'a FigDocument, node: &str) -> Result<&'a DesignNode> {
@@ -210,12 +220,10 @@ fn find<'a>(doc: &'a FigDocument, node: &str) -> Result<&'a DesignNode> {
     doc.get_node(&guid).ok_or_else(|| PonteError::NodeNotFound(node.into()))
 }
 
-fn parents<'a>(doc: &'a FigDocument, node: &'a DesignNode) -> impl Iterator<Item = &'a DesignNode> {
-    std::iter::successors(Some(node), |n| n.parent.and_then(|p| doc.get_node(&p))).take(1000)
-}
-
 fn is_inside(doc: &FigDocument, node: &DesignNode, root: Guid) -> bool {
-    parents(doc, node).any(|n| n.guid == root)
+    std::iter::successors(Some(node), |n| n.parent.and_then(|p| doc.get_node(&p)))
+        .take(1000)
+        .any(|n| n.guid == root)
 }
 
 fn on_page(doc: &FigDocument, node: &DesignNode, page: Option<&str>) -> bool {
@@ -223,17 +231,6 @@ fn on_page(doc: &FigDocument, node: &DesignNode, page: Option<&str>) -> bool {
         let name = doc.page_of(&node.guid).unwrap_or("").to_lowercase();
         name.contains(&page.to_lowercase())
     })
-}
-
-/// The size of the screen that a layer is on, unless what surrounds it is too small for one.
-fn screen_size(doc: &FigDocument, node: &DesignNode) -> Option<[u32; 2]> {
-    let screen = parents(doc, node)
-        .skip(1)
-        .take_while(|n| !matches!(n.node_type.as_str(), "CANVAS" | "SECTION" | "DOCUMENT"))
-        .last()?;
-    let sides = [screen.width, screen.height].map(|side| side.round());
-    let fits = sides[0] >= 320.0 && sides[1] >= 240.0 && sides[0].max(sides[1]) <= 8192.0;
-    fits.then(|| sides.map(|side| side as u32))
 }
 
 fn choose_story(
@@ -322,6 +319,9 @@ fn print_links(links: &[Link]) {
             continue;
         };
         println!("\n{} ×{} -> {component} [{reason}]", link.design, link.count);
+        if let Some(sizes) = link.sizes.filter(Sizes::differ) {
+            println!("  {}", different(&sizes));
+        }
         for pick in &link.picks {
             println!("  {} ×{} -> {}", pick.node, pick.count, describe(&pick.choice.story, &pick.choice.args));
             if !pick.choice.unmatched.is_empty() {
