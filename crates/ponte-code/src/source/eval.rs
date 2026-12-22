@@ -1,0 +1,850 @@
+//! What a component shows, worked out from its source without running it.
+//!
+//! Values that are written in the code are followed through variables, props, tables of options and
+//! wrapping components, and keep the place where they are written. Where the code decides while it
+//! runs, all possibilities are kept. Everything else is [`Value::Unknown`].
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use super::project::{Found, Project};
+use super::syntax::{self, Expr, Function, Key, Kind, Pattern, Span, Step};
+
+/// Work for one component. Large pages need about a tenth of it.
+const MAX_STEPS: u32 = 400_000;
+/// Calls and components inside each other.
+const MAX_DEPTH: u32 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Place {
+    pub file: usize,
+    pub at: Span,
+}
+
+/// A text or number that is written in the code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    pub text: Arc<str>,
+    pub is_number: bool,
+    /// `None` for what is not written like this, such as the space between two classes.
+    pub place: Option<Place>,
+    /// Set when the text was looked up in a table of options.
+    pub chosen: Option<Arc<Chosen>>,
+    /// Set when it is the default of a prop that the element does not have.
+    pub default_of: Option<Arc<DefaultOf>>,
+}
+
+/// `sizes[size]`: the text comes from the table, the choice from `key`.
+#[derive(Debug, PartialEq)]
+pub struct Chosen {
+    pub key: Text,
+    /// All options of the table with their text.
+    pub options: Vec<(String, Arc<str>)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct DefaultOf {
+    pub prop: String,
+    /// The opening tag of the element without the prop.
+    pub element: Place,
+    /// All of the default, when `text` is only one class of it.
+    pub text: Arc<str>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Text(Text),
+    Bool(bool),
+    Nothing,
+    /// Texts next to each other.
+    Join(Rc<Vec<Value>>),
+    /// One of these, decided while the page runs.
+    OneOf(Rc<Vec<Value>>),
+    /// The same thing for each item of a list.
+    Repeat(Rc<Value>),
+    Object(Rc<Object>),
+    List(Rc<Vec<Value>>),
+    Function(Rc<Closure>),
+    /// Something from outside the project, by its name.
+    Outside(Rc<str>),
+    Module(usize),
+    Nodes(Rc<Vec<Node>>),
+    Unknown,
+}
+
+#[derive(Debug, Default)]
+pub struct Object {
+    pub fields: Vec<(String, Value)>,
+    /// It may have fields that are not listed.
+    pub is_open: bool,
+    /// For props: the element that has them.
+    element: Option<Place>,
+}
+
+#[derive(Debug)]
+pub struct Closure {
+    function: Arc<Function>,
+    scope: Rc<Scope>,
+}
+
+#[derive(Debug)]
+struct Scope {
+    names: RefCell<HashMap<String, Value>>,
+    parent: Option<Rc<Scope>>,
+    file: usize,
+}
+
+/// What a component puts on the page.
+#[derive(Debug, Clone)]
+pub enum Node {
+    /// An HTML element.
+    Element { tag: Rc<str>, place: Place, props: Rc<Object>, children: Rc<Vec<Node>> },
+    /// Everything that a component shows.
+    Component { name: Rc<str>, place: Place, inner: Rc<Vec<Node>> },
+    Text(Text),
+    /// Text that is calculated or loaded.
+    Data,
+    OneOf(Vec<Vec<Node>>),
+    Repeat(Vec<Node>),
+}
+
+impl Object {
+    pub fn get(&self, name: &str) -> Value {
+        let field = self.fields.iter().rev().find(|(field, _)| field == name);
+        match field {
+            Some((_, value)) => value.clone(),
+            None if self.is_open => Value::Unknown,
+            None => Value::Nothing,
+        }
+    }
+}
+
+impl Text {
+    fn plain(text: &str) -> Self {
+        Self { text: text.into(), is_number: false, place: None, chosen: None, default_of: None }
+    }
+}
+
+fn space() -> Value {
+    Value::Text(Text::plain(" "))
+}
+
+fn one_of(values: Vec<Value>) -> Value {
+    let mut flat: Vec<Value> = Vec::with_capacity(values.len());
+    let mut add = |value: Value| {
+        let is_known = flat.iter().any(|other| match (other, &value) {
+            (Value::Nothing, Value::Nothing) | (Value::Unknown, Value::Unknown) => true,
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            _ => false,
+        });
+        if !is_known {
+            flat.push(value);
+        }
+    };
+    for value in values {
+        match value {
+            Value::OneOf(inner) => inner.iter().cloned().for_each(&mut add),
+            other => add(other),
+        }
+    }
+    if flat.len() == 1 { flat.remove(0) } else { Value::OneOf(Rc::new(flat)) }
+}
+
+impl Value {
+    /// The possibilities, or the value itself.
+    pub fn each(&self) -> &[Value] {
+        match self {
+            Value::OneOf(values) => values,
+            other => std::slice::from_ref(other),
+        }
+    }
+
+    fn map(&self, mut f: impl FnMut(&Value) -> Value) -> Value {
+        match self {
+            Value::OneOf(values) => one_of(values.iter().map(f).collect()),
+            other => f(other),
+        }
+    }
+
+    fn truth(&self) -> Option<bool> {
+        match self {
+            Value::Text(t) if t.is_number => Some(&*t.text != "0"),
+            Value::Text(t) => Some(!t.text.is_empty()),
+            Value::Bool(b) => Some(*b),
+            Value::Nothing => Some(false),
+            Value::Join(parts) => parts.iter().any(|p| p.truth() == Some(true)).then_some(true),
+            Value::OneOf(values) => {
+                let first = values.first()?.truth()?;
+                values.iter().all(|v| v.truth() == Some(first)).then_some(first)
+            }
+            Value::Unknown => None,
+            Value::Repeat(_) | Value::Object(_) | Value::List(_) | Value::Function(_) | Value::Outside(_)
+            | Value::Module(_) | Value::Nodes(_) => Some(true),
+        }
+    }
+
+    fn nodes(&self) -> Vec<Node> {
+        match self {
+            Value::Text(t) if t.text.is_empty() => Vec::new(),
+            Value::Text(t) => vec![Node::Text(t.clone())],
+            Value::Nodes(nodes) => nodes.to_vec(),
+            Value::Join(values) | Value::List(values) => values.iter().flat_map(Value::nodes).collect(),
+            Value::OneOf(values) => {
+                let choices: Vec<Vec<Node>> = values.iter().map(Value::nodes).collect();
+                // `value ?? "--"` is a value with something for the time until it is there.
+                if values.iter().any(|v| matches!(v, Value::Unknown))
+                    && values.iter().all(|v| matches!(v, Value::Unknown | Value::Text(_) | Value::Nothing | Value::Join(_)))
+                {
+                    return vec![Node::Data];
+                }
+                vec![Node::OneOf(choices)]
+            }
+            Value::Repeat(value) => match value.nodes() {
+                nodes if nodes.is_empty() => nodes,
+                nodes => vec![Node::Repeat(nodes)],
+            },
+            Value::Unknown | Value::Outside(_) => vec![Node::Data],
+            Value::Bool(_) | Value::Nothing | Value::Object(_) | Value::Function(_) | Value::Module(_) => Vec::new(),
+        }
+    }
+}
+
+/// `===`
+fn equal(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::OneOf(values), other) | (other, Value::OneOf(values)) => {
+            let first = equal(values.first()?, other)?;
+            values.iter().all(|v| equal(v, other) == Some(first)).then_some(first)
+        }
+        (Value::Text(a), Value::Text(b)) => Some(a.text == b.text && a.is_number == b.is_number),
+        (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+        (Value::Nothing, Value::Nothing) => Some(true),
+        (Value::Text(_) | Value::Bool(_) | Value::Nothing, Value::Text(_) | Value::Bool(_) | Value::Nothing) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+pub struct Eval<'p> {
+    project: &'p Project,
+    /// Values at the top of a file.
+    known: RefCell<HashMap<(usize, String), Value>>,
+    /// Those that are being worked out, which may lead back to themselves.
+    open: RefCell<HashSet<(usize, String)>>,
+    /// Scopes and the functions in them hold each other, so they are emptied at the end.
+    scopes: RefCell<Vec<Rc<Scope>>>,
+    steps: Cell<u32>,
+    depth: Cell<u32>,
+}
+
+impl Drop for Eval<'_> {
+    fn drop(&mut self) {
+        for scope in self.scopes.borrow().iter() {
+            let names = std::mem::take(&mut *scope.names.borrow_mut());
+            drop(names);
+        }
+    }
+}
+
+impl<'p> Eval<'p> {
+    pub fn new(project: &'p Project) -> Self {
+        Self {
+            project,
+            known: RefCell::default(),
+            open: RefCell::default(),
+            scopes: RefCell::default(),
+            steps: Cell::new(0),
+            depth: Cell::new(0),
+        }
+    }
+
+    /// What the component `name` of a file shows when nothing is known about its props. `None` if
+    /// it is no component, or too large.
+    pub fn component(&self, file: usize, name: &str) -> Option<Vec<Node>> {
+        self.steps.set(0);
+        self.depth.set(0);
+        let props = Object { is_open: true, ..Object::default() };
+        let shown = match self.global(file, name) {
+            Value::Function(closure) => self.invoke(&closure, &[Value::Object(Rc::new(props))]),
+            _ => return None,
+        };
+        let has_nodes = |v: &Value| matches!(v, Value::Nodes(nodes) if !nodes.is_empty());
+        let is_component = shown.each().iter().any(has_nodes);
+        (is_component && self.steps.get() < MAX_STEPS).then(|| shown.nodes())
+    }
+
+    fn scope(&self, file: usize, parent: Option<Rc<Scope>>) -> Rc<Scope> {
+        let scope = Rc::new(Scope { names: RefCell::default(), parent, file });
+        self.scopes.borrow_mut().push(scope.clone());
+        scope
+    }
+
+    fn global(&self, file: usize, name: &str) -> Value {
+        let key = (file, name.to_string());
+        if let Some(value) = self.known.borrow().get(&key) {
+            return value.clone();
+        }
+        let Some(module) = self.project.module(file) else {
+            return Value::Unknown;
+        };
+        if !self.open.borrow_mut().insert(key.clone()) {
+            return Value::Unknown;
+        }
+        let value = if let Some(expr) = module.values.get(name) {
+            let scope = self.scope(file, None);
+            self.eval(expr, &scope)
+        } else if let Some((from, taken)) = module.imports.get(name) {
+            match self.project.follow(file, from, taken) {
+                Some(Found::Value(file, name)) => self.global(file, &name),
+                Some(Found::Module(file)) => Value::Module(file),
+                None => {
+                    let name = match taken {
+                        syntax::Taken::Name(taken) if taken != syntax::DEFAULT => taken,
+                        _ => from,
+                    };
+                    Value::Outside(name.as_str().into())
+                }
+            }
+        } else {
+            Value::Outside(name.into())
+        };
+        self.open.borrow_mut().remove(&key);
+        self.known.borrow_mut().insert(key, value.clone());
+        value
+    }
+
+    fn lookup(&self, scope: &Rc<Scope>, name: &str) -> Value {
+        let mut next = Some(scope);
+        while let Some(scope) = next {
+            if let Some(value) = scope.names.borrow().get(name) {
+                return value.clone();
+            }
+            next = scope.parent.as_ref();
+        }
+        self.global(scope.file, name)
+    }
+
+    fn member(&self, object: &Value, name: &str) -> Value {
+        object.map(|object| match object {
+            Value::Object(object) => object.get(name),
+            Value::Module(file) => match self.project.exported(*file, name) {
+                Some(Found::Value(file, name)) => self.global(file, &name),
+                Some(Found::Module(file)) => Value::Module(file),
+                None => Value::Unknown,
+            },
+            Value::Outside(_) => Value::Outside(name.into()),
+            Value::Nothing => Value::Nothing,
+            _ => Value::Unknown,
+        })
+    }
+
+    fn index(&self, object: &Value, key: &Value) -> Value {
+        object.map(|object| match object {
+            Value::Object(table) => key.map(|key| match key {
+                Value::Text(key) => match table.get(&key.text) {
+                    Value::Text(mut text) => {
+                        let options = table.fields.iter().filter_map(|(name, value)| match value {
+                            Value::Text(t) => Some((name.clone(), t.text.clone())),
+                            _ => None,
+                        });
+                        text.chosen = Some(Arc::new(Chosen { key: key.clone(), options: options.collect() }));
+                        Value::Text(text)
+                    }
+                    other => other,
+                },
+                Value::Unknown => one_of(table.fields.iter().map(|(_, value)| value.clone()).collect()),
+                _ => Value::Unknown,
+            }),
+            _ => Value::Unknown,
+        })
+    }
+
+    fn eval(&self, expr: &Expr, scope: &Rc<Scope>) -> Value {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() >= MAX_STEPS {
+            return Value::Unknown;
+        }
+        let eval = |expr: &Expr| self.eval(expr, scope);
+        let place = Some(Place { file: scope.file, at: expr.at });
+        match &expr.kind {
+            Kind::Text(text) => Value::Text(Text { place, ..Text::plain(text) }),
+            Kind::Number(n) => Value::Text(Text { place, is_number: true, ..Text::plain(&n.to_string()) }),
+            Kind::Bool(b) => Value::Bool(*b),
+            Kind::Nothing => Value::Nothing,
+            Kind::Other => Value::Unknown,
+            Kind::Join(parts) => Value::Join(Rc::new(parts.iter().map(eval).collect())),
+            Kind::Choose(parts) => match eval(&parts[0]).truth() {
+                Some(true) => eval(&parts[1]),
+                Some(false) => eval(&parts[2]),
+                None => one_of(vec![eval(&parts[1]), eval(&parts[2])]),
+            },
+            Kind::And(sides) => {
+                let test = eval(&sides[0]);
+                match test.truth() {
+                    Some(true) => eval(&sides[1]),
+                    Some(false) => test,
+                    None => one_of(vec![eval(&sides[1]), Value::Nothing]),
+                }
+            }
+            Kind::Or(sides) => self.first_of(&sides[0], &sides[1], scope, |v| v.truth()),
+            Kind::Else(sides) => self.first_of(&sides[0], &sides[1], scope, |v| match v {
+                Value::Unknown => None,
+                other => Some(!matches!(other, Value::Nothing)),
+            }),
+            Kind::Not(inner) => eval(inner).truth().map_or(Value::Unknown, |b| Value::Bool(!b)),
+            Kind::Equal(sides, wanted) => {
+                equal(&eval(&sides[0]), &eval(&sides[1])).map_or(Value::Unknown, |b| Value::Bool(b == *wanted))
+            }
+            Kind::Object(fields) => {
+                let mut object = Object::default();
+                for (key, value) in fields {
+                    let value = eval(value);
+                    match key {
+                        Key::Name(name, _) => object.fields.push((name.clone(), value)),
+                        Key::Computed(key) => match eval(key) {
+                            Value::Text(key) => object.fields.push((key.text.to_string(), value)),
+                            _ => object.is_open = true,
+                        },
+                        Key::Spread => object.spread(&value),
+                    }
+                }
+                Value::Object(Rc::new(object))
+            }
+            Kind::List(items) => Value::List(Rc::new(items.iter().map(eval).collect())),
+            Kind::Name(name) => self.lookup(scope, name),
+            Kind::Member(object, name) => self.member(&eval(object), name),
+            Kind::Index(sides) => self.index(&eval(&sides[0]), &eval(&sides[1])),
+            Kind::Function(function) => {
+                Value::Function(Rc::new(Closure { function: function.clone(), scope: scope.clone() }))
+            }
+            Kind::Call(callee, arguments) => self.call(callee, arguments, scope),
+            Kind::Element(element) => Value::Nodes(Rc::new(self.element(element, scope))),
+        }
+    }
+
+    /// `a || b` and `a ?? b`. `holds` says whether a value of `a` is used.
+    fn first_of(&self, a: &Expr, b: &Expr, scope: &Rc<Scope>, holds: impl Fn(&Value) -> Option<bool>) -> Value {
+        let first = self.eval(a, scope);
+        let mut values = Vec::new();
+        let mut needs_second = false;
+        for value in first.each() {
+            let holds = holds(value);
+            needs_second |= holds != Some(true);
+            if holds != Some(false) {
+                values.push(value.clone());
+            }
+        }
+        if needs_second {
+            values.push(self.eval(b, scope));
+        }
+        one_of(values)
+    }
+
+    fn call(&self, callee: &Expr, arguments: &[Expr], scope: &Rc<Scope>) -> Value {
+        let eval_all = || arguments.iter().map(|a| self.eval(a, scope)).collect::<Vec<_>>();
+        if let Kind::Member(object, method) = &callee.kind {
+            let object = self.eval(object, scope);
+            match (object, method.as_str()) {
+                (Value::Outside(_), "from") => {
+                    if let Some(Value::Function(f)) = eval_all().get(1) {
+                        return Value::Repeat(Rc::new(self.invoke(f, &[Value::Unknown, Value::Unknown])));
+                    }
+                    return Value::Unknown;
+                }
+                (Value::Outside(_) | Value::Module(_), _) => {}
+                (object, method) => return self.method(&object, method, &eval_all()),
+            }
+        }
+        match self.eval(callee, scope) {
+            Value::Function(closure) => self.invoke(&closure, &eval_all()),
+            Value::Outside(name) => match &*name {
+                "clsx" | "classnames" | "classNames" | "cn" | "cx" | "twMerge" | "tailwind-merge" | "classcat" => {
+                    self.class_names(arguments, scope)
+                }
+                "useMemo" => match eval_all().first() {
+                    Some(Value::Function(f)) => self.invoke(f, &[]),
+                    _ => Value::Unknown,
+                },
+                "String" => eval_all().first().cloned().unwrap_or(Value::Nothing),
+                // `memo(Card)`, `forwardRef(…)`: wrappers that show what they wrap.
+                _ => match eval_all().into_iter().next() {
+                    Some(Value::Function(f)) if !name.starts_with("use") || &*name == "useCallback" => {
+                        Value::Function(f)
+                    }
+                    _ => Value::Unknown,
+                },
+            },
+            _ => Value::Unknown,
+        }
+    }
+
+    fn method(&self, object: &Value, method: &str, arguments: &[Value]) -> Value {
+        object.map(|object| match (object, method, arguments.first()) {
+            (Value::List(list), "filter", Some(test)) => {
+                let is_boolean = matches!(test, Value::Outside(name) if &**name == "Boolean");
+                let is_kept = |v: &&Value| !is_boolean || v.truth() != Some(false);
+                Value::List(Rc::new(list.iter().filter(is_kept).cloned().collect()))
+            }
+            (Value::List(list), "join", separator) => {
+                let mut parts = Vec::new();
+                for (i, value) in list.iter().enumerate() {
+                    if i > 0 {
+                        parts.push(separator.cloned().unwrap_or(Value::Text(Text::plain(","))));
+                    }
+                    parts.push(value.clone());
+                }
+                Value::Join(Rc::new(parts))
+            }
+            (Value::List(list), "map" | "flatMap", Some(Value::Function(f))) => {
+                let shown = list.iter().enumerate().map(|(i, item)| {
+                    let index = Text { is_number: true, ..Text::plain(&i.to_string()) };
+                    self.invoke(f, &[item.clone(), Value::Text(index)])
+                });
+                Value::List(Rc::new(shown.collect()))
+            }
+            (_, "map" | "flatMap", Some(Value::Function(f))) => {
+                Value::Repeat(Rc::new(self.invoke(f, &[Value::Unknown, Value::Unknown])))
+            }
+            (same, "trim" | "toString" | "slice" | "concat" | "reverse" | "sort", _)
+                if !matches!(same, Value::Object(_)) =>
+            {
+                same.clone()
+            }
+            (Value::Object(object), name, _) => match object.get(name) {
+                Value::Function(f) => self.invoke(&f, arguments),
+                _ => Value::Unknown,
+            },
+            _ => Value::Unknown,
+        })
+    }
+
+    /// The arguments of `clsx`: texts, lists, and objects with classes as keys.
+    fn class_names(&self, arguments: &[Expr], scope: &Rc<Scope>) -> Value {
+        let mut parts = Vec::new();
+        for argument in arguments {
+            parts.push(space());
+            match &argument.kind {
+                Kind::Object(fields) => {
+                    for (key, test) in fields {
+                        let class = match key {
+                            Key::Name(name, at) => {
+                                let place = Some(Place { file: scope.file, at: *at });
+                                Value::Text(Text { place, ..Text::plain(name) })
+                            }
+                            Key::Computed(key) => self.eval(key, scope),
+                            Key::Spread => continue,
+                        };
+                        parts.push(space());
+                        match self.eval(test, scope).truth() {
+                            Some(true) => parts.push(class),
+                            Some(false) => {}
+                            None => parts.push(one_of(vec![class, Value::Nothing])),
+                        }
+                    }
+                }
+                Kind::List(items) => parts.push(self.class_names(items, scope)),
+                _ => parts.push(self.eval(argument, scope)),
+            }
+        }
+        Value::Join(Rc::new(parts))
+    }
+
+    fn invoke(&self, closure: &Closure, arguments: &[Value]) -> Value {
+        if self.depth.get() >= MAX_DEPTH {
+            return Value::Unknown;
+        }
+        self.depth.set(self.depth.get() + 1);
+        let scope = self.scope(closure.scope.file, Some(closure.scope.clone()));
+        for (i, (pattern, default)) in closure.function.params.iter().enumerate() {
+            let value = arguments.get(i).cloned().unwrap_or(Value::Nothing);
+            let value = match (value, default) {
+                (Value::Nothing, Some(default)) => self.eval(default, &scope),
+                (value, _) => value,
+            };
+            self.bind(pattern, &value, &scope);
+        }
+        let mut returned = Vec::new();
+        let is_done = self.run(&closure.function.body, &scope, &mut returned);
+        self.depth.set(self.depth.get() - 1);
+        if !is_done {
+            returned.push(Value::Nothing);
+        }
+        one_of(returned)
+    }
+
+    fn bind(&self, pattern: &Pattern, value: &Value, scope: &Rc<Scope>) {
+        match pattern {
+            Pattern::Name(name) => {
+                scope.names.borrow_mut().insert(name.clone(), value.clone());
+            }
+            Pattern::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let value = match value {
+                        Value::List(list) => list.get(i).cloned().unwrap_or(Value::Nothing),
+                        _ => Value::Unknown,
+                    };
+                    if let Some(item) = item {
+                        self.bind(item, &value, scope);
+                    }
+                }
+            }
+            Pattern::Object { fields, rest } => {
+                for (name, pattern, default) in fields {
+                    let own = self.member(value, name);
+                    let own = match default {
+                        Some(default) => own.map(|own| match own {
+                            Value::Nothing => mark_default(self.eval(default, scope), name, value),
+                            Value::Unknown => one_of(vec![self.eval(default, scope), Value::Unknown]),
+                            other => other.clone(),
+                        }),
+                        None => own,
+                    };
+                    self.bind(pattern, &own, scope);
+                }
+                if let Some(rest) = rest {
+                    let others = value.map(|value| match value {
+                        Value::Object(object) => {
+                            let is_taken = |name: &str| fields.iter().any(|(field, ..)| field == name);
+                            let others = object.fields.iter().filter(|(name, _)| !is_taken(name)).cloned();
+                            Value::Object(Rc::new(Object { fields: others.collect(), ..**object }))
+                        }
+                        _ => Value::Unknown,
+                    });
+                    scope.names.borrow_mut().insert(rest.clone(), others);
+                }
+            }
+        }
+    }
+
+    /// Runs statements and collects what they may return. Whether they always return.
+    fn run(&self, steps: &[Step], scope: &Rc<Scope>, returned: &mut Vec<Value>) -> bool {
+        // Functions can be used before they are declared.
+        for step in steps {
+            if let Step::Let(Pattern::Name(name), Some(value @ Expr { kind: Kind::Function(_), .. })) = step {
+                let value = self.eval(value, scope);
+                scope.names.borrow_mut().insert(name.clone(), value);
+            }
+        }
+        for step in steps {
+            match step {
+                Step::Let(pattern, value) => {
+                    let value = value.as_ref().map_or(Value::Unknown, |v| self.eval(v, scope));
+                    self.bind(pattern, &value, scope);
+                }
+                Step::Return(value) => {
+                    returned.push(value.as_ref().map_or(Value::Nothing, |v| self.eval(v, scope)));
+                    return true;
+                }
+                Step::If(test, yes, no) => {
+                    let inner = || self.scope(scope.file, Some(scope.clone()));
+                    let is_done = match self.eval(test, scope).truth() {
+                        Some(true) => self.run(yes, &inner(), returned),
+                        Some(false) => self.run(no, &inner(), returned),
+                        None => {
+                            let yes = self.run(yes, &inner(), returned);
+                            self.run(no, &inner(), returned) && yes
+                        }
+                    };
+                    if is_done {
+                        return true;
+                    }
+                }
+                Step::Maybe(steps) => {
+                    self.run(steps, &self.scope(scope.file, Some(scope.clone())), returned);
+                }
+            }
+        }
+        false
+    }
+
+    fn element(&self, element: &syntax::Element, scope: &Rc<Scope>) -> Vec<Node> {
+        let children = || element.children.iter().flat_map(|c| self.eval(c, scope).nodes()).collect::<Vec<_>>();
+        let Some(name) = element.name.as_deref().filter(|n| !matches!(*n, "Fragment" | "React.Fragment")) else {
+            return children();
+        };
+        let place = Place { file: scope.file, at: element.at };
+        let mut props = Object { element: Some(place), ..Object::default() };
+        for (prop, value) in &element.props {
+            let value = self.eval(value, scope);
+            match prop {
+                Some(prop) => props.fields.push((prop.clone(), value)),
+                None => props.spread(&value),
+            }
+        }
+        let is_html = !name.contains('.') && name.starts_with(|c: char| c.is_ascii_lowercase());
+        if is_html {
+            let children = match children() {
+                // `<p children={…} />`, or props that are passed on with `...props`.
+                own if own.is_empty() && !props.is_open => props.get("children").nodes(),
+                own => own,
+            };
+            return vec![Node::Element { tag: name.into(), place, props: Rc::new(props), children: Rc::new(children) }];
+        }
+        if !element.children.is_empty() {
+            let values: Vec<Value> = element.children.iter().map(|c| self.eval(c, scope)).collect();
+            let value = if values.len() == 1 { values[0].clone() } else { Value::List(Rc::new(values)) };
+            props.fields.push(("children".into(), value));
+        }
+        let mut parts = name.split('.');
+        let first = self.lookup(scope, parts.next().unwrap_or(name));
+        let component = parts.fold(first, |value, part| self.member(&value, part));
+        let props = Rc::new(props);
+        let shown = component.map(|component| match component {
+            Value::Function(closure) => self.invoke(closure, &[Value::Object(props.clone())]),
+            Value::Nothing => Value::Nothing,
+            // Wrappers from elsewhere, such as providers, show what is in them. Routes name what
+            // they show: `<Route component={Page} />` or `<Route element={<Page />} />`.
+            _ => {
+                let mut nodes = props.get("children").nodes();
+                nodes.extend(props.get("element").nodes());
+                if let Value::Function(closure) = props.get("component") {
+                    let page = self.invoke(&closure, &[Value::Object(Rc::new(Object::default()))]);
+                    nodes.push(Node::Component { name: "component".into(), place, inner: Rc::new(page.nodes()) });
+                }
+                Value::Nodes(Rc::new(nodes))
+            }
+        });
+        vec![Node::Component { name: name.into(), place, inner: Rc::new(shown.nodes()) }]
+    }
+}
+
+impl Object {
+    fn spread(&mut self, value: &Value) {
+        match value {
+            Value::Object(other) => {
+                self.fields.extend(other.fields.iter().cloned());
+                self.is_open |= other.is_open;
+                // `<Inner {...props} />`: a missing prop belongs on the element that has `props`.
+                self.element = other.element.or(self.element);
+            }
+            Value::Nothing | Value::Bool(_) => {}
+            _ => self.is_open = true,
+        }
+    }
+}
+
+/// Remembers that a value is the default of a prop which its element does not have.
+fn mark_default(value: Value, prop: &str, props: &Value) -> Value {
+    match (value, props) {
+        (Value::Text(text), Value::Object(object)) if object.element.is_some() && text.default_of.is_none() => {
+            let default = |element| DefaultOf { prop: prop.into(), element, text: text.text.clone() };
+            let default_of = object.element.map(|element| Arc::new(default(element)));
+            Value::Text(Text { default_of, ..text })
+        }
+        (value, _) => value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::classes::Theme;
+    use super::*;
+    use crate::workspace::DesignSystemWorkspace;
+
+    /// Writes a small project, and shows a component of it as text.
+    fn show(name: &str, files: &[(&str, &str)], component: (&str, &str)) -> String {
+        let root = std::env::temp_dir().join(format!("ponte-eval-{name}-{}", std::process::id()));
+        for (path, src) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, src).unwrap();
+        }
+        let project = Project::read(&root, &Theme::new(&DesignSystemWorkspace::new())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let file = project.files.iter().position(|f| f.path == component.0).unwrap();
+        let nodes = Eval::new(&project).component(file, component.1).unwrap();
+        nodes.iter().map(|n| write(n, &project)).collect()
+    }
+
+    fn write_value(value: &Value, project: &Project) -> String {
+        match value {
+            Value::Text(t) => {
+                let from = t.place.map_or(String::new(), |p| {
+                    let file = &project.files[p.file];
+                    assert!(t.is_number || file.src[p.at.start as usize..p.at.end as usize] == *t.text);
+                    let name = file.path.rsplit('/').next().unwrap();
+                    format!("@{}:{}", name, file.src[..p.at.start as usize].matches('\n').count() + 1)
+                });
+                let key = t.chosen.as_ref().map_or(String::new(), |c| {
+                    format!("[{}{}]", c.key.text, if c.key.default_of.is_some() { " by default" } else { "" })
+                });
+                format!("{}{from}{key}", t.text)
+            }
+            Value::Join(parts) => parts.iter().map(|p| write_value(p, project)).collect(),
+            Value::OneOf(values) => {
+                format!("({})", values.iter().map(|v| write_value(v, project)).collect::<Vec<_>>().join("|"))
+            }
+            Value::Nothing => String::new(),
+            _ => "?".into(),
+        }
+    }
+
+    fn write(node: &Node, project: &Project) -> String {
+        let all = |nodes: &[Node]| nodes.iter().map(|n| write(n, project)).collect::<String>();
+        match node {
+            Node::Element { tag, props, children, .. } => {
+                let class = write_value(&props.get("className"), project);
+                format!("<{tag} {class}>{}</>", all(children))
+            }
+            Node::Component { name, inner, .. } => format!("{name}{{{}}}", all(inner)),
+            Node::Text(text) => write_value(&Value::Text(text.clone()), project),
+            Node::Data => "…".into(),
+            Node::OneOf(choices) => format!("({})", choices.iter().map(|c| all(c)).collect::<Vec<_>>().join("|")),
+            Node::Repeat(nodes) => format!("{}*", all(nodes)),
+        }
+    }
+
+    const LABEL: (&str, &str) = (
+        "ui/src/Label.tsx",
+        "const sizes: Record<Size, string> = {\n  big: \"text-xl\",\n  small: \"text-sm\",\n};\n\
+         export function Label({ children, size = \"small\", dim }: Props) {\n\
+         return <p className={`${sizes[size]} ${dim ? \"opacity-50\" : \"\"} m-0`}>{children}</p>;\n}",
+    );
+
+    #[test]
+    fn options_and_defaults_keep_the_place_of_the_choice() {
+        let app = "import { Label } from \"@acme/ui\";\nexport default function App() {\n\
+                   return <div className=\"p-4\">\n<Label size=\"big\">Rate</Label>\n<Label dim>Low</Label></div>;\n}";
+        let files = [
+            LABEL,
+            ("ui/package.json", r#"{"name":"@acme/ui","main":"src/index.ts"}"#),
+            ("ui/src/index.ts", "export * from './Label';"),
+            ("app/App.tsx", app),
+        ];
+        assert_eq!(
+            show("options", &files, ("app/App.tsx", "App")),
+            "<div p-4@App.tsx:3>Label{<p text-xl@Label.tsx:2[big] @Label.tsx:6@Label.tsx:6 m-0@Label.tsx:6>Rate@App.tsx:4</>}\
+             Label{<p text-sm@Label.tsx:3[small by default] @Label.tsx:6opacity-50@Label.tsx:6 m-0@Label.tsx:6>Low@App.tsx:5</>}</>"
+        );
+    }
+
+    #[test]
+    fn wrappers_conditions_and_lists_are_followed() {
+        let app = "import clsx from 'clsx';\nimport { memo } from 'react';\n\
+                   const withBox = (Inner) => (props) => <div className=\"w-72\"><Inner {...props} on={useOn()} /></div>;\n\
+                   function Row({ on, title }) {\n  const inside = () => { if (on) return <b>On</b>; return <i>{title}</i>; };\n\
+                   return <li className={clsx('flex', { 'p-1': on }, on ? 'm-1' : 'm-2')}>{inside()}</li>;\n}\n\
+                   const Item = memo(withBox(Row));\n\
+                   export const List = ({ rows }) => <ul>{rows.length > 0 && rows.map((r) => <Item key={r.id} title=\"Hi\" />)}</ul>;";
+        assert_eq!(
+            show("wrappers", &[("a.jsx", app)], ("a.jsx", "List")),
+            "<ul >(Item{<div w-72@a.jsx:3>Inner{<li  flex@a.jsx:6  (p-1@a.jsx:6|) (m-1@a.jsx:6|m-2@a.jsx:6)>\
+             (<b >On@a.jsx:5</>|<i >Hi@a.jsx:9</>)</>}</>}*|)</>"
+        );
+    }
+
+    #[test]
+    fn code_that_leads_back_to_itself_ends() {
+        let app = "import { b } from './b'; export const a = b; export function Tree() { return <div><Tree /><Tree /></div>; }\n\
+                   export const Page = () => <p className={a}>{a}</p>;";
+        let files = [("a.jsx", app), ("b.js", "import { a } from './a'; export const b = a;")];
+        assert_eq!(show("circle", &files, ("a.jsx", "Page")), "<p ?>…</>");
+        let project = files.map(|(p, s)| (p, s.replace("<Tree /><Tree />", "<Tree />")));
+        let project: Vec<(&str, &str)> = project.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        assert!(show("tree", &project, ("a.jsx", "Tree")).starts_with("<div >Tree{<div "));
+    }
+}
