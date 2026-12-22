@@ -13,7 +13,7 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
+    check_output, check_png_output, Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
 };
 use ponte_fig::{
     diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
@@ -118,6 +118,13 @@ struct DsArgs {
     repo: Option<PathBuf>,
     #[arg(long = "code-connect")]
     code_connect: Option<PathBuf>,
+}
+
+impl DsArgs {
+    /// Everything that these arguments read.
+    fn files(&self) -> impl Iterator<Item = &Path> {
+        [&self.chroma, &self.storybook, &self.repo, &self.code_connect].into_iter().flatten().map(PathBuf::as_path)
+    }
 }
 
 #[derive(Subcommand)]
@@ -603,38 +610,6 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
     Ok(())
 }
 
-/// An output path must not name the input, under this or another name.
-fn refuse_overwriting_input(input: &Path, out: &Path) -> Result<()> {
-    let linked = |a: &fs::Metadata, b: &fs::Metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            (a.dev(), a.ino()) == (b.dev(), b.ino())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (a, b);
-            false
-        }
-    };
-    let same = input == out
-        || matches!(
-            (fs::canonicalize(input), fs::canonicalize(out)),
-            (Ok(a), Ok(b)) if a == b
-        )
-        || matches!(
-            (fs::metadata(input), fs::metadata(out)),
-            (Ok(a), Ok(b)) if linked(&a, &b)
-        );
-    if same {
-        return Err(PonteError::InvalidArgument(format!(
-            "Refusing to overwrite input .fig file '{}'",
-            input.display()
-        )));
-    }
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -803,7 +778,7 @@ async fn run() -> Result<()> {
                 }
                 let background =
                     parse_color(&bg).ok_or_else(|| PonteError::InvalidColor(bg.clone()))?;
-                refuse_overwriting_input(&file, &out)?;
+                check_png_output(&out, [file.as_path()])?;
                 let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
                 let g: Guid = guid.parse()?;
                 let mut cache = ImageCache::new();
@@ -860,11 +835,13 @@ async fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&doc.measure(a, b)?)?);
             }
             FigCommands::ExportSvg { file, guid, out } => {
+                if let Some(path) = &out {
+                    check_output(path, [file.as_path()])?;
+                }
                 let doc = FigDocument::open(&file)?;
                 let g: Guid = guid.parse()?;
                 let svg = export_node_svg(&doc, &g)?;
                 if let Some(path) = out {
-                    refuse_overwriting_input(&file, &path)?;
                     fs::write(&path, &svg)?;
                     println!("Saved SVG ({} bytes) to {}", svg.len(), path.display());
                 } else {
@@ -872,11 +849,13 @@ async fn run() -> Result<()> {
                 }
             }
             FigCommands::ExportEvidence { file, id, out } => {
+                if let Some(path) = &out {
+                    check_output(path, [file.as_path()])?;
+                }
                 let doc = FigDocument::open(&file)?;
                 let ev = export_chroma_evidence(&doc, &id);
                 let text = serde_json::to_string_pretty(&ev)?;
                 if let Some(path) = out {
-                    refuse_overwriting_input(&file, &path)?;
                     fs::write(&path, &text)?;
                     println!(
                         "Exported {} observations ({} text styles, {} fonts) to {}",
@@ -1053,28 +1032,6 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_output_never_replaces_the_input_under_any_name() {
-        let dir = std::env::temp_dir().join(format!("ponte-cli-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        let input = dir.join("design.fig");
-        fs::write(&input, "design").unwrap();
-        let hard = dir.join("hard.svg");
-        fs::hard_link(&input, &hard).unwrap();
-        let mut outputs = vec![input.clone(), dir.join("sub/../design.fig"), hard];
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&input, dir.join("soft.svg")).unwrap();
-            outputs.push(dir.join("soft.svg"));
-        }
-        for out in outputs {
-            assert!(refuse_overwriting_input(&input, &out).is_err(), "{}", out.display());
-        }
-        assert!(refuse_overwriting_input(&input, &dir.join("design.svg")).is_ok());
-        fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn equal_findings_are_listed_once() {

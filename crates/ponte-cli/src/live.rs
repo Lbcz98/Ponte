@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{Color, DesignNode, Guid, PonteError, Result};
+use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Result};
 use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
 use ponte_live::{
     by_component, design_options, is_shown, link_report, suggested_config, variant_title, Catalog,
@@ -179,6 +179,9 @@ pub fn run(command: LiveCommands) -> Result<()> {
             Ok(())
         }
         LiveCommands::Variants { file, node, libs, out, source, ds, json } => {
+            if let Some(out) = &out {
+                check_png_output(out, inputs(Some(&file), &libs, &ds))?;
+            }
             let doc = FigDocument::open(&file)?;
             let set = find_set(&doc, &load_libs(&libs)?, &node)?;
             let mut ws = crate::load_ds(&ds)?;
@@ -220,6 +223,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
             source,
             ds,
         } => {
+            check_png_output(&out, inputs(file.as_ref(), &libs, &ds))?;
             let mut options = PictureOptions { scale, ..PictureOptions::default() };
             let mut design_size = None;
             let (mut browser, storybook) = source.open()?;
@@ -261,6 +265,11 @@ pub fn run(command: LiveCommands) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The files that a command reads.
+fn inputs<'a>(file: Option<&'a PathBuf>, libs: &'a [PathBuf], ds: &'a crate::DsArgs) -> impl Iterator<Item = &'a Path> {
+    file.into_iter().chain(libs).map(PathBuf::as_path).chain(ds.files())
 }
 
 fn find<'a>(doc: &'a FigDocument, node: &str) -> Result<&'a DesignNode> {
