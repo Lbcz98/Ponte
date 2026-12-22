@@ -3,7 +3,8 @@
 mod project;
 
 use ponte_code::source::Value;
-use ponte_core::CornerRadii;
+use ponte_code::CodeConnectRule;
+use ponte_core::{AutoLayoutDirection, CornerRadii};
 use project::{column, new_lines, padding, planned, read, solid, Design};
 
 const PACKAGE: (&str, &str) = ("package.json", r#"{"name":"demo","devDependencies":{"tailwindcss":"2.2.16"}}"#);
@@ -431,6 +432,44 @@ fn sides_without_a_padding_count() {
     design.0[0].corner_radii = CornerRadii::uniform(8.0);
     let found = planned(&source, &design, &[(1, Value::CornerRadius)], |_| ()).0.join("; ");
     assert!(found.starts_with("no: "), "{found}");
+}
+
+/// The last row of a card has the space below it, and a gap to the text above. That gap is not at the edge of the card.
+#[test]
+fn a_gap_inside_is_not_the_padding_around() {
+    let page = "import \"./page.css\";\nexport const Page = () => (\n  <main>\n    <p>Welcome to the page</p>\n    \
+                <div className=\"flex pt-1 pb-3\">\n      <p>Another text here</p>\n      <p>And one more</p>\n    </div>\n  </main>\n);\n";
+    let source = read("gap", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", page)], Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Card", (400.0, 100.0)).auto_layout = column(0.0, 0.0);
+    padding(&mut design, 1, [0.0, 0.0, 12.0, 0.0]);
+    design.text(1, "Welcome to the page", 16.0, "#FFFFFF");
+    design.add(Some(1), "FRAME", "Row", (400.0, 20.0)).auto_layout = column(0.0, 0.0);
+    design.0[2].auto_layout.as_mut().unwrap().direction = AutoLayoutDirection::Horizontal;
+    design.text(3, "Another text here", 16.0, "#FFFFFF");
+    design.text(3, "And one more", 16.0, "#FFFFFF");
+    let sides = |below| planned(&source, &design, &[(1, Value::Padding)], |d| padding(d, 1, [0.0, 0.0, below, 0.0])).0.join("; ");
+    assert_eq!(sides(12.0), "same: Padding");
+    assert_eq!(sides(16.0), "Page.jsx:5 pb-3 -> pb-4");
+    // An element around everything that is in the card is at all of its edges.
+    let page = "import \"./page.css\";\nexport const Page = () => <main><div className=\"pt-1 pb-3\"><p>Welcome to the page</p>\
+                <div><p>Another text here</p><p>And one more</p></div></div></main>;\n";
+    let source = read("gap-around", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", page)], Vec::new());
+    let found = planned(&source, &design, &[(1, Value::Padding)], |_| ()).0.join("; ");
+    assert_eq!(found, "Page.jsx:2 pt-1 -> pt-0");
+    // The same if nothing in it is known one by one.
+    let page = "import \"./page.css\";\nexport const Tag = () => <main className=\"w-10 h-5 rounded-lg bg-white\"><div className=\"pt-1 pb-3\"><i>x</i></div></main>;\n\
+                export const Page = () => <section><p>Welcome to the page</p><p>Another text here</p><Tag /></section>;\n";
+    let rules = vec![CodeConnectRule { figma_component: "Tag".into(), code_component: "Tag".into(), prop_map: Default::default(), default_props: Default::default() }];
+    let source = read("gap-whole", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", page)], rules);
+    let mut design = page_with([0.0; 4]);
+    design.add(Some(1), "INSTANCE", "Tag", (40.0, 20.0)).auto_layout = column(0.0, 0.0);
+    let id = design.0.len();
+    padding(&mut design, id, [0.0, 0.0, 12.0, 0.0]);
+    design.0[id - 1].corner_radii = CornerRadii::uniform(8.0);
+    design.0[id - 1].fills = vec![solid("#FFFFFF")];
+    let found = planned(&source, &design, &[(id as u32, Value::Padding)], |_| ()).0.join("; ");
+    assert_eq!(found, "Page.jsx:2 pt-1 -> pt-0");
 }
 
 fn page_with(sides: [f32; 4]) -> Design {

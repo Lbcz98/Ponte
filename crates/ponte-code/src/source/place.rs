@@ -512,7 +512,9 @@ impl Source {
             hits.extend(opacity);
         }
         // A side without a value in the design may have one in the code: `p-4` sets all four.
-        let mut places: Vec<usize> = hits.iter().map(|hit| hit.part).collect();
+        // What is inside at one edge says nothing about the others.
+        let is_all_of_it = |part: &usize| stack.sure.contains(part) || stack.maybe.contains(part);
+        let mut places: Vec<usize> = hits.iter().map(|hit| hit.part).filter(is_all_of_it).collect();
         places.dedup();
         let sides = full_values(value, node).into_iter().filter(|(property, _)| !wanted.iter().any(|(p, _)| p == property));
         for (property, setting) in sides {
