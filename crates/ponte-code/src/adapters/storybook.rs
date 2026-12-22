@@ -14,6 +14,9 @@ use walkdir::WalkDir;
 
 use crate::workspace::DesignSystemWorkspace;
 
+/// Figma node links with an optional display name.
+type FigmaLinks = Vec<(Option<String>, Guid)>;
+
 fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
@@ -74,7 +77,7 @@ fn extract_figma_link(url: &str) -> Option<(Option<String>, Guid)> {
     Some((extract_figma_file_key(url), guid))
 }
 
-fn collect_figma_urls(expr: &Expression<'_>, out: &mut Vec<(Option<String>, Guid)>) {
+fn collect_figma_urls(expr: &Expression<'_>, out: &mut FigmaLinks) {
     match unwrap_expr(expr) {
         Expression::StringLiteral(s) => {
             if let Some(url) = s.value.as_str()
@@ -104,7 +107,7 @@ fn collect_figma_urls(expr: &Expression<'_>, out: &mut Vec<(Option<String>, Guid
 struct MetaInfo {
     title: Option<String>,
     component: Option<String>,
-    figma_links: Vec<(Option<String>, Guid)>,
+    figma_links: FigmaLinks,
 }
 
 fn extract_meta_info(obj: &ObjectExpression<'_>) -> MetaInfo {
@@ -266,7 +269,7 @@ fn parse_story_file(
     let mut meta_title = None;
     let mut meta_comp = None;
     let mut meta_figma_links = Vec::new();
-    let mut stories: Vec<(String, Vec<(Option<String>, Guid)>)> = Vec::new();
+    let mut stories: Vec<(String, FigmaLinks)> = Vec::new();
 
     for stmt in &parsed.program.body {
         match stmt {
