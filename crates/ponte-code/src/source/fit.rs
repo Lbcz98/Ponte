@@ -137,6 +137,8 @@ struct Fit<'f> {
     lists: Vec<&'f [usize]>,
     /// What it costs to leave a layer out.
     costs: Vec<f32>,
+    /// What it costs to leave a part out.
+    part_costs: Vec<f32>,
     steps: HashMap<Key, (f32, Step)>,
     covers: HashMap<(Range, u32, u16), (f32, Cover)>,
 }
@@ -144,6 +146,8 @@ struct Fit<'f> {
 /// The layers of a design with the parts of a component that show them.
 pub struct Found {
     pub score: f32,
+    /// How well the layer itself fits, without what is in it.
+    pub own: f32,
     pub pairs: Vec<(usize, usize)>,
     /// A text or a link says that this is the right component, not only its looks.
     pub has_proof: bool,
@@ -165,8 +169,17 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
             0.1 + layer.children.iter().map(|c| costs[*c]).sum::<f32>()
         };
     }
+    let mut part_costs: Vec<f32> = vec![0.0; parts.parts.len()];
+    // A part is added before the ones in it, too.
+    for (i, part) in parts.parts.iter().enumerate().rev() {
+        let inside = parts.lists[part.children].iter().map(|item| match item {
+            Item::Part(inner) => part_costs[*inner],
+            _ => 0.0,
+        });
+        part_costs[i] = if part.shape == Shape::Text { 0.4 } else { (0.05 + inside.sum::<f32>()).min(1.0) };
+    }
     let lists = children.chain([own.as_slice()]).collect();
-    let mut fit = Fit { layers, parts, lists, costs, steps: HashMap::new(), covers: HashMap::new() };
+    let mut fit = Fit { layers, parts, lists, costs, part_costs, steps: HashMap::new(), covers: HashMap::new() };
     let layers = (fit.lists.len() as u32 - 1, 0, 1);
     let start = Key { layers, items: fit.whole(0) };
     let score = fit.best(start);
@@ -175,8 +188,9 @@ pub fn fit(layers: &Layers<'_>, parts: &Parts, layer: usize) -> Option<Found> {
     }
     let mut pairs = Pairs::default();
     fit.collect(start, &mut pairs);
-    let (pairs, has_proof) = pairs.sure(layers_of_design);
-    Some(Found { score, pairs, has_proof })
+    let own = pairs.all.iter().find(|p| p.layer == layer).map_or(0.0, |p| p.score);
+    let (pairs, has_proof) = pairs.sure(layers_of_design, layer);
+    Some(Found { score, own, pairs, has_proof })
 }
 
 impl Fit<'_> {
@@ -297,8 +311,7 @@ impl Fit<'_> {
     /// they depend on something.
     fn item_cost(&self, list: u32, item: u16) -> f32 {
         match &self.parts.lists[list as usize][item as usize] {
-            Item::Part(part) if self.parts.parts[*part].shape == Shape::Text => 0.4,
-            Item::Part(_) => 0.05,
+            Item::Part(part) => self.part_costs[*part],
             _ => 0.0,
         }
     }
@@ -393,9 +406,8 @@ impl Pairs {
         }
     }
 
-    /// Only the pairs that something speaks for: a text or a linked component in them, their own
-    /// component, enough values that are the same, or their place in a row. Others only came along.
-    fn sure(self, layers: &Layers<'_>) -> (Vec<(usize, usize)>, bool) {
+    /// Only the pairs that something speaks for: a text or a linked component in them, enough values that are the same, or their place in a row. Others only came along.
+    fn sure(self, layers: &Layers<'_>, root: usize) -> (Vec<(usize, usize)>, bool) {
         let mut proven = HashSet::new();
         let mut support: HashMap<usize, f32> = HashMap::new();
         for pair in &self.all {
@@ -413,11 +425,12 @@ impl Pairs {
         // From outside to inside.
         for Pair { layer, .. } in &self.all {
             // A row whose parts were all found, and nothing speaks against this one.
-            let is_in_order = layers.all[*layer].parent.is_some_and(|parent| {
+            let is_text = layers.all[*layer].node.node_type == "TEXT";
+            let is_in_order = is_text && layers.all[*layer].parent.is_some_and(|parent| {
                 sure.contains(&parent) && layers.all[parent].children.iter().all(|c| paired.contains(c))
             });
             if proven.contains(layer)
-                || self.named.contains(layer)
+                || (*layer == root && self.named.contains(layer))
                 || support[layer] >= MIN_SUPPORT
                 || (is_in_order && support[layer] >= 0.0)
             {
@@ -463,7 +476,12 @@ fn pair_score(layer: &Layer<'_>, part: &Part, parts: &Parts, index: usize) -> Op
         Shape::Text if is_text => {
             let mut score = text_score(node.text.as_deref().unwrap_or(""), part);
             if let Some(size) = node.text_style.as_ref().and_then(|s| s.font_size) {
-                score += style(Property::FontSize, Setting::Px(size), 1.0);
+                let fits = style(Property::FontSize, Setting::Px(size), 1.0);
+                // Any text could be one that is loaded, so at least it has to look the same.
+                if fits < 0.0 && !part.texts.iter().any(|t| t.iter().all(Option::is_some)) {
+                    return None;
+                }
+                score += fits;
             }
             if let Some(weight) = node.text_style.as_ref().and_then(|s| s.font_weight) {
                 score += style(Property::FontWeight, Setting::Number(f32::from(weight)), 0.6);

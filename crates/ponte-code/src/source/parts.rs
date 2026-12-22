@@ -140,6 +140,11 @@ impl Builder<'_> {
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
                     let (sets, is_open) = self.sets(tag, props);
+                    // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
+                    let has = |property| sets.iter().any(|s| s.property == property);
+                    let is_loaded = !children.is_empty() && children.iter().all(|c| matches!(c, Node::Data));
+                    let is_picture = is_picture
+                        || (is_loaded && has(Property::Width) && has(Property::Height) && !has(Property::FontSize));
                     let texts = texts(children).filter(|_| !is_picture);
                     let shape = match (&texts, is_picture) {
                         (_, true) => Shape::Picture,

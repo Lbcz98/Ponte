@@ -291,7 +291,7 @@ export function App() {
     ),
     (
         "src/StartPage.tsx",
-        r#"import { RoundButton } from "./RoundButton";
+        r#"import { RoundButton } from "./RoundButton"; import { Icon } from "./Icon";
 
 export function StartPage() {
   const { items } = useItems();
@@ -304,7 +304,7 @@ export function StartPage() {
       <div>
         {items.map((item) => {
           if (item.isMain) return <h2 key={item.id} className="text-xl">Main news</h2>;
-          return <div key={item.id} className="flex"><p className={`text-base ${item.isNew ? "text-soft-50" : "text-white"}`}>{item.name}</p><i className="pb-3">{item.age}</i></div>;
+          return <div key={item.id} className="flex"><p className={`text-base ${item.isNew ? "text-soft-50" : "text-white"}`}>{item.name}</p><div className="w-12 pb-3"><i>{item.age}</i></div><Icon name={item.icon} size="1rem" /></div>;
         })}
         <p className="text-xs text-soft-70">All rights reserved</p>
       </div>
@@ -328,6 +328,7 @@ function RoundButtonBase({ icon, size = "w-16 h-16" }) {
 export const RoundButton = memo(RoundButtonBase);
 "#,
     ),
+    ("src/Icon.tsx", "const icons = load();\nexport const Icon = ({ name, size = \"2rem\" }) => { const { svg } = icons[name](); return <span style={{ width: size, height: size }}>{svg}</span>; };\n"),
     (
         "src/DebugPanel.tsx",
         "import { Button } from \"./Button\";\nexport const DebugPanel = () => <div className=\"w-20\"><Button label=\"Clear\" /><Button label=\"Copy\" /><Button label=\"Close\" /><p>{log}</p></div>;\n",
@@ -361,6 +362,10 @@ fn start_page() -> Design {
         let row = design.0.len() as u32;
         design.text(row, "Something", 16.0, "#FFFFFFB3");
         design.text(row, "3 h", 16.0, "#FFFFFF");
+        let age = design.0.last_mut().unwrap();
+        age.width = 48.0;
+        age.text_style.as_mut().unwrap().auto_resize = None;
+        design.add(Some(row), "FRAME", "arrow", (16.0, 16.0));
     }
     let hidden = design.add(Some(1), "FRAME", "Old cards", (300.0, 100.0));
     (hidden.opacity, hidden.transform.m12) = (0.0, 420.0);
@@ -392,6 +397,11 @@ fn pages_of_routes_and_grouped_lists_are_followed() {
     assert_eq!(found(2, Value::Fill), "= StartPage.tsx:7 bg-white, StartPage.tsx:7 bg-opacity-10");
     // A component without layers of its own in the design: the size is inside it.
     assert_eq!(found(3, Value::Width), "= StartPage.tsx:8 +size=w-16 h-16");
+    // Rows of a list are the same elements: a wrapper around the text, and an icon.
+    for row in [8, 12] {
+        assert_eq!(found(row + 2, Value::Width), "= StartPage.tsx:14 w-12");
+        assert_eq!(found(row + 3, Value::Height), "= StartPage.tsx:14 1rem");
+    }
     // Neither of two colors is the one of the design.
     assert_eq!(found(9, Value::TextColor), "Ambiguous");
     // The last text keeps the distance to the edge.
@@ -413,4 +423,29 @@ fn a_component_with_the_same_buttons_is_not_enough() {
     let screen = places.values.iter().filter(|p| [1, 5].contains(&p.guid.local_id));
     let answers: Vec<&Answer> = screen.map(|p| &p.answer).collect();
     assert!(answers.iter().all(|a| **a == Answer::Refused { why: Refusal::NoComponent }), "{answers:?}");
+}
+
+#[test]
+fn notes_and_frames_around_a_card_are_not_the_card() {
+    let source = read("notes", FILES, Vec::new());
+    let mut design = Design(Vec::new());
+    design.add(None, "FRAME", "Handoff", (1200.0, 900.0)).corner_radii = CornerRadii::uniform(48.0);
+    design.text(1, "The order of the rates never changes", 24.0, "#FFFFFF");
+    // The card of the other tests, moved into the frame.
+    let first = design.0.len() as u32;
+    let moved = |guid: Guid| Guid::new(1, guid.local_id + first);
+    for mut node in self::design().0 {
+        node.guid = moved(node.guid);
+        node.parent = Some(node.parent.map_or(Guid::new(1, 1), moved));
+        node.children = node.children.into_iter().map(moved).collect();
+        design.0.push(node);
+    }
+    design.0[0].children.push(Guid::new(1, first + 1));
+    design.0[first as usize].transform.m12 = 100.0;
+    let places = places(&source, &design);
+    assert_eq!(answer(&places, first + 1, Value::CornerRadius), "= Card.tsx:6 rounded-card");
+    assert_eq!(answer(&places, first + 2, Value::Text), "= Rates.tsx:15 Exchange rates");
+    for (id, value) in [(1, Value::CornerRadius), (2, Value::Text), (2, Value::TextColor)] {
+        assert_eq!(answer(&places, id, value), "NoComponent");
+    }
 }

@@ -228,7 +228,7 @@ impl Source {
         for root in roots {
             layers.add(root, None, get, &self.links, 0);
         }
-        let mut found = self.fits(&layers)?;
+        let mut found = keep_tightest(self.fits(&layers)?, &layers);
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then((a.layer, a.component).cmp(&(b.layer, b.component))));
         let mut places = Places::default();
         // A layer belongs to the component that fits best as a whole.
@@ -357,7 +357,7 @@ impl Source {
                 let is_linked = vote >= 5.0;
                 if is_linked || (fit.has_proof && fit.score >= MIN_SCORE) {
                     let score = if is_linked { fit.score + 5.0 } else { fit.score };
-                    let one = OneFit { layer, component, score, pairs: fit.pairs };
+                    let one = OneFit { layer, component, score, own: fit.own, pairs: fit.pairs };
                     found.lock().unwrap_or_else(|e| e.into_inner()).push(one);
                 }
             }
@@ -386,13 +386,14 @@ impl Source {
         }
         let mut spots: Vec<Spot> = Vec::new();
         let mut agrees = true;
+        let is_row = node.auto_layout.as_ref().is_some_and(|al| al.direction == AutoLayoutDirection::Horizontal);
         for (property, setting) in wanted {
             let (spot, is_same) = match self.set_in(parts, stack, *property, setting) {
                 Ok(Some(found)) => found,
                 Ok(None) if value == Value::Spacing => {
                     return self.margins(parts, stack, children, *property, setting).unwrap_or_else(|| self.not_set(parts, stack));
                 }
-                Ok(None) => match self.edge(parts, stack, children, *property, setting) {
+                Ok(None) => match self.edge(parts, stack, children, is_row, *property, setting) {
                     Some(found) => found,
                     None => return self.not_set(parts, stack),
                 },
@@ -433,18 +434,32 @@ impl Source {
         inner.into_iter().find(|(_, agrees)| *agrees).map_or(best, |found| Ok(Some(found)))
     }
 
-    /// The first or last child can keep the distance to the edge instead of its parent.
-    fn edge(&self, parts: &Parts, stack: &Stack, children: &[Option<usize>], side: Property, wanted: &Setting) -> Option<(Spot, bool)> {
+    /// Children can keep the distance to the edge instead of their parent: the first or last one,
+    /// or across the direction of the layout any of them.
+    fn edge(
+        &self,
+        parts: &Parts,
+        stack: &Stack,
+        children: &[Option<usize>],
+        is_row: bool,
+        side: Property,
+        wanted: &Setting,
+    ) -> Option<(Spot, bool)> {
         use Property::{MarginBottom, MarginLeft, MarginRight, MarginTop, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop};
-        let (child, properties) = match side {
-            PaddingTop => (children.first(), [PaddingTop, MarginTop]),
-            PaddingLeft => (children.first(), [PaddingLeft, MarginLeft]),
-            PaddingBottom => (children.last(), [PaddingBottom, MarginBottom]),
-            PaddingRight => (children.last(), [PaddingRight, MarginRight]),
+        let (is_first, is_along, properties) = match side {
+            PaddingTop => (true, !is_row, [PaddingTop, MarginTop]),
+            PaddingLeft => (true, is_row, [PaddingLeft, MarginLeft]),
+            PaddingBottom => (false, !is_row, [PaddingBottom, MarginBottom]),
+            PaddingRight => (false, is_row, [PaddingRight, MarginRight]),
             _ => return None,
         };
-        let up_to_part = parts.around((*child?)?).take_while(|p| !stack.sure.contains(p));
-        let mut found = up_to_part.flat_map(|p| properties.map(|property| self.set(parts, p, property, wanted)));
+        let at_edge = match (is_along, is_first) {
+            (false, _) => children,
+            (true, true) => children.get(..1)?,
+            (true, false) => children.get(children.len().checked_sub(1)?..)?,
+        };
+        let around = at_edge.iter().flatten().flat_map(|c| parts.around(*c).take_while(|p| !stack.sure.contains(p)));
+        let mut found = around.flat_map(|p| properties.map(|property| self.set(parts, p, property, wanted)));
         found.find_map(|found| found.ok().flatten().filter(|(_, agrees)| *agrees))
     }
 
@@ -584,6 +599,20 @@ impl Source {
     }
 }
 
+/// A frame around a card has everything that the card has. The card is the component, not the frame.
+fn keep_tightest(found: Vec<OneFit>, layers: &Layers<'_>) -> Vec<OneFit> {
+    let is_better = |inner: &OneFit, outer: &OneFit| {
+        inner.component == outer.component
+            && inner.layer != outer.layer
+            && inner.own > outer.own + 0.25
+            // Not only a detail of it.
+            && inner.score > outer.score * 0.25
+            && layers.around(inner.layer).any(|l| l == outer.layer)
+    };
+    let keep: Vec<bool> = found.iter().map(|outer| !found.iter().any(|inner| is_better(inner, outer))).collect();
+    found.into_iter().zip(keep).filter_map(|(fit, keep)| keep.then_some(fit)).collect()
+}
+
 /// The elements that together are one layer.
 struct Stack {
     /// The one that was found first, then those which wrap only it, and those in it that wrap
@@ -600,7 +629,8 @@ impl Stack {
         let holds = |outer: usize, inner: usize| parts.around(inner).any(|p| p == outer);
         let (inside, others): (Vec<&(usize, usize)>, Vec<_>) = pairs
             .iter()
-            .filter(|(l, _)| *l != layer)
+            // The same element again, for another row of a list, says nothing about this one.
+            .filter(|(l, other)| *l != layer && (layers.around(*l).any(|l| l == layer) || !holds(part, *other)))
             .partition(|(l, _)| layers.around(*l).any(|l| l == layer));
         let mut sure = vec![part];
         let mut maybe = Vec::new();
@@ -631,6 +661,7 @@ struct OneFit {
     layer: usize,
     component: usize,
     score: f32,
+    own: f32,
     pairs: Vec<(usize, usize)>,
 }
 
