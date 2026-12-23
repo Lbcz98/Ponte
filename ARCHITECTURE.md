@@ -223,7 +223,7 @@ In `ponte-app`, **Live** draws the real components in place of their copies in t
 
 Ponte stays general-purpose by composing up to three optional Design System adapters plus optional Open Code Connect mappings into a single `DesignSystemWorkspace`:
 
-1. **Generic Adapter (Default):** Static `oxc_parser` traversal of Tailwind v2/v3 configs (`tailwind.config.{cjs,js,ts}`), CSS custom properties (`--*`), and exported React components/props.
+1. **Generic Adapter (Default):** Static `oxc_parser` traversal of Tailwind v2/v3 configs (`tailwind.config.{cjs,js,ts}`), CSS custom properties (`--*`), and exported React components/props. A theme section replaces Tailwind's own steps, unless it starts with `...defaultTheme.<section>`.
 2. **Storybook Adapter:** Parses `*.stories.{ts,tsx,js,jsx}` via `oxc_parser` to discover component titles, imported component paths, stories, args, and `@storybook/addon-designs` Figma URLs (`node-id=X-Y` -> exact `Guid` link).
 3. **Structured DS Studio Adapter (Chroma-compatible):** Reads `brand/chroma.config.json`, `packages/tokens/dist/{tokens,manifest,registry}.json`, and `DESIGN.md` to import semantic/core/component token tiers, `PlatformRules` (`cssBaseline: legacy | modern`, `rootFontSize`, `rootScale`, `modes`, `pictureBackdrop`), component contracts, and `antiPatterns`.
 4. **Open Code Connect (`.ponte/code-connect.json` / `--code-connect`):** Explicit JSON rules mapping Figma component names/aliases (case- and diacritic-folded) and variant props onto real codebase components, import paths, and stories. Priority order: Storybook Figma URL -> Code Connect rules/aliases -> normalized name match.
