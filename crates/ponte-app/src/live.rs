@@ -720,30 +720,48 @@ fn draw_sheet(cells: &[Cell], width: f32, dpr: f32) -> Result<(ColorImage, [f32;
 /// Fields for the story of a copy and its props. Returns what was chosen.
 fn edit_props(ui: &mut egui::Ui, page: &LivePage, copy: &LiveCopy) -> Option<(String, Map<String, Value>)> {
     let (id, args) = copy.choice()?;
-    let story = page.story(id)?;
+    let others = copy.link.iter().flat_map(|l| &l.stories);
+    let others: Vec<(&str, &str)> =
+        others.map(|other| (other.as_str(), page.story(other).map_or(other.as_str(), |s| &s.name))).collect();
+    story_fields(ui, copy.guid, page.story(id)?, args, &others)
+}
+
+/// The same for a story with `args`. `stories` are the id and the name of each that can be chosen.
+fn story_fields(
+    ui: &mut egui::Ui,
+    copy: Guid,
+    story: &StoryDetails,
+    args: &Map<String, Value>,
+    stories: &[(&str, &str)],
+) -> Option<(String, Map<String, Value>)> {
+    let id = story.id.as_str();
     let mut chosen = None;
-    egui::Grid::new(("ponte_props", copy.guid)).num_columns(2).show(ui, |ui| {
-        ui.label("Story");
-        egui::ComboBox::from_id_salt("story").selected_text(&story.name).show_ui(ui, |ui| {
-            for other in copy.link.iter().flat_map(|l| &l.stories) {
-                let name = page.story(other).map_or(other.as_str(), |s| &s.name);
-                if ui.selectable_label(other == id, name).clicked() && other != id {
-                    chosen = Some((other.clone(), Map::new()));
+    // Otherwise egui counts what is above, and a field where someone types would become another one,
+    // without the focus, when an error appears there.
+    let place = egui::UiBuilder::new().scope_id(egui::Id::unique(("ponte_props", copy)));
+    ui.scope_builder(place, |ui| {
+        egui::Grid::new("props").num_columns(2).show(ui, |ui| {
+            ui.label("Story");
+            egui::ComboBox::from_id_salt("story").selected_text(&story.name).show_ui(ui, |ui| {
+                for (other, name) in stories {
+                    if ui.selectable_label(*other == id, *name).clicked() && *other != id {
+                        chosen = Some((other.to_string(), Map::new()));
+                    }
                 }
+            });
+            ui.end_row();
+            for (name, prop) in &story.props {
+                let own = story.args.get(name);
+                let Some(field) = Field::of(prop, own) else {
+                    continue;
+                };
+                ui.label(name);
+                if let Some(value) = field.show(ui, name, prop, args.get(name).or(own)) {
+                    chosen = Some((id.to_string(), with_prop(story, args, name, value)));
+                }
+                ui.end_row();
             }
         });
-        ui.end_row();
-        for (name, prop) in &story.props {
-            let own = story.args.get(name);
-            let Some(field) = Field::of(prop, own) else {
-                continue;
-            };
-            ui.label(name);
-            if let Some(value) = field.show(ui, name, prop, args.get(name).or(own)) {
-                chosen = Some((id.to_string(), with_prop(story, args, name, value)));
-            }
-            ui.end_row();
-        }
     });
     chosen
 }
@@ -1078,5 +1096,52 @@ mod tests {
         window.sheet = Some(Err(String::new()));
         assert!(!frame(&window, None));
         assert!(frame(&window, Some(false)));
+    }
+
+    #[test]
+    fn typing_goes_on_when_an_error_appears_above_the_field() {
+        let story: StoryDetails = serde_json::from_value(json!({
+            "id": "a", "own_render": false, "uses_args": true,
+            "args": { "count": 5, "title": "" },
+            "props": { "count": { "kind": "number" }, "title": { "kind": "string" } },
+        }))
+        .unwrap();
+        // Types a letter in each frame. In every other one, an error is above the fields.
+        let typed = |name: &str, field: usize, letters: &str| {
+            let ctx = egui::Context::default();
+            let mut args = Map::new();
+            let mut frame = |copy: u32, events: Vec<egui::Event>, has_error: bool| {
+                let input = egui::RawInput { events, ..Default::default() };
+                let output = ctx.run_ui(input, |ui| {
+                    if has_error {
+                        ui.colored_label(RED, "The component does not work");
+                    }
+                    if let Some((_, new)) = story_fields(ui, Guid::new(1, copy), &story, &args, &[]) {
+                        args = new;
+                    }
+                });
+                output.drop_without_applying_deltas();
+            };
+            let tab = |pressed| egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            frame(1, Vec::new(), false);
+            for _ in 0..field {
+                frame(1, vec![tab(true), tab(false)], false);
+            }
+            frame(1, Vec::new(), false);
+            for (i, letter) in letters.chars().enumerate() {
+                frame(1, vec![egui::Event::Text(letter.into())], i % 2 == 1);
+            }
+            // Another copy is selected. Nobody clicked on its fields yet.
+            frame(2, vec![egui::Event::Text("9".into())], false);
+            args.get(name).cloned()
+        };
+        assert_eq!(typed("title", 3, "Hello"), Some(json!("Hello")));
+        assert_eq!(typed("count", 2, "123"), Some(json!(123)));
     }
 }
