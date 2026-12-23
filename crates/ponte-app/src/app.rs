@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,8 @@ pub struct PonteApp {
     /// What the two fields were filled with. A field that differs holds typing that was not applied.
     edit_text_from: String,
     edit_fill_from: String,
+    /// What is wrong with the last value typed in the edit panel.
+    edit_note: Option<String>,
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
@@ -176,6 +179,7 @@ impl PonteApp {
             edit_fill_buf: String::new(),
             edit_text_from: String::new(),
             edit_fill_from: String::new(),
+            edit_note: None,
             status_msg,
             confirm_close: false,
             close_anyway: false,
@@ -615,6 +619,7 @@ impl PonteApp {
             return;
         }
         self.edit_node_guid = guid;
+        self.edit_note = None;
         let (text, fill) = self.field_values(guid);
         self.edit_text_buf.clone_from(&text);
         self.edit_fill_buf.clone_from(&fill);
@@ -626,7 +631,7 @@ impl PonteApp {
         let Some(node) = guid.and_then(|g| self.doc.get_node(&g)) else {
             return Default::default();
         };
-        let fill = match node.fills.first() {
+        let fill = match top_color(&node.fills).map(|i| &node.fills[i]) {
             Some(Paint::Solid { color, .. }) => color.to_hex_rgba(),
             _ => String::new(),
         };
@@ -681,6 +686,27 @@ impl PonteApp {
             let [w, h] = self.canvas_size_px;
             self.fit_current_page(w as f32, h as f32);
         }
+    }
+
+    fn bars(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("ponte_top_bar")
+            .exact_size(40.0)
+            .show(ui, |ui| {
+                ui.centered_and_justified(|ui| self.top_toolbar(ui));
+            });
+        // It is always there, so that a message does not move the canvas.
+        egui::Panel::bottom("ponte_status").exact_size(24.0).show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let drawn = format!("{} ms · {} nodes", self.last_draw_ms, self.last_nodes_drawn);
+                ui.label(egui::RichText::new(drawn).small().color(Color32::from_rgb(160, 160, 170)));
+                if let Some(msg) = &self.status_msg {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let msg = egui::RichText::new(msg).color(Color32::from_rgb(125, 211, 252));
+                        ui.add(egui::Label::new(msg).truncate());
+                    });
+                }
+            });
+        });
     }
 
     fn top_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -804,20 +830,6 @@ impl PonteApp {
                 CssBaseline::Modern => ("Modern CSS", Color32::from_rgb(52, 211, 153)),
             };
             ui.colored_label(badge_color, baseline_label);
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} ms · {} nodes",
-                        self.last_draw_ms, self.last_nodes_drawn
-                    ))
-                    .small()
-                    .color(Color32::from_rgb(160, 160, 170)),
-                );
-                if let Some(ref msg) = self.status_msg {
-                    ui.colored_label(Color32::from_rgb(125, 211, 252), msg);
-                }
-            });
         });
     }
 
@@ -1562,8 +1574,21 @@ impl PonteApp {
         let is_page = matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT");
         let mut live: Option<Edit> = None;
         let mut released = false;
+        let not_a_number = RefCell::new(None);
+        let parse = |text: &str| {
+            let number = parse_number(text);
+            if number.is_none() {
+                *not_a_number.borrow_mut() = Some(text.to_string());
+            }
+            number
+        };
+        let mut note = None;
         let mut track = |r: egui::Response| {
             released |= r.drag_stopped() || r.lost_focus();
+            // Not while it is typed.
+            if let Some(text) = not_a_number.take().filter(|_| r.lost_focus()) {
+                note = Some(format!("“{text}” is not a number, so nothing was changed"));
+            }
             r.changed()
         };
 
@@ -1573,9 +1598,9 @@ impl PonteApp {
         ui.add_enabled_ui(!is_page && !placed, |ui| {
             ui.horizontal(|ui| {
                 ui.label("X");
-                let cx = track(ui.add(egui::DragValue::new(&mut x).speed(1.0)));
+                let cx = track(ui.add(egui::DragValue::new(&mut x).speed(1.0).custom_parser(parse)));
                 ui.label("Y");
-                let cy = track(ui.add(egui::DragValue::new(&mut y).speed(1.0)));
+                let cy = track(ui.add(egui::DragValue::new(&mut y).speed(1.0).custom_parser(parse)));
                 if cx || cy {
                     live = Some(Edit::Move { guid, x, y });
                 }
@@ -1589,7 +1614,7 @@ impl PonteApp {
         let mut height = node.height;
         ui.add_enabled_ui(!is_page, |ui| {
             ui.horizontal(|ui| {
-                let size = |v| egui::DragValue::new(v).speed(1.0).range(0.0..=f32::MAX);
+                let size = |v| egui::DragValue::new(v).speed(1.0).custom_parser(parse).range(0.0..=f32::MAX);
                 ui.label("W");
                 let cw = track(ui.add(size(&mut width)));
                 ui.label("H");
@@ -1612,7 +1637,7 @@ impl PonteApp {
             let mut padding = al.padding;
             ui.horizontal(|ui| {
                 ui.label("Spacing");
-                if track(ui.add(egui::DragValue::new(&mut spacing).speed(1.0))) {
+                if track(ui.add(egui::DragValue::new(&mut spacing).speed(1.0).custom_parser(parse))) {
                     live = Some(Edit::Spacing { guid, spacing });
                 }
             });
@@ -1620,7 +1645,7 @@ impl PonteApp {
                 ui.label("Padding");
                 let mut changed = false;
                 for (side, v) in ["Top", "Right", "Bottom", "Left"].iter().zip(&mut padding) {
-                    let field = egui::DragValue::new(v).speed(1.0).range(0.0..=f32::MAX);
+                    let field = egui::DragValue::new(v).speed(1.0).custom_parser(parse).range(0.0..=f32::MAX);
                     changed |= track(ui.add(field).on_hover_text(*side));
                 }
                 if changed {
@@ -1630,18 +1655,21 @@ impl PonteApp {
         }
 
         let mut opacity = node.opacity;
-        if track(ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Opacity"))) {
+        if track(ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Opacity").custom_parser(parse))) {
             live = Some(Edit::Opacity { guid, opacity });
         }
 
         let mut radius = node.corner_radii.top_left;
-        if track(ui.add(egui::Slider::new(&mut radius, 0.0..=128.0).text("Radius"))) {
+        if track(ui.add(egui::Slider::new(&mut radius, 0.0..=128.0).text("Radius").custom_parser(parse))) {
             live = Some(Edit::CornerRadius {
                 guid,
                 radii: CornerRadii::uniform(radius),
             });
         }
 
+        if live.is_some() || note.is_some() {
+            self.edit_note = note;
+        }
         if let Some(edit) = live {
             let result = self.doc.edit_live(&edit);
             self.edited(result, None);
@@ -1685,45 +1713,61 @@ impl PonteApp {
 
         ui.separator();
         ui.label("Primary Solid Fill (Hex)");
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.edit_fill_buf);
-            if ui.button("Apply Fill").clicked() {
-                if let Some(c) = parse_color(&self.edit_fill_buf)
-                    .filter(|c| c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite())
-                {
-                    let mut new_fills = node.fills.clone();
-                    if let Some(existing) = new_fills
-                        .iter_mut()
-                        .rev()
-                        .find(|p| matches!(p, Paint::Solid { visible: true, .. }))
-                    {
-                        if let Paint::Solid { color, .. } = existing {
-                            *color = c;
-                        }
-                    } else {
-                        new_fills.push(Paint::Solid {
-                            color: c,
-                            opacity: 1.0,
-                            visible: true,
-                            blend_mode: None,
-                            variable_ref: None,
-                        });
-                    }
-                    let result = self.doc.edit(&Edit::Fills {
-                        guid,
-                        fills: new_fills,
-                    });
-                    if result.is_ok() {
-                        self.edit_fill_from.clone_from(&self.edit_fill_buf);
-                    }
-                    self.edited(result, Some("Updated fill"));
-                } else {
-                    self.status_msg =
-                        Some("Invalid color (use #RGB, #RRGGBB, or rgba(...))".into());
-                }
-            }
-        });
+        let mut apply = false;
+        // The button first: the field gets what is left, so that the panel does not have to grow.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                apply |= ui.button("Apply Fill").clicked();
+                let field = ui.add(egui::TextEdit::singleline(&mut self.edit_fill_buf).desired_width(f32::INFINITY));
+                apply |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            },
+        );
+        if apply {
+            self.apply_fill(node);
+        }
+        if let Some(note) = &self.edit_note {
+            ui.colored_label(Color32::from_rgb(248, 113, 113), note);
+        }
     }
+
+    fn apply_fill(&mut self, node: &DesignNode) {
+        let typed = parse_color(&self.edit_fill_buf);
+        let Some(color) = typed.filter(|c| [c.r, c.g, c.b, c.a].iter().all(|part| part.is_finite())) else {
+            self.edit_note =
+                Some(format!("“{}” is not a color. Use #RGB, #RRGGBB or rgba(...)", self.edit_fill_buf));
+            return;
+        };
+        self.edit_note = None;
+        let mut fills = node.fills.clone();
+        match top_color(&fills).map(|i| &mut fills[i]) {
+            Some(Paint::Solid { color: old, .. }) => *old = color,
+            _ => fills.push(Paint::Solid {
+                color,
+                opacity: 1.0,
+                visible: true,
+                blend_mode: None,
+                variable_ref: None,
+            }),
+        }
+        let result = self.doc.edit(&Edit::Fills { guid: node.guid, fills });
+        if result.is_ok() {
+            self.edit_fill_from.clone_from(&self.edit_fill_buf);
+        }
+        self.edited(result, Some("Updated fill"));
+    }
+}
+
+/// Which fill the color field shows and changes: the topmost color that is seen.
+fn top_color(fills: &[Paint]) -> Option<usize> {
+    fills.iter().rposition(|p| matches!(p, Paint::Solid { visible: true, .. }))
+}
+
+/// Reads numbers as egui does.
+fn parse_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '−' { '-' } else { c }).collect();
+    text.parse().ok()
 }
 
 impl eframe::App for PonteApp {
@@ -1737,12 +1781,7 @@ impl eframe::App for PonteApp {
         self.follow_videos(&ctx);
         self.follow_code(&ctx);
 
-        egui::Panel::top("ponte_top_bar")
-            .exact_size(40.0)
-            .show(ui, |ui| {
-                ui.centered_and_justified(|ui| self.top_toolbar(ui));
-            });
-
+        self.bars(ui);
         self.conflict_bar(ui);
         self.live.bar(ui, &self.doc);
         egui::Panel::left("ponte_layers")
@@ -1856,7 +1895,169 @@ fn free_copy(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::follow_field;
+    use super::*;
+    use crate::common::{self, design::{write_fig, Node}};
+    use ponte_fig::FigDocument;
+    use egui::{vec2, Event, Rect as EguiRect};
+    use ponte_render::SkiaTextMeasurer;
+
+    const FRAME: Guid = Guid { session_id: 1, local_id: 2 };
+
+    /// The app without its window, showing a frame.
+    struct Screen {
+        app: PonteApp,
+        ctx: egui::Context,
+        size: egui::Vec2,
+        /// What the last frame wrote on the screen.
+        texts: Vec<(String, EguiRect)>,
+        panel_width: f32,
+    }
+
+    impl Screen {
+        fn new(name: &str, frame: Node) -> Self {
+            let fig = common::temp_fig_path(name);
+            write_fig(&fig, vec![Node::new(1, None, "CANVAS"), frame.pair("size", 208.0, 160.0)]);
+            let (doc, archive) = FigDocument::open_with_archive(&fig).unwrap();
+            std::fs::remove_file(&fig).unwrap();
+            let doc = Document::new(doc, Box::new(SkiaTextMeasurer));
+            let live = LiveSettings { from: String::new(), links: None, start: false };
+            let app = PonteApp::new(doc, archive, LibraryIndex::new(), DesignSystemWorkspace::new(), live, None);
+            let mut screen =
+                Self { app, ctx: egui::Context::default(), size: vec2(1440.0, 900.0), texts: Vec::new(), panel_width: 300.0 };
+            screen.show(vec![]);
+            screen
+        }
+
+        fn show(&mut self, events: Vec<Event>) {
+            let screen_rect = Some(EguiRect::from_min_size(egui::Pos2::ZERO, self.size));
+            let input = egui::RawInput { events, screen_rect, ..Default::default() };
+            let app = &mut self.app;
+            let output = self.ctx.run_ui(input, |ui| {
+                app.bars(ui);
+                let node = app.doc.get_node(&FRAME).unwrap().clone();
+                let panel = egui::Panel::right("panel").resizable(true).default_size(self.panel_width).size_range(240.0..=460.0);
+                self.panel_width = panel.show(ui, |ui| app.edit_panel(ui, &node)).response.rect.width();
+            });
+            self.texts.clear();
+            for clipped in &output.shapes {
+                add_texts(&clipped.shape, &mut self.texts);
+            }
+            output.drop_without_applying_deltas();
+        }
+
+        fn find(&self, text: &str) -> EguiRect {
+            let found = self.texts.iter().find(|(t, _)| t.contains(text));
+            found.unwrap_or_else(|| panic!("{text} is not in {:?}", self.texts)).1
+        }
+
+        fn has(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t.contains(text))
+        }
+
+        /// Replaces the text of a field and presses Enter.
+        fn enter(&mut self, field: &str, text: &str) {
+            let pos = self.find(field).center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            self.show(vec![Event::PointerMoved(pos)]);
+            self.show(vec![button(true)]);
+            self.show(vec![button(false)]);
+            self.show(vec![key(Key::A, egui::Modifiers::COMMAND)]);
+            self.show(vec![Event::Text(text.into())]);
+            self.show(vec![key(Key::Enter, egui::Modifiers::NONE)]);
+            self.show(vec![]);
+            self.show(vec![]);
+        }
+    }
+
+    fn add_texts(shape: &egui::Shape, texts: &mut Vec<(String, EguiRect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_texts(s, texts)),
+            egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+            _ => {}
+        }
+    }
+
+    fn red(node: &DesignNode) -> f32 {
+        match node.fills.last() {
+            Some(Paint::Solid { color, .. }) => color.r,
+            _ => panic!("no color"),
+        }
+    }
+
+    #[test]
+    fn the_edit_panel_keeps_its_width() {
+        let mut screen = Screen::new("panel-width", Node::new(2, Some(1), "FRAME").grey(0.5));
+        for width in [300.0, 240.0] {
+            (screen.panel_width, screen.ctx) = (width, egui::Context::default());
+            for _ in 0..3 {
+                screen.show(vec![]);
+                assert_eq!(screen.panel_width, width);
+            }
+            assert!(screen.find("Apply Fill").right() <= screen.size.x);
+        }
+    }
+
+    #[test]
+    fn enter_applies_a_color_and_a_wrong_one_is_told_in_the_panel() {
+        let mut screen = Screen::new("enter-color", Node::new(2, Some(1), "FRAME").grey(0.5));
+        let field = |screen: &Screen| screen.app.edit_fill_buf.clone();
+        let old = field(&screen);
+        screen.enter(&old, "zzz");
+        assert!(screen.has("is not a color"));
+        assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 0.5);
+        screen.enter("zzz", "#ff0000");
+        assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 1.0);
+        assert!(!screen.has("is not a color"));
+    }
+
+    #[test]
+    fn the_color_field_shows_the_fill_that_it_changes() {
+        let mut screen = Screen::new("top-fill", Node::new(2, Some(1), "FRAME").grey(0.5));
+        let solid = |r| Paint::Solid {
+            color: Color::new(r, 0.0, 0.0, 1.0),
+            opacity: 1.0,
+            visible: true,
+            blend_mode: None,
+            variable_ref: None,
+        };
+        screen.app.doc.edit(&Edit::Fills { guid: FRAME, fills: vec![solid(0.0), solid(1.0)] }).unwrap();
+        assert_eq!(parse_color(&screen.app.field_values(Some(FRAME)).1).unwrap().r, 1.0);
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_number_is_told_in_the_panel() {
+        let mut screen = Screen::new("wrong-number", Node::new(2, Some(1), "FRAME").grey(0.5));
+        screen.enter("208", "abc");
+        assert!(screen.has("“abc” is not a number"));
+        assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 208.0);
+        screen.enter("208", "300");
+        assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 300.0);
+        assert!(!screen.has("is not a number"));
+    }
+
+    #[test]
+    fn messages_do_not_cover_anything() {
+        let mut screen = Screen::new("messages", Node::new(2, Some(1), "FRAME").grey(0.5));
+        let long = format!("Save failed: {}", "a long reason ".repeat(30));
+        for (width, message) in [(1440.0, "Saved the design"), (1440.0, &long), (960.0, &long)] {
+            screen.size.x = width;
+            screen.app.status_msg = Some(message.into());
+            screen.show(vec![]);
+            screen.show(vec![]);
+            let shown = screen.find(message);
+            assert!(shown.width() > 80.0 && shown.max.x <= width, "{shown:?}");
+            let others = screen.texts.iter().filter(|(text, _)| text != message);
+            for (text, rect) in others {
+                assert!(!rect.intersects(shown), "{text} at {rect:?} and the message at {shown:?}");
+            }
+        }
+    }
 
     fn follow(typed: &str, from: &str, now: &str) -> (String, bool) {
         let (mut typed, mut from) = (typed.to_string(), from.to_string());
