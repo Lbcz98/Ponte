@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use ponte_core::{DesignNode, Edit, Guid, LayoutMode, Result};
-use ponte_fig::{child_override_id, FigDocument};
+use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, Result};
+use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::derive::{self, Outline, ScaledBlobs};
 use crate::edit::{filled_axes, plan, Change, Prop};
 use crate::file::{NodePatch, Source};
 use crate::flow::FlowSiblings;
-use crate::instance::{self, EditedLayers};
+use crate::instance::{self, Design, Followed, SharedChanges};
 
 pub const MAX_UNDO_STEPS: usize = 500;
 
@@ -43,6 +44,8 @@ pub struct Document {
     /// The layers in `base` that belong to a component, so finding them does not mean a walk over
     /// every edited layer.
     component_edits: Vec<Guid>,
+    /// The instances that may show each component. Edits never change them.
+    shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
     /// Saved edits for layers that the current `.fig` does not have.
     pub(crate) orphans: BTreeMap<Guid, NodePatch>,
     pub(crate) source: Option<Source>,
@@ -80,6 +83,7 @@ impl Document {
             measurer,
             base: HashMap::new(),
             component_edits: Vec::new(),
+            shown_by: OnceLock::new(),
             orphans: BTreeMap::new(),
             source: None,
             path: None,
@@ -264,26 +268,36 @@ impl Document {
         for change in &mut step.changes {
             self.swap_one(change);
         }
-        let mut resized = HashSet::new();
         let mut pending = VecDeque::from([(edit.guid(), plan.layout)]);
-        while let Some((guid, edits)) = pending.pop_front() {
-            let mut geometry = self.reflow(guid, edits);
-            for change in &mut geometry {
-                self.swap_one(change);
-            }
-            // Instances take over a new size of their component. Each component is followed once,
-            // which also ends any cycle.
-            for change in &geometry {
-                if let Prop::Geometry([_, _, width, height]) = change.prop
-                    && self.is_symbol(&change.guid)
-                    && resized.insert(change.guid)
-                {
-                    pending.extend(self.follow_symbol_size(&change.guid, [width, height]));
+        let mut asked = HashMap::new();
+        // Each round brings the size of a copy one component further out.
+        for _ in 0..=MAX_INSTANCE_DEPTH {
+            let mut resized = HashSet::new();
+            while let Some((guid, edits)) = pending.pop_front() {
+                let mut geometry = self.reflow(guid, edits);
+                for change in &mut geometry {
+                    self.swap_one(change);
                 }
+                // Instances take over a new size of their component. Each component is followed once,
+                // which also ends any cycle.
+                for change in &geometry {
+                    if let Prop::Geometry([_, _, width, height]) = change.prop
+                        && self.is_symbol(&change.guid)
+                        && resized.insert(change.guid)
+                    {
+                        pending.extend(self.follow_symbol_size(&change.guid, [width, height]));
+                    }
+                }
+                step.changes.extend(geometry);
             }
-            step.changes.extend(geometry);
+            // Copies of another size only grow or shrink with what they contain.
+            let mut unsettled = self.refresh(&step);
+            unsettled.retain(|(guid, size)| asked.insert(*guid, *size) != Some(*size));
+            if unsettled.is_empty() {
+                break;
+            }
+            pending.extend(self.resizes(unsettled));
         }
-        self.refresh(&step);
         if step.changes.is_empty() {
             return Ok(false);
         }
@@ -306,6 +320,8 @@ impl Document {
         }
         let root = self.top_layer(guid);
         let mut result = Default::default();
+        let mut outdated = None;
+        let mut shared = SharedChanges::default();
         for _ in 0..MAX_LAYOUT_PASSES {
             let tree = LayoutTree::new(root, |g| self.fig.get_node(g));
             result = reflow(&tree, LayoutMode::FigmaExact, &edits, self.measurer.as_mut());
@@ -314,7 +330,7 @@ impl Document {
             let mut settled = true;
             for change in &result.changes {
                 let size = [change.width, change.height];
-                let Some(wanted) = self.instance_size(&change.guid, size) else {
+                let Some(wanted) = self.instance_size(&change.guid, size, &mut outdated, &mut shared) else {
                     continue;
                 };
                 if (0..2).all(|a| (wanted[a] - size[a]).abs() <= EPSILON) {
@@ -353,7 +369,7 @@ impl Document {
         let Some(sym) = self.fig.get_node(symbol) else {
             return Vec::new();
         };
-        let mut by_root: BTreeMap<Guid, Vec<LayoutEdit>> = BTreeMap::new();
+        let mut sizes = Vec::new();
         for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
             if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol)
                 || (inst.width - old[0]).abs() > EPSILON
@@ -366,55 +382,129 @@ impl Document {
                 if filled[0] { inst.width } else { sym.width },
                 if filled[1] { inst.height } else { sym.height },
             ];
-            by_root
-                .entry(self.top_layer(inst.guid))
-                .or_default()
-                .push(LayoutEdit::Resize {
-                    guid: inst.guid,
-                    width: size[0],
-                    height: size[1],
-                });
+            sizes.push((inst.guid, size));
+        }
+        self.resizes(sizes)
+    }
+
+    /// Layout edits, by top layer, that give layers a new size.
+    fn resizes(&self, sizes: Vec<(Guid, [f32; 2])>) -> Vec<(Guid, Vec<LayoutEdit>)> {
+        let mut by_root: BTreeMap<Guid, Vec<LayoutEdit>> = BTreeMap::new();
+        for (guid, [width, height]) in sizes {
+            let edits = by_root.entry(self.top_layer(guid)).or_default();
+            edits.push(LayoutEdit::Resize { guid, width, height });
         }
         by_root.into_iter().collect()
     }
 
-    /// The original of an instance, brought up to date with the edits to its component.
-    fn instance_base(&self, guid: &Guid) -> Option<DesignNode> {
-        let base = self.base.get(guid).or_else(|| self.fig.get_node(guid))?;
-        let original_symbol = instance::main_component(&self.fig, base)
-            .and_then(|s| self.base.get(&s.guid));
-        Some(instance::follow_component(
-            &self.fig,
-            base,
-            original_symbol,
-            &self.edited_component_layers(),
-        ))
+    /// The original of an instance, brought up to date with the edits to its component. `outdated`
+    /// are the instances that such edits reach.
+    fn instance_base(
+        &mut self,
+        guid: &Guid,
+        outdated: &HashSet<Guid>,
+        shared: &mut SharedChanges,
+    ) -> Option<Followed> {
+        let inst = self.base.get(guid).or_else(|| self.fig.get_node(guid))?;
+        if !outdated.contains(guid) {
+            return Some(Followed { inst: inst.clone(), outlines: Vec::new() });
+        }
+        let old = Design { fig: &self.fig, originals: Some(&self.base) };
+        let filled = filled_axes(&self.fig, inst);
+        let designs = [old, Design::now(&self.fig)];
+        Some(instance::follow_component(designs, inst, filled, shared, self.measurer.as_mut()))
     }
 
-    fn edited_component_layers(&self) -> EditedLayers<'_> {
-        self.component_edits
-            .iter()
-            .filter_map(|g| self.base.get(g))
-            .map(|n| (child_override_id(n), n))
-            .collect()
+    /// Instances whose content the edits of components change.
+    fn outdated_copies(&self) -> HashSet<Guid> {
+        let edited = self.component_edits.iter().filter(|g| {
+            self.base.get(g).zip(self.fig.get_node(g)).is_some_and(|(old, new)| changes_copies(old, new))
+        });
+        self.copies_showing(edited).into_iter().collect()
+    }
+
+    /// Every instance that shows the component around one of `layers`, directly or in an instance
+    /// inside. Those that others contain come first.
+    fn copies_showing<'a>(&self, layers: impl Iterator<Item = &'a Guid>) -> Vec<Guid> {
+        let mut components: Vec<Guid> = layers.filter_map(|g| self.component_around(*g)).collect();
+        if components.is_empty() {
+            return components;
+        }
+        let shown_by = self.shown_by.get_or_init(|| shown_by(&self.fig));
+        let mut seen: HashSet<Guid> = HashSet::new();
+        // The copies, which of the components each one shows, and which are inside each component.
+        let mut copies: Vec<Guid> = Vec::new();
+        let mut shows: HashMap<Guid, Vec<Guid>> = HashMap::new();
+        let mut inside: HashMap<Guid, Vec<Guid>> = HashMap::new();
+        while let Some(component) = components.pop() {
+            if !seen.insert(component) {
+                continue;
+            }
+            for copy in shown_by.get(&component).into_iter().flatten() {
+                let shown = shows.entry(*copy).or_default();
+                if shown.is_empty() {
+                    copies.push(*copy);
+                    if let Some(outer) = self.component_around(*copy) {
+                        inside.entry(outer).or_default().push(*copy);
+                        components.push(outer);
+                    }
+                }
+                shown.push(component);
+            }
+        }
+        // Depth first, without recursion: a copy follows once those inside it are done.
+        let mut done: HashSet<Guid> = HashSet::new();
+        let mut entered: HashSet<Guid> = HashSet::new();
+        let mut order = Vec::with_capacity(copies.len());
+        let mut stack = copies;
+        while let Some(&copy) = stack.last() {
+            if entered.insert(copy) {
+                let within = shows[&copy].iter().filter_map(|c| inside.get(c)).flatten();
+                stack.extend(within.filter(|c| !entered.contains(c)));
+            } else {
+                stack.pop();
+                if done.insert(copy) {
+                    order.push(copy);
+                }
+            }
+        }
+        order
     }
 
     /// The size a resized instance would take if its hugging axes followed the content.
-    fn instance_size(&mut self, guid: &Guid, size: [f32; 2]) -> Option<[f32; 2]> {
+    fn instance_size(
+        &mut self,
+        guid: &Guid,
+        size: [f32; 2],
+        outdated: &mut Option<HashSet<Guid>>,
+        shared: &mut SharedChanges,
+    ) -> Option<[f32; 2]> {
         let node = self.fig.get_node(guid)?;
-        if node.node_type != "INSTANCE"
-            || (node.width - size[0]).abs() <= EPSILON && (node.height - size[1]).abs() <= EPSILON
-        {
+        if node.node_type != "INSTANCE" || same_size([node.width, node.height], size) {
             return None;
         }
-        let layout = instance::layout_of(&self.fig, node)?;
-        let filled = filled_axes(&self.fig, node);
+        let hug = self.hugged_axes(node)?;
+        let outdated = outdated.get_or_insert_with(|| self.outdated_copies());
+        let base = self.instance_base(guid, outdated, shared)?.inst;
+        self.settled_size(&base, size, hug)
+    }
+
+    /// The axes on which an instance hugs its content, if there are any.
+    fn hugged_axes(&self, inst: &DesignNode) -> Option<[bool; 2]> {
+        let layout = instance::layout_of(&self.fig, inst)?;
+        let filled = filled_axes(&self.fig, inst);
         let hug = [0, 1].map(|a| layout.hugs(a) && !filled[a]);
-        if hug == [false, false] {
-            return None;
+        (hug != [false; 2]).then_some(hug)
+    }
+
+    /// `size` with the axes in `hug` adjusted to the content of `base`, an instance that is up to
+    /// date with its component.
+    fn settled_size(&mut self, base: &DesignNode, size: [f32; 2], hug: [bool; 2]) -> Option<[f32; 2]> {
+        let own = [base.width, base.height];
+        if (0..2).all(|a| hug[a] || (own[a] - size[a]).abs() <= EPSILON) {
+            return Some(own);
         }
-        let base = self.instance_base(guid)?;
-        instance::fit(&self.fig, &base, size, hug, self.measurer.as_mut()).map(|f| f.size)
+        instance::fit(&self.fig, base, size, hug, self.measurer.as_mut()).map(|f| f.size)
     }
 
     fn swap(&mut self, step: &mut Step, reverse: bool) {
@@ -442,7 +532,7 @@ impl Document {
         if !self.base.contains_key(&guid) {
             self.base.insert(guid, self.fig.nodes[idx].clone());
             // Edits never move a layer to another parent, so this stays true.
-            if self.is_in_component(guid) {
+            if self.component_around(guid).is_some() {
                 self.component_edits.push(guid);
             }
         }
@@ -462,12 +552,13 @@ impl Document {
         top
     }
 
-    fn refresh(&mut self, step: &Step) {
-        self.refresh_layers(step.changes.iter().map(|c| c.guid).collect());
+    fn refresh(&mut self, step: &Step) -> Vec<(Guid, [f32; 2])> {
+        self.refresh_layers(step.changes.iter().map(|c| c.guid).collect())
     }
 
-    /// Bring everything that follows from the edited properties up to date.
-    pub(crate) fn refresh_layers(&mut self, guids: BTreeSet<Guid>) {
+    /// Bring everything that follows from the edited properties up to date. Returns the instances
+    /// that need another size to hug their content, with that size.
+    pub(crate) fn refresh_layers(&mut self, guids: BTreeSet<Guid>) -> Vec<(Guid, [f32; 2])> {
         let roots: BTreeSet<Guid> = guids.iter().map(|g| self.top_layer(*g)).collect();
         for root in &roots {
             self.fig.refresh_abs_bounds(root);
@@ -477,46 +568,40 @@ impl Document {
                 self.refresh_outlines(*guid);
             }
         }
-        // Content of a resized instance also depends on its component.
-        let component_edited = guids.iter().any(|g| self.is_in_component(*g));
-        let instances: Vec<Guid> = if component_edited {
-            let edited: HashSet<Guid> = self.edited_component_layers().into_keys().collect();
-            self.fig
-                .nodes
-                .iter()
-                .filter(|n| n.node_type == "INSTANCE")
-                .filter(|n| {
-                    self.base.contains_key(&n.guid)
-                        || n.derived_symbol_data
-                            .iter()
-                            .any(|o| o.guid_path.last().is_some_and(|id| edited.contains(id)))
-                })
-                .map(|n| n.guid)
-                .collect()
+        // The content of an instance also depends on its component.
+        let copies = self.copies_showing(guids.iter());
+        let known: HashSet<Guid> = copies.iter().copied().collect();
+        let outdated = if copies.is_empty() && guids.iter().all(|g| !self.is_instance(g)) {
+            HashSet::new()
         } else {
-            guids.iter().copied().collect()
+            self.outdated_copies()
         };
-        for guid in instances {
-            if self.fig.get_node(&guid).is_none_or(|n| n.node_type != "INSTANCE") {
-                continue;
+        let mut shared = SharedChanges::default();
+        let mut unsettled = Vec::new();
+        for guid in guids.into_iter().filter(|g| !known.contains(g)).chain(copies) {
+            if self.is_instance(&guid) {
+                self.refresh_outlines(guid);
+                let size = self.refresh_instance(guid, &outdated, &mut shared);
+                unsettled.extend(size.map(|s| (guid, s)));
             }
-            self.refresh_outlines(guid);
-            self.refresh_instance(guid);
         }
+        unsettled
     }
 
-    fn is_in_component(&self, guid: Guid) -> bool {
+    fn is_instance(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| n.node_type == "INSTANCE")
+    }
+
+    fn component_around(&self, guid: Guid) -> Option<Guid> {
         let mut cur = Some(guid);
         for _ in 0..256 {
-            let Some(node) = cur.and_then(|g| self.fig.get_node(&g)) else {
-                return false;
-            };
+            let node = cur.and_then(|g| self.fig.get_node(&g))?;
             if node.node_type == "SYMBOL" {
-                return true;
+                return cur;
             }
             cur = node.parent;
         }
-        false
+        None
     }
 
     fn refresh_outlines(&mut self, guid: Guid) {
@@ -545,27 +630,32 @@ impl Document {
         node.stroke_geometry = stroke;
     }
 
-    /// Reflow the content of an instance for its current size.
-    fn refresh_instance(&mut self, guid: Guid) {
-        let (Some(base), Some(&idx)) = (self.instance_base(&guid), self.fig.guid_to_idx.get(&guid))
-        else {
-            return;
-        };
+    /// Bring the content of an instance up to date with its component and its current size. Returns
+    /// the size it needs, if an edit of the component gave it another one to hug its content.
+    fn refresh_instance(
+        &mut self,
+        guid: Guid,
+        outdated: &HashSet<Guid>,
+        shared: &mut SharedChanges,
+    ) -> Option<[f32; 2]> {
+        let idx = *self.fig.guid_to_idx.get(&guid)?;
+        let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated, shared)?;
         self.node_mut(guid);
+        for o in outlines {
+            let owner = owner(guid, &o.path);
+            let mut scale = |refs: &[_]| self.scaled.scale(&mut self.fig.blobs, &owner, refs, o.ratio);
+            let (fill, stroke) = (scale(&o.fill), scale(&o.stroke));
+            write_outline(&mut base, &o.path, Some(fill), Some(stroke));
+        }
         let node = &self.fig.nodes[idx];
+        let size = [node.width, node.height];
         let mut fitted = base.clone();
         if !derive::same_size(&base, node)
-            && let Some(fit) = instance::fit(
-                &self.fig,
-                &base,
-                [node.width, node.height],
-                [false, false],
-                self.measurer.as_mut(),
-            )
+            && let Some(fit) =
+                instance::fit(&self.fig, &base, size, [false, false], self.measurer.as_mut())
         {
             for layer in fit.layers {
-                let path = layer.path.iter().map(Guid::to_string);
-                let owner = path.fold(guid.to_string(), |acc, g| acc + "/" + &g);
+                let owner = owner(guid, &layer.path);
                 let mut resolve = |refs: &[_]| match layer.outline {
                     Outline::Keep => None,
                     Outline::Redraw => Some(Vec::new()),
@@ -582,17 +672,83 @@ impl Document {
                     if let Some(ref glyphs) = layer.glyphs {
                         o.derived_glyphs = Some(glyphs.clone());
                     }
-                    if let Some(ref fill) = fill {
-                        o.fill_geometry = Some(fill.clone());
-                    }
-                    if let Some(ref stroke) = stroke {
-                        o.stroke_geometry = Some(stroke.clone());
-                    }
                 });
+                write_outline(&mut fitted, &layer.path, fill, stroke);
             }
         }
         let node = &mut self.fig.nodes[idx];
         node.symbol_overrides = fitted.symbol_overrides;
         node.derived_symbol_data = fitted.derived_symbol_data;
+
+        if !outdated.contains(&guid) {
+            return None;
+        }
+        let hug = self.hugged_axes(&self.fig.nodes[idx])?;
+        self.settled_size(&base, size, hug).filter(|wanted| !same_size(*wanted, size))
     }
+}
+
+fn same_size(a: [f32; 2], b: [f32; 2]) -> bool {
+    (0..2).all(|i| (a[i] - b[i]).abs() <= EPSILON)
+}
+
+/// Tells apart the layers that share an outline.
+fn owner(instance: Guid, path: &[Guid]) -> String {
+    path.iter().map(Guid::to_string).fold(instance.to_string(), |acc, g| acc + "/" + &g)
+}
+
+fn write_outline(
+    inst: &mut DesignNode,
+    path: &[Guid],
+    fill: Option<Vec<GeometryRef>>,
+    stroke: Option<Vec<GeometryRef>>,
+) {
+    if fill.is_none() && stroke.is_none() {
+        return;
+    }
+    instance::write_override(inst, path, |o| {
+        if fill.is_some() {
+            o.fill_geometry.clone_from(&fill);
+        }
+        if stroke.is_some() {
+            o.stroke_geometry.clone_from(&stroke);
+        }
+    });
+}
+
+/// Whether copies of a component show or place anything differently when one of its layers changes
+/// from `old` to `new`. Colors and opacity show through by themselves.
+fn changes_copies(old: &DesignNode, new: &DesignNode) -> bool {
+    old.transform != new.transform
+        || (old.width, old.height) != (new.width, new.height)
+        || old.visible != new.visible
+        || old.corner_radii != new.corner_radii
+        || old.text != new.text
+        || old.text_style != new.text_style
+        || old.auto_layout != new.auto_layout
+        || old.layout_child != new.layout_child
+        || old.children != new.children
+}
+
+/// The instances that may show each component: as their own, or in place of one inside them.
+fn shown_by(fig: &FigDocument) -> HashMap<Guid, Vec<Guid>> {
+    let mut out: HashMap<Guid, Vec<Guid>> = HashMap::new();
+    for inst in fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
+        let own = inst.overridden_symbol_id.or(inst.symbol_id);
+        let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
+        let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
+        let sym = own.and_then(|s| fig.get_node(&s));
+        let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
+        let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
+        let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
+        let by_prop = props.filter_map(|p| match p.value {
+            ComponentPropVal::Guid(g) => Some(g),
+            _ => None,
+        });
+        let shown: BTreeSet<Guid> = own.into_iter().chain(swapped).chain(by_prop).collect();
+        for component in shown {
+            out.entry(component).or_default().push(inst.guid);
+        }
+    }
+    out
 }
