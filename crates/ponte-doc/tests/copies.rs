@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::*;
-use ponte_core::{CornerRadii, DesignNode, Guid, LayoutConstraint, SymbolOverride, TextStyle};
+use ponte_core::{
+    ComponentPropAssignment, ComponentPropField, ComponentPropRef, ComponentPropVal, CornerRadii, DesignNode, Guid,
+    LayoutConstraint, SymbolOverride, TextStyle,
+};
 use ponte_doc::{Document, Edit};
 use ponte_fig::{apply_override_chain_with_props, ComponentPropMap, InstanceOverrideMap, OverrideChain};
 use ponte_layout::{TextMeasurer, TextMetrics};
@@ -529,6 +532,92 @@ fn an_outline_that_only_changes_in_the_copy_is_drawn_again() {
     assert_eq!(entry(&doc, 10, &[3]).fill_geometry, Some(Vec::new()));
 }
 
+#[test]
+fn a_property_of_the_copy_stays_when_the_component_had_the_same_text() {
+    let mut d = centered_row();
+    let def_id = id(90);
+    let text_ref = ComponentPropRef { def_id, field: ComponentPropField::TextData };
+    d.at(3).component_prop_refs = vec![text_ref];
+    let own = ComponentPropAssignment { def_id, value: ComponentPropVal::Text("Hello".into()) };
+    d.at(10).component_prop_assignments = vec![own];
+    let mut doc = d.open();
+    doc.edit(&text(3, "Hi")).unwrap();
+    assert_rect(drawn(&doc, 10, &[2]), [60.0, 0.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 10, &[3]), [90.0, 0.0, 50.0, 20.0]);
+}
+
+#[test]
+fn a_new_text_replaces_the_glyphs_that_only_the_copy_has() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 100.0, 100.0]);
+    d.text(2, 1, "one", "NONE", [10.0, 10.0, 50.0, 20.0]);
+    let label = SymbolOverride { derived_glyphs: Some(vec![glyph(0.0)]), ..stored(&[2], [10.0, 10.0, 50.0, 20.0]) };
+    copy(&mut d, 10, 1, [200.0, 100.0], vec![label]);
+    let mut doc = d.open();
+    doc.edit(&text(2, "two")).unwrap();
+    let copy = doc.get_node(&id(10)).unwrap();
+    let glyphs = copy.derived_symbol_data.iter().filter_map(|o| o.derived_glyphs.as_ref());
+    assert_eq!(glyphs.map(Vec::len).sum::<usize>(), 0);
+}
+
+/// `components`, with copies that change some of the layers.
+fn changed_copies() -> Doc {
+    let mut d = components();
+    let own = |layer: &[u32]| SymbolOverride { guid_path: path(layer), ..SymbolOverride::default() };
+    d.at(60).symbol_overrides = vec![SymbolOverride { text: Some("own".into()), ..own(&[53]) }];
+    d.at(10).symbol_overrides = vec![SymbolOverride { visible: Some(false), ..own(&[8]) }];
+    d.at(40).symbol_overrides = vec![
+        SymbolOverride { text: Some("two words".into()), ..own(&[32, 52]) },
+        SymbolOverride { width: Some(150.0), height: Some(90.0), ..own(&[31]) },
+    ];
+    copy(&mut d, 41, 30, [300.0, 250.0], Vec::new());
+    d.at(41).symbol_overrides = vec![SymbolOverride { overridden_symbol_id: Some(id(50)), ..own(&[31]) }];
+    d
+}
+
+/// A drag refreshes copies only once per step, and keeps layouts from one step to the next.
+#[test]
+fn a_drag_ends_like_a_single_edit() {
+    const LAYERS: [u32; 12] = [1, 2, 3, 4, 5, 8, 9, 50, 51, 52, 53, 31];
+    for seed in 0..60 {
+        let mut rng = Rng(seed);
+        let mut dragged = changed_copies().open();
+        let mut direct = changed_copies().open();
+        for _ in 0..5 {
+            let guid = id(LAYERS[rng.below(12) as usize]);
+            let is_resize = rng.below(2) == 0;
+            let edit = |v: f32| match is_resize {
+                true => Edit::Resize { guid, width: v, height: v + 5.0 },
+                false => Edit::Move { guid, x: v, y: 7.0 },
+            };
+            let before = state(&dragged);
+            for _ in 0..4 {
+                let _ = dragged.edit_live(&edit(rng.below(150) as f32));
+            }
+            match rng.below(4) {
+                0 => {
+                    dragged.cancel_gesture();
+                    assert_same(&state(&dragged), &before);
+                }
+                1 => {
+                    assert!(dragged.edit_live(&edit(f32::NAN)).is_err());
+                    assert_same(&state(&dragged), &before);
+                }
+                _ => {
+                    let last = edit(rng.below(150) as f32);
+                    let _ = dragged.edit_live(&last);
+                    let _ = direct.edit(&last);
+                }
+            }
+            dragged.end_gesture();
+            if rng.below(3) == 0 && dragged.undo().is_some() {
+                direct.undo().unwrap();
+            }
+            assert_same(&state(&dragged), &state(&direct));
+        }
+    }
+}
+
 struct Counting(Arc<AtomicUsize>);
 
 impl TextMeasurer for Counting {
@@ -554,6 +643,30 @@ fn copies_of_the_same_size_are_laid_out_once() {
     // Each copy may still be asked about its own height, but not for the layers of all others.
     let (few, many) = (measured(10), measured(110));
     assert!(many - few <= 200, "{few} and {many}");
+}
+
+/// Copies with a text of their own cannot share a layout. The one before the edits is kept for the
+/// next step of a drag, and each step lays them out once.
+#[test]
+fn a_drag_lays_each_copy_out_once_per_step() {
+    let mut d = card();
+    for n in 0..50 {
+        let stored = vec![stored(&[2], [10.0, 10.0, 100.0, 40.0])];
+        copy(&mut d, 100 + n, 1, [120.0, 60.0], stored);
+        let own = SymbolOverride { guid_path: path(&[2]), text: Some(format!("own {n}")), ..SymbolOverride::default() };
+        d.at(100 + n).symbol_overrides = vec![own];
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut doc = d.open_with(Box::new(Counting(count.clone())));
+    // With an earlier edit, the copies differ from the file even between two steps.
+    doc.edit(&text(2, "one two")).unwrap();
+    let steps = [11.0, 12.0, 13.0].map(|v| {
+        let before = count.load(Ordering::Relaxed);
+        doc.edit_live(&Edit::Padding { guid: id(1), padding: [v; 4] }).unwrap();
+        count.load(Ordering::Relaxed) - before
+    });
+    // Six for each copy. A second refresh takes eight, and a new layout from before the edits twelve.
+    assert!(steps.iter().all(|measured| *measured <= 350), "{steps:?}");
 }
 
 /// Small deterministic generator, so that failures can be reproduced from the seed.

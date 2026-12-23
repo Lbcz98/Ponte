@@ -5,7 +5,7 @@
 //! other subtree, and the differences are written back as overrides.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ponte_core::{
     AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, LayoutConstraint, Matrix2D,
@@ -62,29 +62,43 @@ fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= EPSILON
 }
 
+/// `[x, y, width, height]`
+type Place = [f32; 4];
+
 /// A layer inside a copy, in one version of the component.
-struct Side {
-    /// The layer as the component has it, but with the text that the copy shows.
-    node: DesignNode,
-    /// Whether the copy has a text of its own.
-    own_text: bool,
-    /// `[x, y, width, height]` once it is laid out for the copy.
-    place: [f32; 4],
+struct Side<'a> {
+    /// The layer as the component has it.
+    node: &'a DesignNode,
+    /// The text that the copy shows, if it has one of its own.
+    own_text: Option<&'a String>,
+    /// Where it is once it is laid out for the copy.
+    place: Place,
 }
 
-/// A layer that the edits of the component change in a copy.
+impl Side<'_> {
+    /// The layer with the text that the copy shows.
+    fn shown(&self) -> DesignNode {
+        let mut node = self.node.clone();
+        if let Some(text) = self.own_text {
+            node.text = Some(text.clone());
+        }
+        node
+    }
+}
+
+/// A layer that the edits of the component change in a copy: its positions in the two templates,
+/// and where it is before and after the edits.
 struct Changed {
-    path: Vec<Guid>,
-    old: Side,
-    new: Side,
+    layers: [usize; 2],
+    places: [Place; 2],
 }
 
 /// What the edits of a component change in a copy of a certain size.
 struct Changes {
+    templates: [Arc<Template>; 2],
     /// The size of the copy before and after them. They differ when the copy hugs its content.
     size: [Size; 2],
     layers: Vec<Changed>,
-    index: HashMap<Vec<Guid>, usize>,
 }
 
 /// What decides the layout of a copy without overrides of its own.
@@ -96,13 +110,73 @@ struct Shape {
     filled: [bool; 2],
 }
 
-/// Changes that copies of the same shape and auto-layout settings have in common, while the design
-/// stays as it is.
-#[derive(Default)]
-pub(crate) struct SharedChanges(HashMap<Shape, Vec<KnownChanges>>);
+/// A component and the components that a copy swapped in, by path. Copies that agree on these have
+/// the same layers inside.
+type Contents = (Guid, Vec<(Vec<Guid>, Guid)>);
 
-/// Without changes when the component cannot be expanded.
-type KnownChanges = (Option<AutoLayout>, Option<Rc<Changes>>);
+/// One version of a component with everything inside it, as copies start from it.
+struct Template {
+    /// The component and the layers inside it.
+    layers: Vec<Expanded>,
+    places: Vec<Place>,
+    index: HashMap<Vec<Guid>, usize>,
+}
+
+/// The component as it is now, and how its layers compare to those before the edits.
+struct Edited {
+    template: Arc<Template>,
+    pairs: Vec<Pair>,
+}
+
+struct Pair {
+    layers: [usize; 2],
+    /// Whether the layer itself changed, and its text.
+    is_changed: bool,
+    is_text_changed: bool,
+}
+
+/// What a copy sets for one layer inside it.
+#[derive(Default)]
+struct Own {
+    text: Option<String>,
+    visible: Option<bool>,
+    symbol: Option<Guid>,
+    /// Only for layers whose size the copy decides. Sides that are not stored are the component's.
+    size: Option<[Option<f32>; 2]>,
+}
+
+/// What the file says about a copy, for the component as it was.
+struct Original {
+    contents: Contents,
+    own: HashMap<Vec<Guid>, Own>,
+    /// The size and the places of the layers before the edits, for the axes that are filled.
+    laid_out: Option<([bool; 2], LaidOut)>,
+}
+
+/// The size of a copy, and the places of the layers in a template.
+type LaidOut = (Size, Vec<Place>);
+
+/// Layouts that [`follow_component`] needs more than once.
+#[derive(Default)]
+pub(crate) struct CopyLayouts {
+    /// These depend on the file alone, so no edit, undo or reload makes them wrong.
+    originals: HashMap<Guid, Original>,
+    before: HashMap<Contents, Option<Arc<Template>>>,
+    /// These hold while the design stays as it is.
+    now: HashMap<Contents, Option<Arc<Edited>>>,
+    bare: HashMap<Shape, Vec<BareChanges>>,
+}
+
+/// The changes that copies without layout overrides have in common, by their auto-layout settings.
+type BareChanges = (Option<AutoLayout>, Option<Arc<Changes>>);
+
+impl CopyLayouts {
+    /// Forget what no longer holds after an edit.
+    pub fn design_changed(&mut self) {
+        self.now.clear();
+        self.bare.clear();
+    }
+}
 
 /// An outline of a layer in a copy that has to be scaled.
 pub(crate) struct ScaledOutline {
@@ -131,11 +205,11 @@ pub(crate) fn follow_component(
     [old, new]: [Design<'_>; 2],
     inst: &DesignNode,
     filled: [bool; 2],
-    shared: &mut SharedChanges,
+    layouts: &mut CopyLayouts,
     measurer: &mut dyn TextMeasurer,
 ) -> Followed {
     let mut out = Followed { inst: inst.clone(), outlines: Vec::new() };
-    let Some(changes) = changes([old, new], inst, filled, shared, measurer) else {
+    let Some(changes) = changes([old, new], inst, filled, layouts, measurer) else {
         return out;
     };
     let scale = scale(inst);
@@ -146,20 +220,34 @@ pub(crate) fn follow_component(
         }
     }
 
+    if changes.layers.is_empty() {
+        return out;
+    }
+    let [old, now] = &changes.templates;
+    // The changed layers, by their position in the template.
+    let mut changed: Vec<Option<usize>> = vec![None; old.layers.len()];
+    for (i, layer) in changes.layers.iter().enumerate() {
+        changed[layer.layers[0]] = Some(i);
+    }
     let mut entries: Vec<Entries> = Vec::new();
     entries.resize_with(changes.layers.len(), Entries::default);
+    let find = |o: &SymbolOverride| changed[*old.index.get(&o.guid_path)?];
     for (i, o) in inst.derived_symbol_data.iter().enumerate() {
-        if let Some(layer) = changes.index.get(&o.guid_path) {
-            entries[*layer].derived.push(i);
+        if let Some(layer) = find(o) {
+            entries[layer].derived.push(i);
         }
     }
     for (i, o) in inst.symbol_overrides.iter().enumerate() {
-        if let Some(layer) = changes.index.get(&o.guid_path) {
-            entries[*layer].explicit.push(i);
+        if let Some(layer) = find(o) {
+            entries[layer].explicit.push(i);
         }
     }
+    let own = layouts.originals.get(&inst.guid).map(|o| &o.own);
     for (layer, entries) in changes.layers.iter().zip(entries) {
-        follow_layer(&mut out, inst, layer, entries, scale, new.fig, measurer);
+        let path = &old.layers[layer.layers[0]].path;
+        let text = own.and_then(|own| own.get(path)?.text.as_ref());
+        let sides = [old.side(layer, 0, text), now.side(layer, 1, text)];
+        follow_layer(&mut out, inst, path, &sides, entries, new.fig, measurer);
     }
     out
 }
@@ -228,21 +316,21 @@ impl Entries {
 fn follow_layer(
     out: &mut Followed,
     inst: &DesignNode,
-    layer: &Changed,
+    path: &[Guid],
+    [old, new]: &[Side<'_>; 2],
     mut entries: Entries,
-    scale: f32,
     fig: &FigDocument,
     measurer: &mut dyn TextMeasurer,
 ) {
-    let Changed { path, old, new } = layer;
+    let scale = scale(inst);
     let moved = [0, 1, 2, 3].map(|i| {
         let by = new.place[i] - old.place[i];
         if by.abs() <= EPSILON { 0.0 } else { by * scale }
     });
 
     // The layer as the copy showed it, and as it has to show it now.
-    let mut before = old.node.clone();
-    let mut after = new.node.clone();
+    let mut before = old.shown();
+    let mut after = new.shown();
     let width = entries.get(inst, |o| o.width.as_ref()).copied();
     let height = entries.get(inst, |o| o.height.as_ref()).copied();
     let transform = entries.get(inst, |o| o.transform.as_ref()).copied();
@@ -284,7 +372,7 @@ fn follow_layer(
         // The copy's own text without glyphs is laid out when it is drawn.
         let needs_glyphs = match stored {
             Some(_) => is_changed,
-            None => !old.own_text,
+            None => old.own_text.is_none(),
         };
         if needs_glyphs {
             let glyphs = derive::glyphs(&before, &after, measurer);
@@ -296,7 +384,7 @@ fn follow_layer(
                         && near(a.font_size, b.font_size)
                         && same_blob(a.blob_index, b.blob_index)
                 });
-            let own = new.own_text || !is_shown;
+            let own = new.own_text.is_some() || !is_shown;
             entries.set(&mut out.inst, path, |o| &mut o.derived_glyphs, own.then_some(glyphs));
         }
     }
@@ -319,8 +407,8 @@ fn follow_layer(
         }
         // The component's own outline was changed in the same way.
         Outline::Scale(..)
-            if derive::same_size(&before, &old.node)
-                && derive::same_size(&after, &new.node)
+            if derive::same_size(&before, old.node)
+                && derive::same_size(&after, new.node)
                 && same_outline(fill, &old.node.fill_geometry)
                 && same_outline(stroke, &old.node.stroke_geometry) =>
         {
@@ -328,7 +416,7 @@ fn follow_layer(
             entries.set(&mut out.inst, path, |o| &mut o.stroke_geometry, None);
         }
         Outline::Scale(x, y) => out.outlines.push(ScaledOutline {
-            path: path.clone(),
+            path: path.to_vec(),
             fill: fill.clone(),
             stroke: stroke.clone(),
             ratio: (x, y),
@@ -367,9 +455,9 @@ fn changes(
     [old, new]: [Design<'_>; 2],
     inst: &DesignNode,
     filled: [bool; 2],
-    shared: &mut SharedChanges,
+    layouts: &mut CopyLayouts,
     measurer: &mut dyn TextMeasurer,
-) -> Option<Rc<Changes>> {
+) -> Option<Arc<Changes>> {
     let sym = old.main_component(inst)?;
     let is_bare = is_bare(inst);
     let shape = Shape {
@@ -377,107 +465,199 @@ fn changes(
         numbers: [inst.width, inst.height, scale(inst)].map(f32::to_bits),
         filled,
     };
-    let known = shared.0.get(&shape).filter(|_| is_bare);
+    let known = layouts.bare.get(&shape).filter(|_| is_bare);
     if let Some((_, changes)) = known.and_then(|k| k.iter().find(|(al, _)| *al == inst.auto_layout)) {
         return changes.clone();
     }
 
-    // Only its sizes and its own overrides count, and they are looked up for every layer.
-    let sizes = |o: &SymbolOverride| SymbolOverride {
-        guid_path: o.guid_path.clone(),
-        width: o.width,
-        height: o.height,
-        ..SymbolOverride::default()
+    let nothing = HashMap::new();
+    let (contents, own, laid_out) = if is_bare {
+        (&(sym.guid, Vec::new()), &nothing, &mut None)
+    } else {
+        let original = layouts.originals.entry(inst.guid).or_insert_with(|| Original::of(old, inst, sym.guid));
+        (&original.contents, &original.own, &mut original.laid_out)
     };
-    let mut slim = layout_part(inst);
-    slim.component_prop_assignments.clone_from(&inst.component_prop_assignments);
-    if !is_bare {
-        slim.symbol_overrides.clone_from(&inst.symbol_overrides);
-        slim.derived_symbol_data = inst.derived_symbol_data.iter().map(sizes).collect();
-    }
-    let inst = &slim;
+    let before = layouts.before.entry(contents.clone());
+    let before = before.or_insert_with(|| Template::new(old, inst).map(Arc::new)).clone();
+    let after = layouts.now.entry(contents.clone()).or_insert_with(|| {
+        let template = Arc::new(Template::new(new, inst)?);
+        let pairs = before.as_ref()?.pairs(&template);
+        Some(Arc::new(Edited { template, pairs }))
+    });
 
     // A copy with the size of its component keeps to it.
     let follows = derive::same_size(inst, sym);
-    let mut lay_out = |design: Design<'_>| {
+    let mut lay_out = |design: Design<'_>, template: &Template| {
         let sized = if follows { design.main_component(inst)? } else { inst };
         let size = [sized.width, sized.height].map(|v| v / scale(inst));
-        lay_out(design, inst, size, filled, measurer)
+        Some(template.lay_out(inst, own, size, filled, measurer))
     };
-    let changes = lay_out(old).zip(lay_out(new)).map(|((before, old), (after, new))| {
-        let mut new: HashMap<Vec<Guid>, Side> = new.into_iter().collect();
-        let sides = old.into_iter().filter_map(|(path, old)| {
-            let new = new.remove(&path)?;
-            is_changed(&old, &new).then_some(Changed { path, old, new })
+    let changes = before.zip(after.clone()).and_then(|(before, edited)| {
+        if laid_out.as_ref().is_none_or(|(axes, _)| *axes != filled) {
+            *laid_out = Some((filled, lay_out(old, &before)?));
+        }
+        let (_, (old_size, old_places)) = laid_out.as_ref()?;
+        let (new_size, new_places) = lay_out(new, &edited.template)?;
+        let changed = edited.pairs.iter().filter_map(|pair| {
+            let [a, b] = pair.layers;
+            let places = [old_places[a], new_places[b]];
+            let has_own_text = || own.get(&before.layers[a].path).is_some_and(|o| o.text.is_some());
+            let is_changed = pair.is_changed
+                || (0..4).any(|i| !near(places[0][i], places[1][i]))
+                || pair.is_text_changed && !has_own_text();
+            is_changed.then_some(Changed { layers: pair.layers, places })
         });
-        let layers: Vec<Changed> = sides.collect();
-        let index = layers.iter().enumerate().map(|(i, l)| (l.path.clone(), i)).collect();
-        Rc::new(Changes { size: [before, after], layers, index })
+        let layers = changed.collect();
+        let size = [*old_size, new_size];
+        Some(Arc::new(Changes { size, layers, templates: [before.clone(), edited.template.clone()] }))
     });
     if is_bare {
-        shared.0.entry(shape).or_default().push((inst.auto_layout.clone(), changes.clone()));
+        layouts.bare.entry(shape).or_default().push((inst.auto_layout.clone(), changes.clone()));
     }
     changes
 }
 
-fn is_changed(old: &Side, new: &Side) -> bool {
-    let (a, b) = (&old.node, &new.node);
-    (0..4).any(|i| !near(old.place[i], new.place[i]))
-        || !derive::same_size(a, b)
-        || a.transform != b.transform
-        || a.text != b.text
-        || a.corner_radii != b.corner_radii
-        || a.derived_glyphs != b.derived_glyphs
-        || a.fill_geometry != b.fill_geometry
-        || a.stroke_geometry != b.stroke_geometry
+impl Original {
+    /// `design` is the one before the edits.
+    fn of(design: Design<'_>, inst: &DesignNode, symbol: Guid) -> Self {
+        let set = InstanceOverrideMap::from_instance(inst);
+        let explicit = inst.symbol_overrides.iter().filter(|o| sets_size(o));
+        let mut expansion = Expansion::new(design);
+        expansion.sets = Some((&set, explicit.map(|o| o.guid_path.as_slice()).collect()));
+        // Whether it can be expanded is up to the template.
+        expansion.component(inst);
+        let own = expansion.own;
+        let swapped = own.iter().filter_map(|(path, o)| Some((path.clone(), o.symbol?)));
+        let mut swapped: Vec<_> = swapped.collect();
+        swapped.sort_unstable();
+        Self { contents: (symbol, swapped), own, laid_out: None }
+    }
 }
 
-/// The size of a copy and the layers inside, by path.
-type LaidOut = (Size, Vec<(Vec<Guid>, Side)>);
-
-/// The size of `inst` and the layers inside when one version of its component is laid
-/// out for `size`. Sizes and positions that the file stores for the copy are left out of it.
-fn lay_out(
-    design: Design<'_>,
-    inst: &DesignNode,
-    size: Size,
-    filled: [bool; 2],
-    measurer: &mut dyn TextMeasurer,
-) -> Option<LaidOut> {
-    let sym = design.main_component(inst)?;
-    let mut expansion = Expansion::new(design);
-    expansion.scale = scale(inst);
-    let explicit = inst.symbol_overrides.iter().filter(|o| sets_size(o));
-    expansion.sized = explicit.map(|o| o.guid_path.as_slice()).collect();
-    let component = Scope::component(design, sym);
-    let mut root = layout_part(inst);
-    (root.width, root.height) = (sym.width, sym.height);
-    let root_guid = expansion.root(root, &Scope::copy(design, inst), Some(&component), |al, axis| {
-        al.hugs(axis) && !filled[axis]
-    })?;
-
-    let is_as_drawn = expansion.edits.is_empty()
-        && inst.auto_layout.is_none()
-        && near(size[0], sym.width)
-        && near(size[1], sym.height);
-    if !is_as_drawn {
-        let [width, height] = size;
-        expansion.edits.push(LayoutEdit::Resize { guid: root_guid, width, height });
+impl Template {
+    /// The component that `inst` shows. Of the copy itself, only what it swapped counts.
+    fn new(design: Design<'_>, inst: &DesignNode) -> Option<Self> {
+        let mut expansion = Expansion::new(design);
+        expansion.component(inst)?;
+        let layers = expansion.layers;
+        let place = |n: &DesignNode| [n.transform.m02, n.transform.m12, n.width, n.height];
+        let places = layers.iter().map(|l| place(&l.node)).collect();
+        // The first is the component itself.
+        let index = layers.iter().enumerate().skip(1).map(|(i, l)| (l.path.clone(), i)).collect();
+        Some(Self { layers, places, index })
     }
-    let tree = LayoutTree::new(root_guid, |g| expansion.get(g));
-    let result = reflow(&tree, ponte_core::LayoutMode::FigmaExact, &expansion.edits, measurer);
-    drop(tree);
-    let mut places: HashMap<Guid, [f32; 4]> =
-        result.changes.iter().map(|c| (c.guid, [c.x, c.y, c.width, c.height])).collect();
-    let size = places.get(&root_guid).map_or([sym.width, sym.height], |p| [p[2], p[3]]);
 
-    // The first is the copy itself.
-    let sides = expansion.layers.into_iter().skip(1).map(|Expanded { node, path, own_text }| {
-        let as_drawn = [node.transform.m02, node.transform.m12, node.width, node.height];
-        let place = places.remove(&node.guid).unwrap_or(as_drawn);
-        (path, Side { node, own_text, place })
-    });
-    Some((size, sides.collect()))
+    /// The layers that this version of the component has in common with a `new` one.
+    fn pairs(&self, new: &Self) -> Vec<Pair> {
+        let layers = self.layers.iter().enumerate().skip(1);
+        let pairs = layers.filter_map(|(i, layer)| {
+            let (j, a) = (*new.index.get(&layer.path)?, &layer.node);
+            let b = &new.layers[j].node;
+            let is_changed = !derive::same_size(a, b)
+                || a.transform != b.transform
+                || a.corner_radii != b.corner_radii
+                || a.derived_glyphs != b.derived_glyphs
+                || a.fill_geometry != b.fill_geometry
+                || a.stroke_geometry != b.stroke_geometry;
+            Some(Pair { layers: [i, j], is_changed, is_text_changed: a.text != b.text })
+        });
+        pairs.collect()
+    }
+
+    /// One side of a changed layer. `text` is the copy's own.
+    fn side<'a>(&'a self, layer: &Changed, i: usize, text: Option<&'a String>) -> Side<'a> {
+        let node = &self.layers[layer.layers[i]].node;
+        let own_text = text.filter(|t| node.text.as_ref() != Some(*t));
+        Side { node, own_text, place: layer.places[i] }
+    }
+
+    /// Lay the component out for `size`, with what the copy `inst` sets. Sizes and positions that
+    /// the file stores for the copy are left out of it.
+    fn lay_out(
+        &self,
+        inst: &DesignNode,
+        own: &HashMap<Vec<Guid>, Own>,
+        size: Size,
+        filled: [bool; 2],
+        measurer: &mut dyn TextMeasurer,
+    ) -> LaidOut {
+        let component = &self.layers[0].node;
+        let mut root = DesignNode { guid: component.guid, ..layout_part(inst) };
+        root.children.clone_from(&component.children);
+        root.auto_layout = root.auto_layout.or_else(|| component.auto_layout.clone());
+        as_root(&mut root, |al, axis| al.hugs(axis) && !filled[axis]);
+        (root.width, root.height) = (component.width, component.height);
+        let root_guid = root.guid;
+
+        // Only the layers that the copy changes are copied. They replace those of the template.
+        let mut replaced = vec![(0, root)];
+        let mut edits = Vec::new();
+        let set = own.iter().filter_map(|(path, own)| Some((*self.index.get(path)?, own)));
+        let mut set: Vec<(usize, &Own)> = set.collect();
+        set.sort_unstable_by_key(|(i, _)| *i);
+        for (i, own) in set {
+            let layer = &self.layers[i];
+            let mut node = layout_part(&layer.node);
+            node.children.clone_from(&layer.node.children);
+            if let Some(visible) = own.visible.filter(|v| *v != node.visible) {
+                node.visible = visible;
+                edits.extend(node.parent.map(LayoutEdit::Container));
+            }
+            if own.text.is_some() && own.text != node.text {
+                node.text.clone_from(&own.text);
+                edits.push(LayoutEdit::Text(node.guid));
+            }
+            if let Some(stored) = own.size {
+                let [width, height] = [0, 1].map(|a| stored[a].unwrap_or(layer.size[a]) / scale(inst));
+                edits.push(LayoutEdit::Resize { guid: node.guid, width, height });
+                // This is the size for the copy as it is, so its parent must not stretch it again.
+                for rule in [&mut node.layout_child.horizontal, &mut node.layout_child.vertical] {
+                    if *rule == LayoutConstraint::Stretch {
+                        *rule = LayoutConstraint::Min;
+                    }
+                }
+            }
+            replaced.push((i, node));
+        }
+
+        let is_as_drawn = edits.is_empty()
+            && inst.auto_layout.is_none()
+            && near(size[0], component.width)
+            && near(size[1], component.height);
+        if is_as_drawn {
+            return ([component.width, component.height], self.places.clone());
+        }
+        let [width, height] = size;
+        edits.push(LayoutEdit::Resize { guid: root_guid, width, height });
+        let tree = LayoutTree::new(root_guid, |g| {
+            let i = g.local_id as usize;
+            match replaced.binary_search_by_key(&i, |(i, _)| *i) {
+                Ok(at) => Some(&replaced[at].1),
+                Err(_) => self.layers.get(i).map(|l| &l.node),
+            }
+        });
+        let result = reflow(&tree, ponte_core::LayoutMode::FigmaExact, &edits, measurer);
+        let mut places = self.places.clone();
+        for c in &result.changes {
+            places[c.guid.local_id as usize] = [c.x, c.y, c.width, c.height];
+        }
+        ([places[0][2], places[0][3]], places)
+    }
+}
+
+/// Let an expanded instance follow its content on the axes that `hugs` says, on its own.
+fn as_root(root: &mut DesignNode, hugs: impl Fn(&AutoLayout, usize) -> bool) {
+    root.parent = None;
+    root.transform = Matrix2D::identity();
+    root.layout_child = Default::default();
+    root.node_type = "FRAME".into();
+    if let Some(ref mut al) = root.auto_layout {
+        let main = al.main_axis();
+        let hug = [hugs(al, 0), hugs(al, 1)];
+        let sizing = |follows: bool| Some(if follows { "RESIZE_TO_FIT" } else { "FIXED" }.to_string());
+        al.primary_sizing = sizing(hug[main]);
+        al.counter_sizing = sizing(hug[1 - main]);
+    }
 }
 
 /// New geometry for one layer inside an instance.
@@ -577,8 +757,8 @@ fn layout_part(node: &DesignNode) -> DesignNode {
 struct Expanded {
     node: DesignNode,
     path: Vec<Guid>,
-    /// Whether its text is the copy's own.
-    own_text: bool,
+    /// Its size as an instance inside the component stores it, also when something else is shown.
+    size: Size,
 }
 
 struct Expansion<'a> {
@@ -587,11 +767,9 @@ struct Expansion<'a> {
     layers: Vec<Expanded>,
     symbols: Vec<Guid>,
     depth: usize,
-    /// Layers whose size the copy sets, and the copy's scale. Only for layouts from the component.
-    sized: HashSet<&'a [Guid]>,
-    scale: f32,
-    /// What the copy changes in the component's layout.
-    edits: Vec<LayoutEdit>,
+    /// The overrides of a copy, and the paths whose size it sets, to find out what is its own.
+    sets: Option<(&'a InstanceOverrideMap, HashSet<&'a [Guid]>)>,
+    own: HashMap<Vec<Guid>, Own>,
 }
 
 impl<'a> Expansion<'a> {
@@ -601,9 +779,8 @@ impl<'a> Expansion<'a> {
             layers: Vec::new(),
             symbols: Vec::new(),
             depth: 0,
-            sized: HashSet::new(),
-            scale: 1.0,
-            edits: Vec::new(),
+            sets: None,
+            own: HashMap::new(),
         }
     }
 
@@ -614,33 +791,68 @@ impl<'a> Expansion<'a> {
     /// Make room for a layer, before those inside it.
     fn reserve(&mut self, path: Vec<Guid>) -> Guid {
         let guid = Guid::new(u32::MAX, self.layers.len() as u32);
-        self.layers.push(Expanded { node: DesignNode::empty(guid, "NONE"), path, own_text: false });
+        self.layers.push(Expanded { node: DesignNode::empty(guid, "NONE"), path, size: [0.0; 2] });
         guid
     }
 
-    /// Expand `root`, whose size follows its content on the axes that `hugs` says.
-    fn root(
-        &mut self,
-        mut root: DesignNode,
-        all: &Scope<'_>,
-        component: Option<&Scope<'_>>,
-        hugs: impl Fn(&AutoLayout, usize) -> bool,
-    ) -> Option<Guid> {
+    /// Expand `root`, a copy with everything it stores.
+    fn root(&mut self, mut root: DesignNode, all: &Scope<'_>, component: Option<&Scope<'_>>) -> Option<Guid> {
         let guid = self.reserve(Vec::new());
         root.guid = guid;
-        root.parent = None;
-        root.transform = Matrix2D::identity();
-        root.layout_child = Default::default();
-        let mut root = self.frame(root, &[], all, component)?;
-        if let Some(ref mut al) = root.auto_layout {
-            let main = al.main_axis();
-            let hug = [hugs(al, 0), hugs(al, 1)];
-            let sizing = |follows: bool| Some(if follows { "RESIZE_TO_FIT" } else { "FIXED" }.to_string());
-            al.primary_sizing = sizing(hug[main]);
-            al.counter_sizing = sizing(hug[1 - main]);
-        }
-        self.layers[guid.local_id as usize].node = root;
+        self.layers[guid.local_id as usize].node = self.frame(root, &[], all, component)?;
         Some(guid)
+    }
+
+    /// Expand the component that `inst` shows, with the components that the copy swapped in.
+    fn component(&mut self, inst: &DesignNode) -> Option<()> {
+        let sym = self.design.main_component(inst)?;
+        let root = DesignNode { symbol_id: Some(sym.guid), ..layout_part(sym) };
+        // Only its overrides count, and they are looked up for every layer.
+        let mut copy = DesignNode::empty(inst.guid, "INSTANCE");
+        (copy.symbol_id, copy.symbol_overrides) = (Some(sym.guid), inst.symbol_overrides.clone());
+        copy.component_prop_assignments.clone_from(&inst.component_prop_assignments);
+        let all = Scope::copy(self.design, &copy);
+        self.root(root, &all, Some(&Scope::component(self.design, sym)))?;
+        Some(())
+    }
+
+    /// Note what the copy itself sets for `child`. `all` and `component` are as in `expand`.
+    fn note_own(
+        &mut self,
+        child: &DesignNode,
+        path: &[Guid],
+        eff: &EffectiveProps<'_>,
+        [all, component]: [&Scope<'_>; 2],
+        swapped_to: Option<Guid>,
+    ) {
+        let Some((set, sized)) = &self.sets else {
+            return;
+        };
+        let set = set.get(path);
+        let mut own = Own { symbol: swapped_to, ..Own::default() };
+        own.text = set.and_then(|o| o.text.clone());
+        own.visible = set.and_then(|o| o.visible);
+        if !child.component_prop_refs.is_empty() {
+            // A property of the copy may agree with the component now, and not after an edit. So
+            // look at the layer with another text and visibility as well.
+            let mut other = child.clone();
+            (other.text, other.visible) = (None, !child.visible);
+            for node in [child, &other] {
+                let (all, component) = (all.look(node, path), component.look(node, path));
+                if all.text != component.text {
+                    own.text = eff.text.map(str::to_string);
+                }
+                if all.visible != component.visible {
+                    own.visible = Some(eff.visible);
+                }
+            }
+        }
+        if swapped_to.is_some() || sized.contains(path) {
+            own.size = Some([set.and_then(|o| o.width), set.and_then(|o| o.height)]);
+        }
+        if own.text.is_some() || own.visible.is_some() || own.size.is_some() {
+            self.own.insert(path.to_vec(), own);
+        }
     }
 
     /// Turn `inst` into a frame that holds its component's children. `None` when it is too large,
@@ -684,8 +896,8 @@ impl<'a> Expansion<'a> {
         out
     }
 
-    /// `all` has every override. With `component`, which lacks those of the copy itself, sizes and
-    /// positions are the component's, and what the copy changes becomes an edit of the layout.
+    /// `all` has every override. With `component`, which lacks those of the copy itself, the layers
+    /// are the component's, except for the components that the copy swapped in.
     fn expand(
         &mut self,
         children: &[Guid],
@@ -709,39 +921,24 @@ impl<'a> Expansion<'a> {
             let guid = self.reserve(path.clone());
             node.guid = guid;
             node.parent = Some(parent);
-            node.visible = eff.visible;
+            node.visible = drawn.visible;
             node.width = drawn.width;
             node.height = drawn.height;
             node.transform = drawn.transform;
-            node.text = eff.text.map(str::to_string);
+            node.text = drawn.text.map(str::to_string);
             node.derived_glyphs = drawn.derived_glyphs.to_vec();
             node.fill_geometry = drawn.fill_geometry.to_vec();
             node.stroke_geometry = drawn.stroke_geometry.to_vec();
             node.overridden_symbol_id = eff.overridden_symbol_id;
 
-            if let Some(ref own) = own {
-                let is_swapped = child.node_type == "INSTANCE"
-                    && eff.overridden_symbol_id.or(child.symbol_id) != own.overridden_symbol_id.or(child.symbol_id);
-                if eff.visible != own.visible {
-                    self.edits.push(LayoutEdit::Container(parent));
+            self.layers[guid.local_id as usize].size = [drawn.width, drawn.height];
+            if let (Some(component), Some(own)) = (component, &own) {
+                let shown = |e: &EffectiveProps<'_>| e.overridden_symbol_id.or(child.symbol_id);
+                let swapped_to = shown(&eff).filter(|s| child.node_type == "INSTANCE" && shown(own) != Some(*s));
+                if let Some(sym) = swapped_to.and_then(|s| design.node(&s)) {
+                    (node.width, node.height) = (sym.width, sym.height);
                 }
-                if eff.text != own.text {
-                    self.layers[guid.local_id as usize].own_text = true;
-                    self.edits.push(LayoutEdit::Text(guid));
-                }
-                if is_swapped || self.sized.contains(path.as_slice()) {
-                    if is_swapped && let Some(sym) = design.main_component(&node) {
-                        (node.width, node.height) = (sym.width, sym.height);
-                    }
-                    let [width, height] = [eff.width, eff.height].map(|v| v / self.scale);
-                    self.edits.push(LayoutEdit::Resize { guid, width, height });
-                    // This is the size for the copy as it is, so its parent must not stretch it again.
-                    for rule in [&mut node.layout_child.horizontal, &mut node.layout_child.vertical] {
-                        if *rule == LayoutConstraint::Stretch {
-                            *rule = LayoutConstraint::Min;
-                        }
-                    }
-                }
+                self.note_own(child, &path, &eff, [all, component], swapped_to);
             }
 
             if node.node_type == "INSTANCE" {
@@ -776,7 +973,8 @@ pub(crate) fn fit(
 ) -> Option<Fit> {
     let design = Design::now(fig);
     let mut expansion = Expansion::new(design);
-    let root_guid = expansion.root(layout_part(base), &Scope::copy(design, base), None, |_, axis| hug[axis])?;
+    let root_guid = expansion.root(layout_part(base), &Scope::copy(design, base), None)?;
+    as_root(&mut expansion.layers[0].node, |_, axis| hug[axis]);
 
     let tree = LayoutTree::new(root_guid, |g| expansion.get(g));
     let edit = LayoutEdit::Resize {

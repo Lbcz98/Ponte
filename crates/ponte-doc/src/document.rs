@@ -11,7 +11,7 @@ use crate::derive::{self, Outline, ScaledBlobs};
 use crate::edit::{filled_axes, plan, Change, Prop};
 use crate::file::{NodePatch, Source};
 use crate::flow::FlowSiblings;
-use crate::instance::{self, Design, Followed, SharedChanges};
+use crate::instance::{self, CopyLayouts, Design, Followed};
 
 pub const MAX_UNDO_STEPS: usize = 500;
 
@@ -46,6 +46,9 @@ pub struct Document {
     component_edits: Vec<Guid>,
     /// The instances that may show each component. Edits never change them.
     shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
+    copy_layouts: CopyLayouts,
+    /// Instances on the page that a running [`Document::edit_live`] still has to refresh.
+    deferred: HashSet<Guid>,
     /// Saved edits for layers that the current `.fig` does not have.
     pub(crate) orphans: BTreeMap<Guid, NodePatch>,
     pub(crate) source: Option<Source>,
@@ -84,6 +87,8 @@ impl Document {
             base: HashMap::new(),
             component_edits: Vec::new(),
             shown_by: OnceLock::new(),
+            copy_layouts: CopyLayouts::default(),
+            deferred: HashSet::new(),
             orphans: BTreeMap::new(),
             source: None,
             path: None,
@@ -117,8 +122,12 @@ impl Document {
     pub fn edit_live(&mut self, edit: &Edit) -> Result<bool> {
         let kind = std::mem::discriminant(edit);
         let same = self.gesture.filter(|g| g.guid == edit.guid() && g.kind == kind);
-        if same.is_some_and(|g| g.has_step) {
-            self.discard_last_step();
+        if same.is_some_and(|g| g.has_step)
+            && let Some(mut step) = self.undo.pop_back()
+        {
+            self.swap_values(&mut step, true);
+            let changed = step.changes.iter().map(|c| c.guid).collect();
+            self.refresh_or_defer(changed, true);
         }
         // The previous edit of the gesture is gone, even if this one fails.
         let mut gesture = Gesture {
@@ -127,7 +136,13 @@ impl Document {
             has_step: false,
         };
         self.gesture = Some(gesture);
-        gesture.has_step = self.perform(edit)?;
+        let performed = self.perform(edit);
+        // Usually none, because the new edit reaches the same copies as the one it replaces.
+        let left = std::mem::take(&mut self.deferred);
+        if !left.is_empty() {
+            self.refresh_layers(left.into_iter().collect());
+        }
+        gesture.has_step = performed?;
         self.gesture = Some(gesture);
         Ok(gesture.has_step)
     }
@@ -321,7 +336,7 @@ impl Document {
         let root = self.top_layer(guid);
         let mut result = Default::default();
         let mut outdated = None;
-        let mut shared = SharedChanges::default();
+        self.copy_layouts.design_changed();
         for _ in 0..MAX_LAYOUT_PASSES {
             let tree = LayoutTree::new(root, |g| self.fig.get_node(g));
             result = reflow(&tree, LayoutMode::FigmaExact, &edits, self.measurer.as_mut());
@@ -330,7 +345,7 @@ impl Document {
             let mut settled = true;
             for change in &result.changes {
                 let size = [change.width, change.height];
-                let Some(wanted) = self.instance_size(&change.guid, size, &mut outdated, &mut shared) else {
+                let Some(wanted) = self.instance_size(&change.guid, size, &mut outdated) else {
                     continue;
                 };
                 if (0..2).all(|a| (wanted[a] - size[a]).abs() <= EPSILON) {
@@ -399,12 +414,7 @@ impl Document {
 
     /// The original of an instance, brought up to date with the edits to its component. `outdated`
     /// are the instances that such edits reach.
-    fn instance_base(
-        &mut self,
-        guid: &Guid,
-        outdated: &HashSet<Guid>,
-        shared: &mut SharedChanges,
-    ) -> Option<Followed> {
+    fn instance_base(&mut self, guid: &Guid, outdated: &HashSet<Guid>) -> Option<Followed> {
         let inst = self.base.get(guid).or_else(|| self.fig.get_node(guid))?;
         if !outdated.contains(guid) {
             return Some(Followed { inst: inst.clone(), outlines: Vec::new() });
@@ -412,7 +422,7 @@ impl Document {
         let old = Design { fig: &self.fig, originals: Some(&self.base) };
         let filled = filled_axes(&self.fig, inst);
         let designs = [old, Design::now(&self.fig)];
-        Some(instance::follow_component(designs, inst, filled, shared, self.measurer.as_mut()))
+        Some(instance::follow_component(designs, inst, filled, &mut self.copy_layouts, self.measurer.as_mut()))
     }
 
     /// Instances whose content the edits of components change.
@@ -477,7 +487,6 @@ impl Document {
         guid: &Guid,
         size: [f32; 2],
         outdated: &mut Option<HashSet<Guid>>,
-        shared: &mut SharedChanges,
     ) -> Option<[f32; 2]> {
         let node = self.fig.get_node(guid)?;
         if node.node_type != "INSTANCE" || same_size([node.width, node.height], size) {
@@ -485,7 +494,7 @@ impl Document {
         }
         let hug = self.hugged_axes(node)?;
         let outdated = outdated.get_or_insert_with(|| self.outdated_copies());
-        let base = self.instance_base(guid, outdated, shared)?.inst;
+        let base = self.instance_base(guid, outdated)?.inst;
         self.settled_size(&base, size, hug)
     }
 
@@ -508,6 +517,11 @@ impl Document {
     }
 
     fn swap(&mut self, step: &mut Step, reverse: bool) {
+        self.swap_values(step, reverse);
+        self.refresh(step);
+    }
+
+    fn swap_values(&mut self, step: &mut Step, reverse: bool) {
         if reverse {
             for change in step.changes.iter_mut().rev() {
                 self.swap_one(change);
@@ -517,7 +531,6 @@ impl Document {
                 self.swap_one(change);
             }
         }
-        self.refresh(step);
     }
 
     fn swap_one(&mut self, change: &mut Change) {
@@ -559,6 +572,12 @@ impl Document {
     /// Bring everything that follows from the edited properties up to date. Returns the instances
     /// that need another size to hug their content, with that size.
     pub(crate) fn refresh_layers(&mut self, guids: BTreeSet<Guid>) -> Vec<(Guid, [f32; 2])> {
+        self.refresh_or_defer(guids, false)
+    }
+
+    /// With `defer`, instances outside of components wait in `deferred`. No edit reads what is
+    /// refreshed in them, and the next one of a gesture mostly refreshes them anyway.
+    fn refresh_or_defer(&mut self, guids: BTreeSet<Guid>, defer: bool) -> Vec<(Guid, [f32; 2])> {
         let roots: BTreeSet<Guid> = guids.iter().map(|g| self.top_layer(*g)).collect();
         for root in &roots {
             self.fig.refresh_abs_bounds(root);
@@ -576,14 +595,20 @@ impl Document {
         } else {
             self.outdated_copies()
         };
-        let mut shared = SharedChanges::default();
+        self.copy_layouts.design_changed();
         let mut unsettled = Vec::new();
         for guid in guids.into_iter().filter(|g| !known.contains(g)).chain(copies) {
-            if self.is_instance(&guid) {
-                self.refresh_outlines(guid);
-                let size = self.refresh_instance(guid, &outdated, &mut shared);
-                unsettled.extend(size.map(|s| (guid, s)));
+            if !self.is_instance(&guid) {
+                continue;
             }
+            if defer && self.component_around(guid).is_none() {
+                self.deferred.insert(guid);
+                continue;
+            }
+            self.deferred.remove(&guid);
+            self.refresh_outlines(guid);
+            let size = self.refresh_instance(guid, &outdated);
+            unsettled.extend(size.map(|s| (guid, s)));
         }
         unsettled
     }
@@ -632,14 +657,9 @@ impl Document {
 
     /// Bring the content of an instance up to date with its component and its current size. Returns
     /// the size it needs, if an edit of the component gave it another one to hug its content.
-    fn refresh_instance(
-        &mut self,
-        guid: Guid,
-        outdated: &HashSet<Guid>,
-        shared: &mut SharedChanges,
-    ) -> Option<[f32; 2]> {
+    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>) -> Option<[f32; 2]> {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
-        let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated, shared)?;
+        let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated)?;
         self.node_mut(guid);
         for o in outlines {
             let owner = owner(guid, &o.path);
@@ -649,7 +669,9 @@ impl Document {
         }
         let node = &self.fig.nodes[idx];
         let size = [node.width, node.height];
-        let mut fitted = base.clone();
+        let hug = self.hugged_axes(node).filter(|_| outdated.contains(&guid));
+        let wanted = hug.and_then(|hug| self.settled_size(&base, size, hug));
+        let node = &self.fig.nodes[idx];
         if !derive::same_size(&base, node)
             && let Some(fit) =
                 instance::fit(&self.fig, &base, size, [false, false], self.measurer.as_mut())
@@ -665,7 +687,7 @@ impl Document {
                 };
                 let fill = resolve(&layer.before.fill_geometry);
                 let stroke = resolve(&layer.before.stroke_geometry);
-                instance::write_override(&mut fitted, &layer.path, |o| {
+                instance::write_override(&mut base, &layer.path, |o| {
                     o.transform = Some(layer.transform);
                     o.width = Some(layer.width);
                     o.height = Some(layer.height);
@@ -673,18 +695,13 @@ impl Document {
                         o.derived_glyphs = Some(glyphs.clone());
                     }
                 });
-                write_outline(&mut fitted, &layer.path, fill, stroke);
+                write_outline(&mut base, &layer.path, fill, stroke);
             }
         }
         let node = &mut self.fig.nodes[idx];
-        node.symbol_overrides = fitted.symbol_overrides;
-        node.derived_symbol_data = fitted.derived_symbol_data;
-
-        if !outdated.contains(&guid) {
-            return None;
-        }
-        let hug = self.hugged_axes(&self.fig.nodes[idx])?;
-        self.settled_size(&base, size, hug).filter(|wanted| !same_size(*wanted, size))
+        node.symbol_overrides = base.symbol_overrides;
+        node.derived_symbol_data = base.derived_symbol_data;
+        wanted.filter(|wanted| !same_size(*wanted, size))
     }
 }
 
