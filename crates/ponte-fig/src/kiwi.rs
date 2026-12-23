@@ -3,7 +3,7 @@ use std::io::Read;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use ponte_core::{
-    AutoLayout, AutoLayoutDirection, Color, ColorStop, ComponentPropAssignment, ComponentPropField,
+    AutoLayout, AutoLayoutDirection, BooleanOperation, Color, ColorStop, ComponentPropAssignment, ComponentPropField,
     ComponentPropRef, ComponentPropVal, CornerRadii, DesignNode, Effect, GeometryRef, GlyphRun,
     Guid, LayoutConstraint, MaskType, Matrix2D, Paint, PonteError, Result, SymbolOverride, TextStyle, VectorNetworkRef,
 };
@@ -2184,6 +2184,17 @@ fn decode_node_change(
                     "LUMINANCE" => MaskType::Luminance,
                     _ => MaskType::Alpha,
                 };
+            }
+            "booleanOperation" if field.type_id >= 0 => {
+                let value = r.read_varuint()?;
+                node.boolean_operation =
+                    match schema.enum_name(field.type_id as usize, value).as_str() {
+                        "UNION" => Some(BooleanOperation::Union),
+                        "SUBTRACT" => Some(BooleanOperation::Subtract),
+                        "INTERSECT" => Some(BooleanOperation::Intersect),
+                        "XOR" => Some(BooleanOperation::Exclude),
+                        _ => None,
+                    };
             }
             "fillPaints" if field.is_array && field.type_id >= 0 => {
                 let n = r.read_varuint()? as usize;

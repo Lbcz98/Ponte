@@ -12,11 +12,11 @@ use ponte_code::{
     NodeCodeSnippets,
 };
 use ponte_core::{
-    AutoLayoutDirection, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
+    AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
     Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
 };
 use ponte_doc::{Document, Edit, FlowSiblings};
-use ponte_fig::{export_node_svg, FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
+use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
     render_node_picture, Camera2D,
@@ -1518,7 +1518,7 @@ impl PonteApp {
         // Exports
         ui.horizontal(|ui| {
             if ui.button("Export SVG").clicked() {
-                match export_node_svg(&self.doc, &node.guid) {
+                match ponte_render::export_svg(&self.doc, &node.guid) {
                     Ok(svg) => {
                         let out = export_path(node.guid, "svg");
                         match safe_write_export(&out, svg.as_bytes()) {
@@ -1702,7 +1702,7 @@ impl PonteApp {
             let result = self.doc.edit_live(&edit);
             self.edited(result, None);
         }
-        if is_typing {
+        if is_typing && !released {
             self.before_typing = Some(before);
         }
         if is_cancelled {
@@ -1717,6 +1717,19 @@ impl PonteApp {
         if !is_page && ui.checkbox(&mut visible, "Visible").changed() {
             let result = self.doc.edit(&Edit::Visible { guid, visible });
             self.edited(result, Some("Updated visibility"));
+        }
+
+        if node.is_boolean() {
+            ui.horizontal(|ui| {
+                ui.label("Shape");
+                for operation in BooleanOperation::ALL {
+                    let is_set = node.boolean_operation == Some(operation);
+                    if ui.selectable_label(is_set, operation.label()).clicked() && !is_set {
+                        let result = self.doc.edit(&Edit::Boolean { guid, operation });
+                        self.edited(result, Some("Updated shape"));
+                    }
+                }
+            });
         }
 
         if node.node_type == "TEXT" {
@@ -1926,6 +1939,7 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "SYMBOL" => "[C]",
         "TEXT" => "[T]",
         "VECTOR" => "[V]",
+        "BOOLEAN_OPERATION" => "[B]",
         "ELLIPSE" => "[O]",
         "RECTANGLE" => "[R]",
         "SECTION" => "[S]",
@@ -2097,6 +2111,19 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(screen.app.doc.undo(), Some(FRAME));
         }
+        assert_eq!(now(&screen), old);
+
+        // To the next field and back, without the pointer. What was typed first stays.
+        screen.show(vec![]);
+        screen.type_in("208", "300", Key::Tab);
+        let key = |modifiers| Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+        screen.show(vec![key(egui::Modifiers::SHIFT)]);
+        (0..2).for_each(|_| screen.show(vec![]));
+        ["9", "x"].into_iter().for_each(|letter| screen.show(vec![Event::Text(letter.into())]));
+        assert!(screen.app.before_typing.is_some(), "it is typed into a field");
+        assert_eq!(now(&screen).0, 300.0);
+        screen.show(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(screen.app.doc.undo(), Some(FRAME));
         assert_eq!(now(&screen), old);
 
         // Another layer was selected while the field is used.

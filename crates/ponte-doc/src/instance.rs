@@ -17,6 +17,7 @@ use ponte_fig::{
 };
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
+use crate::boolean::{self, Growth};
 use crate::derive::{self, Outline};
 
 /// Larger expansions are left as Figma stored them.
@@ -47,6 +48,21 @@ impl<'a> Design<'a> {
     fn node(self, guid: &Guid) -> Option<&'a DesignNode> {
         let original = self.originals.get(guid).filter(|_| !self.is_now);
         original.or_else(|| self.fig.get_node(guid))
+    }
+
+    /// Whether edits made the renderer work out `node`, a boolean shape.
+    fn redrawn(self, node: &DesignNode) -> Redrawn {
+        let original = self.originals.get(&node.guid).filter(|_| self.is_now && node.is_boolean());
+        match original {
+            Some(o) if boolean::outline(self.fig, self.originals, o, node) == Outline::Redraw => {
+                if boolean::growth(self.fig, self.originals, o, node) != Growth::Edited {
+                    Redrawn::IfResized
+                } else {
+                    Redrawn::Always
+                }
+            }
+            _ => Redrawn::No,
+        }
     }
 
     /// Auto-layout settings of `inst`, a version of the instance `guid`. The file may store them on
@@ -101,6 +117,15 @@ fn near(a: f32, b: f32) -> bool {
 /// `[x, y, width, height]`
 type Place = [f32; 4];
 
+/// Whether the outline that the file has for a boolean shape no longer fits its operands.
+#[derive(Clone, Copy, PartialEq)]
+enum Redrawn {
+    No,
+    /// The operands only grew with the shape, so it still fits a copy that did not grow.
+    IfResized,
+    Always,
+}
+
 /// A layer inside a copy, in one version of the component.
 struct Side<'a> {
     /// The layer as the component has it.
@@ -109,6 +134,7 @@ struct Side<'a> {
     own_text: Option<&'a String>,
     /// Where it is once it is laid out for the copy.
     place: Place,
+    redrawn: Redrawn,
 }
 
 impl Side<'_> {
@@ -432,7 +458,12 @@ fn follow_layer(
     let stored_stroke = entries.get(inst, |o| o.stroke_geometry.as_ref());
     let fill = stored_fill.unwrap_or(&old.node.fill_geometry);
     let stroke = stored_stroke.unwrap_or(&old.node.stroke_geometry);
-    match derive::outline(&before, &after) {
+    // Its size does not tell that a boolean shape has other operands.
+    let outline = match (new.redrawn, derive::outline(&before, &after)) {
+        (Redrawn::No, outline) | (Redrawn::IfResized, outline @ Outline::Keep) => outline,
+        _ => Outline::Redraw,
+    };
+    match outline {
         Outline::Keep => {
             if stored_fill.is_none() && !same_outline(fill, &new.node.fill_geometry) {
                 entries.set(&mut out.inst, path, |o| &mut o.fill_geometry, Some(fill.clone()));
@@ -594,7 +625,8 @@ impl Template {
                 || a.corner_radii != b.corner_radii
                 || a.derived_glyphs != b.derived_glyphs
                 || a.fill_geometry != b.fill_geometry
-                || a.stroke_geometry != b.stroke_geometry;
+                || a.stroke_geometry != b.stroke_geometry
+                || new.layers[j].redrawn != Redrawn::No;
             Some(Pair { layers: [i, j], is_changed, is_text_changed: a.text != b.text })
         });
         pairs.collect()
@@ -602,9 +634,9 @@ impl Template {
 
     /// One side of a changed layer. `text` is the copy's own.
     fn side<'a>(&'a self, layer: &Changed, i: usize, text: Option<&'a String>) -> Side<'a> {
-        let node = &self.layers[layer.layers[i]].node;
+        let Expanded { node, redrawn, .. } = &self.layers[layer.layers[i]];
         let own_text = text.filter(|t| node.text.as_ref() != Some(*t));
-        Side { node, own_text, place: layer.places[i] }
+        Side { node, own_text, place: layer.places[i], redrawn: *redrawn }
     }
 
     /// Lay the component out for `size`, with what the copy `inst` sets. Sizes and positions that
@@ -796,6 +828,7 @@ struct Expanded {
     path: Vec<Guid>,
     /// Its size as an instance inside the component stores it, also when something else is shown.
     size: Size,
+    redrawn: Redrawn,
 }
 
 struct Expansion<'a> {
@@ -828,7 +861,7 @@ impl<'a> Expansion<'a> {
     /// Make room for a layer, before those inside it.
     fn reserve(&mut self, path: Vec<Guid>) -> Guid {
         let guid = Guid::new(u32::MAX, self.layers.len() as u32);
-        self.layers.push(Expanded { node: DesignNode::empty(guid, "NONE"), path, size: [0.0; 2] });
+        self.layers.push(Expanded { node: DesignNode::empty(guid, "NONE"), path, size: [0.0; 2], redrawn: Redrawn::No });
         guid
     }
 
@@ -966,7 +999,9 @@ impl<'a> Expansion<'a> {
             node.stroke_geometry = drawn.stroke_geometry.to_vec();
             node.overridden_symbol_id = eff.overridden_symbol_id;
 
-            self.layers[guid.local_id as usize].size = [drawn.width, drawn.height];
+            let layer = &mut self.layers[guid.local_id as usize];
+            layer.size = [drawn.width, drawn.height];
+            layer.redrawn = design.redrawn(child);
             if let (Some(component), Some(own)) = (component, &own) {
                 let shown = |e: &EffectiveProps<'_>| e.overridden_symbol_id.or(child.symbol_id);
                 let swapped_to = shown(&eff).filter(|s| child.node_type == "INSTANCE" && shown(own) != Some(*s));
