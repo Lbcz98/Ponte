@@ -34,8 +34,9 @@ enum Request {
 pub(crate) enum Event {
     /// The stories, at first and whenever the code changed. What was known before is out of date.
     Stories(Vec<Story>),
-    /// Storybook shows nothing until these are put right. Then [`Event::Stories`] follows.
-    Mistake(Vec<BrokenStory>),
+    /// What is wrong with a file of stories, and which these are. Storybook shows nothing until it is
+    /// put right. Then [`Event::Stories`] follows.
+    Mistake(String, Vec<BrokenStory>),
     /// What is known of the stories that were asked for. More may follow, if some are slow.
     Details(Details),
     Picture(Shot, std::result::Result<Picture, String>),
@@ -178,9 +179,9 @@ fn work(
                 }
                 // Without an answer, the stories say themselves what is wrong.
                 match storybook.read_stories(&mut browser) {
-                    Ok(List::Mistake(stories)) => {
+                    Ok(List::Mistake(why, stories)) => {
                         ask_again = Some(Instant::now() + ASK_AGAIN);
-                        tell(Event::Mistake(stories));
+                        tell(Event::Mistake(why, stories));
                     }
                     Ok(List::New) | Err(_) => {
                         ask_again = None;

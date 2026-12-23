@@ -501,9 +501,15 @@ fn a_page_follows_a_running_storybook() {
     let mistake = |file: &str| format!("Unable to index files:\n- ./src/{file}.stories.tsx:\n  SyntaxError: oops (2:7)\n    at Parser");
     fs::write(folder.join("index.json"), mistake("Icon")).unwrap();
     tell(r#"{"type":"update","updates":[]}"#);
+    shown.until("a mistake elsewhere", |s| s.page.paused().is_some());
+    assert_eq!(shown.page.paused(), Some("./src/Icon.stories.tsx: SyntaxError: oops (2:7)"));
+    // Nothing else can be shown meanwhile, so it is not asked for.
+    let args = Map::from_iter([("title".to_string(), json!("Later"))]);
+    shown.page.change(Guid::new(1, 33), Some(("components-button--default".into(), args)));
     let quiet = Instant::now() + Duration::from_millis(3000);
-    shown.until("a mistake elsewhere", |s| {
+    shown.until("quiet", |s| {
         assert_eq!((s.state(31), s.height(31)), (CopyState::Live, Some(120.0)));
+        assert_eq!(s.state(33), CopyState::Loading);
         Instant::now() > quiet
     });
     fs::write(folder.join("index.json"), mistake("Button")).unwrap();
@@ -518,8 +524,9 @@ fn a_page_follows_a_running_storybook() {
     fs::write(folder.join("index.json"), index).unwrap();
     shown.until("put right", |s| {
         assert!(s.height(31).is_some(), "{:?}", s.state(31));
-        s.state(31) == CopyState::Live && s.height(31) == Some(144.0)
+        s.state(31) == CopyState::Live && s.height(31) == Some(144.0) && s.state(33) == CopyState::Live
     });
+    assert_eq!(shown.page.paused(), None);
     drop(shown);
     fs::remove_dir_all(&folder).unwrap();
 }
