@@ -54,12 +54,18 @@ pub struct Plugins {
     said: String,
     proposal: Option<Proposal>,
     message: Option<(Color32, String)>,
+    /// The design right after the plugin's edits were made.
+    applied: Option<(u64, u64)>,
 }
 
 impl Plugins {
     /// Returns the edits that the user wants to make.
     pub fn window(&mut self, ctx: &egui::Context, mut shown: Shown<'_>) -> Option<Vec<Edit>> {
         self.finish_job(&mut shown);
+        // What the message says about Undo is only true until the next edit.
+        if self.applied.is_some_and(|edits| edits != shown.edits) {
+            (self.applied, self.message) = (None, None);
+        }
         let (mut is_open, mut wanted) = (self.is_open, None);
         egui::Window::new("Plugins")
             .open(&mut is_open)
@@ -145,17 +151,18 @@ impl Plugins {
         self.proposal.take().map(|proposal| proposal.edits)
     }
 
-    /// How the edits from [`Plugins::window`] went.
-    pub fn applied(&mut self, result: &Result<bool>) {
+    /// How the edits from [`Plugins::window`] went, and [`Shown::edits`] after them.
+    pub fn applied(&mut self, error: Option<String>, edits: (u64, u64)) {
         self.said.clear();
-        self.message = Some(match result {
-            Ok(_) => (GREEN, "Applied. One Undo takes all of it back.".into()),
-            Err(e) => (RED, format!("Nothing was changed: {}", printable(&e.to_string()))),
+        self.applied = error.is_none().then_some(edits);
+        self.message = Some(match error {
+            None => (GREEN, "Applied. One Undo takes all of it back.".into()),
+            Some(e) => (RED, format!("Nothing was changed: {}", printable(&e))),
         });
     }
 
     fn forget(&mut self) {
-        (self.proposal, self.message) = (None, None);
+        (self.proposal, self.message, self.applied) = (None, None, None);
         self.said.clear();
     }
 
@@ -284,7 +291,6 @@ fn part(text: &str, changed: usize) -> String {
     format!("{}{shown}{}", if start > 0 { "…" } else { "" }, if is_cut { "…" } else { "" })
 }
 
-
 /// Names and texts are often long, and one of a plugin can be anything.
 fn shorten(text: &str) -> String {
     let start: String = text.chars().take(MAX_SHOWN_CHARS + 1).collect();
@@ -342,8 +348,8 @@ mod tests {
             });
             if let Some(edits) = wanted {
                 let result = self.doc.edit_all(&edits);
-                self.plugins.applied(&result);
                 self.edits += 1;
+                self.plugins.applied(result.err().map(|e| e.to_string()), (self.edits, 0));
             }
         }
 
@@ -392,8 +398,12 @@ mod tests {
         assert_eq!((demo.text(3), demo.doc.can_undo()), ("One", false));
         demo.click("Apply 2 changes");
         assert_eq!((demo.text(3), demo.text(4)), ("First", "Second"));
+        demo.show(vec![]);
         assert!(demo.hand.has("Applied.") && !demo.hand.has("Apply 2"));
         demo.doc.undo();
+        demo.edits += 1;
+        demo.show(vec![]);
+        assert!(!demo.hand.has("Applied."));
         assert_eq!((demo.text(3), demo.text(4), demo.doc.can_undo()), ("One", "Two", false));
     }
 

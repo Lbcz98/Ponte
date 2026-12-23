@@ -389,8 +389,13 @@ impl PonteApp {
         self.dirty = true;
     }
 
+    /// Changes with every edit, also with Undo and when the document is replaced.
+    fn edits_made(&self) -> (u64, u64) {
+        (self.history_gen, self.doc.times_replaced())
+    }
+
     fn show_plugins(&mut self, ctx: &egui::Context) {
-        let edits = (self.history_gen, self.doc.times_replaced());
+        let edits = self.edits_made();
         let shown = plugin::Shown {
             doc: &mut self.doc,
             ws: &self.ws,
@@ -400,8 +405,9 @@ impl PonteApp {
         };
         if let Some(edits) = self.plugins.window(ctx, shown) {
             let result = self.doc.edit_all(&edits);
-            self.plugins.applied(&result);
+            let error = result.as_ref().err().map(|e| e.to_string());
             self.edited(result, Some("Applied the plugin"));
+            self.plugins.applied(error, self.edits_made());
             self.reload_edit_buffers();
         }
     }
@@ -1985,7 +1991,7 @@ impl eframe::App for PonteApp {
         let shown = send::Shown {
             doc: &self.doc,
             selected: self.selected,
-            edits: (self.history_gen, self.doc.times_replaced()),
+            edits: self.edits_made(),
             links: self.live.links(),
         };
         self.send.window(&ctx, &shown);
