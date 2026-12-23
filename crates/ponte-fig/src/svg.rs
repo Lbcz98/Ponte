@@ -135,12 +135,13 @@ impl SvgWriter<'_> {
         for g in refs {
             if let Entry::Vacant(slot) = self.paths.entry(g.blob_index) {
                 let d = match doc.blobs.get(g.blob_index as usize) {
-                    Some(blob) => match decode_commands_limited(blob, MAX_SVG_BYTES) {
+                    // The renderer reads no outline from an empty blob either.
+                    Some(blob) if !blob.is_empty() => match decode_commands_limited(blob, MAX_SVG_BYTES) {
                         Ok(d) => Some(d),
                         Err(e @ PonteError::LimitExceeded(_)) => return Err(e),
                         Err(_) => None,
                     },
-                    None => None,
+                    _ => None,
                 };
                 slot.insert(d);
             }

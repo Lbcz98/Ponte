@@ -199,6 +199,33 @@ fn many_operands_are_combined() {
     assert!(took.as_secs() < 5, "{took:?}");
 }
 
+/// Separate dots stay separate, so the outline grows with each.
+#[test]
+fn a_grid_of_dots_is_combined() {
+    for (side, operation) in [(14, "UNION"), (30, "UNION"), (30, "XOR"), (30, "SUBTRACT")] {
+        let step = 40.0 / side as f32;
+        let layers = (0..side * side).map(|i| square(3 + i, 2, "ELLIPSE", 0.0, step / 2.0)).collect();
+        let mut doc = design(&format!("boolean-dots-{side}-{operation}"), operation, layers);
+        for (i, node) in doc.nodes.iter_mut().filter(|n| n.node_type == "ELLIPSE").enumerate() {
+            let i = i as u32;
+            node.transform.m02 = (i % side) as f32 * step;
+            node.transform.m12 = (i / side) as f32 * step;
+        }
+        assert_eq!(draw(&doc).1.dropped_vectors, 0, "{side} {operation}");
+    }
+}
+
+/// An outline without any commands is no outline, in pictures and in SVG.
+#[test]
+fn an_outline_without_commands_is_worked_out() {
+    let mut doc = two_squares("boolean-no-commands", "INTERSECT");
+    doc.blobs = vec![Vec::new()];
+    doc.nodes[1].fill_geometry = vec![GeometryRef { blob_index: 0, winding_nonzero: true }];
+    assert_eq!(along_the_diagonal(&doc, &PLACES), "-r--");
+    let svg = export_svg(&doc, &id(2)).unwrap();
+    assert_eq!(svg.matches("<path").count(), 1, "{svg}");
+}
+
 /// A line that goes back and forth `turns` times, across or down.
 fn zigzag(turns: usize, down: bool) -> Vec<u8> {
     let mut blob = Vec::new();

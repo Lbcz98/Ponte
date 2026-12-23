@@ -71,7 +71,7 @@ fn fold(
     if depth >= MAX_NESTING || cache.combined.is_spent() {
         return None;
     }
-    let mut result: Option<Path> = None;
+    let mut paths = Vec::new();
     for child in node.children.iter().filter_map(|c| doc.get_node(c)).filter(|c| c.visible) {
         *operands = operands.checked_sub(1)?;
         let own = operand(doc, child, cache, operands, depth + 1)?;
@@ -83,13 +83,17 @@ fn fold(
         if !own.is_finite() {
             return None;
         }
-        result = Some(match result {
-            None => own,
-            Some(so_far) => apply(&so_far, &own, with, cache)?,
-        });
+        paths.push(own);
     }
     // Without a visible operand there is nothing to see, which is an outline too.
-    Some(result.unwrap_or_else(|| PathBuilder::new().detach()))
+    if paths.is_empty() {
+        return Some(PathBuilder::new().detach());
+    }
+    if with == PathOp::Difference && paths.len() > 1 {
+        let above = in_pairs(paths.split_off(1), PathOp::Union, cache)?;
+        return apply(&paths[0], &above, with, cache);
+    }
+    in_pairs(paths, with, cache)
 }
 
 fn operand(
@@ -122,12 +126,25 @@ fn operand(
 }
 
 fn united(paths: Vec<Path>, cache: &mut GeometryCache) -> Option<Path> {
-    let mut paths = paths.into_iter();
-    let mut whole = paths.next()?;
-    for part in paths {
-        whole = apply(&whole, &part, PathOp::Union, cache)?;
+    // They may have been made for this alone, which took time even if they are not combined.
+    cache.combined.compared += paths.iter().map(Path::count_verbs).sum::<usize>();
+    in_pairs(paths, PathOp::Union, cache)
+}
+
+/// Combine neighbours, then the results, and so on. One after the other, the first ones would be
+/// gone through again for each that follows. `with` must not depend on how operands are grouped.
+fn in_pairs(mut paths: Vec<Path>, with: PathOp, cache: &mut GeometryCache) -> Option<Path> {
+    while paths.len() > 1 {
+        let mut combined = Vec::with_capacity(paths.len().div_ceil(2));
+        for pair in paths.chunks(2) {
+            combined.push(match pair {
+                [a, b] => apply(a, b, with, cache)?,
+                _ => pair[0].clone(),
+            });
+        }
+        paths = combined;
     }
-    Some(whole)
+    paths.pop()
 }
 
 fn apply(a: &Path, b: &Path, with: PathOp, cache: &mut GeometryCache) -> Option<Path> {
