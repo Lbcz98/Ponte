@@ -93,16 +93,21 @@ impl Shaped {
         });
     }
 
-    /// Adds the glyph shapes of part of the paragraph to `out`.
-    pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) {
+    /// Adds the glyph shapes of part of the paragraph to `out`. Returns the number of glyphs without
+    /// one, such as colour emoji.
+    pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) -> usize {
+        let mut missing = 0;
         self.placed(range, |font, ids, points| {
             for (&id, point) in ids.iter().zip(points) {
                 if let Some(path) = font.get_path(id) {
                     let m = Matrix::translate((origin.0 + point.x, origin.1 + point.y));
                     out.push(path.make_transform(&m));
+                } else {
+                    missing += 1;
                 }
             }
         });
+        missing
     }
 }
 
