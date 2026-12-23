@@ -5,7 +5,7 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral};
 use oxc_parser::Parser;
-use ponte_core::{DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
+use ponte_core::{printable, DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
 use super::root_size::{self, RootSizes};
@@ -306,7 +306,7 @@ impl TailwindConfigs {
                 "theme" => {
                     has_theme = true;
                     match unwrap_obj_expr(&p.value) {
-                        Some(theme) => self.read_theme(theme, &mut own),
+                        Some(theme) => self.read_theme(theme, modules, &mut own),
                         None => own.is_unclear = true,
                     }
                 }
@@ -324,7 +324,7 @@ impl TailwindConfigs {
         self.all.push(own);
     }
 
-    fn read_theme(&mut self, theme: &ObjectExpression<'_>, own: &mut TailwindConfig) {
+    fn read_theme(&mut self, theme: &ObjectExpression<'_>, modules: &HashMap<&str, &str>, own: &mut TailwindConfig) {
         for prop in &theme.properties {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 own.is_unclear = true;
@@ -349,7 +349,10 @@ impl TailwindConfigs {
                         };
                         match section {
                             Some(screens) if name == "screens" => self.read_screens(screens),
-                            Some(section) if is_plain_object(&p.value) => add_unread_steps(section, &name, own, 0),
+                            Some(section) if is_plain_object(&p.value) => {
+                                let steps = after_defaults(section, &name, modules).unwrap_or(&section.properties);
+                                add_unread_steps(steps, &name, own, 0);
+                            }
                             _ => {
                                 own.replaced.insert(name);
                             }
@@ -357,9 +360,15 @@ impl TailwindConfigs {
                     }
                 }
                 ("extend", None) => own.is_unclear = true,
-                _ => {
-                    own.replaced.insert(name.clone());
-                    self.replaced.insert(name);
+                (_, section) => {
+                    let steps = section.filter(|_| is_plain_object(&p.value)).and_then(|s| after_defaults(s, &name, modules));
+                    match steps {
+                        Some(steps) => add_unread_steps(steps, &name, own, 0),
+                        None => _ = own.replaced.insert(name.clone()),
+                    }
+                    if own.replaced.iter().any(|what| what.split('.').next() == Some(&name)) {
+                        self.replaced.insert(name);
+                    }
                 }
             }
         }
@@ -456,10 +465,30 @@ fn is_plain_object(expression: &Expression<'_>) -> bool {
     }
 }
 
+/// What a section adds to Tailwind's own steps if it starts with those: `{ ...defaultTheme.spacing, a: … }`.
+fn after_defaults<'a, 'b>(
+    section: &'b ObjectExpression<'a>,
+    name: &str,
+    modules: &HashMap<&str, &str>,
+) -> Option<&'b [ObjectPropertyKind<'a>]> {
+    // The others are functions since Tailwind 3 or before, such as `width`: spreading one adds nothing.
+    const WITH_STEPS: [&str; 8] =
+        ["spacing", "borderRadius", "borderWidth", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "opacity"];
+    let (ObjectPropertyKind::SpreadProperty(first), rest) = section.properties.split_first()? else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(from) = &first.argument else {
+        return None;
+    };
+    let module = module_name(&from.object, modules)?;
+    let is_same = from.property.name == name && module.trim_end_matches(".js") == "tailwindcss/defaultTheme";
+    (is_same && WITH_STEPS.contains(&name)).then_some(rest)
+}
+
 /// Adds the steps of a section whose values are not written there. They may take the place of
 /// Tailwind's own.
-fn add_unread_steps(section: &ObjectExpression<'_>, path: &str, own: &mut TailwindConfig, depth: usize) {
-    for prop in &section.properties {
+fn add_unread_steps(section: &[ObjectPropertyKind<'_>], path: &str, own: &mut TailwindConfig, depth: usize) {
+    for prop in section {
         let name = match prop {
             ObjectPropertyKind::ObjectProperty(p) => key_name(&p.key).map(|name| (name, &p.value)),
             _ => None,
@@ -474,7 +503,7 @@ fn add_unread_steps(section: &ObjectExpression<'_>, path: &str, own: &mut Tailwi
             Expression::ArrayExpression(list) if list.elements.first().and_then(|e| e.as_expression()).is_some_and(is_written) => {}
             value if is_written(value) => {}
             value => match unwrap_obj_expr(value).filter(|_| is_plain_object(value)) {
-                Some(inner) => add_unread_steps(inner, &path, own, depth + 1),
+                Some(inner) => add_unread_steps(&inner.properties, &path, own, depth + 1),
                 None => {
                     own.replaced.insert(path);
                 }
@@ -538,7 +567,7 @@ fn parse_tailwind_src(
         extract_tailwind(src, path, root, workspace, configs);
     });
     if parsed.is_none() {
-        eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
+        eprintln!("ponte: skipped {}: too large or too deeply nested", printable(&path.to_string_lossy()));
     }
 }
 
@@ -1069,6 +1098,44 @@ export default config;
         // The project replaced the steps for padding.
         assert_eq!(class("px", 16.0), "px-card");
         assert_eq!(class("p", 8.0), "p-[0.5rem]");
+    }
+
+    #[test]
+    fn a_section_that_starts_with_the_default_theme_keeps_its_steps() {
+        let classes = |config: String| {
+            let ws = repo("defaults", &[("tailwind.config.js", &config)]);
+            let replaced = ws.platform.tailwind.as_ref().unwrap().configs[0].replaced.iter().cloned().collect::<Vec<_>>();
+            ([40.0, 13.0, 16.0].map(|px| crate::tailwind::tw_space("h", px, &ws)), replaced.join(" "))
+        };
+        let of = |head: &str, theme: &str| classes(format!("{head}; module.exports = {{ theme: {{ {theme} }} }}"));
+        let by_name = "const other = require('./other'); const defaultTheme = require('tailwindcss/defaultTheme')";
+        let is_kept = |found: ([String; 3], String)| assert_eq!(found, (["h-10", "h-gutter", "h-4"].map(String::from), String::new()));
+        is_kept(of(by_name, "spacing: { ...defaultTheme.spacing, gutter: '13px' }"));
+        is_kept(of("import d from 'tailwindcss/defaultTheme.js'", "spacing: { ...d.spacing, gutter: '13px' }"));
+        is_kept(of("", "spacing: { ...require('tailwindcss/defaultTheme').spacing, gutter: '13px' }"));
+        is_kept(of(by_name, "extend: { spacing: { ...defaultTheme.spacing, gutter: '13px' } }"));
+
+        // A step that the project sets itself has another value.
+        let (found, _) = of(by_name, "spacing: { ...defaultTheme.spacing, 4: '13px' }");
+        assert_eq!(found, ["h-10", "h-4", "h-[16px]"]);
+        let (found, _) = of("", "extend: { height: { 4: '13px' } }");
+        assert_eq!(found, ["h-10", "h-4", "h-[16px]"]);
+        for (theme, replaced) in [
+            ("spacing: { gutter: '13px' }", "spacing"),
+            ("extend: { spacing: other }, spacing: { gutter: '13px' }", "spacing"),
+            ("spacing: { ...other.spacing, gutter: '13px' }", "spacing"),
+            ("spacing: { ...defaultTheme.other, gutter: '13px' }", "spacing"),
+            // What comes later counts, and here that is not known.
+            ("spacing: { ...defaultTheme.spacing, ...other, gutter: '13px' }", "spacing"),
+            ("spacing: { ...defaultTheme.spacing, 10: other, gutter: '13px' }", "spacing.10"),
+            ("spacing: { 10: '1px', ...defaultTheme.spacing, gutter: '13px' }", "spacing"),
+            ("spacing: only({ ...defaultTheme.spacing, gutter: '13px' })", "spacing"),
+            // This one is a function in Tailwind 3, so it has no steps to spread.
+            ("height: { ...defaultTheme.height, gutter: '13px' }", "height"),
+        ] {
+            let found = of(by_name, theme);
+            assert_eq!(found, (["h-[40px]", "h-gutter", "h-[16px]"].map(String::from), replaced.to_string()), "{theme}");
+        }
     }
 
     #[test]

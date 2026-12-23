@@ -442,6 +442,30 @@ fn only_a_story_itself_counts_as_broken() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn components_are_not_reported_without_sizes_when_the_browser_ends() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-no-sizes");
+    // Its props load at once, but it never gets ready for a picture.
+    replace(&folder.join("preview.js"), "phase = \"finished\"", "phase = \"loading\"");
+    let mut browser = Browser::launch(&launch).unwrap();
+    let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+    let ids = ["components-button--default", "components-icon--default"].map(String::from);
+    assert_eq!(storybook.details(&mut browser, &ids).unwrap().0.len(), 2);
+
+    let stopper = browser.stopper();
+    let end = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        stopper.stop();
+    });
+    let doc = design("live-no-sizes");
+    let mut ws = DesignSystemWorkspace::new();
+    let result = link_report(&doc, &copies(&doc), &storybook, &mut browser, &mut ws);
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("the browser was closed")), "{result:?}");
+    end.join().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Serves a folder like a development server, which tells its pages about saved files.
 fn development_server(folder: PathBuf) -> (String, Arc<Mutex<Vec<TcpStream>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

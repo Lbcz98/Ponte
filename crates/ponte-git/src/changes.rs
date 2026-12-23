@@ -52,9 +52,10 @@ impl Checkpoints {
         // undone, too.
         let (checkpoint, _) = self.save(&new, &format!("{WROTE}{message}\n\n{BEFORE}{}", before.id), true)?;
         let mut written = 0;
-        let result = texts.iter().zip(&new).try_for_each(|(text, (_, new))| {
+        let result = texts.iter().zip(old.iter().zip(&new)).try_for_each(|(text, ((_, old), (_, new)))| {
             self.as_read(text)?;
-            new.iter().try_for_each(|new| files::write(&self.root.join(text.path), new))?;
+            files::replace(&self.root.join(text.path), old.as_ref(), new.as_ref())
+                .map_err(|e| PonteError::Git(format!("{}: {e}", text.path)))?;
             written += 1;
             Ok(())
         });
@@ -77,10 +78,8 @@ impl Checkpoints {
     fn put_back<'a>(&self, old: &'a [File], new: &State) -> Vec<&'a str> {
         let mut left = Vec::new();
         for ((path, old), (_, new)) in old.iter().zip(new) {
-            let full = self.root.join(path);
             // Someone else's work in the meantime stays.
-            let is_ours = files::read(&full).is_ok_and(|now| now == *new);
-            if !is_ours || old.iter().any(|old| files::write(&full, old).is_err()) {
+            if files::replace(&self.root.join(path), new.as_ref(), old.as_ref()).is_err() {
                 left.push(path.as_str());
             }
         }
@@ -283,6 +282,7 @@ mod tests {
         assert_eq!(checkpoints.put_back(&state("old"), &state("new")), ["a.css"]);
         assert_eq!(read(), "someone");
         assert!(checkpoints.restore_from(&id, state("old"), state("new")).is_err());
+        assert!(checkpoints.restore_from(&id, state("old"), state("old")).is_err());
         assert_eq!(read(), "someone");
         assert!(checkpoints.put_back(&state("old"), &state("someone")).is_empty());
         assert_eq!(read(), "old");

@@ -420,6 +420,22 @@ impl Storybook {
         })
     }
 
+    /// A picture, or why the story has none. Fails only when the browser has ended, because then
+    /// nothing is known about the story.
+    pub fn picture_or_reason(
+        &self,
+        browser: &mut Browser,
+        id: &str,
+        args: &Map<String, Value>,
+        options: &PictureOptions,
+    ) -> Result<std::result::Result<Picture, String>> {
+        let picture = self.picture(browser, id, args, options);
+        if picture.is_err() {
+            check_runs(browser)?;
+        }
+        Ok(picture.map_err(|e| e.to_string()))
+    }
+
     pub(crate) fn start_picture(&self, browser: &mut Browser, shot: &Shot) -> Result<Loading> {
         self.story(&shot.story)?;
         let page = Page::new(self.open_story(browser, &shot.story, shot.options.window, shot.options.scale)?);

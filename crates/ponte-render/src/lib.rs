@@ -1,4 +1,5 @@
 mod compare;
+mod extent;
 pub mod image_cache;
 mod live;
 mod marks;

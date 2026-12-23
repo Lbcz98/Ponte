@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use skia_safe::shaper::run_handler::{Buffer, RunHandler, RunInfo};
-use skia_safe::{Canvas, Font, GlyphId, Matrix, Paint, Path, Point, Shaper};
+use skia_safe::{Canvas, Font, GlyphId, Matrix, Paint, Path, Point, Rect, Shaper};
 
 #[derive(Debug, Clone, Copy)]
 struct Glyph {
@@ -86,6 +86,17 @@ impl Shaped {
         }
     }
 
+    /// The area that each glyph of part of the paragraph paints in.
+    pub fn glyph_bounds(&self, range: Range<usize>, origin: (f32, f32), mut found: impl FnMut(Rect)) {
+        self.placed(range, |font, ids, points| {
+            let mut bounds = vec![Rect::default(); ids.len()];
+            font.get_bounds(ids, &mut bounds, None);
+            for (glyph, point) in bounds.iter().zip(points) {
+                found(glyph.with_offset((origin.0 + point.x, origin.1 + point.y)));
+            }
+        });
+    }
+
     /// Draws part of the paragraph with its first baseline point at `origin`.
     pub fn draw(&self, canvas: &Canvas, range: Range<usize>, origin: (f32, f32), paint: &Paint) {
         self.placed(range, |font, ids, points| {
@@ -93,16 +104,21 @@ impl Shaped {
         });
     }
 
-    /// Adds the glyph shapes of part of the paragraph to `out`.
-    pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) {
+    /// Adds the glyph shapes of part of the paragraph to `out`. Returns the number of glyphs without
+    /// one, such as colour emoji.
+    pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) -> usize {
+        let mut missing = 0;
         self.placed(range, |font, ids, points| {
             for (&id, point) in ids.iter().zip(points) {
                 if let Some(path) = font.get_path(id) {
                     let m = Matrix::translate((origin.0 + point.x, origin.1 + point.y));
                     out.push(path.make_transform(&m));
+                } else {
+                    missing += 1;
                 }
             }
         });
+        missing
     }
 }
 
