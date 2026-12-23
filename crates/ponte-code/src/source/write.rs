@@ -49,6 +49,9 @@ pub struct Change {
     /// Others in the design system with the same value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub same_value: Vec<String>,
+    /// Why this can be the code of something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<String>,
 }
 
 /// A value of the design, by its layer.
@@ -597,6 +600,7 @@ impl Source {
             is_conditional: hit.set.as_ref().is_some_and(|set| !set.is_sure),
             dark: (!dark.is_empty()).then(|| dark.join(" ")),
             same_value: same,
+            unsure: None,
         });
         rewrite.edits.push(edit);
         Ok(())

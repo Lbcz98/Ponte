@@ -25,6 +25,7 @@ use ponte_render::{
 
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
+use crate::send::{self, SendSettings, SendToCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -122,6 +123,7 @@ pub struct PonteApp {
     /// Another program saved while there are edits that are not saved.
     conflict: bool,
     live: LiveView,
+    send: SendToCode,
 }
 
 /// The shortcut to open a design.
@@ -135,6 +137,7 @@ impl PonteApp {
         lib_idx: LibraryIndex,
         ws: DesignSystemWorkspace,
         live: LiveSettings,
+        send: SendSettings,
         status_msg: Option<String>,
     ) -> Self {
         let live = LiveView::new(live, &ws);
@@ -196,6 +199,7 @@ impl PonteApp {
             open_requested: false,
             conflict: false,
             live,
+            send: SendToCode::new(send),
         }
     }
 
@@ -230,6 +234,11 @@ impl PonteApp {
     /// What another design in this window is to keep.
     pub fn live_settings(&self) -> LiveSettings {
         self.live.settings()
+    }
+
+    /// The same for the source code.
+    pub fn send_settings(&mut self) -> SendSettings {
+        self.send.settings()
     }
 
     /// Follow the code behind the live components.
@@ -845,6 +854,9 @@ impl PonteApp {
                 .clicked()
             {
                 self.save();
+            }
+            if ui.button("Send to code…").on_hover_text("Bring source code in line with the design").clicked() {
+                self.send.is_open = true;
             }
 
             ui.separator();
@@ -1720,7 +1732,7 @@ impl PonteApp {
             let result = self.doc.edit_live(&edit);
             self.edited(result, None);
         }
-        if is_typing {
+        if is_typing && !released {
             self.before_typing = Some(before);
         }
         if is_cancelled {
@@ -1947,6 +1959,14 @@ impl eframe::App for PonteApp {
             render_node_picture(&self.doc, archive, images, glyphs, guid, scale, dpr, margin).ok()
         });
 
+        let shown = send::Shown {
+            doc: &self.doc,
+            selected: self.selected,
+            edits: (self.history_gen, self.doc.times_replaced()),
+            links: self.live.links(),
+        };
+        self.send.window(&ctx, &shown);
+
         if self.dirty {
             ctx.request_repaint();
         }
@@ -2040,7 +2060,8 @@ mod tests {
     use super::*;
     use crate::common::{self, design::{write_fig, Node}};
     use ponte_fig::FigDocument;
-    use egui::{vec2, Event, Rect as EguiRect};
+    use crate::testing::Hand;
+    use egui::Event;
     use ponte_render::SkiaTextMeasurer;
 
     const FRAME: Guid = Guid { session_id: 1, local_id: 2 };
@@ -2048,10 +2069,7 @@ mod tests {
     /// The app without its window, showing a frame.
     struct Screen {
         app: PonteApp,
-        ctx: egui::Context,
-        size: egui::Vec2,
-        /// What the last frame wrote on the screen.
-        texts: Vec<(String, EguiRect)>,
+        hand: Hand,
         panel_width: f32,
     }
 
@@ -2063,37 +2081,20 @@ mod tests {
             std::fs::remove_file(&fig).unwrap();
             let doc = Document::new(doc, Box::new(SkiaTextMeasurer));
             let live = LiveSettings { from: String::new(), links: None, start: false };
-            let app = PonteApp::new(doc, archive, LibraryIndex::new(), DesignSystemWorkspace::new(), live, None);
-            let mut screen =
-                Self { app, ctx: egui::Context::default(), size: vec2(1440.0, 900.0), texts: Vec::new(), panel_width: 300.0 };
+            let app = PonteApp::new(doc, archive, LibraryIndex::new(), DesignSystemWorkspace::new(), live, Default::default(), None);
+            let mut screen = Self { app, hand: Hand::new(1440.0, 900.0), panel_width: 300.0 };
             screen.show(vec![]);
             screen
         }
 
         fn show(&mut self, events: Vec<Event>) {
-            let screen_rect = Some(EguiRect::from_min_size(egui::Pos2::ZERO, self.size));
-            let input = egui::RawInput { events, screen_rect, ..Default::default() };
             let app = &mut self.app;
-            let output = self.ctx.run_ui(input, |ui| {
+            self.hand.frame(events, |ui| {
                 app.bars(ui);
                 let node = app.doc.get_node(&FRAME).unwrap().clone();
                 let panel = egui::Panel::right("panel").resizable(true).default_size(self.panel_width).size_range(240.0..=460.0);
                 self.panel_width = panel.show(ui, |ui| app.edit_panel(ui, &node)).response.rect.width();
             });
-            self.texts.clear();
-            for clipped in &output.shapes {
-                add_texts(&clipped.shape, &mut self.texts);
-            }
-            output.drop_without_applying_deltas();
-        }
-
-        fn find(&self, text: &str) -> EguiRect {
-            let found = self.texts.iter().find(|(t, _)| t.contains(text));
-            found.unwrap_or_else(|| panic!("{text} is not in {:?}", self.texts)).1
-        }
-
-        fn has(&self, text: &str) -> bool {
-            self.texts.iter().any(|(t, _)| t.contains(text))
         }
 
         /// Replaces the text of a field and presses Enter.
@@ -2102,16 +2103,7 @@ mod tests {
         }
 
         fn click(&mut self, text: &str) {
-            let pos = self.find(text).center();
-            let button = |pressed| Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            self.show(vec![Event::PointerMoved(pos)]);
-            self.show(vec![button(true)]);
-            self.show(vec![button(false)]);
+            self.hand.click(text).into_iter().for_each(|events| self.show(events));
         }
 
         /// Letter by letter, and then the last key.
@@ -2129,14 +2121,6 @@ mod tests {
         }
     }
 
-    fn add_texts(shape: &egui::Shape, texts: &mut Vec<(String, EguiRect)>) {
-        match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_texts(s, texts)),
-            egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            _ => {}
-        }
-    }
-
     fn red(node: &DesignNode) -> f32 {
         match node.fills.last() {
             Some(Paint::Solid { color, .. }) => color.r,
@@ -2148,12 +2132,12 @@ mod tests {
     fn the_edit_panel_keeps_its_width() {
         let mut screen = Screen::new("panel-width", Node::new(2, Some(1), "FRAME").grey(0.5));
         for width in [300.0, 240.0] {
-            (screen.panel_width, screen.ctx) = (width, egui::Context::default());
+            (screen.panel_width, screen.hand.ctx) = (width, egui::Context::default());
             for _ in 0..3 {
                 screen.show(vec![]);
                 assert_eq!(screen.panel_width, width);
             }
-            assert!(screen.find("Apply Fill").right() <= screen.size.x);
+            assert!(screen.hand.find("Apply Fill").right() <= screen.hand.size.x);
         }
     }
 
@@ -2165,11 +2149,11 @@ mod tests {
         screen.enter(&old, &old);
         assert!(!screen.app.doc.can_undo(), "the same color is not an edit");
         screen.enter(&old, "zzz");
-        assert!(screen.has("is not a color"));
+        assert!(screen.hand.has("is not a color"));
         assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 0.5);
         screen.enter("zzz", "#ff0000");
         assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 1.0);
-        assert!(!screen.has("is not a color"));
+        assert!(!screen.hand.has("is not a color"));
     }
 
     #[test]
@@ -2190,11 +2174,11 @@ mod tests {
     fn a_text_that_is_not_a_number_is_told_in_the_panel() {
         let mut screen = Screen::new("wrong-number", Node::new(2, Some(1), "FRAME").grey(0.5));
         screen.enter("208", "abc");
-        assert!(screen.has("“abc” is not a number"));
+        assert!(screen.hand.has("“abc” is not a number"));
         assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 208.0);
         screen.enter("208", "300");
         assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 300.0);
-        assert!(!screen.has("is not a number"));
+        assert!(!screen.hand.has("is not a number"));
     }
 
     #[test]
@@ -2210,7 +2194,7 @@ mod tests {
         for (field, text) in [("208", "12,5"), ("208", "30abc"), ("24", "12,5"), ("24", "8abc"), ("1.000", "0,5")] {
             screen.enter(field, text);
             assert_eq!(now(&screen), old, "{text} in {field}");
-            assert!(screen.has("is not a number"), "{text} in {field}: {:?}", screen.texts);
+            assert!(screen.hand.has("is not a number"), "{text} in {field}: {:?}", screen.hand.texts);
             assert!(!screen.app.doc.can_undo(), "{text} in {field}");
             for text in [text, "77"] {
                 screen.type_in(field, text, Key::Escape);
@@ -2229,6 +2213,19 @@ mod tests {
         }
         assert_eq!(now(&screen), old);
 
+        // To the next field and back, without the pointer. What was typed first stays.
+        screen.show(vec![]);
+        screen.type_in("208", "300", Key::Tab);
+        let key = |modifiers| Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+        screen.show(vec![key(egui::Modifiers::SHIFT)]);
+        (0..2).for_each(|_| screen.show(vec![]));
+        ["9", "x"].into_iter().for_each(|letter| screen.show(vec![Event::Text(letter.into())]));
+        assert!(screen.app.before_typing.is_some(), "it is typed into a field");
+        assert_eq!(now(&screen).0, 300.0);
+        screen.show(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(screen.app.doc.undo(), Some(FRAME));
+        assert_eq!(now(&screen), old);
+
         // Another layer was selected while the field is used.
         screen.show(vec![]);
         screen.type_in("208", "50", Key::F1);
@@ -2243,7 +2240,7 @@ mod tests {
         let mut screen = Screen::new("whole-spacing", list);
         for field in ["11", "17", "13"] {
             screen.enter(field, "3,5");
-            assert!(screen.has("is not a number") && !screen.app.doc.can_undo(), "{field}: {:?}", screen.texts);
+            assert!(screen.hand.has("is not a number") && !screen.app.doc.can_undo(), "{field}: {:?}", screen.hand.texts);
         }
         screen.enter("17", "19");
         let node = screen.app.doc.get_node(&FRAME).unwrap();
@@ -2262,7 +2259,7 @@ mod tests {
         screen.app.doc.edit(&Edit::Fills { guid: FRAME, fills: vec![old] }).unwrap();
         // The section starts open for a layer that has a shader.
         screen.app.edit_node_guid = None;
-        screen.ctx = egui::Context::default();
+        screen.hand.ctx = egui::Context::default();
         screen.show(vec![]);
         screen.show(vec![]);
 
@@ -2275,13 +2272,13 @@ mod tests {
         screen.type_in(&half, &white.replace("(1)", "(q)"), Key::F1);
         screen.click("Apply Shader");
         screen.show(vec![]);
-        assert!(screen.has("no definition in scope for identifier: `q`"), "{:?}", screen.texts);
+        assert!(screen.hand.has("no definition in scope for identifier: `q`"), "{:?}", screen.hand.texts);
         assert_eq!(shader(&screen).unwrap(), half);
 
         screen.click("Undo");
         assert_eq!(shader(&screen).unwrap(), white);
         screen.show(vec![]);
-        assert!(!screen.has("no definition"));
+        assert!(!screen.hand.has("no definition"));
         screen.type_in(white, "", Key::Backspace);
         screen.click("Apply Shader");
         assert_eq!(shader(&screen), None);
@@ -2292,13 +2289,13 @@ mod tests {
         let mut screen = Screen::new("messages", Node::new(2, Some(1), "FRAME").grey(0.5));
         let long = format!("Save failed: {}", "a long reason ".repeat(30));
         for (width, message) in [(1440.0, "Saved the design"), (1440.0, &long), (960.0, &long)] {
-            screen.size.x = width;
+            screen.hand.size.x = width;
             screen.app.status_msg = Some(message.into());
             screen.show(vec![]);
             screen.show(vec![]);
-            let shown = screen.find(message);
+            let shown = screen.hand.find(message);
             assert!(shown.width() > 80.0 && shown.max.x <= width, "{shown:?}");
-            let others = screen.texts.iter().filter(|(text, _)| text != message);
+            let others = screen.hand.texts.iter().filter(|(text, _)| text != message);
             for (text, rect) in others {
                 assert!(!rect.intersects(shown), "{text} at {rect:?} and the message at {shown:?}");
             }

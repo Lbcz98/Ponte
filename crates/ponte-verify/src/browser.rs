@@ -88,6 +88,20 @@ pub(crate) fn failed(what: impl Into<String>) -> PonteError {
     PonteError::Browser(what.into())
 }
 
+/// Why nothing came from the browser, or could not be sent to it.
+fn unanswered(method: &str, error: &tungstenite::Error) -> PonteError {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match error {
+        // What the system says of a timeout, such as "Resource temporarily unavailable", does not tell.
+        tungstenite::Error::Io(e) if matches!(e.kind(), WouldBlock | TimedOut) => took_too_long(method),
+        _ => failed(format!("{method}: {error}")),
+    }
+}
+
+fn took_too_long(method: &str) -> PonteError {
+    failed(format!("{method}: the browser took too long, more than {} seconds", CALL_TIMEOUT.as_secs()))
+}
+
 /// The browser named in `PONTE_CHROME`, or an installed Chrome, Chromium, Edge or Brave.
 pub fn find_browser() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PONTE_CHROME").filter(|p| !p.is_empty()) {
@@ -208,14 +222,14 @@ impl Browser {
         let id = self.send(session, method, params)?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         while Instant::now() < deadline {
-            let message = self.socket.read().map_err(|e| failed(format!("{method}: {e}")))?;
+            let message = self.socket.read().map_err(|e| unanswered(method, &e))?;
             if let Some((answered, reply)) = self.receive(message)?
                 && answered == id
             {
                 return result(method, reply);
             }
         }
-        Err(failed(format!("{method}: no answer")))
+        Err(took_too_long(method))
     }
 
     /// Calls a DevTools method without waiting. A page that is busy, such as one with an endless
@@ -250,7 +264,7 @@ impl Browser {
             match self.socket.read() {
                 Ok(message) => _ = self.receive(message)?,
                 Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(failed(format!("{method}: {e}"))),
+                Err(e) => return Err(unanswered(method, &e)),
             }
         }
     }
@@ -261,7 +275,7 @@ impl Browser {
         if let Some(session) = session {
             request["sessionId"] = session.into();
         }
-        self.socket.send(Message::text(request.to_string())).map_err(|e| failed(format!("{method}: {e}")))?;
+        self.socket.send(Message::text(request.to_string())).map_err(|e| unanswered(method, &e))?;
         Ok(self.next_id)
     }
 
@@ -388,5 +402,29 @@ fn wait_for_port(process: &mut Process, log: &Path) -> Result<(u16, String)> {
             return Err(failed(format!("the browser {what}: {last}")));
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use tungstenite::protocol::Role;
+
+    use super::*;
+
+    #[test]
+    fn a_browser_that_takes_too_long_is_told_from_one_that_is_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let (browser, _) = listener.accept().unwrap();
+        let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+        let mut why = || unanswered("Page.enable", &socket.read().unwrap_err()).to_string();
+        let slow = why();
+        assert!(slow.contains("Page.enable: the browser took too long, more than 30 seconds"), "{slow}");
+        drop(browser);
+        let gone = why();
+        assert!(gone.contains("Page.enable: ") && !gone.contains("too long"), "{gone}");
     }
 }

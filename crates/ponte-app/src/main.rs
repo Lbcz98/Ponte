@@ -5,6 +5,9 @@ mod common;
 mod live;
 mod recent;
 mod redline;
+mod send;
+#[cfg(test)]
+mod testing;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -22,6 +25,7 @@ use ponte_render::SkiaTextMeasurer;
 use app::PonteApp;
 use live::LiveSettings;
 use recent::Recent;
+use send::SendSettings;
 use window::Window;
 
 #[derive(Parser)]
@@ -65,6 +69,7 @@ struct DesignSystem {
     repo: Option<PathBuf>,
     storybook: Option<PathBuf>,
     live: LiveSettings,
+    send: SendSettings,
 }
 
 impl DesignSystem {
@@ -103,7 +108,7 @@ fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result
             missing.len()
         )
     });
-    Ok((PonteApp::new(doc, archive, lib_idx, ws, system.live.clone(), notice), title))
+    Ok((PonteApp::new(doc, archive, lib_idx, ws, system.live.clone(), system.send.clone(), notice), title))
 }
 
 fn main() -> ExitCode {
@@ -112,7 +117,10 @@ fn main() -> ExitCode {
         eprintln!("error [{}]: {err}", err.code());
         return ExitCode::FAILURE;
     }
+    // Only a suggestion: the window shows it, and nothing is written before the user says so.
+    let send = SendSettings { folder: args.repo.as_deref().and_then(|repo| std::path::absolute(repo).ok()), ..Default::default() };
     let system = DesignSystem {
+        send,
         libs: args.libs,
         chroma: args.chroma,
         repo: args.repo,

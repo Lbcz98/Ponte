@@ -8,6 +8,8 @@ pub const PROTOCOL_VERSION: &str = "2025-03-26";
 const INSTRUCTIONS: &str = "Ponte serves offline .fig design files linked with design-system tokens, Storybook stories, and platform CSS baseline rules. Start with ponte_workspace_overview, then ponte_get_outline, then ponte_get_node_spec or ponte_render_image on specific GUIDs.";
 const EDIT_INSTRUCTIONS: &str = " To change the design, read ponte_get_design_system once, check the edits with ponte_propose_edits, then make them with ponte_apply_edits. ponte_undo_edits takes them back.";
 
+const CODE_INSTRUCTIONS: &str = " To bring the source code in line with the design, call ponte_propose_code_change, show the diff to the user, then call ponte_write_code_change. ponte_undo_code_change takes it back.";
+
 fn invalid_request(id: Value, msg: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -68,6 +70,9 @@ fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
     if state.can_edit() {
         instructions.push_str(EDIT_INSTRUCTIONS);
     }
+    if state.can_write_code() {
+        instructions.push_str(CODE_INSTRUCTIONS);
+    }
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -79,13 +84,13 @@ fn handle_single(state: &McpState, req: &Value) -> Option<Value> {
             "instructions": instructions
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions(state.can_edit()) })),
+        "tools/list" => Ok(json!({ "tools": tool_definitions(state) })),
         "tools/call" => {
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !tool_definitions(state.can_edit()).iter().any(|t| t["name"] == name) {
+            if !tool_definitions(state).iter().any(|t| t["name"] == name) {
                 Err((-32602, format!("Invalid params: unknown tool '{name}'")))
             } else {
                 let args = params.get("arguments").unwrap_or(&Value::Null);

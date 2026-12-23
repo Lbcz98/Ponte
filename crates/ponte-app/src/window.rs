@@ -85,8 +85,9 @@ impl Window {
         if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
             return;
         }
-        if let Some(design) = &self.design {
+        if let Some(design) = &mut self.design {
             self.system.live = design.live_settings();
+            self.system.send = design.send_settings();
         }
         match open_design(path, fig, &self.system) {
             Ok((mut design, title)) => {

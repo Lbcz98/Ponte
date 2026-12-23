@@ -1,5 +1,6 @@
 //! Writing files that can be taken back in one step.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use ponte_core::{PonteError, Result};
@@ -29,6 +30,14 @@ pub struct NewText<'a> {
     pub after: &'a str,
 }
 
+/// What a caller of [`Checkpoints::write_with_note`] wrote down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub text: String,
+    /// Whether Ponte took the write back.
+    pub is_undone: bool,
+}
+
 /// A write that was taken back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Undone {
@@ -40,6 +49,11 @@ impl Checkpoints {
     /// Writes files and keeps their old text, for [`Checkpoints::undo`]. Nothing is written if one
     /// of them is no longer as the caller read it.
     pub fn write(&self, texts: &[NewText<'_>], message: &str) -> Result<Checkpoint> {
+        self.write_with_note(texts, message, None)
+    }
+
+    /// The same, with a note for [`Checkpoints::notes`].
+    pub fn write_with_note(&self, texts: &[NewText<'_>], message: &str, note: Option<&str>) -> Result<Checkpoint> {
         let _lock = self.lock()?;
         let (mut old, mut new) = (Vec::new(), Vec::new());
         for text in texts {
@@ -47,10 +61,10 @@ impl Checkpoints {
             new.push((text.path.to_string(), Some(Content { bytes: text.after.into(), executable: content.executable })));
             old.push((text.path.to_string(), Some(content)));
         }
-        let (before, _) = self.save(&old, &format!("Before writing: {message}"), false)?;
+        let (before, _) = self.save(&old, &format!("Before writing: {message}"), false, None)?;
         // Known before the first file is written, so that a write that is stopped halfway can be
         // undone, too.
-        let (checkpoint, _) = self.save(&new, &format!("{WROTE}{message}\n\n{BEFORE}{}", before.id), true)?;
+        let (checkpoint, _) = self.save(&new, &format!("{WROTE}{message}\n\n{BEFORE}{}", before.id), true, note)?;
         let mut written = 0;
         let result = texts.iter().zip(old.iter().zip(&new)).try_for_each(|(text, ((_, old), (_, new)))| {
             self.as_read(text)?;
@@ -72,6 +86,35 @@ impl Checkpoints {
             left.join(", "),
             &before.id[..10]
         )))
+    }
+
+    /// The notes of all writes that have one, the oldest first.
+    pub fn notes(&self) -> Result<Vec<Note>> {
+        let all = self.list(i32::MAX as usize)?;
+        let undone: HashSet<&str> = all.iter().filter_map(|c| c.message.strip_prefix(UNDID)).map(str::trim).collect();
+        let writes: Vec<&str> = all.iter().rev().filter(|c| Write::of(c).is_some()).map(|c| c.id.as_str()).collect();
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: String = writes.iter().map(|id| format!("{id}:note\n")).collect();
+        // All at once, because there can be many.
+        let out = self.git.run(&["cat-file", "--batch"], wanted.as_bytes())?;
+        let (mut rest, mut notes) = (out.as_slice(), Vec::new());
+        let broken = || PonteError::Internal("the notes of the checkpoints cannot be read".into());
+        for id in writes {
+            let end = rest.iter().position(|b| *b == b'\n').ok_or_else(broken)?;
+            let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            // Writes of earlier versions have none.
+            if head.ends_with(" missing") {
+                continue;
+            }
+            let length = head.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n < rest.len());
+            let length = length.ok_or_else(broken)?;
+            notes.push(Note { text: String::from_utf8_lossy(&rest[..length]).into_owned(), is_undone: undone.contains(id) });
+            rest = &rest[length + 1..];
+        }
+        Ok(notes)
     }
 
     /// Gives files their old text again. Returns those where that did not work.
@@ -173,7 +216,7 @@ impl Checkpoints {
     /// The contents of files alone do not tell what was undone: they are the same again after `a`, `b`
     /// and `a`.
     fn note(&self, what: &str, id: &str) -> Result<()> {
-        self.save(&self.state(id)?, &format!("{what}{id}"), true).map(|_| ())
+        self.save(&self.state(id)?, &format!("{what}{id}"), true, None).map(|_| ())
     }
 }
 
