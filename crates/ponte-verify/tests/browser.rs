@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::time::{Duration, Instant, SystemTime};
 
 use ponte_core::Rect;
 use ponte_verify::{check_url, find_browser, Browser, LaunchOptions, Page, DEFAULT_ATTRIBUTE};
@@ -79,6 +80,102 @@ fn nothing_is_left_behind() {
     assert!(Browser::launch(&options).is_err());
     // The other test may be running a browser of its own.
     assert!(ours() <= 1);
+}
+
+/// Only does something in the processes that the next test starts: it uses a browser until it is killed.
+#[test]
+fn holds_a_browser() {
+    if std::env::var_os("PONTE_TEST_HOLD").is_some() {
+        let _browser = launch();
+        std::thread::sleep(Duration::from_secs(120));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_killed_program_leaves_is_cleaned_up() {
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+
+    /// Another process with a browser, the folder of that browser, and its port.
+    struct Other(Child, PathBuf, u16);
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let within = |what: &str, is_done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let start = |temp: &Path| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "holds_a_browser"]).env("PONTE_TEST_HOLD", "1").env("TMPDIR", temp);
+        let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let folder = temp.join(format!("ponte-browser-{}-0", child.id()));
+        let mut other = Other(child, folder, 0);
+        within("no browser was started", &mut || {
+            let port = fs::read_to_string(other.1.join("DevToolsActivePort")).unwrap_or_default();
+            other.2 = port.lines().next().and_then(|port| port.parse().ok()).unwrap_or(0);
+            other.2 != 0
+        });
+        other
+    };
+    // As if it was made some time ago.
+    let make_old = |folder: &Path, seconds: u64| {
+        fs::File::open(folder).unwrap().set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+    };
+    // A browser writes to its folder while it starts and ends, which makes it new again.
+    let make_old_for_good = |folder: &Path| {
+        within("the folder still changes", &mut || {
+            make_old(folder, 100);
+            std::thread::sleep(Duration::from_millis(500));
+            fs::metadata(folder).unwrap().modified().unwrap().elapsed().unwrap() > Duration::from_secs(90)
+        });
+    };
+
+    if find_browser().is_none() && std::env::var_os("CI").is_none() {
+        eprintln!("NOT TESTED: no browser found, name one in PONTE_CHROME");
+        return;
+    }
+    let temp = std::env::temp_dir().join(format!("ponte-killed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    // Folders without a lock are from an earlier version, which may be using the recent one.
+    let names = ["ponte-browser-1-0", "ponte-browser-1-1", "ponte-browser-my-notes", "ponte-browser-1-2"];
+    let [earlier, recent, notes, new] = names.map(|name| temp.join(name));
+    [&earlier, &recent, &notes, &new].iter().for_each(|folder| fs::create_dir_all(folder).unwrap());
+    // Made just now, and not locked yet.
+    fs::write(new.join("ponte-lock"), "").unwrap();
+    make_old(&earlier, 100_000);
+    make_old(&recent, 3600);
+    make_old(&notes, 100_000);
+
+    let first = start(&temp);
+    assert!(!earlier.exists() && recent.exists() && notes.exists() && new.exists());
+    // One that is in use stays.
+    make_old_for_good(&first.1);
+    let second = start(&temp);
+    assert!(first.1.exists());
+
+    let (folder, port) = (first.1.clone(), first.2);
+    drop(first);
+    within("the browser still runs", &mut || TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(folder.exists());
+    make_old_for_good(&folder);
+    let third = start(&temp);
+    assert!(!folder.exists() && second.1.exists());
+    drop((second, third));
+    // The last browsers may make it once more while they end.
+    within("the test's folder comes back", &mut || {
+        let _ = fs::remove_dir_all(&temp);
+        std::thread::sleep(Duration::from_millis(500));
+        !temp.exists()
+    });
 }
 
 #[test]
