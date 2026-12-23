@@ -5,7 +5,7 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral};
 use oxc_parser::Parser;
-use ponte_core::{DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
+use ponte_core::{printable, DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
 use super::root_size::{self, RootSizes};
@@ -538,7 +538,7 @@ fn parse_tailwind_src(
         extract_tailwind(src, path, root, workspace, configs);
     });
     if parsed.is_none() {
-        eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
+        eprintln!("ponte: skipped {}: too large or too deeply nested", printable(&path.to_string_lossy()));
     }
 }
 

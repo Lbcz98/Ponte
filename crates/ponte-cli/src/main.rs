@@ -1,9 +1,20 @@
+/// `println!` for texts from designs, stories and source code, which may hold commands for a terminal.
+macro_rules! say {
+    ($($text:tt)*) => { println!("{}", ponte_core::printable_lines(&format!($($text)*))) };
+}
+
+/// The same for `eprintln!`.
+macro_rules! warn {
+    ($($text:tt)*) => { eprintln!("{}", ponte_core::printable_lines(&format!($($text)*))) };
+}
+
 mod code;
 mod live;
 mod verify;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -434,7 +445,7 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
         CheckpointCommands::Diff { id } => {
             let diff = checkpoints.diff(&id)?;
             if !json {
-                print!("{diff}");
+                show(&diff);
             }
             json!({ "diff": diff })
         }
@@ -442,10 +453,10 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
             let done = checkpoints.restore(&id)?;
             if !json {
                 for path in &done.written {
-                    println!("restored  {path}");
+                    say!("restored  {path}");
                 }
                 for path in &done.removed {
-                    println!("removed   {path}");
+                    say!("removed   {path}");
                 }
                 if done.written.is_empty() && done.removed.is_empty() {
                     println!("Nothing to restore.");
@@ -460,6 +471,15 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
         println!("{}", serde_json::to_string_pretty(&out)?);
     }
     Ok(())
+}
+
+/// Prints a file or a diff. It stays exactly as it is, unless a terminal would show it.
+fn show(text: &str) {
+    print!("{}", shown(text, std::io::stdout().is_terminal()));
+}
+
+fn shown(text: &str, on_terminal: bool) -> String {
+    if on_terminal { ponte_core::printable_lines(text) } else { text.into() }
 }
 
 /// A full path without `..`. The file itself is not followed if it is a link.
@@ -533,10 +553,10 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
         let f = group[0];
         if group.len() == 1 {
             let related = f.related.map(|g| format!(" [{g}]")).unwrap_or_default();
-            println!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
+            say!("{:<16} {:<12} {}{related}", name(f.rule)?, f.guid.to_string(), f.message);
             continue;
         }
-        println!("{:<16} {:<12} {}", name(f.rule)?, format!("{} layers", group.len()), f.message);
+        say!("{:<16} {:<12} {}", name(f.rule)?, format!("{} layers", group.len()), f.message);
         let guids: Vec<_> = group.iter().take(5).map(|f| f.guid.to_string()).collect();
         let more = if group.len() > 5 { ", ..." } else { "" };
         println!("{:<16} {:<12} {}{more}", "", "", guids.join(", "));
@@ -616,7 +636,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // It may name layers, stories and files.
-            eprintln!("error [{}]: {}", err.code(), ponte_core::printable_lines(&err.to_string()));
+            warn!("error [{}]: {err}", err.code());
             if let Some(hint) = err.hint() {
                 eprintln!("hint: {hint}");
             }
@@ -660,7 +680,7 @@ async fn run() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
                     let name = doc.meta.file_name.as_deref().unwrap_or(&doc.path);
-                    println!("{name} (fig-kiwi v{})", doc.version);
+                    say!("{name} (fig-kiwi v{})", doc.version);
                     println!(
                         "  Open time: {} ms (zip {} ms | decompress {} ms | decode {} ms | index {} ms)",
                         doc.load_timings.total_ms,
@@ -740,7 +760,7 @@ async fn run() -> Result<()> {
                         "limit": limit,
                     }),
                 )?;
-                println!("{out}");
+                say!("{out}");
             }
             FigCommands::Inspect {
                 file,
@@ -846,7 +866,7 @@ async fn run() -> Result<()> {
                     fs::write(&path, &svg)?;
                     println!("Saved SVG ({} bytes) to {}", svg.len(), path.display());
                 } else {
-                    print!("{svg}");
+                    show(&svg);
                 }
             }
             FigCommands::ExportEvidence { file, id, out } => {
@@ -941,7 +961,7 @@ async fn run() -> Result<()> {
                     );
                 } else {
                     println!("Design System Workspace");
-                    println!("  Sources:     {}", ws.sources.join(", "));
+                    say!("  Sources:     {}", ws.sources.join(", "));
                     println!(
                         "  Platform:    cssBaseline={:?} · rootFontSize={}px · unit={} · modes={:?}",
                         ws.platform.css_baseline,
@@ -1013,7 +1033,7 @@ async fn run() -> Result<()> {
             let state = McpState::open(McpOptions { fig, edits, accept_new_export, libs, ds, export_dir, checkpoint_store: None })?;
             {
                 let doc = state.doc()?;
-                eprintln!(
+                warn!(
                     "ponte-mcp ready: {} ({} nodes, opened in {} ms), {symbols} lib symbols, {tokens} DS tokens, {components} DS components",
                     doc.meta.file_name.as_deref().unwrap_or(&doc.path),
                     doc.nodes.len(),
@@ -1033,6 +1053,13 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diff_stays_exact_except_on_a_terminal() {
+        let diff = "+a\u{1b}[2J\r\n+b\n";
+        assert_eq!(shown(diff, false), diff);
+        assert_eq!(shown(diff, true), "+a\u{fffd}[2J\n+b\n");
+    }
 
     #[test]
     fn equal_findings_are_listed_once() {
