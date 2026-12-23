@@ -689,3 +689,29 @@ fn an_image_that_never_loads_costs_little() {
     println!("one after the other: {time:.1?}");
     assert_eq!(found, [red.clone(), red]);
 }
+
+#[test]
+fn a_picture_waits_for_slow_images() {
+    let Some(mut html) = Html::new("live-slow-images") else { return };
+    let slow = format!("{}/after-1000", image_server());
+    let red = json!([255, 0, 0, 255]);
+    for (i, (what, style, inside)) in [
+        ("an image", "", "<img style='display: block' src='URL'>"),
+        ("an image far below the window", "padding-top: 4000px", "<img loading=lazy style='display: block' src='URL'>"),
+        ("a background", "background: url(URL)", ""),
+        ("one of two backgrounds", "background: linear-gradient(transparent, transparent), url('URL')", ""),
+        ("a mask", "background: red; mask-image: url(URL)", ""),
+        ("a border", "border: 20px solid; box-sizing: border-box; border-image: url(URL) 20", ""),
+        ("a background before", "", "<style>.a::before { content: ''; display: block; height: 40px; background: url(URL) }</style>"),
+    ].into_iter().enumerate() {
+        // Each has an address of its own, so that none is there already.
+        let html_of = format!("<div class=a style=\"width: 40px; height: 40px; {style}\">{inside}</div>").replace("URL", &format!("{slow}?{i}"));
+        let y = if style.contains("4000px") { 4010 } else { 10 };
+        let (found, time) = html.show(&html_of, &[[10, y]]);
+        println!("{what}: {time:.1?}");
+        assert_eq!(found, std::slice::from_ref(&red), "{what}");
+    }
+    // Until it is there, the story has no size at all.
+    let (found, _) = html.show(&format!("<img src='{slow}?alone'>"), &[[10, 10]]);
+    assert_eq!(found, [red]);
+}
