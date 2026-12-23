@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
 
-use ponte_code::DesignSystemWorkspace;
+use ponte_code::{normalize_component_key, normalize_title, DesignSystemWorkspace};
 use ponte_core::{CodeComponent, PonteError, Rect, Result, StoryRef};
 use ponte_verify::{check_url, Browser, Question, Tab};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
-use crate::matching::StoryDetails;
+use crate::matching::{last_part, StoryDetails};
 use crate::serve::FolderServer;
 
 /// A development server may first have to compile the story.
@@ -26,6 +26,8 @@ const MAX_BATCHES: usize = 8;
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 const NO_ANSWER: &str = "the story keeps its page busy, as with an endless loop";
 const NOT_LOADED: &str = "the story did not finish loading";
+/// Marks the components of a workspace that only the list of stories knows.
+const FROM_LIST: &str = "storybook-list";
 /// Largest side of a picture in pixels.
 const MAX_PICTURE: f32 = 8192.0;
 
@@ -138,8 +140,8 @@ enum Step {
     HasFailed(String),
     /// To come to rest, and where the component is then.
     Settles,
-    /// For the picture, with the component's box in it.
-    Paints(Rect),
+    /// For the picture, with the component's box in it and its scale.
+    Paints(Rect, f32),
 }
 
 /// The details of stories that are still being loaded.
@@ -162,7 +164,7 @@ struct Batch {
 pub struct PictureOptions {
     /// Size of the browser window, which breakpoints and the size of a rem depend on.
     pub window: [u32; 2],
-    /// Pixels of the picture per CSS pixel.
+    /// Pixels of the picture per CSS pixel. A large component gets as many as fit.
     pub scale: f32,
     /// The width that the design gives the component. Without it, the component decides.
     pub width: Option<f32>,
@@ -185,6 +187,8 @@ pub struct Picture {
     pub png: Vec<u8>,
     /// The component's box inside the picture, in CSS pixels.
     pub component: Rect,
+    /// Its pixels per CSS pixel, which may be fewer than were asked for.
+    pub scale: f32,
 }
 
 #[derive(Deserialize)]
@@ -193,7 +197,8 @@ struct Index {
     entries: Vec<Entry>,
 }
 
-/// The values of an object in their own order, which is the order of the story files.
+/// The values of an object in their own order, which is the order of the story files. One that is
+/// not as it should be says nothing about the others, so it is left out.
 fn in_order<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Entry>, D::Error> {
     struct Entries;
     impl<'de> Visitor<'de> for Entries {
@@ -205,8 +210,8 @@ fn in_order<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<V
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Vec<Entry>, A::Error> {
             let mut entries = Vec::new();
-            while let Some((_, entry)) = map.next_entry::<IgnoredAny, Entry>()? {
-                entries.push(entry);
+            while let Some((_, entry)) = map.next_entry::<IgnoredAny, Value>()? {
+                entries.extend(serde_json::from_value::<Entry>(entry).ok());
             }
             Ok(entries)
         }
@@ -220,8 +225,7 @@ struct Entry {
     id: String,
     name: String,
     title: String,
-    #[serde(default)]
-    import_path: String,
+    import_path: Option<String>,
     component_path: Option<String>,
     #[serde(rename = "type")]
     kind: String,
@@ -239,7 +243,7 @@ fn stories(index: &str) -> Result<Vec<Story>> {
             id: e.id,
             name: e.name,
             title: e.title,
-            file: e.import_path,
+            file: e.import_path.unwrap_or_default(),
             component_file: e.component_path,
         })
         .collect();
@@ -649,15 +653,17 @@ impl Loading {
                 return Err(if answer == Some(Value::Bool(true)) { PonteError::Story(why) } else { failed(why) });
             }
             Step::Settles => {
-                let script = format!("__ponte.settle({}, {})", json!(options.width), json!(options.height));
+                let PictureOptions { width, height, margin, .. } = options;
+                let script = format!("__ponte.settle({}, {}, {margin})", json!(width), json!(height));
                 let Some(shown) = page.ask(browser, &script)? else {
                     return Ok(None);
                 };
-                let (area, component) = area(&shown.unwrap_or_default(), options)?;
-                page.question = Some((browser.start_picture(&page.tab, area)?, Instant::now()));
-                self.step = Step::Paints(component);
+                let (area, component, scale) = area(&shown.unwrap_or_default(), options)?;
+                let picture = browser.start_picture(&page.tab, area, scale / options.scale)?;
+                page.question = Some((picture, Instant::now()));
+                self.step = Step::Paints(component, scale);
             }
-            Step::Paints(component) => {
+            Step::Paints(component, scale) => {
                 let Some((question, _)) = &page.question else {
                     return Err(failed("the picture was taken already"));
                 };
@@ -665,7 +671,7 @@ impl Loading {
                     return Ok(None);
                 };
                 page.question = None;
-                return Ok(Some(Picture { png, component: *component }));
+                return Ok(Some(Picture { png, component: *component, scale: *scale }));
             }
         }
         Ok(None)
@@ -680,47 +686,124 @@ impl Loading {
     }
 }
 
-/// The stories of each component, by the name that `ws` uses for it. A component that is only
-/// known from the stories is added to `ws`.
-pub fn by_component<'a>(
-    stories: &'a [Story],
-    ws: &mut DesignSystemWorkspace,
-) -> BTreeMap<String, Vec<&'a Story>> {
+/// The components of a Storybook.
+#[derive(Debug, Clone, Default)]
+pub struct Components {
+    /// The stories of each, by the name that the workspace has for it. Components that share a name
+    /// have their full title instead, such as `Atoms/Button` and `Molecules/Button`.
+    pub stories: BTreeMap<String, Vec<Story>>,
+    /// The titles behind each shared name, which is written as [`name_key`] does.
+    shared: BTreeMap<String, Vec<String>>,
+}
+
+impl Components {
+    /// The titles of the components that share this name.
+    pub(crate) fn sharing(&self, name: &str) -> Option<&Vec<String>> {
+        self.shared.get(&name_key(name))
+    }
+
+    /// The stories of each component with this name.
+    pub(crate) fn called(&self, name: &str) -> Vec<&Vec<Story>> {
+        match self.sharing(name) {
+            Some(titles) => titles.iter().filter_map(|title| self.stories.get(title)).collect(),
+            None => self.stories.get(name).into_iter().collect(),
+        }
+    }
+
+    /// The component with a story that `is_it`, if there is only one.
+    pub(crate) fn only(&self, is_it: impl Fn(&Story) -> bool) -> Option<&String> {
+        let mut found = self.stories.iter().filter(|(_, own)| own.iter().any(&is_it));
+        found.next().filter(|_| found.next().is_none()).map(|(name, _)| name)
+    }
+}
+
+/// Finds the components of `stories`. Those that `ws` does not know are added to it, and those of an
+/// earlier list are removed.
+pub fn by_component(stories: &[Story], ws: &mut DesignSystemWorkspace) -> Components {
+    // Stories may have been renamed or deleted since.
+    ws.components.retain(|_, component| component.source != FROM_LIST);
     let mut files: Vec<(String, String)> = Vec::new();
     for component in ws.components.values() {
         for story in &component.stories {
             files.push((story.file.clone(), component.name.clone()));
         }
     }
-    let mut found: BTreeMap<String, Vec<&Story>> = BTreeMap::new();
+    // The components of each name, with the name as it is written.
+    let mut named: BTreeMap<String, Vec<(String, Vec<&Story>)>> = BTreeMap::new();
     for story in stories {
         let known = files.iter().filter(|(f, _)| same_file(f, &story.file));
         let name = known.max_by_key(|(f, _)| f.len()).map(|(_, name)| name.clone());
         let name = name.unwrap_or_else(|| component_name(story));
-        if !ws.components.contains_key(&name) {
-            ws.upsert_component(CodeComponent {
-                name: name.clone(),
-                file: story.component_file.clone(),
-                styles: None,
-                summary: Some(format!("Storybook: {}", story.title)),
-                when_to_use: Vec::new(),
-                when_not_to_use: Vec::new(),
-                props: Vec::new(),
-                states: Vec::new(),
-                stories: vec![StoryRef {
-                    name: story.name.clone(),
-                    title: story.title.clone(),
-                    file: story.file.clone(),
-                    figma_node_ids: Vec::new(),
-                    figma_file_key: None,
-                }],
-                anti_patterns: Vec::new(),
-                source: "storybook".into(),
-            });
+        let same_name = named.entry(name_key(&name)).or_default();
+        match same_name.iter_mut().find(|(_, own)| own.iter().any(|s| is_same_component(s, story))) {
+            Some((_, own)) => own.push(story),
+            None => same_name.push((name, vec![story])),
         }
-        found.entry(name).or_default().push(story);
+    }
+    let mut found = Components::default();
+    for (key, same_name) in named {
+        let is_shared = same_name.len() > 1;
+        for (name, own) in same_name {
+            let title = &own[0].title;
+            if is_shared {
+                add_component(ws, title, Some(own[0]));
+                found.shared.entry(key.clone()).or_default().push(title.clone());
+            }
+            // Links still find the shared name, and are told that it is not enough.
+            add_component(ws, &name, (!is_shared).then_some(own[0]));
+            let name = if is_shared { title.clone() } else { name };
+            found.stories.entry(name).or_default().extend(own.into_iter().cloned());
+        }
     }
     found
+}
+
+/// Adds a component that `ws` does not know. Without a `story`, only its name is certain.
+fn add_component(ws: &mut DesignSystemWorkspace, name: &str, story: Option<&Story>) {
+    if ws.components.contains_key(name) {
+        return;
+    }
+    ws.upsert_component(CodeComponent {
+        name: name.into(),
+        file: story.and_then(|s| s.component_file.clone()),
+        styles: None,
+        summary: story.map(|s| format!("Storybook: {}", s.title)),
+        when_to_use: Vec::new(),
+        when_not_to_use: Vec::new(),
+        props: Vec::new(),
+        states: Vec::new(),
+        stories: story.map(story_ref).into_iter().collect(),
+        anti_patterns: Vec::new(),
+        source: FROM_LIST.into(),
+    });
+}
+
+fn story_ref(story: &Story) -> StoryRef {
+    StoryRef {
+        name: story.name.clone(),
+        title: story.title.clone(),
+        file: story.file.clone(),
+        figma_node_ids: Vec::new(),
+        figma_file_key: None,
+    }
+}
+
+/// Whether two stories whose components have the same name show the same one.
+fn is_same_component(a: &Story, b: &Story) -> bool {
+    if normalize_title(&a.title) == normalize_title(&b.title) {
+        return true;
+    }
+    match (&a.component_file, &b.component_file) {
+        (Some(a), Some(b)) => a == b,
+        // Without the files, only the code can have given two different titles the same name.
+        _ => name_key(last_part(&a.title)) != name_key(last_part(&b.title)),
+    }
+}
+
+/// A name as links compare it. One without any letters stays as it is, also as a part of a title.
+fn name_key(name: &str) -> String {
+    let key = normalize_component_key(name);
+    if key.is_empty() || name.contains('/') { name.into() } else { key }
 }
 
 fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
@@ -747,8 +830,8 @@ fn ask_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<(u64, String
     }
 }
 
-/// The part of the page to take a picture of, and the component's box in it.
-fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
+/// The part of the page to take a picture of, the component's box in it, and the scale that fits.
+fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect, f32)> {
     let number = |i: usize| shown[i].as_f64().map(|n| n as f32);
     let (Some(x), Some(y), Some(width), Some(height)) = (number(0), number(1), number(2), number(3))
     else {
@@ -762,13 +845,17 @@ fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
         return Err(failed("the story shows the component outside the page"));
     }
     let area = Rect::new(left, top, right - left, bottom - top);
-    if area.width.max(area.height) * options.scale > MAX_PICTURE {
+    // How large the component is in the code is only known now.
+    let fits = (MAX_PICTURE / area.width.max(area.height) * 100.0).floor() / 100.0;
+    if fits < options.scale.min(1.0) {
         return Err(failed(format!(
             "a picture of {:.0} × {:.0} at scale {} is too large",
-            area.width, area.height, options.scale
+            area.width,
+            area.height,
+            options.scale.min(1.0)
         )));
     }
-    Ok((area, Rect::new(x - left, y - top, width, height)))
+    Ok((area, Rect::new(x - left, y - top, width, height), options.scale.min(fits)))
 }
 
 /// What Storybook says about a file, in one line instead of two.
@@ -783,7 +870,7 @@ fn first_line(text: &str) -> String {
 }
 
 /// Whether two paths name the same file, seen from different folders.
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     let [a, b] = [a, b].map(|p| p.trim_start_matches("./"));
     let ends = |long: &str, short: &str| {
         !short.is_empty()
@@ -793,8 +880,7 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 fn component_name(story: &Story) -> String {
-    let last = story.title.rsplit('/').next().unwrap_or(&story.title);
-    let name: String = last.chars().filter(|c| c.is_alphanumeric()).collect();
+    let name: String = last_part(&story.title).chars().filter(|c| c.is_alphanumeric()).collect();
     if name.is_empty() { story.title.clone() } else { name }
 }
 
@@ -849,5 +935,28 @@ mod tests {
         assert_eq!(ids, ["b--first", "a--one"], "in the order of the file");
         assert_eq!(found[1].file, "./a.stories.tsx");
         assert!(stories(r#"{ "v": 5, "entries": {} }"#).is_err());
+    }
+
+    #[test]
+    fn a_bad_entry_is_left_out() {
+        let list = |entry: &str| {
+            let good = r#""b--one": { "type": "story", "id": "b--one", "name": "One", "title": "B" }"#;
+            let found = stories(&format!(r#"{{ "v": 5, "entries": {{ "a--one": {entry}, {good} }} }}"#));
+            found.unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        for bad in [
+            r#"{ "type": "story", "id": "a--one", "name": null, "title": "A" }"#,
+            r#"{ "type": "story", "id": "a--one", "name": "One" }"#,
+            r#"{ "id": "a--one", "name": "One", "title": "A" }"#,
+            r#"{ "type": "story", "id": 1, "name": "One", "title": "A" }"#,
+            "null", "[]", "\"text\"",
+        ] {
+            assert_eq!(list(bad), ["b--one"], "{bad}");
+        }
+        // Without its file, a story still works.
+        let no_file = r#"{ "type": "story", "id": "a--one", "name": "One", "title": "A", "importPath": null }"#;
+        assert_eq!(list(no_file), ["a--one", "b--one"]);
+        assert!(stories(r#"{ "v": 5, "entries": { "a": null } }"#).is_err(), "no story at all");
+        assert!(stories(r#"{ "v": 5 }"#).is_err() && stories("{ cut").is_err());
     }
 }

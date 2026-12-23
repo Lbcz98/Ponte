@@ -16,9 +16,9 @@ pub use image_cache::ImageCache;
 pub use live::{DecodedPicture, LivePicture, LivePictures};
 pub use marks::mark_boxes;
 pub use renderer::{
-    hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
+    hit_test, hit_test_with_slop, render_live_viewport_rgba, render_node_picture, render_node_to_png,
     render_node_with_margin, render_viewport_rgba, Camera2D, RenderStats,
 };
-pub use sheet::{Sheet, SheetCell};
+pub use sheet::{Sheet, SheetCell, SheetPlan};
 pub use video::find_ffmpeg;
 pub use text::{font_installed, text_fit, GlyphPathCache, SkiaTextMeasurer};

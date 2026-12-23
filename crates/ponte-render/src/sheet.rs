@@ -1,5 +1,7 @@
 //! A picture of all variants of a component: the design next to the real one.
 
+use std::ops::Range;
+
 use ponte_core::{PonteError, Result};
 use skia_safe::{
     surfaces, AlphaType, Canvas, Color, ColorType, EncodedImageFormat, Font, FontMgr, FontStyle, Image,
@@ -21,7 +23,7 @@ const LINE: f32 = 17.0;
 /// Largest and smallest place for a picture.
 const MAX_PLACE: [f32; 2] = [340.0, 260.0];
 const MIN_PLACE: [f32; 2] = [110.0, 40.0];
-/// Longest side of the sheet in pixels, which graphics cards can still show.
+/// Longest side of a picture in pixels, which graphics cards can still show.
 const MAX_SIDE: f32 = 8192.0;
 
 /// One variant.
@@ -61,35 +63,73 @@ impl Row<'_, '_> {
     }
 }
 
-pub struct Sheet {
-    image: Image,
-    /// In points.
-    pub size: [f32; 2],
+/// Where the cells of a sheet go. One picture of many variants would be too small to read, so each
+/// part of the sheet can have a picture of its own.
+pub struct SheetPlan<'c, 'p> {
+    rows: Vec<Row<'c, 'p>>,
+    columns: usize,
+    place_w: f32,
 }
 
-impl Sheet {
-    /// Draws the cells in as many columns as fit into `width` points. Design and live component
-    /// have the same scale in a cell, so that their sizes can be compared.
-    pub fn draw(cells: &[SheetCell], width: f32, scale: f32) -> Result<Self> {
+impl<'c, 'p> SheetPlan<'c, 'p> {
+    /// Uses as many columns as fit into `width` points. Design and live component have the same
+    /// scale in a cell, so that their sizes can be compared.
+    pub fn new(cells: &'c [SheetCell<'p>], width: f32) -> Self {
         let sides = |pick: fn(&LivePicture) -> f32| {
             cells.iter().flat_map(|c| [c.design, c.live]).flatten().map(pick).fold(0.0, f32::max)
         };
-        let place_w = sides(|p| p.room().0).clamp(MIN_PLACE[0], MAX_PLACE[0]);
-        let card_w = 2.0 * place_w + 3.0 * PAD;
+        // Whole points, so that rows below each other stay sharp.
+        let place_w = sides(|p| p.room().0).clamp(MIN_PLACE[0], MAX_PLACE[0]).ceil();
+        let card_w = card_width(place_w);
         let columns = (((width - GAP) / (card_w + GAP)).floor() as usize).clamp(1, cells.len().max(1));
-        let rows: Vec<Row> = cells
+        let rows = cells
             .chunks(columns)
             .map(|cells| {
                 let pictures = cells.iter().flat_map(|c| [c.design, c.live]).flatten();
                 let height = pictures.map(|p| p.room().1 * fit(p, place_w)).fold(0.0, f32::max);
                 let notes = cells.iter().map(|c| c.lines().count()).max().unwrap_or(0);
-                Row { cells, place_h: height.clamp(MIN_PLACE[1], MAX_PLACE[1]), notes: notes.max(1) }
+                Row { cells, place_h: height.clamp(MIN_PLACE[1], MAX_PLACE[1]).ceil(), notes: notes.max(1) }
             })
             .collect();
-        let size = [
-            columns as f32 * (card_w + GAP) + GAP,
-            rows.iter().map(|row| row.height() + GAP).sum::<f32>() + GAP,
-        ];
+        Self { rows, columns, place_w }
+    }
+
+    /// The cells of each row, from the top.
+    pub fn rows(&self) -> impl Iterator<Item = &'c [SheetCell<'p>]> + '_ {
+        self.rows.iter().map(|row| row.cells)
+    }
+
+    /// The size of some of the rows in points, with a gap on every side.
+    pub fn size(&self, rows: Range<usize>) -> [f32; 2] {
+        [
+            self.columns as f32 * (card_width(self.place_w) + GAP) + GAP,
+            self.rows[rows].iter().map(|row| row.height() + GAP).sum::<f32>() + GAP,
+        ]
+    }
+
+    /// Where the picture of a row alone goes on the whole sheet, from the top in points.
+    pub fn top(&self, row: usize) -> f32 {
+        self.size(0..row)[1] - GAP
+    }
+
+    /// The rows for each picture, so that all of them can be drawn at this scale. There is always
+    /// at least one.
+    pub fn pages(&self, scale: f32) -> Vec<Range<usize>> {
+        let (mut pages, mut start) = (Vec::new(), 0);
+        for row in 1..self.rows.len() {
+            if self.size(start..row + 1)[1] * scale > MAX_SIDE {
+                pages.push(start..row);
+                start = row;
+            }
+        }
+        pages.push(start..self.rows.len());
+        pages
+    }
+
+    /// Draws some of the rows. The scale is smaller if they do not fit into one picture.
+    pub fn draw(&self, rows: Range<usize>, scale: f32) -> Result<Sheet> {
+        let (place_w, card_w) = (self.place_w, card_width(self.place_w));
+        let size = self.size(rows.clone());
         let scale = scale.min(MAX_SIDE / size[0]).min(MAX_SIDE / size[1]);
         let pixels = size.map(|side| (side * scale).ceil() as i32);
         let mut surface = surfaces::raster_n32_premul((pixels[0], pixels[1]))
@@ -99,7 +139,7 @@ impl Sheet {
 
         let write = Writer::new();
         let mut y = GAP;
-        for row in rows {
+        for row in &self.rows[rows] {
             for (i, cell) in row.cells.iter().enumerate() {
                 let x = GAP + i as f32 * (card_w + GAP);
                 let mut paint = Paint::default();
@@ -136,7 +176,25 @@ impl Sheet {
             }
             y += row.height() + GAP;
         }
-        Ok(Self { image: surface.image_snapshot(), size })
+        Ok(Sheet { image: surface.image_snapshot(), size })
+    }
+}
+
+fn card_width(place_w: f32) -> f32 {
+    2.0 * place_w + 3.0 * PAD
+}
+
+pub struct Sheet {
+    image: Image,
+    /// In points.
+    pub size: [f32; 2],
+}
+
+impl Sheet {
+    /// All cells in one picture, as [`SheetPlan`] places them.
+    pub fn draw(cells: &[SheetCell], width: f32, scale: f32) -> Result<Self> {
+        let plan = SheetPlan::new(cells, width);
+        plan.draw(0..plan.rows.len(), scale)
     }
 
     pub fn png(&self) -> Result<Vec<u8>> {
@@ -168,10 +226,17 @@ struct Writer {
     font: Option<Font>,
 }
 
+thread_local! {
+    /// Finding it takes longer than drawing a row.
+    static FONT: Option<Font> = {
+        let face = FontMgr::new().legacy_make_typeface(None, FontStyle::normal());
+        face.map(|face| Font::from_typeface(face, 12.0))
+    };
+}
+
 impl Writer {
     fn new() -> Self {
-        let face = FontMgr::new().legacy_make_typeface(None, FontStyle::normal());
-        Self { font: face.map(|face| Font::from_typeface(face, 12.0)) }
+        Self { font: FONT.with(Clone::clone) }
     }
 
     /// One line, cut where it gets too long.

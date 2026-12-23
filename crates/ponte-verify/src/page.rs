@@ -99,15 +99,16 @@ impl Browser {
     }
 
     /// Asks for a PNG of `area`, in page coordinates. It is transparent where the page has no
-    /// background. The answer comes with [`Browser::taken`].
-    pub fn start_picture(&mut self, tab: &Tab, area: Rect) -> Result<Question> {
+    /// background. `shrink` makes it smaller than the page is drawn, from 1 down. The answer comes
+    /// with [`Browser::taken`].
+    pub fn start_picture(&mut self, tab: &Tab, area: Rect, shrink: f32) -> Result<Question> {
         // The browser would take one of another area, without an error.
         if area.x < 0.0 || area.y < 0.0 {
             return Err(PonteError::InvalidArgument(format!("the page has nothing at {}, {}", area.x, area.y)));
         }
         let background = self.ask(Some(&tab.session), "Emulation.setDefaultBackgroundColorOverride", no_background())?;
         self.forget(&background);
-        self.ask(Some(&tab.session), "Page.captureScreenshot", screenshot(area))
+        self.ask(Some(&tab.session), "Page.captureScreenshot", screenshot(area, shrink))
     }
 
     /// The picture, or `None` if it is not there yet.
@@ -233,8 +234,8 @@ fn no_background() -> Value {
     json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })
 }
 
-fn screenshot(area: Rect) -> Value {
-    let clip = json!({ "x": area.x, "y": area.y, "width": area.width, "height": area.height, "scale": 1 });
+fn screenshot(area: Rect, scale: f32) -> Value {
+    let clip = json!({ "x": area.x, "y": area.y, "width": area.width, "height": area.height, "scale": scale });
     json!({ "format": "png", "clip": clip, "captureBeyondViewport": true })
 }
 

@@ -61,6 +61,7 @@ pub struct Document {
     pub(crate) replaced: u64,
     /// Whether the edits are to be saved for another export of the design.
     new_source: bool,
+    component_changes: u64,
     scaled: ScaledBlobs,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -96,6 +97,7 @@ impl Document {
             file_missing: false,
             replaced: 0,
             new_source: false,
+            component_changes: 0,
             scaled: ScaledBlobs::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -205,6 +207,12 @@ impl Document {
     /// Goes up each time [`Document::reload`] replaces the edits.
     pub fn times_replaced(&self) -> u64 {
         self.replaced
+    }
+
+    /// Goes up whenever a layer inside a component changes. Until then, every component looks the
+    /// same as before.
+    pub fn component_changes(&self) -> u64 {
+        self.component_changes
     }
 
     pub(crate) fn mark_saved(&mut self) {
@@ -587,6 +595,8 @@ impl Document {
                 self.refresh_outlines(*guid);
             }
         }
+        let component_edited = guids.iter().any(|g| self.component_around(*g).is_some());
+        self.component_changes += u64::from(component_edited);
         // The content of an instance also depends on its component.
         let copies = self.copies_showing(guids.iter());
         let known: HashSet<Guid> = copies.iter().copied().collect();
