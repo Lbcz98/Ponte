@@ -369,6 +369,9 @@ impl LiveView {
                     (None, Some(page)) if page.is_connected() => ui.label(summary(page, doc)),
                     _ => ui.label("Connecting…"),
                 };
+                if let Some(why) = self.page.as_ref().and_then(LivePage::paused) {
+                    ui.colored_label(RED, format!("No changes are shown until this is put right: {why}"));
+                }
                 if let Some(why) = &self.links_error {
                     ui.colored_label(RED, why);
                 }

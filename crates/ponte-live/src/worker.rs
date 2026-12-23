@@ -10,15 +10,21 @@ use std::time::{Duration, Instant};
 use ponte_core::Result;
 use ponte_verify::{Browser, LaunchOptions, Stopper};
 
-use crate::matching::StoryDetails;
 use crate::storybook::{
-    failed, finish_picture, BrokenStory, Loading, Location, Picture, Shot, Story, Storybook, Watch,
+    check_runs, BrokenStory, Details, List, Loading, LoadingDetails, Location, Picture, Shot, Story, Storybook, Watch,
 };
 
 /// Stories that load at the same time.
 const AT_ONCE: usize = 4;
+/// The same with those that are slow, which others do not wait for.
+const MOST: usize = 16;
+const SLOW: Duration = Duration::from_secs(5);
+/// How long to wait for the details of all stories, before giving those that are there.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// How often to look whether the code changed. A change is reported once it was seen twice.
 const LOOK: Duration = Duration::from_millis(200);
+/// How often to ask for the list of stories while it has a mistake.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 enum Request {
     Details(Vec<String>),
@@ -28,7 +34,11 @@ enum Request {
 pub(crate) enum Event {
     /// The stories, at first and whenever the code changed. What was known before is out of date.
     Stories(Vec<Story>),
-    Details(Vec<StoryDetails>, Vec<BrokenStory>),
+    /// What is wrong with a file of stories, and which these are. Storybook shows nothing until it is
+    /// put right. Then [`Event::Stories`] follows.
+    Mistake(String, Vec<BrokenStory>),
+    /// What is known of the stories that were asked for. More may follow, if some are slow.
+    Details(Details),
     Picture(Shot, std::result::Result<Picture, String>),
     /// Nothing more will come.
     Stopped(String),
@@ -72,6 +82,7 @@ impl Worker {
         self.events.try_iter()
     }
 
+    /// Asks for more stories.
     pub fn load_details(&self, ids: Vec<String>) {
         self.ask(Request::Details(ids));
     }
@@ -121,15 +132,18 @@ fn work(
     let mut watch = storybook.watch(&mut browser)?;
     tell(Event::Stories(storybook.stories.clone()));
 
-    let mut details: Vec<String> = Vec::new();
+    let (mut details, mut found) = (LoadingDetails::default(), Details::default());
+    // When to give the details that are there. `None` while nobody waits.
+    let mut give_at: Option<Instant> = None;
     let mut shots: VecDeque<Shot> = VecDeque::new();
     let mut loading: Vec<(Shot, Loading)> = Vec::new();
     let mut next_look = Instant::now() + LOOK;
+    // Whether Storybook shows nothing because of a mistake, and when to look at its list again.
+    let mut ask_again: Option<Instant> = None;
     loop {
-        let can_start = !shots.is_empty() && loading.len() < AT_ONCE;
-        let wait = if can_start || !details.is_empty() {
+        let wait = if ask_again.is_none() && can_start(&loading) && !shots.is_empty() {
             Duration::ZERO
-        } else if loading.is_empty() {
+        } else if loading.is_empty() && details.is_done() {
             next_look.saturating_duration_since(Instant::now())
         } else {
             Duration::from_millis(10)
@@ -137,7 +151,10 @@ fn work(
         let mut next = requests.recv_timeout(wait);
         loop {
             match next {
-                Ok(Request::Details(ids)) => details = ids,
+                Ok(Request::Details(ids)) => {
+                    details.add(ids);
+                    give_at = Some(Instant::now() + PATIENCE);
+                }
                 Ok(Request::Pictures(wanted)) => {
                     shots = wanted.into_iter().filter(|s| loading.iter().all(|(l, _)| l != s)).collect();
                 }
@@ -151,52 +168,58 @@ fn work(
         }
 
         if Instant::now() >= next_look {
-            if code_changed(&storybook, &mut browser, &mut watch)? {
-                details.clear();
+            // Not every change is reported, so a mistake may be gone without a word.
+            let is_due = ask_again.is_some_and(|at| Instant::now() >= at);
+            if code_changed(&storybook, &mut browser, &mut watch)? || is_due {
+                details.stop(&mut browser);
+                (found, give_at) = (Details::default(), None);
                 shots.clear();
                 for (_, story) in loading.drain(..) {
                     let _ = story.close(&mut browser);
                 }
-                // While its list has a mistake, Storybook does not give any. The stories then
-                // say themselves what is wrong.
-                let _ = storybook.read_stories(&mut browser);
-                tell(Event::Stories(storybook.stories.clone()));
+                // Without an answer, the stories say themselves what is wrong.
+                match storybook.read_stories(&mut browser) {
+                    Ok(List::Mistake(why, stories)) => {
+                        ask_again = Some(Instant::now() + ASK_AGAIN);
+                        tell(Event::Mistake(why, stories));
+                    }
+                    Ok(List::New) | Err(_) => {
+                        ask_again = None;
+                        tell(Event::Stories(storybook.stories.clone()));
+                    }
+                }
             }
             next_look = Instant::now() + LOOK;
         }
-        if !details.is_empty() {
-            let ids = std::mem::take(&mut details);
-            let (answer, reason) = match storybook.details(&mut browser, &ids) {
-                Ok(answer) => (answer, "Storybook knows nothing about it".to_string()),
-                Err(e) => (Default::default(), e.to_string()),
-            };
-            check(&browser)?;
-            let (good, mut bad) = answer;
-            // Every story gets an answer, or the page would ask again and again.
-            for id in ids {
-                if good.iter().all(|d| d.id != id) && bad.iter().all(|b| b.id != id) {
-                    bad.push(BrokenStory { id, reason: reason.clone() });
-                }
-            }
-            tell(Event::Details(good, bad));
+        if ask_again.is_some() {
+            continue;
         }
-        while loading.len() < AT_ONCE
+        details.look(&storybook, &mut browser, &mut found);
+        check_runs(&browser)?;
+        if !(found.0.is_empty() && found.1.is_empty()) {
+            give_at = give_at.or_else(|| Some(Instant::now() + LOOK));
+        }
+        if give_at.is_some_and(|at| details.is_done() || Instant::now() >= at) {
+            give_at = None;
+            tell(Event::Details(std::mem::take(&mut found)));
+        }
+        while can_start(&loading)
             && let Some(shot) = shots.pop_front()
         {
             match storybook.start_picture(&mut browser, &shot) {
                 Ok(story) => loading.push((shot, story)),
                 Err(e) => {
-                    check(&browser)?;
+                    check_runs(&browser)?;
                     tell(Event::Picture(shot, Err(e.to_string())));
                 }
             }
         }
-        for (shot, story) in std::mem::take(&mut loading) {
-            match finish_picture(&mut browser, &story, &shot) {
+        for (shot, mut story) in std::mem::take(&mut loading) {
+            match story.look(&mut browser, &shot).transpose() {
                 None => loading.push((shot, story)),
                 Some(picture) => {
                     let _ = story.close(&mut browser);
-                    check(&browser)?;
+                    check_runs(&browser)?;
                     tell(Event::Picture(shot, picture.map_err(|e| e.to_string())));
                 }
             }
@@ -204,12 +227,12 @@ fn work(
     }
 }
 
-fn code_changed(storybook: &Storybook, browser: &mut Browser, watch: &mut Watch) -> Result<bool> {
-    let changed = storybook.changed(browser, watch);
-    check(browser)?;
-    Ok(changed.unwrap_or(false))
+fn can_start(loading: &[(Shot, Loading)]) -> bool {
+    loading.len() < MOST && loading.iter().filter(|(_, story)| story.age() < SLOW).count() < AT_ONCE
 }
 
-fn check(browser: &Browser) -> Result<()> {
-    if browser.is_running() { Ok(()) } else { Err(failed("the browser was closed")) }
+fn code_changed(storybook: &Storybook, browser: &mut Browser, watch: &mut Watch) -> Result<bool> {
+    let changed = storybook.changed(browser, watch);
+    check_runs(browser)?;
+    Ok(changed.unwrap_or(false))
 }

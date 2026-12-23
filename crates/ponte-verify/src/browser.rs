@@ -1,5 +1,6 @@
 //! Starting a browser and talking to it.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::net::TcpStream;
@@ -31,6 +32,15 @@ pub struct Browser {
     process: Process,
     socket: WebSocket<TcpStream>,
     next_id: u64,
+    /// What was asked without waiting, with the answer once it is there.
+    asked: HashMap<u64, Option<Value>>,
+}
+
+/// Something that a page was asked. Its answer comes with [`Browser::answer`].
+#[derive(Debug)]
+pub struct Question {
+    id: u64,
+    method: &'static str,
 }
 
 struct Process {
@@ -170,6 +180,7 @@ impl Browser {
             process,
             socket,
             next_id: 0,
+            asked: HashMap::new(),
         })
     }
 
@@ -183,31 +194,89 @@ impl Browser {
 
     /// Calls a DevTools method and waits for its result.
     pub(crate) fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(session, method, params)?;
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        while Instant::now() < deadline {
+            let message = self.socket.read().map_err(|e| failed(format!("{method}: {e}")))?;
+            if let Some((answered, reply)) = self.receive(message)?
+                && answered == id
+            {
+                return result(method, reply);
+            }
+        }
+        Err(failed(format!("{method}: no answer")))
+    }
+
+    /// Calls a DevTools method without waiting. A page that is busy, such as one with an endless
+    /// loop, may never answer, and must not keep the others waiting.
+    pub(crate) fn ask(&mut self, session: Option<&str>, method: &'static str, params: Value) -> Result<Question> {
+        let id = self.send(session, method, params)?;
+        self.asked.insert(id, None);
+        Ok(Question { id, method })
+    }
+
+    /// The answer to a question, or `None` if it is not there yet. Never waits.
+    pub(crate) fn answer_to(&mut self, question: &Question) -> Result<Option<Value>> {
+        let method = question.method;
+        self.socket.get_mut().set_nonblocking(true)?;
+        let received = self.receive_all(method);
+        self.socket.get_mut().set_nonblocking(false)?;
+        received?;
+        match self.asked.get(&question.id) {
+            Some(None) => Ok(None),
+            Some(Some(_)) => result(method, self.asked.remove(&question.id).flatten().unwrap_or_default()).map(Some),
+            None => Err(failed(format!("{method}: was answered before"))),
+        }
+    }
+
+    /// Its answer no longer matters.
+    pub fn forget(&mut self, question: &Question) {
+        self.asked.remove(&question.id);
+    }
+
+    fn receive_all(&mut self, method: &str) -> Result<()> {
+        loop {
+            match self.socket.read() {
+                Ok(message) => _ = self.receive(message)?,
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(failed(format!("{method}: {e}"))),
+            }
+        }
+    }
+
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
-        let id = self.next_id;
-        let mut request = json!({ "id": id, "method": method, "params": params });
+        let mut request = json!({ "id": self.next_id, "method": method, "params": params });
         if let Some(session) = session {
             request["sessionId"] = session.into();
         }
-        let broken = |e: tungstenite::Error| failed(format!("{method}: {e}"));
-        self.socket.send(Message::text(request.to_string())).map_err(broken)?;
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        while Instant::now() < deadline {
-            let message = self.socket.read().map_err(broken)?;
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let mut reply: Value = serde_json::from_str(&text)?;
-            // Anything else is an event.
-            if reply["id"].as_u64() != Some(id) {
-                continue;
+        self.socket.send(Message::text(request.to_string())).map_err(|e| failed(format!("{method}: {e}")))?;
+        Ok(self.next_id)
+    }
+
+    /// A reply with its id, unless it belongs to a question, which keeps it, or is an event.
+    fn receive(&mut self, message: Message) -> Result<Option<(u64, Value)>> {
+        let Message::Text(text) = message else {
+            return Ok(None);
+        };
+        let reply: Value = serde_json::from_str(&text)?;
+        let Some(id) = reply["id"].as_u64() else {
+            return Ok(None);
+        };
+        match self.asked.get_mut(&id) {
+            Some(answer) => {
+                *answer = Some(reply);
+                Ok(None)
             }
-            if let Some(error) = reply["error"]["message"].as_str() {
-                return Err(failed(format!("{method}: {error}")));
-            }
-            return Ok(reply["result"].take());
+            None => Ok(Some((id, reply))),
         }
-        Err(failed(format!("{method}: no answer")))
+    }
+}
+
+fn result(method: &str, mut reply: Value) -> Result<Value> {
+    match reply["error"]["message"].as_str() {
+        Some(error) => Err(failed(format!("{method}: {error}"))),
+        None => Ok(reply["result"].take()),
     }
 }
 
