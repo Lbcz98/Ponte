@@ -27,6 +27,8 @@ const REF: &str = "refs/heads/checkpoints";
 const MAX_ATTEMPTS: u64 = 20;
 /// Names the project folder inside the store.
 const ROOT_FILE: &str = "ponte-root";
+/// Locked inside the store while files are written.
+const LOCK_FILE: &str = "ponte-lock";
 
 /// A saved state of some files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,8 +48,9 @@ pub struct Restored {
     pub removed: Vec<String>,
 }
 
-/// Files with their content. `None` for one that does not exist.
-type State = Vec<(String, Option<Content>)>;
+/// A file with its content. `None` for one that does not exist.
+type File = (String, Option<Content>);
+type State = Vec<File>;
 
 /// The checkpoints of one project folder.
 pub struct Checkpoints {
@@ -96,6 +99,11 @@ impl Checkpoints {
             .collect::<Result<_>>()?;
         if paths.is_empty() {
             return Err(PonteError::InvalidArgument("a checkpoint needs at least one file".into()));
+        }
+        if let Some(word) = changes::NOTES.iter().find(|word| message.trim().starts_with(*word)) {
+            return Err(PonteError::InvalidArgument(format!(
+                "the message of a checkpoint cannot start with \"{word}\", which Ponte needs for undo: choose another"
+            )));
         }
         self.save(&self.read_files(&paths)?, message, false)
     }
@@ -163,8 +171,18 @@ impl Checkpoints {
     /// first. Other files are left alone.
     pub fn restore(&self, id: &str) -> Result<Restored> {
         let id = self.resolve(id)?;
+        let _lock = self.lock()?;
         let now = self.read_files(&self.paths(&id)?)?;
-        self.restore_from(&id, now)
+        self.restore_from(&id, self.state(&id)?, now)
+    }
+
+    /// Waits until no other process writes the files of this folder. The lock is gone with the result,
+    /// or with the process.
+    fn lock(&self) -> Result<fs::File> {
+        self.ensure_store()?;
+        let file = fs::OpenOptions::new().create(true).append(true).open(self.git.dir().join(LOCK_FILE))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// The files of a checkpoint as they were.
@@ -178,12 +196,10 @@ impl Checkpoints {
         Ok(state)
     }
 
-    /// `now` is how the caller has read the files. One that is different by now is not replaced.
-    fn restore_from(&self, id: &str, now: State) -> Result<Restored> {
-        let id = self.resolve(id)?;
-        // Everything is read before anything is written.
-        let saved = self.state(&id)?;
-        let (before, _) = self.save(&now, &format!("Before restoring {}", &id[..10]), false)?;
+    /// Writes the files `saved` of the checkpoint `id`. `now` is how the caller has read them. One that
+    /// is different by now is not replaced.
+    fn restore_from(&self, id: &str, saved: State, now: State) -> Result<Restored> {
+        let (before, _) = self.save(&now, &format!("Before restoring {}", id.get(..10).unwrap_or(id)), false)?;
         let is_as_read = |path: &str| -> Result<()> {
             let read = now.iter().find(|(p, _)| p == path).and_then(|(_, content)| content.as_ref());
             if files::read(&self.root.join(path))?.as_ref() == read {
