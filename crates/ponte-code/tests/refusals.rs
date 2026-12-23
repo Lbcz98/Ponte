@@ -1152,6 +1152,9 @@ fn styles_from_elements_around_count() {
         planned(&read(name, files, Vec::new()), &self::page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#000000")]).0.join("; ")
     };
     assert!(next("next-template", &files).starts_with(UNCLEAR));
+    // What the layout around the template loads counts, too.
+    let files = [PACKAGE, ("app/layout.jsx", layout), ("app/app.css", "p { color: red !important }"), files[2], files[5]];
+    assert!(next("next-template-in-layout", &files).starts_with(UNCLEAR));
     // The stylesheet of a page does not count for the others in the same layout, but for what the layout shows.
     let home = "import \"./home.css\";\nexport default function Home() { return <i>Other page</i>; }\n";
     let around = "import { Page } from \"../src/Page\";\nexport default function Layout({ children }) { return <body><Page />{children}</body>; }\n";
