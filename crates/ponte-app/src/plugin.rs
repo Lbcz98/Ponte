@@ -1,7 +1,7 @@
 //! The window that runs plugins: it shows what a plugin would change, and hands the edits to the app
 //! when the user says so. The plugin runs in the background.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
@@ -20,6 +20,7 @@ const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const GREY: Color32 = Color32::from_rgb(200, 200, 208);
 const MAX_SHOWN_CHARS: usize = 60;
+const MAX_ERROR_CHARS: usize = 500;
 
 /// The app, as far as this window has to know.
 pub struct Shown<'a> {
@@ -106,7 +107,7 @@ impl Plugins {
         let target = shown.selected.or(shown.page).and_then(|guid| shown.doc.get_node(&guid));
         ui.horizontal(|ui| {
             let run = match target {
-                Some(node) if shown.selected.is_some() => format!("Run on {}", shorten(&node.name)),
+                Some(node) if shown.selected.is_some() => format!("Run on {}", shorten(&node.name, MAX_SHOWN_CHARS)),
                 _ => "Run on the whole page".into(),
             };
             let can_run = is_idle && self.plugin.is_some() && target.is_some();
@@ -157,7 +158,7 @@ impl Plugins {
         self.applied = error.is_none().then_some(edits);
         self.message = Some(match error {
             None => (GREEN, "Applied. One Undo takes all of it back.".into()),
-            Some(e) => (RED, format!("Nothing was changed: {}", printable(&e))),
+            Some(e) => (RED, format!("Nothing was changed: {}", shorten(&e, MAX_ERROR_CHARS))),
         });
     }
 
@@ -190,7 +191,7 @@ impl Plugins {
         };
         let seen = job.edits;
         self.job = None;
-        let failed = |why: String| Some((RED, printable(&why)));
+        let failed = |why: String| Some((RED, shorten(&why, MAX_ERROR_CHARS)));
         match answer {
             None => self.message = failed("The plugin could not be run.".into()),
             Some(Err(e)) => self.message = failed(e.to_string()),
@@ -231,18 +232,20 @@ fn layers_in(doc: &Document, root: Guid) -> HashMap<Guid, DesignNode> {
 fn lines(doc: &Document, edits: &[Edit], review: &Review) -> Vec<(Color32, String)> {
     let finding = |f: &Finding| {
         let color = if f.severity == Severity::Error { RED } else { AMBER };
-        (color, format!("    {}", printable(&f.message)))
+        (color, format!("    {}", shorten(&f.message, MAX_ERROR_CHARS)))
     };
     let mut lines = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
         let Some(node) = doc.get_node(&edit.guid()) else { continue };
-        lines.push((GREY, format!("{}: {}", shorten(&node.name), describe(edit, node))));
+        lines.push((GREY, format!("{}: {}", shorten(&node.name, MAX_SHOWN_CHARS), describe(edit, node))));
+        lines.extend(details(edit, node).into_iter().map(|line| (GREY, format!("    {line}"))));
         for about in review.edits.iter().filter(|about| about.index == i) {
             lines.extend(about.findings.iter().map(finding));
-            lines.extend(about.error.iter().map(|e| (RED, format!("    {}", printable(e)))));
+            lines.extend(about.error.iter().map(|e| (RED, format!("    {}", shorten(e, MAX_ERROR_CHARS)))));
         }
     }
-    let moved = review.layers_total.saturating_sub(edits.len());
+    let edited: HashSet<Guid> = edits.iter().map(Edit::guid).collect();
+    let moved = review.layers_total.saturating_sub(edited.len());
     if moved > 0 {
         lines.push((GREY, format!("The layout changes {moved} more")));
     }
@@ -257,10 +260,10 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
     match edit {
         Edit::Move { x, y, .. } => format!("move to {x}, {y}"),
         Edit::Resize { width, height, .. } => format!("size {width} × {height}"),
-        Edit::Reorder { index, .. } => format!("move to place {}", index + 1),
+        Edit::Reorder { index, .. } => format!("move to place {}", index.saturating_add(1)),
         Edit::Text { text, .. } => {
             let before = node.text.as_deref().unwrap_or_default();
-            let same = before.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
+            let same = same_start(before, text);
             format!("text “{}” becomes “{}”", part(before, same), part(text, same))
         }
         Edit::Visible { visible: true, .. } => "show".into(),
@@ -272,8 +275,7 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         }
         Edit::Fills { fills, .. } => match &fills[..] {
             [] => "no fill".into(),
-            [Paint::Solid { color, .. }] => format!("fill {}", color.to_hex_rgba()),
-            [Paint::Shader { .. }] => "fill with a shader".into(),
+            [fill] => format!("fill {}", describe_fill(fill)),
             fills => format!("{} fills", fills.len()),
         },
         Edit::Spacing { spacing, .. } => format!("spacing {spacing}"),
@@ -282,22 +284,79 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
     }
 }
 
+/// What does not fit in one line, so that nothing is applied unseen.
+fn details(edit: &Edit, node: &DesignNode) -> Vec<String> {
+    match edit {
+        Edit::Fills { fills, .. } if fills.len() > 1 => fills.iter().map(describe_fill).collect(),
+        Edit::Text { text, .. } => {
+            let chars: Vec<char> = text.chars().collect();
+            let same = same_start(node.text.as_deref().unwrap_or_default(), text);
+            if chars.len() <= part_start(same) + MAX_SHOWN_CHARS {
+                return Vec::new();
+            }
+            let lines = chars.chunks(100).map(|line| in_one_line(&line.iter().collect::<String>()));
+            std::iter::once("The whole new text:".into()).chain(lines).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn describe_fill(fill: &Paint) -> String {
+    let (mut text, opacity, visible) = match fill {
+        Paint::Solid { color, opacity, visible, blend_mode, variable_ref } => {
+            let mut text = color.to_hex_rgba();
+            if let Some(mode) = blend_mode {
+                text += &format!(", blend mode {}", shorten(mode, MAX_SHOWN_CHARS));
+            }
+            if let Some(variable) = variable_ref {
+                text += &format!(", variable {variable}");
+            }
+            (text, *opacity, *visible)
+        }
+        Paint::GradientLinear { opacity, visible, .. }
+        | Paint::GradientRadial { opacity, visible, .. }
+        | Paint::GradientAngular { opacity, visible, .. } => ("gradient".into(), *opacity, *visible),
+        Paint::Image { opacity, visible, .. } => ("image".into(), *opacity, *visible),
+        Paint::Video { opacity, visible, .. } => ("video".into(), *opacity, *visible),
+        Paint::Shader { opacity, visible, .. } => ("with a shader".into(), *opacity, *visible),
+        Paint::Other { paint_type, visible } => (shorten(paint_type, MAX_SHOWN_CHARS), 1.0, *visible),
+    };
+    if opacity != 1.0 {
+        text += &format!(", opacity {}%", (opacity * 1000.0).round() / 10.0);
+    }
+    if !visible {
+        text += ", hidden";
+    }
+    text
+}
+
+fn same_start(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
+}
+
+fn part_start(changed: usize) -> usize {
+    if changed < MAX_SHOWN_CHARS / 2 { 0 } else { changed - 10 }
+}
+
+fn in_one_line(text: &str) -> String {
+    printable_lines(text).replace('\n', " / ").replace('\t', "    ")
+}
+
 /// A text around the first letter that changes, with every space that it has.
 fn part(text: &str, changed: usize) -> String {
-    let start = if changed < MAX_SHOWN_CHARS / 2 { 0 } else { changed - 10 };
-    let shown: String = text.chars().skip(start).take(MAX_SHOWN_CHARS).collect();
-    let shown = printable_lines(&shown).replace('\n', " / ").replace('\t', "    ");
+    let start = part_start(changed);
+    let shown = in_one_line(&text.chars().skip(start).take(MAX_SHOWN_CHARS).collect::<String>());
     let is_cut = text.chars().nth(start + MAX_SHOWN_CHARS).is_some();
     format!("{}{shown}{}", if start > 0 { "…" } else { "" }, if is_cut { "…" } else { "" })
 }
 
 /// Names and texts are often long, and one of a plugin can be anything.
-fn shorten(text: &str) -> String {
-    let start: String = text.chars().take(MAX_SHOWN_CHARS + 1).collect();
-    if start.chars().count() <= MAX_SHOWN_CHARS {
+fn shorten(text: &str, max: usize) -> String {
+    let start: String = text.chars().take(max + 1).collect();
+    if start.chars().count() <= max {
         return printable(&start);
     }
-    let cut: String = start.chars().take(MAX_SHOWN_CHARS).collect();
+    let cut: String = start.chars().take(max).collect();
     format!("{}…", printable(&cut))
 }
 
@@ -421,6 +480,48 @@ mod tests {
         let text = show(&old, &new);
         assert!(text.contains("“…word word old word") && text.ends_with("“…word word new”"), "{text}");
         assert!(text.chars().count() < 200, "{text}");
+    }
+
+    #[test]
+    fn nothing_is_applied_unseen() {
+        let mut node = DesignNode::empty(Guid::new(1, 3), "TEXT");
+        let guid = node.guid;
+        let fill = |edit: &str| describe_fill(&serde_json::from_str(&format!(r##"{{"kind":"solid",{edit}}}"##)).unwrap());
+        let red = r#""color":{"r":1.0,"g":0.0,"b":0.0,"a":1.0}"#;
+        assert_eq!(fill(&format!(r#"{red},"opacity":1.0,"visible":true"#)), "#ff0000");
+        assert_eq!(
+            fill(&format!(r#"{red},"opacity":0.0,"visible":false,"blend_mode":"MULTIPLY\nx""#)),
+            "#ff0000, blend mode MULTIPLY x, opacity 0%, hidden"
+        );
+        let shader = Paint::Shader { source: String::new(), opacity: 0.5, visible: true };
+        let fills = Edit::Fills { guid, fills: vec![shader.clone(), shader] };
+        assert_eq!(details(&fills, &node), ["with a shader, opacity 50%"; 2]);
+
+        let long = "word ".repeat(40);
+        node.text = Some(format!("old {long}"));
+        let shown = details(&Edit::Text { guid, text: format!("new {long}surprise") }, &node).concat();
+        assert!(shown.contains("surprise"), "{shown}");
+        assert!(details(&Edit::Text { guid, text: "short".into() }, &node).is_empty());
+        let last = Edit::Reorder { guid, index: usize::MAX };
+        assert!(describe(&last, &node).starts_with("move to place"));
+        assert!(shorten(&"x".repeat(99_000), MAX_ERROR_CHARS).len() < 600);
+    }
+
+    #[test]
+    fn layers_that_only_move_are_counted() {
+        let edit = |visible| Edit::Visible { guid: Guid::new(1, 3), visible };
+        let demo = Demo::new("plugin-moved");
+        let review = Review {
+            proposal_id: None,
+            can_apply: true,
+            edits: vec![],
+            layout_findings: vec![],
+            layout_findings_total: 0,
+            layers: vec![],
+            layers_total: 4,
+        };
+        let lines = lines(&demo.doc, &[edit(false), edit(true), edit(false), edit(true)], &review);
+        assert_eq!(lines.last().unwrap().1, "The layout changes 3 more");
     }
 
     #[test]

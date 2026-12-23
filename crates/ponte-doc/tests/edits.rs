@@ -553,3 +553,32 @@ fn several_edits_are_one_step_or_none() {
     doc.redo();
     assert_eq!(format!("{:?}", place(&doc)), edited);
 }
+
+#[test]
+fn an_attempt_leaves_a_drag_and_the_history_alone() {
+    let mut doc = nested().open();
+    let original = state(&doc);
+    let attempt = |doc: &mut Document| {
+        let before = state(doc);
+        doc.attempt(|doc| assert!(doc.edit(&resize(2, 33.0, 44.0)).unwrap() && !doc.can_redo()));
+        assert_same(&state(doc), &before);
+    };
+    doc.edit_live(&shift(2, 50.0, 5.0)).unwrap();
+    attempt(&mut doc);
+    doc.edit_live(&shift(2, 90.0, 5.0)).unwrap();
+    let dragged = state(&doc);
+    doc.undo();
+    assert_same(&state(&doc), &original);
+    assert!(!doc.can_undo());
+
+    attempt(&mut doc);
+    assert!(doc.can_redo());
+    doc.redo();
+    assert_same(&state(&doc), &dragged);
+    doc.undo();
+
+    doc.edit_live(&shift(2, 50.0, 5.0)).unwrap();
+    attempt(&mut doc);
+    doc.cancel_gesture();
+    assert_same(&state(&doc), &original);
+}

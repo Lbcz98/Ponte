@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
@@ -311,7 +311,7 @@ pub fn review(doc: &mut Document, ws: &DesignSystemWorkspace, edits: &[Edit], fi
         let findings = lint_pages(doc, &pages, &mut *fit);
         (changed, pages, after, findings)
     });
-    let known = lint_pages(doc, &pages, fit);
+    let known: HashSet<Finding> = lint_pages(doc, &pages, fit).into_iter().collect();
     layout_findings.retain(|f| !known.contains(f));
     // Errors first: the list may be cut.
     layout_findings.sort_by_key(|f| f.severity);

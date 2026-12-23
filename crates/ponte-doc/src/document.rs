@@ -144,14 +144,15 @@ impl Document {
     }
 
     /// Let `work` edit the document, and take everything back. What can be undone and redone stays
-    /// the same too. `work` must not save or reload, nor make more than [`MAX_UNDO_STEPS`] edits.
+    /// the same too, and a running gesture goes on. `work` must not save or reload, nor make more than [`MAX_UNDO_STEPS`] edits.
     pub fn attempt<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
-        self.end_gesture();
+        let gesture = self.gesture.take();
         let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
         let oldest_state = self.oldest_state;
         let result = work(self);
         while self.undo().is_some() {}
         (self.undo, self.redo, self.oldest_state) = (undo, redo, oldest_state);
+        self.gesture = gesture;
         result
     }
 

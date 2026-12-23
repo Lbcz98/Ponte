@@ -51,7 +51,7 @@ pub enum Rule {
     LowContrast,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Finding {
     pub rule: Rule,
     pub severity: Severity,
