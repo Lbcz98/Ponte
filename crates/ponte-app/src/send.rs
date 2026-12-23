@@ -11,7 +11,7 @@ use ponte_code::source::{NewFile, Plan};
 use ponte_core::{DesignNode, Guid, Result};
 use ponte_doc::Document;
 use ponte_fig::FigDocument;
-use ponte_sync::{count, is_same, named, told, Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
+use ponte_sync::{count, is_same, named, told, written_earlier, Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
 
 /// How long the design has to stay the same before it is compared with the code.
 const WAIT: f64 = 0.4;
@@ -252,6 +252,10 @@ impl SendToCode {
             let layers = count(edited.not_sent, "edited layer");
             let what = "size, place, visibility or how shapes are combined";
             ui.small(format!("{layers} changed in {what}, which is not sent to code."));
+        }
+        let all = self.review.as_ref().filter(|r| r.asked.edits == shown.edits && !self.is_layer).and_then(|r| r.edits);
+        if let Some(told) = all.and_then(|all| written_earlier(all, edited.values.len())) {
+            ui.small(told);
         }
         // What was compared before is only shown until there is something newer.
         let review = self.review.as_ref().filter(|_| asked.is_some());
@@ -661,6 +665,7 @@ export const Welcome = () => (
         demo.click("Write 2 values to 1 file");
         assert_eq!(demo.code()[1], one("Welcome", "rounded-xl p-8"));
         assert!(demo.hand.has("0 to change, 2 the same already"), "{:?}", demo.hand.texts);
+        assert!(!demo.hand.has("not edited in this design"), "{:?}", demo.hand.texts);
 
         // The app was started again.
         demo.send = SendToCode::new(SendSettings { written: Vec::new(), ..demo.send.settings() });
@@ -675,6 +680,7 @@ export const Welcome = () => (
         demo.edit(&padding(16.0));
         demo.settle();
         assert!(demo.hand.has("My edits (2 values)"), "{:?}", demo.hand.texts);
+        assert!(demo.hand.has("2 values were not edited in this design"), "{:?}", demo.hand.texts);
         demo.click("Write 2 values to 1 file");
         assert_eq!(demo.code()[1], one("Welcome", "rounded-lg p-4"));
         assert!(demo.hand.has("was edited yet"), "{:?}", demo.hand.texts);
