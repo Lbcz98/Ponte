@@ -453,6 +453,17 @@ struct Setup {
     is_unusual: bool,
 }
 
+/// What a package with Tailwind has of its own.
+struct Has<'a> {
+    config: bool,
+    /// A stylesheet that imports Tailwind.
+    import: bool,
+    /// A stylesheet that imports one of another package.
+    other: bool,
+    /// The configurations that its stylesheets name.
+    named: Vec<&'a str>,
+}
+
 /// The [`Theme`] for every file of a repository, which can have more than one Tailwind.
 #[derive(Debug, Clone)]
 pub struct Themes {
@@ -469,10 +480,9 @@ pub struct Themes {
 impl Themes {
     pub fn new(ws: &DesignSystemWorkspace) -> Self {
         let configs = ws.platform.tailwind.as_ref().map_or(&[][..], |t| t.configs.as_slice());
-        if configs.is_empty() {
-            // A stylesheet names one that is not found, or gives the classes other names.
-            let is_off = ws.platform.tailwind.as_ref().is_some_and(|t| !t.css_configs.is_empty());
-            return Self { all: vec![if is_off { Theme { is_off, ..Theme::empty(ws) } } else { Theme::new(ws) }], folders: Vec::new(), packages: Vec::new(), other: 0 };
+        // Some stylesheet can name one that is not found, or give the classes other names.
+        if configs.is_empty() && ws.platform.tailwind.as_ref().is_none_or(|t| t.css_configs.is_empty()) {
+            return Self { all: vec![Theme::new(ws)], folders: Vec::new(), packages: Vec::new(), other: 0 };
         }
         let setups: Vec<Setup> = (0..configs.len()).map(|i| Self::setup(ws, configs, i)).collect();
         let mut known: Vec<&Setup> = Vec::new();
@@ -488,7 +498,7 @@ impl Themes {
         }
         // With different ones it is not known which of them a file belongs to.
         let other = if all.len() == 1 { 0 } else { all.len() };
-        if other > 0 {
+        if other == all.len() {
             all.push(Theme { is_off: true, ..Theme::empty(ws) });
         }
         let mut themes = Self { all, folders, packages: Vec::new(), other };
@@ -502,26 +512,40 @@ impl Themes {
                 named.entry(package).or_default().push(config);
             }
         }
+        // Those whose stylesheets import Tailwind, and those that import one of another package.
+        let (mut with_own, mut with_other) = (HashSet::new(), HashSet::new());
+        for (css, import) in ws.platform.tailwind.iter().flat_map(|t| &t.css_imports) {
+            if let Some(package) = owner(css) {
+                if import.starts_with("tailwindcss") {
+                    with_own.insert(package);
+                } else if import.strip_prefix("./").and_then(owner) != Some(package) {
+                    with_other.insert(package);
+                }
+            }
+        }
         for package in packages {
             let folder = &*package.folder;
-            let instead = themes.instead(ws, package, with_config.contains(folder), named.remove(folder).unwrap_or_default());
+            let has = Has {
+                config: with_config.contains(folder), import: with_own.contains(folder), other: with_other.contains(folder),
+                named: named.remove(folder).unwrap_or_default(),
+            };
+            let instead = themes.instead(ws, package, has);
             themes.packages.push((package.folder.clone(), instead));
         }
         themes
     }
 
-    /// What a package has if the nearest configuration is not made for it. `None` if it can be. `named`
-    /// are the configurations that its stylesheets name.
-    fn instead(&mut self, ws: &DesignSystemWorkspace, package: &TailwindPackage, has_own: bool, mut named: Vec<&str>) -> Option<usize> {
+    /// What a package has if the nearest configuration is not made for it. `None` if it can be.
+    fn instead(&mut self, ws: &DesignSystemWorkspace, package: &TailwindPackage, has: Has<'_>) -> Option<usize> {
         let rules = ws.platform.tailwind.as_ref()?;
         let unknown = Theme { is_off: true, ..Theme::empty(ws) };
+        // Nothing that another package says about Tailwind can count.
+        let is_alone = has.named.is_empty() && !has.other;
         let theme = match package.version {
             // Tailwind 4 has its theme in CSS, and only reads a configuration that is named there.
-            Some(4..) if rules.css_configs.is_empty() => {
-                let setup = Setup { configs: Vec::new(), version: package.version, is_jit: false, is_unclear: false, is_unusual: false };
-                Theme::of(ws, &rules.configs, &setup)
-            }
+            Some(4..) if rules.css_configs.is_empty() || is_alone && has.import => Theme::without_config(ws, package.version),
             Some(4..) => {
+                let mut named = has.named;
                 named.sort_unstable();
                 named.dedup();
                 // With none of its own, it can still load a stylesheet of another package.
@@ -531,8 +555,9 @@ impl Themes {
                     _ => unknown,
                 }
             }
-            _ if has_own => return None,
+            _ if has.config => return None,
             None => unknown,
+            version if rules.configs.is_empty() && is_alone => Theme::without_config(ws, version),
             version => {
                 let near = nearest(self.folders.iter().map(|(folder, theme)| (&**folder, *theme)), &format!("{}/", package.folder));
                 let is_other = self.all[near.unwrap_or(self.other)].version.is_some_and(|other| Some(other) != version);
@@ -637,6 +662,10 @@ impl Theme {
         }
         ws.tokens.iter().for_each(|token| theme.add_own(token));
         theme
+    }
+
+    fn without_config(ws: &DesignSystemWorkspace, version: Option<u32>) -> Self {
+        Self::of(ws, &[], &Setup { configs: Vec::new(), version, is_jit: false, is_unclear: false, is_unusual: false })
     }
 
     fn of(ws: &DesignSystemWorkspace, configs: &[TailwindConfig], setup: &Setup) -> Self {

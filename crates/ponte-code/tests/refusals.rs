@@ -950,6 +950,42 @@ fn the_theme_of_tailwind_4_is_the_one_in_css() {
         let found = pad(&format!("config-{i}"), &[&with(css)[..], &[("src/Page.jsx", page)]].concat(), 16.0, 24.0);
         assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css} {page}: {found}");
     }
+    // Another package gives the classes other names, or names a configuration that is not found.
+    let import = "@import \"tailwindcss\";";
+    let more = "\"tw-animate-css\":\"1.0.0\",\"@from/npm\":\"^2\",\"@demo/ui\":\"*\",\"other-name\":\"file:../ui\",\"tailwindcss\"";
+    let npm = v4.replace("\"tailwindcss\"", more);
+    for (i, (version, css, expected)) in [
+        (&v3, "", own), (&v4, import, own), (&v4, "@import url('tailwindcss') layer(x); @import './more.css';", own),
+        (&npm, "@import \"tailwindcss\"; @import \"tw-animate-css\"; @import \"~@from/npm/a.css\"; @import \"more.css\";", own),
+        (&v4, "@import \"tailwindcss\"; @import url(\"https://example.com/font.css\"); @import url(//example.com/font.css);", own),
+        (&v4, "@import \"tailwindcss\"; @import url(./more.css); @import url( 'more.css' );", own),
+        // It may load that stylesheet.
+        (&v4, "", UNCLEAR), (&v4, "@import './more.css';", UNCLEAR), (&v4, "@import 'tailwindcss'; @import '../../ui/a.css';", UNCLEAR),
+        (&v4, "@import 'tailwindcss'; @import '@demo/ui/a.css';", UNCLEAR), (&v3, "@import '@demo/ui/a.css';", UNCLEAR),
+        (&v4, "@import 'tailwindcss' prefix(tw);", UNCLEAR), (&v4, "@import 'tailwindcss'; @config './lost.js';", UNCLEAR),
+        // A name that is no package can stand for a folder.
+        (&v4, "@import 'tailwindcss'; @import '@ui/a.css';", UNCLEAR), (&v4, "@import 'tailwindcss'; @import '~@ui/a.css';", UNCLEAR),
+        (&v4, "@import 'tailwindcss'; @import url(../../ui/a.css);", UNCLEAR), (&npm, "@import 'tailwindcss'; @import 'ui/a.css';", UNCLEAR),
+        (&npm, "@import 'tailwindcss'; @import '@demo/ui/a.css';", UNCLEAR), (&npm, "@import 'tailwindcss'; @import 'other-name/a.css';", UNCLEAR),
+        (&v3, "@config './lost.js';", UNCLEAR), (&latest, import, UNCLEAR),
+    ].into_iter().enumerate() {
+        let ui = v4.replace("\"demo\"", "\"@demo/ui\"");
+        for (j, other) in ["@import \"tailwindcss\" prefix(ui);", "@import \"tailwindcss\"; @config \"./lost.js\";"].into_iter().enumerate() {
+            let files = [
+                ("package.json", "{\"name\":\"mono\"}"), ("ui/package.json", &*ui), ("ui/a.css", other), ("web/package.json", version),
+                ("web/src/page.css", css), ("web/src/more.css", "p { margin: 0 }"), ("web/src/Page.jsx", &plain), ("docs/package.json", &v4), ("docs/tailwind.config.js", config),
+            ];
+            // Also with a configuration that is not for this package.
+            for (name, files) in [("none", &files[..7]), ("docs", &files[..])] {
+                let source = read(&format!("packages-{i}-{j}-{name}"), files, Vec::new());
+                let found = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0.join("; ");
+                // Tailwind 3 makes no classes without a configuration, so it is not known which one it has.
+                let expected = if name == "docs" && version == &v3 { UNCLEAR } else { expected };
+                let is_same = found == expected || expected == UNCLEAR && found.starts_with("no: ");
+                assert!(is_same, "{version} {css} next to {other}, {name}: {found}");
+            }
+        }
+    }
     // It can be named in Sass, which is not read otherwise.
     let files = [&with("")[..], &[("src/app.scss", named), ("src/Page.jsx", &card)]].concat();
     assert_eq!(pad("config-sass", &files, 16.0, 24.0), "Page.jsx:3 p-card -> p-roomy");
@@ -1006,6 +1042,10 @@ fn elements_in_js_files_are_read() {
 }
 
 /// What an element sets for those in it, and a stylesheet that perhaps only an HTML page loads.
+fn layout_in(folder: &str) -> (String, String) {
+    (format!("{folder}/layout.jsx"), "export default function Layout({ children, side }) { return <div>{children}{side}</div>; }\n".into())
+}
+
 #[test]
 fn styles_from_elements_around_count() {
     let run = |name: &str, root: &str, text: &str, files: &[(&str, &str)]| {
@@ -1068,6 +1108,7 @@ fn styles_from_elements_around_count() {
         ("\"shell\"", "./Shell", UNCLEAR), ("\"shell\"", "./parts", UNCLEAR), ("{NAME}", "./Shell", UNCLEAR), ("{NAME}", "./parts", UNCLEAR),
         ("{clsx({ shell: true })}", "./Shell", UNCLEAR), ("{clsx({kind,shell:true})}", "./Shell", UNCLEAR), ("{clsx({kind,shell})}", "./Shell", UNCLEAR),
         ("{`shell-${kind}`}", "./Shell", UNCLEAR), ("\"md:shell\"", "./Shell", UNCLEAR),
+        ("{\"shell-\" + kind}", "./Shell", UNCLEAR), ("{\"shell-\".concat(kind)}", "./Shell", UNCLEAR), ("{\"s-\" + kind}", "./Shell", own),
         ("\"other\"", "./Shell", own), ("\"shells\"", "./Shell", own), ("{`s-${kind}`}", "./Shell", own),
     ].into_iter().enumerate() {
         let is_named = class == "{NAME}";
@@ -1091,7 +1132,9 @@ fn styles_from_elements_around_count() {
         ("app/layout.jsx", "app/app.css", "app/page.jsx", UNCLEAR), ("app/layout.tsx", "app/app.css", "app/(shop)/cart/page.tsx", UNCLEAR),
         ("src/pages/_app.js", "src/pages/app.css", "src/pages/cart/index.js", UNCLEAR),
         ("app/shop/layout.jsx", "app/shop/app.css", "app/page.jsx", own), ("app/Layout.jsx", "app/app.css", "app/page.jsx", own),
-        ("docs/pages/_app.js", "docs/pages/app.css", "web/pages/index.js", own),
+        ("docs/pages/_app.js", "docs/pages/app.css", "web/pages/index.js", own), ("src/_app.js", "src/app.css", "src/cart/index.js", own),
+        ("app/template.jsx", "app/app.css", "app/page.jsx", UNCLEAR), ("app/template.jsx", "app/app.css", "app/shop/page.jsx", UNCLEAR),
+        ("app/shop/template.jsx", "app/shop/app.css", "app/page.jsx", own),
     ].into_iter().enumerate() {
         for (j, css) in [".shell p { color: red }", "p { color: red !important }"].into_iter().enumerate() {
             let files = [PACKAGE, (layout_at, layout), (css_at, css), (page_at, &*text)];
@@ -1109,6 +1152,45 @@ fn styles_from_elements_around_count() {
     ];
     let source = read("next-two", &files, Vec::new());
     assert!(planned(&source, &self::page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#000000")]).0[0].starts_with(UNCLEAR));
+
+    // The class is in a stylesheet that nothing loads, and only the template has it, inside of a layout.
+    let files = [
+        PACKAGE, ("app/layout.jsx", "export default function Layout({ children }) { return <body>{children}</body>; }\n"),
+        ("app/template.jsx", "export default function Template({ children }) { return <div className=\"shell\">{children}</div>; }\n"),
+        ("app/shop/layout.jsx", "export default function Shop({ children }) { return <i>{children}</i>; }\n"),
+        ("public/app.css", ".shell p { color: red }"), ("app/shop/page.jsx", &*text),
+    ];
+    let next = |name: &str, files: &[(&str, &str)]| {
+        planned(&read(name, files, Vec::new()), &self::page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#000000")]).0.join("; ")
+    };
+    assert!(next("next-template", &files).starts_with(UNCLEAR));
+    // What the layout around the template loads counts, too.
+    let files = [PACKAGE, ("app/layout.jsx", layout), ("app/app.css", "p { color: red !important }"), files[2], files[5]];
+    assert!(next("next-template-in-layout", &files).starts_with(UNCLEAR));
+    // The stylesheet of a page does not count for the others in the same layout, but for what the layout shows.
+    let home = "import \"./home.css\";\nexport default function Home() { return <i>Other page</i>; }\n";
+    let around = "import { Page } from \"../src/Page\";\nexport default function Layout({ children }) { return <body><Page />{children}</body>; }\n";
+    for (i, (layout, page_at, is_own)) in [(files[1].1, "app/shop/page.jsx", true), (around, "src/Page.jsx", false)].into_iter().enumerate() {
+        let files = [PACKAGE, ("app/layout.jsx", layout), ("app/page.jsx", home), ("app/home.css", "p { color: red !important }"), (page_at, &*text)];
+        let found = next(&format!("next-pages-{i}"), &files);
+        assert_eq!(found.ends_with(":4 text-white -> text-black"), is_own, "{page_at}: {found}");
+    }
+    // Pages in a folder such as `@side` are shown together with the others.
+    let root = layout_in("app");
+    for (i, (css_at, page_at, is_own)) in [
+        ("app/@side", "app", false), ("app", "app/@side", false), ("app/@side/deep", "app/shop", false), ("app/shop", "app/@side", false),
+        ("app/shop/@side", "app/shop/more", false), ("app/shop/@side", "app", true),
+    ].into_iter().enumerate() {
+        let [home_at, home_css, shown_at] = [format!("{css_at}/page.jsx"), format!("{css_at}/home.css"), format!("{page_at}/page.jsx")];
+        let shop = layout_in("app/shop");
+        let files = [PACKAGE, (&*root.0, &*root.1), (&*shop.0, &*shop.1), (&*home_at, home), (&*home_css, "p { color: red !important }"), (&*shown_at, &*text)];
+        let found = next(&format!("next-side-{i}"), &files);
+        assert_eq!(found.ends_with(":4 text-white -> text-black"), is_own, "{css_at} {page_at}: {found}");
+    }
+    // The name of a package around all of it is something else.
+    let scoped = layout_in("@demo/web/app");
+    let files = [PACKAGE, (&*scoped.0, &*scoped.1), ("@demo/web/app/page.jsx", home), ("@demo/web/app/home.css", "p { color: red !important }"), ("@demo/web/app/shop/page.jsx", &*text)];
+    assert!(next("next-scope", &files).ends_with(":4 text-white -> text-black"));
 
     // It belongs to another page.
     let other = [("public/app.css", ".page h1 { color: red }"), ("src/other.css", ".page p { color: red }"), ("src/Other.jsx", "import \"./other.css\";\nexport const Other = () => <i>Other</i>;\n")];
