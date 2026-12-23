@@ -243,29 +243,42 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope, known: &Known) -
 /// outdated, such as after someone brought a file back and worked on it. Then a layer can be like
 /// another component.
 fn mark_moved(plan: &mut Plan, places: &Places, known: &Known) {
-    // Where each component was written before, or `None` once one of its values is still there.
-    let mut components: BTreeMap<&str, Option<&[String]>> = BTreeMap::new();
+    // Where each component was written before, or `None` if it is still there. The write that tells the
+    // most comes first: one that is still in the place that was found, then any other that is not
+    // taken back, then the earliest. A later one that was taken back can have been a mistake.
+    type Rank = (u8, usize, bool);
+    let mut components: BTreeMap<&str, (Rank, Option<&[String]>)> = BTreeMap::new();
     let mut component_of: BTreeMap<(Guid, Value), &str> = BTreeMap::new();
     for placed in &places.values {
         let Some(name) = placed.component.as_deref() else {
             continue;
         };
         component_of.insert((placed.guid, placed.value), name);
-        if let (Answer::Found { spots, .. }, Some(files)) = (&placed.answer, known.written_to(placed.guid, placed.value)) {
-            let is_there = spots.iter().any(|spot| files.contains(&spot.file));
-            let before = components.entry(name).or_insert(Some(files));
-            *before = before.filter(|_| !is_there);
+        let (Answer::Found { spots, .. }, Some(to)) = (&placed.answer, known.written_to(placed.guid, placed.value)) else {
+            continue;
+        };
+        let is_elsewhere = !spots.iter().any(|spot| to.files.contains(&spot.file));
+        let rank: Rank = match to.taken_back {
+            None => (u8::from(is_elsewhere), 0, false),
+            Some(index) => (2, index, is_elsewhere),
+        };
+        let new = (rank, is_elsewhere.then_some(to.files));
+        let best = components.entry(name).or_insert(new);
+        if rank < best.0 {
+            *best = new;
         }
     }
     for change in plan.changes.iter_mut().filter(|change| change.unsure.is_none()) {
-        let files = known.written_to(change.guid, change.value).filter(|files| !files.contains(&change.file));
-        let component = || component_of.get(&(change.guid, change.value)).and_then(|name| *components.get(name)?);
-        change.unsure = if let Some(files) = files {
-            Some(format!("this value was written to {} before, so this can be the wrong place", files.join(" and ")))
-        } else {
-            let other = component().map(|files| files.join(" and "));
-            other.map(|files| format!("other values of this component were written to {files} before, so this can be the wrong place"))
+        let key = (change.guid, change.value);
+        let own = known.written_to(change.guid, change.value).filter(|to| !to.files.contains(&change.file));
+        let component = component_of.get(&key).and_then(|name| components.get(name)?.1);
+        let (what, files) = match (own, component) {
+            (Some(own), _) if own.taken_back.is_none() => ("this value was", own.files),
+            (Some(own), Some(files)) if own.files == files => ("this value was", files),
+            (_, Some(files)) => ("other values of this component were", files),
+            _ => continue,
         };
+        change.unsure = Some(format!("{what} written to {} before, so this can be the wrong place", files.join(" and ")));
     }
 }
 

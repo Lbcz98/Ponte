@@ -135,9 +135,19 @@ pub(crate) fn note(design: &DesignId, files: &[NewFile], written: &[Written]) ->
 #[derive(Debug, Default)]
 pub(crate) struct Known {
     layers: HashMap<Guid, Vec<(bool, Values)>>,
-    /// What was ever written, also if it is gone, the oldest first.
+    /// What was written to a file and is still there, the oldest first.
     written: Vec<Written>,
+    /// The same for what was taken back. The latest of those can have been in the wrong place.
+    taken_back: Vec<Written>,
     root: PathBuf,
+}
+
+/// Where a value was written to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WrittenTo<'a> {
+    pub files: &'a [String],
+    /// If the write is not there any more, how early it was among those.
+    pub taken_back: Option<usize>,
 }
 
 impl Known {
@@ -154,19 +164,28 @@ impl Known {
             let is_gone = |path: &String| gone.contains(&(path.as_str(), index));
             let is_all_gone = note.files.iter().all(|f| is_gone(&f.path));
             for one in &note.written {
-                if !is_all_gone && !one.files.iter().any(is_gone) {
+                let is_there = !is_all_gone && !one.files.iter().any(is_gone);
+                if is_there {
                     known.layers.entry(one.guid).or_default().push((one.is_asked, one.values.clone()));
                 }
+                if !one.files.is_empty() {
+                    if is_there { &mut known.written } else { &mut known.taken_back }.push(one.clone());
+                }
             }
-            known.written.extend(note.written.iter().filter(|one| !one.files.is_empty()).cloned());
         }
         Ok(known)
     }
 
-    /// The files that a value was last written to. `None` if all of them were removed or renamed.
-    pub fn written_to(&self, guid: Guid, value: Value) -> Option<&[String]> {
-        let last = self.written.iter().rev().find(|one| one.guid == guid && one.values.has(value))?;
-        last.files.iter().any(|file| self.root.join(file).exists()).then_some(&last.files)
+    /// Where a value was last written to. If every write of it was taken back, that is the first one.
+    /// `None` if all of its files were removed or renamed.
+    pub fn written_to(&self, guid: Guid, value: Value) -> Option<WrittenTo<'_>> {
+        let is_it = |one: &Written| one.guid == guid && one.values.has(value);
+        let there = self.written.iter().rev().find(|one| is_it(one));
+        let place = there.map(|one| WrittenTo { files: &one.files, taken_back: None }).or_else(|| {
+            let index = self.taken_back.iter().position(is_it)?;
+            Some(WrittenTo { files: &self.taken_back[index].files, taken_back: Some(index) })
+        })?;
+        place.files.iter().any(|file| self.root.join(file).exists()).then_some(place)
     }
 
     pub fn layers(&self) -> impl Iterator<Item = &Guid> {

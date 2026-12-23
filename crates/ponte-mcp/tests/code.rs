@@ -636,7 +636,28 @@ fn a_change_in_another_file_than_the_last_write_is_marked() {
         let all = proposal["changes"].as_array().unwrap().iter();
         all.map(|change| change["unsure"].as_str().unwrap_or_default().split(" before").next().unwrap().into()).collect()
     };
-    assert_eq!(whys(&proposal), ["this value was written to src/Welcome.jsx"; 2], "{proposal}");
+    let marked = ["this value was written to src/Welcome.jsx"; 2];
+    assert_eq!(whys(&proposal), marked, "{proposal}");
+
+    // Written there by mistake and taken back, by Ponte or with the project's own git.
+    let before = fs::read_to_string(&other).unwrap();
+    for is_undo in [true, false] {
+        write_edits(&state);
+        assert_ne!(fs::read_to_string(&other).unwrap(), before);
+        if is_undo {
+            call(&state, UNDO, json!({})).unwrap();
+        } else {
+            fs::write(&other, &before).unwrap();
+        }
+        let proposal = call(&state, PROPOSE, json!({})).unwrap();
+        assert_eq!(whys(&proposal), marked, "undo {is_undo}: {proposal}");
+    }
+    // Once Welcome is as it was written, it is the right place again.
+    let newer = fs::read_to_string(project.0.join("repo/src/Welcome.jsx")).unwrap();
+    fs::write(project.0.join("repo/src/Welcome.jsx"), old.replace("rounded-lg p-4", "rounded-xl p-8")).unwrap();
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    fs::write(project.0.join("repo/src/Welcome.jsx"), newer).unwrap();
 
     // A text that was never written is in the same component.
     edit(&state, texts("Welcome to the demo", "New words"));
@@ -644,6 +665,7 @@ fn a_change_in_another_file_than_the_last_write_is_marked() {
     assert_eq!(whys(&proposal)[2], "other values of this component were written to src/Welcome.jsx", "{proposal}");
     // It was written there now, so that is where the component is.
     edit(&state, texts("Hello", "New words"));
+    edit(&state, look(12, 16));
     let proposal = call(&state, PROPOSE, json!({})).unwrap();
     assert_eq!(changed(&proposal), (vec!["src/Other.jsx"], vec![]), "{proposal}");
 }
@@ -678,4 +700,90 @@ fn values_that_the_code_had_already_are_kept_with_a_write() {
     assert_eq!(project.code()[1], by_hand.replace("rounded-xl p-4", "rounded-lg p-8"), "{proposal}");
     let told = proposal["written_earlier"].as_str().unwrap();
     assert!(told.starts_with("1 value was not edited in this design"), "{told}");
+}
+
+/// The only write was taken back, so nothing but that write tells where the component is.
+#[test]
+fn a_write_that_was_taken_back_still_tells_the_place() {
+    let project = look_alikes("only");
+    let old = project.code()[1].clone();
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    write_edits(&state);
+    call(&state, UNDO, json!({})).unwrap();
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    // Someone changes both, and Other is like the design now.
+    fs::write(project.0.join("repo/src/Welcome.jsx"), old.replace("rounded-lg p-4", "rounded-sm p-2")).unwrap();
+    fs::write(project.0.join("repo/src/Other.jsx"), old.replace("Welcome =", "Other =")).unwrap();
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    let (files, whys) = changed(&proposal);
+    assert_eq!((files, whys.len()), (vec!["src/Other.jsx"], 2), "{proposal}");
+    assert!(whys.iter().all(|why| why.starts_with("this value was written to src/Welcome.jsx")), "{proposal}");
+    // Also after a second one, which was a mistake.
+    write_edits(&state);
+    call(&state, UNDO, json!({})).unwrap();
+    let again = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(again["changes"], proposal["changes"]);
+}
+
+/// All writes were taken back, and the corners were only written by mistake.
+#[test]
+fn a_mistake_that_was_taken_back_does_not_mark_the_right_place() {
+    let project = look_alikes("mistake");
+    let old = project.code()[1].clone();
+    let page = |name: &str| project.0.join(format!("repo/src/{name}.jsx"));
+    fs::write(page("Other"), old.replace("Welcome =", "Other =").replace("p-4", "p-8").replace("-lg", "-md")).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, look(8, 32));
+    write_edits(&state);
+    let written = project.code()[1].clone();
+    fs::write(page("Welcome"), format!("// Newer\n{}", old.replace("rounded-lg p-4", "rounded-sm p-2"))).unwrap();
+    edit(&state, look(16, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(changed(&proposal).0, ["src/Other.jsx"], "{proposal}");
+    call(&state, UNDO, json!({})).unwrap();
+    // Brought back to before the first write.
+    assert_ne!(written, old);
+    fs::write(page("Welcome"), &old).unwrap();
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+}
+
+/// Values of one component that were written to two files.
+#[test]
+fn a_component_is_where_one_of_its_values_still_is() {
+    let project = look_alikes("two-files");
+    let old = project.code()[1].clone();
+    let page = |name: &str| project.0.join(format!("repo/src/{name}.jsx"));
+    fs::write(page("Other"), old.replace("Welcome =", "Other =").replace("p-4", "p-8").replace("-lg", "-md")).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, look(8, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    fs::write(page("Welcome"), format!("// Newer\n{}", old.replace("rounded-lg p-4", "rounded-sm p-2"))).unwrap();
+    // Only the padding was ever written, so the radius is known by its component.
+    edit(&state, look(16, 32));
+    edit(&state, texts("Hello", "Old words here"));
+    let radius = json!({ "node_ids": ["1:3"], "only": true, "values": ["corner_radius"] });
+    let text = json!({ "node_ids": ["1:4"] });
+    for is_mistake in [true, false] {
+        let proposal = call(&state, PROPOSE, radius.clone()).unwrap();
+        let (files, whys) = changed(&proposal);
+        assert_eq!((files, whys.len()), (vec!["src/Other.jsx"], 1), "{proposal}");
+        call(&state, WRITE, json!({ "proposal_id": proposal["proposal_id"] })).unwrap();
+        if is_mistake {
+            call(&state, UNDO, json!({})).unwrap();
+        }
+        // The text was never written. What was taken back does not say that this is the place.
+        let proposal = call(&state, PROPOSE, text.clone()).unwrap();
+        let (files, whys) = changed(&proposal);
+        assert_eq!((files, whys.len()), (vec!["src/Other.jsx"], usize::from(is_mistake)), "{proposal}");
+    }
+    // The padding itself was written to the other file.
+    edit(&state, look(16, 24));
+    let proposal = call(&state, PROPOSE, json!({ "node_ids": ["1:3"], "only": true, "values": ["padding"] })).unwrap();
+    let (files, whys) = changed(&proposal);
+    assert_eq!((files, whys.len()), (vec!["src/Other.jsx"], 1), "{proposal}");
+    assert!(whys[0].starts_with("this value was written to src/Welcome.jsx"), "{proposal}");
 }
