@@ -126,6 +126,11 @@ impl LivePicture {
         let shown = self.painted_from(64)?;
         let scale = SIDE / shown.width().max(shown.height());
         let pixels = self.image.peek_pixels()?;
+        let channels = match pixels.color_type() {
+            ColorType::RGBA8888 => [0, 1, 2],
+            ColorType::BGRA8888 => [2, 1, 0],
+            _ => return None,
+        };
         let (width, height) = (pixels.width() as usize, pixels.height() as usize);
         let cell = |at: usize, count: usize, from: f32, side: f32, middle: f32| {
             let at = from + (at as f32 + 0.5) * side / count as f32;
@@ -153,13 +158,42 @@ impl LivePicture {
             if s[3] * 32 <= strongest {
                 return BACKDROP.map(i32::from);
             }
-            // Red and blue may be swapped, but then they are in both pictures.
-            [0, 1, 2].map(|c| (s[c] * 255 / s[3]) as i32)
+            channels.map(|c| (s[c] * 255 / s[3]) as i32)
         };
         Some(Small {
             colors: sums.iter().map(own_color).collect(),
             painted: sums.iter().map(|s| s[3] * 8 > strongest).collect(),
             strongest: 255,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use skia_safe::{images, Color, Data, EncodedImageFormat, Paint, PaintStyle, Rect};
+
+    use super::*;
+
+    #[test]
+    fn lines_have_the_same_colour_however_a_picture_stores_it() {
+        let outline = |color: Color, stored: ColorType| {
+            let mut surface = surfaces::raster_n32_premul((1200, 700)).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color(color).set_style(PaintStyle::Stroke).set_stroke_width(1.0);
+            surface.canvas().draw_rect(Rect::new(8.5, 8.5, 1191.5, 691.5), &paint);
+            let png = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).unwrap();
+            let mut picture = LivePicture::of_layer(&png, (1200.0, 700.0), 0.0).unwrap();
+            let info = ImageInfo::new((1200, 700), stored, AlphaType::Premul, None);
+            let mut pixels = vec![0; 1200 * 700 * 4];
+            assert!(picture.image.read_pixels(&info, &mut pixels, 4800, (0, 0), CachingHint::Disallow));
+            picture.image = images::raster_from_data(&info, Data::new_copy(&pixels), 4800).unwrap();
+            picture
+        };
+        let [rgba, bgra] = [ColorType::RGBA8888, ColorType::BGRA8888];
+        for (a, b) in [(rgba, rgba), (rgba, bgra), (bgra, rgba), (bgra, bgra)] {
+            let red = outline(Color::RED, a);
+            assert_eq!(red.difference(&outline(Color::RED, b)), 0.0, "{a:?} {b:?}");
+            assert!(red.difference(&outline(Color::BLUE, b)) > 0.9, "{a:?} {b:?}");
+        }
     }
 }
