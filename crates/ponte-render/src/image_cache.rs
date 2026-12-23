@@ -364,7 +364,8 @@ fn decode(bytes: &[u8]) -> Option<Image> {
     let (w, h) = (img.width(), img.height());
     let pixels = (w.max(0) as u64).saturating_mul(h.max(0) as u64);
     let fits = w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && pixels <= MAX_IMAGE_PIXELS;
-    fits.then_some(img)
+    // Skia would otherwise decode the file again each time the image is drawn.
+    fits.then(|| img.make_raster_image(None, None).unwrap_or(img))
 }
 
 #[cfg(test)]
@@ -376,6 +377,31 @@ mod tests {
         let mut s = surfaces::raster_n32_premul((w, h)).unwrap();
         s.canvas().clear(SkColor::RED);
         s.image_snapshot()
+    }
+
+    #[test]
+    fn images_are_decoded_once_and_look_the_same() {
+        let mut surface = surfaces::raster_n32_premul((64, 64)).unwrap();
+        let mut paint = skia_safe::Paint::default();
+        for i in 0..64u8 {
+            paint.set_color(SkColor::from_argb(255 - 3 * i, 4 * i, 90, 200));
+            surface.canvas().draw_rect(skia_safe::Rect::from_xywh(i.into(), 0.0, 1.0, f32::from(i)), &paint);
+        }
+        let png = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, None).unwrap();
+        let png = png.as_bytes().to_vec();
+        let cut_off = png[..png.len() * 3 / 4].to_vec();
+        let drawn = |image: &Image| {
+            let mut surface = surfaces::raster_n32_premul((40, 40)).unwrap();
+            let to = skia_safe::Rect::from_wh(40.0, 40.0);
+            surface.canvas().draw_image_rect(image, None, to, &skia_safe::Paint::default());
+            surface.image_snapshot().peek_pixels().unwrap().bytes().unwrap().to_vec()
+        };
+        for (name, bytes) in [("png", png), ("cut off", cut_off)] {
+            let image = decode(&bytes).unwrap();
+            assert!(!image.is_lazy_generated(), "{name} would be decoded each time it is drawn");
+            let lazy = Image::from_encoded(Data::new_copy(&bytes)).unwrap();
+            assert!(drawn(&image) == drawn(&lazy), "{name}");
+        }
     }
 
     #[test]
