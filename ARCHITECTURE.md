@@ -14,6 +14,8 @@ Ponte is a native desktop design-to-code application built in Rust (macOS first,
 ponte-cli  (binary: `ponte`)
   ├── ponte-mcp     (MCP JSON-RPC 2.0 server: stdio + loopback HTTP)
   │     ├── ponte-render (skia-safe raster renderer, glyph outlines, vector networks, instance overrides)
+  │     │     ├── ponte-shader (checks WGSL fills, limits their work, draws them on the GPU)
+  │     │     │     └── ponte-core
   │     │     ├── ponte-fig
   │     │     ├── ponte-layout (Figma-Exact and CSS-Native auto-layout solvers, text measuring trait)
   │     │     │     └── ponte-core
@@ -24,9 +26,14 @@ ponte-cli  (binary: `ponte`)
   │     │     ├── ponte-doc
   │     │     ├── ponte-git
   │     │     ├── ponte-lint
+  │     │     ├── ponte-shader
   │     │     ├── ponte-code
   │     │     └── ponte-core
   │     ├── ponte-doc
+  │     ├── ponte-sync   (takes values of a design to source code: plan, write, undo)
+  │     │     ├── ponte-code
+  │     │     ├── ponte-git
+  │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
   ├── ponte-git     (checkpoints of files in a git repository of its own)
@@ -43,6 +50,7 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-fig
   │     ├── ponte-verify
   │     └── ponte-core
+  ├── ponte-sync
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
@@ -55,6 +63,7 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
   │     ├── ponte-layout
   │     └── ponte-core
   ├── ponte-live    (the real components on the canvas)
+  ├── ponte-sync    (sends edits to source code)
   ├── ponte-render
   ├── ponte-fig
   ├── ponte-code
@@ -99,6 +108,11 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` layers (solid and outline masks clip, other alpha and luminance masks are drawn over a picture of the masked layers) and container `clips_content` rounded-rect clips.
 - **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, the first frame of embedded videos, drop/inner shadows, layer blur, and backdrop blur. Shadows, opacity and blend modes go through a picture of their own that is only as large as what the layer and everything inside it paint (`extent.rs`); what cannot be measured gets one as large as the view.
 - **Videos:** the first frame is read by an installed `ffmpeg` (`PONTE_FFMPEG` to choose one); without it, a plain gradient stands in. Only MP4, MOV and WebM reach it, by their content, and it may open nothing but that one temporary file, with the decoders for those formats and at most 8192x8192 pixels. It has 20 seconds per video, and a render that waits for videos has 10 seconds for all of them; the rest are stand-ins, which the render reports. The app reads frames in the background and draws them as they arrive; `ponte fig render` and MCP wait for them. Frames are kept in memory only, within a budget of their own, so images cannot push them out. In the app, a frame that does not fit beside those on screen stays a stand-in and is not read again until there is room.
+- **Shader fills (`shader.rs`, `ponte-shader`):** a layer can be painted by `fn fill(at: vec2f, size: vec2f) -> vec4f` in WGSL, which gives the color of a point with straight alpha. Both arguments are in points. Only edits add such a fill, in the app or by an agent (`shader` in `ponte_propose_edits`, which checks it first). `ponte-shader` draws it on the GPU (Metal, Vulkan or Direct3D 12) and Skia paints with the picture, at most 2048 px a side and drawn anew at each doubling of the zoom.
+  - *Limits:* designs can come from anyone, so a shader gets no textures, buffers or entry points. Its nesting is checked before it is parsed, because parsers and drivers are recursive, and both run on a thread with a large stack. So is its size with every constant written out (`growth.rs`), because the parser copies them. Each loop is changed to stop when a pixel has used up a budget of 250 000 operations, and the picture is drawn in squares of 128 px, so that no job holds the GPU for long. A picture has 3 seconds from its turn on the GPU, and a render that waits for shaders has 10 for all of them. A driver cannot be interrupted, so a shader that takes longer is left behind with its connection to the GPU, and the next gets a new one (`turn.rs`).
+  - *When it cannot be drawn,* such as without a GPU, the fill is left out and `RenderStats::shader_problem` says why. The app draws shaders in the background. SVG and code exports do not contain them.
+- **What is not drawn yet:** visible fills, strokes and effects of other kinds, such as Figma's own shaders (TypeScript programs that would have to be run), noise, patterns, diamond and mesh gradients, grain and glass, are left out of the picture. `RenderStats::not_drawn` counts them by kind, and `ponte fig render`, MCP (`not_drawn`) and the PNG export of the app say so.
+- **Boolean shapes (`boolean.rs`):** a union, subtraction, intersection or exclusion is drawn as one outline, and its operands are not drawn. The outline of the file wins. Without one, such as after an edit, Skia combines the operands. How often their segments may be near each other is limited, because each crossing takes time. Shapes that go over the limit, or that contain text or components, show their operands instead and are counted as dropped. `export_svg` does the same for SVG.
 - **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
 
 ## Auto-Layout Reflow (`ponte-layout`)
@@ -115,9 +129,10 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 
 A `Document` wraps a decoded `.fig` and is the only place that changes it. It depends on `ponte-core`, `ponte-fig` and `ponte-layout`; the font measurer is passed in.
 
-- **Edits:** `Edit` describes an outcome (move, resize, reorder, text, visibility, opacity, radius, fills, spacing, padding) and serializes to JSON, so agents propose the same edits. Moving a child that auto-layout places is refused; it is reordered instead. Resizing an axis stops it from hugging or filling.
+- **Edits:** `Edit` describes an outcome (move, resize, reorder, text, visibility, opacity, radius, fills, spacing, padding, boolean operation) and serializes to JSON, so agents propose the same edits. Moving a child that auto-layout places is refused; it is reordered instead. Resizing an axis stops it from hugging or filling.
 - **Reflow:** every edit runs the `Figma-Exact` solver from the outermost layer, and the resulting geometry belongs to the same undo step.
 - **Undo:** a step is a list of property values that are swapped with the document's, so undo and redo are the same operation. A drag or slider movement (`edit_live`) becomes one step. History holds 500 steps.
+- **Boolean shapes:** `boolean` sets how a shape combines its operands. This edit and those of its operands drop the outline of the file, and the renderer works out a new one; undoing brings Figma's back. If a shape contains text or a component, edits that would change its outline are refused. Resizing a shape scales its operands, turned ones along their own axes. If one would have to be skewed for that, the outline of the file is scaled instead, until an operand is edited; the shape drawn after that is only close. Copies of a component drop their own outline of an edited shape too, but not if the shape was only resized and theirs was not. Three limits: the box of a shape stays as it is when its operands move, although Figma would fit it to the result; the corner radii of operands are scaled in a copy of another size once the shape is edited; and a copy that changes the operands themselves still shows the shape as the component has it.
 - **Glyphs and outlines:** Figma's precomputed glyphs and shapes are always derived again from the original layer, never from an earlier edit. Editing a value back restores exactly what Figma drew.
 - **Instances:** a resized instance is expanded into ordinary layers, solved, and written back as overrides. After an edit of a main component, the component is laid out for each instance twice, before and after the edit, and the difference is added to what Figma stored for that instance. This way an instance of another size, with a text of its own or inside another component follows too, and one that hugs its content changes its size. Texts, sizes, positions and swaps that the design sets for one instance stay. Instances that have the same size and no layout overrides share the two layouts. Every instance keeps its layout from before the edits, which depends on the `.fig` alone, and a step of a drag lays it out only once more. The expanded component is shared by all instances that show the same components inside. An instance of another size does not take over a new size of its component on an axis that is fixed, even if both had the same size on that axis.
 - **`.ponte` files:** readable JSON with the changed properties per layer, a relative path to the `.fig`, and the checksum of its design data. If another program changes the file, `reload` follows it. If the file is removed, the edits and their history stay and count as unsaved, so it can be written again; an agent's next apply or undo does that and says so. If the design changed, opening fails until the `.fig` is named with `--fig` (`--accept-new-export` with `ponte mcp --edits`); edits to layers it no longer has are kept. Saving writes a temporary file and renames it, never replaces an unrelated file or one that changed since it was read, never writes the `.fig`, and checks that the new text can be opened again. From the check to the rename it holds a lock on the folder, so two programs cannot both replace what they read (not on Windows, nor on drives that cannot lock). A number too large for its field is refused.
@@ -142,7 +157,7 @@ A checkpoint saves the current state of named files before something changes the
 - **The user's repository is never involved:** only low-level git commands run, on the store, without a work tree. `GIT_*` variables, user settings, hooks, filters and attributes are ignored. Files are read and written by Ponte itself, byte for byte.
 - **Only named files:** never a whole folder. Paths outside the project folder, links, git's own files and files over 32 MB are refused.
 - **Restoring** saves the current state first, replaces each file in one step, and removes files that did not exist at the checkpoint. A file that is saved during the restore is kept, and the restore stops there: each file is compared again right before it is replaced, under the folder lock that saving a `.ponte` file holds, too. If it stops halfway, the error names the checkpoint to go back to.
-- **Writing with an undo (`changes`, for `ponte code change --write` and `ponte code undo`):** `write` replaces the text of files if they are still as the caller read them, and keeps the old text. The checkpoint exists before the first file changes, so a write that is stopped halfway can be undone too. `undo` takes the latest write back that was not taken back yet, and `undo_write` one with a given id. What was undone is written down, because the files alone do not tell; other checkpoints cannot have a message that starts like these notes. Nothing is undone if someone changed the files since. Only one process at a time writes, undoes or restores in a folder (a lock file in the store); the others wait, and give up with an error after ten seconds.
+- **Writing with an undo (`changes`, for `ponte code change --write` and `ponte code undo`):** `write` replaces the text of files if they are still as the caller read them, and keeps the old text. The checkpoint exists before the first file changes, so a write that is stopped halfway can be undone too. A write can have a note of its caller, which `notes` returns. `undo` takes the latest write back that was not taken back yet, and `undo_write` one with a given id. What was undone is written down, because the files alone do not tell; other checkpoints cannot have a message that starts like these notes. Nothing is undone if someone changed the files since. Only one process at a time writes, undoes or restores in a folder (a lock file in the store); the others wait, and give up with an error after ten seconds.
 - **Command line:** `ponte checkpoint save <files> [-m <message>]`, `list`, `diff <id>`, `restore <id>`.
 - Checkpoints are kept until the user deletes the store.
 
@@ -173,14 +188,14 @@ A checkpoint saves the current state of named files before something changes the
 
 ## Native Desktop Application (`ponte-app`)
 
-`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
+`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, `ponte-sync`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
 
 - **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, `Design | Live | Compare` (see *Live on the Canvas*), Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), Save (`Cmd/Ctrl+S`, asks before closing with unsaved edits), DS `cssBaseline` pill, and live render timing badge.
 - **Layers Sidebar:** Searchable collapsible hierarchy tree with click-to-select and double-click zoom-to-fit.
 - **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag to move or reorder in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
 - **Right Inspector / Editor Panel:**
   - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
-  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), and primary `Solid` fill hex.
+  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), primary `Solid` fill hex, a WGSL shader fill, and the operation of a boolean shape.
 - **Opening designs:** without a file, the window shows a start screen with **Open** (`Cmd/Ctrl+O`), recent designs (`recent.json` in the app data folder), and room to drop a `.fig` or `.ponte` file. Another design can be opened any time there are no unsaved edits; the design system from the command line stays.
 
 ### macOS App
@@ -272,7 +287,17 @@ What it still cannot see, so check the diff:
 - Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
 - HTML pages are not read. Rules for an `#id` or an attribute in a stylesheet that only an HTML page loads are not seen, and neither is a class such as `dark` that is only there.
 - A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.
-- There is no undo, and no check in a browser.
+
+### Sending Edits to Code (`ponte-sync`)
+
+`ponte-sync` holds what the command line, the tools for agents and the app share: which part of the design is compared, the plan, the write and the undo. It gets the layers through a function, so it does not know where they come from.
+
+- **What is sent:** the values of chosen layers, or everything that was edited in a `.ponte` document. An edit that cannot be written, such as an opacity, is listed with its reason. Changes of size, place, visibility and boolean operation are never sent. They are only counted, because auto-layout also moves layers that nobody edited.
+- **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
+- **After an edit:** a layer is searched in the code as the code has it, because with its new text or look it can be like another component. That is as it was before the edit, or as it was last written. The new state is only used where nothing in the code is like the old one, such as after someone else wrote its texts. A change is marked as `unsure` then, and also if the code already has the new text somewhere else.
+- **What was written (`memory`):** each write keeps the values that the code has after it, as a note in its checkpoint. So the app, the tools for agents and `ponte code change` know it, also after a restart. Other layers with the same place in the code are noted, too. A write that is not in its file any more does not count, whether Ponte took it back or someone else did. A value that was set back in the design after it was written is an edit again. Designs are told apart by the key that Figma gave them, or else by their path.
+- **In the app:** **Send to code…** compares the edits, or the selected layer, with the code in a folder that the user chose (`--repo` is only suggested), and shows what to look out for, the diff and what is not possible. It writes only on a click. The code is read again first: if the result is not what was shown, nothing is written, and the new diff is there to check. **Take back** undoes the latest write of this window. All of it runs in the background, and the app does not close in the middle of a write. The window does not look at a story in a browser. `ponte code change --story` does.
+- **Never:** a commit, a command of the project, or a file outside the folder.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 
@@ -295,6 +320,7 @@ What it still cannot see, so check the diff:
 | `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
 | `ponte_get_design_system` | Rules, tokens and components of the design system, to read once | < 25,000 chars |
 | `ponte_propose_edits`, `ponte_apply_edits`, `ponte_undo_edits` | Change the design; only with `--edits` | bounded lists with totals |
+| `ponte_propose_code_change`, `ponte_write_code_change`, `ponte_undo_code_change` | Take values of the design to source code; only with `--write-code` | 50 entries per list with totals, diff < 30,000 chars |
 | `ponte_render_image` | Render any node GUID to PNG via Skia (`out_path` file and/or base64 MCP image block) | on-demand |
 
 ## Roadmap
@@ -302,5 +328,5 @@ What it still cannot see, so check the diff:
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it.
-- **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, from the app and for agents (`ponte mcp --write-code`).
+- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has. It also draws fills written in WGSL; they do not move yet.

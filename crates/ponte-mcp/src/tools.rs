@@ -8,10 +8,11 @@ use ponte_code::{
     resolve_component_for_file,
 };
 use ponte_core::{check_media_output, check_png_output, check_svg_output, Guid, Paint, PonteError, Result, TokenCategory};
-use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
-use ponte_render::text_fit;
+use ponte_fig::{diff_documents, diff_subtrees, FigDocument};
+use ponte_render::{export_svg, text_fit};
 use serde_json::{json, Value};
 
+use crate::code;
 use crate::state::McpState;
 
 const OUTLINE_CHAR_BUDGET: usize = 2_400;
@@ -237,11 +238,14 @@ fn fit_node_spec_json(payload: &mut Value, max_bytes: usize) -> Result<String> {
     Ok(serde_json::to_string_pretty(payload)?)
 }
 
-/// The tools of a server, with those that edit the design if it `can_edit`.
-pub fn tool_definitions(can_edit: bool) -> Vec<Value> {
+/// The tools of a server, with those that change something only if it may.
+pub fn tool_definitions(state: &McpState) -> Vec<Value> {
     let mut tools = read_tools();
-    if can_edit {
+    if state.can_edit() {
         tools.extend(edit_tools());
+    }
+    if state.can_write_code() {
+        tools.extend(code::definitions());
     }
     tools
 }
@@ -260,12 +264,12 @@ fn edit_tools() -> [Value; 3] {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_EDITS,
-                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e'; replaces all fills). spacing: spacing. padding: padding [top, right, bottom, left].",
+                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e') or shader (WGSL source with `fn fill(at: vec2f, size: vec2f) -> vec4f`, which returns the color of a point with straight alpha; both arguments are in points; no textures, no entry points); replaces all fills. spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others).",
                         "items": {
                             "type": "object",
                             "required": ["op", "guid"],
                             "properties": {
-                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding"] },
+                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding", "boolean"] },
                                 "guid": { "type": "string" },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
@@ -277,6 +281,8 @@ fn edit_tools() -> [Value; 3] {
                                 "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
                                 "radius": { "type": "number", "minimum": 0 },
                                 "color": { "type": "string" },
+                                "shader": { "type": "string" },
+                                "operation": { "type": "string", "enum": ["union", "subtract", "intersect", "exclude"] },
                                 "spacing": { "type": "number" },
                                 "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
                             }
@@ -457,8 +463,8 @@ fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
 }
 
 pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
-    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits");
-    // A file that cannot be read stops edits. Reading goes on with what was read before.
+    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits") || code::needs_design(name);
+    // A file that cannot be read stops changes. Reading goes on with what was read before.
     let stale = match name {
         "ponte_get_design_system" => None,
         _ => match state.sync() {
@@ -580,6 +586,8 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                 "glyph_failures": stats.glyph_failures,
                 "dropped_vectors": stats.dropped_vectors,
                 "video_stand_ins": stats.video_stand_ins,
+                "not_drawn": stats.not_drawn,
+                "shader_problem": stats.shader_problem,
                 "video_hint": video_hint
             });
             return Ok(json!([
@@ -604,6 +612,8 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
             "glyph_failures": stats.glyph_failures,
             "dropped_vectors": stats.dropped_vectors,
             "video_stand_ins": stats.video_stand_ins,
+            "not_drawn": stats.not_drawn,
+            "shader_problem": stats.shader_problem,
             "video_hint": video_hint
         });
         return Ok(json!([{ "type": "text", "text": meta.to_string() }]));
@@ -686,6 +696,12 @@ fn call_tool_inner(
     if let Some(result) = call_edit_tool(state, name, args) {
         return result;
     }
+    if code::is_code_tool(name) {
+        if code::needs_design(name) {
+            state.check_design()?;
+        }
+        return Ok(serde_json::to_string_pretty(&state.code_tool(name, args)?)?);
+    }
     let doc = state.doc()?;
     let doc: &FigDocument = &doc;
     match name {
@@ -722,6 +738,7 @@ fn call_tool_inner(
                 "media": doc.media_stats,
                 "load_timings_ms": doc.load_timings,
                 "can_edit": state.can_edit(),
+                "can_write_code": state.can_write_code(),
                 "design_system": {
                     "sources": state.ds.sources,
                     "platform": state.ds.platform,
@@ -882,6 +899,7 @@ fn call_tool_inner(
                 "opacity": node.opacity,
                 "clips_content": node.clips_content,
                 "corner_radii": node.corner_radii,
+                "boolean_operation": node.boolean_operation,
                 "auto_layout": node.auto_layout,
                 "layout_child": node.layout_child,
                 "fills": node.fills,
@@ -1106,7 +1124,7 @@ fn call_tool_inner(
 
             match fmt {
                 "svg" => {
-                    let svg = export_node_svg(doc, &guid)?;
+                    let svg = export_svg(doc, &guid)?;
                     if out_path.is_some() {
                         let target = resolve_safe_export_path(
                             &state.export_dir,

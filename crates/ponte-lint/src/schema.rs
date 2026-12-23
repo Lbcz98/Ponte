@@ -1,5 +1,5 @@
 use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{MAX_LENGTH, 
+use ponte_core::{why_shape_is_fixed, MAX_LENGTH, MAX_SHADER_BYTES,
     Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
     TokenMatchVerdict,
 };
@@ -40,6 +40,9 @@ pub fn lint_edit<'a>(
         check.error(Rule::InvalidValue, "Numbers must be finite and at most a million.");
         return check.findings;
     }
+    if let Some(why) = why_shape_is_fixed(edit, &get).filter(|_| node.is_boolean() || !matches!(edit, Edit::Boolean { .. })) {
+        check.error(Rule::NotApplicable, why);
+    }
     let changes = check.edit(edit, &get);
     if !changes && check.findings.is_empty() {
         check.warn(Rule::NoEffect, "The layer already has this value.");
@@ -55,7 +58,7 @@ fn finite_transform(paint: &Paint) -> bool {
         | Paint::GradientAngular { transform, .. }
         | Paint::Image { transform, .. }
         | Paint::Video { transform, .. } => transform,
-        Paint::Solid { .. } | Paint::Other { .. } => return true,
+        Paint::Solid { .. } | Paint::Shader { .. } | Paint::Other { .. } => return true,
     };
     transform.is_none_or(|m| [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12].iter().all(|v| v.is_finite()))
 }
@@ -69,7 +72,7 @@ fn valid_numbers(edit: &Edit) -> bool {
         Edit::CornerRadius { radii, .. } => finite(&corners(radii)),
         Edit::Spacing { spacing, .. } => finite(&[*spacing]),
         Edit::Padding { padding, .. } => finite(padding),
-        Edit::Fills { .. } | Edit::Reorder { .. } | Edit::Text { .. } | Edit::Visible { .. } => true,
+        Edit::Fills { .. } | Edit::Reorder { .. } | Edit::Text { .. } | Edit::Visible { .. } | Edit::Boolean { .. } => true,
     }
 }
 
@@ -123,6 +126,12 @@ impl<'a> Check<'a, '_> {
                 node.text.as_ref() != Some(text)
             }
             Edit::Visible { visible, .. } => node.visible != *visible,
+            Edit::Boolean { operation, .. } => {
+                if !node.is_boolean() {
+                    self.error(Rule::NotApplicable, "This is not a boolean shape.");
+                }
+                node.boolean_operation != Some(*operation)
+            }
             Edit::Opacity { opacity, .. } => {
                 if !(0.0..=1.0).contains(opacity) {
                     self.error(Rule::InvalidValue, "Opacity must be between 0 and 1.");
@@ -299,6 +308,12 @@ impl<'a> Check<'a, '_> {
                 }
                 Paint::Image { opacity, .. } | Paint::Video { opacity, .. } => {
                     invalid |= !(0.0..=1.0).contains(opacity);
+                }
+                Paint::Shader { source, opacity, .. } => {
+                    invalid |= !(0.0..=1.0).contains(opacity);
+                    if source.len() > MAX_SHADER_BYTES {
+                        self.error(Rule::InvalidValue, "The shader is too long.");
+                    }
                 }
                 Paint::Other { .. } => {}
             }

@@ -20,7 +20,7 @@ pub use instance::{
 };
 pub use library::{LibraryIndex, LibrarySymbolEntry, ResolvedInstance};
 pub use scene::{sanitize_node, FigDocument, LoadTimings, MeasurementResult, OutlineItem};
-pub use svg::{decode_commands_blob, export_node_svg};
+pub use svg::{decode_commands_blob, export_node_svg, export_node_svg_with, SvgShape};
 pub use variables::{VariableDef, VariableMode, VariableSet, VariableTable, VariableValue};
 pub use vector_network::{
     decode_vector_network_blob, vector_network_to_svg_paths, VectorNetwork, VnRegion, VnSegment,

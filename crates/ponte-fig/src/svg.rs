@@ -103,7 +103,15 @@ fn first_visible_solid(paints: &[Paint]) -> Option<String> {
     })
 }
 
+/// An outline as the `d` of an SVG path.
+pub struct SvgShape {
+    pub d: String,
+    pub even_odd: bool,
+}
+
 struct SvgWriter<'a> {
+    /// Works out boolean shapes that the file has no outline for.
+    combine: &'a dyn Fn(&DesignNode) -> Option<SvgShape>,
     doc: &'a FigDocument,
     out: String,
     /// Decoded blobs, `None` for unreadable ones, so shared blobs are read once.
@@ -120,23 +128,29 @@ impl SvgWriter<'_> {
         Ok(())
     }
 
-    fn geometry(&mut self, refs: &[GeometryRef], fill: &str, rule: bool) -> Result<()> {
+    /// Write the outlines behind `refs`. Returns whether there was one that can be read.
+    fn geometry(&mut self, refs: &[GeometryRef], fill: &str, rule: bool) -> Result<bool> {
         let doc = self.doc;
+        let mut is_read = false;
         for g in refs {
             if let Entry::Vacant(slot) = self.paths.entry(g.blob_index) {
                 let d = match doc.blobs.get(g.blob_index as usize) {
-                    Some(blob) => match decode_commands_limited(blob, MAX_SVG_BYTES) {
+                    // The renderer reads no outline from an empty blob either.
+                    Some(blob) if !blob.is_empty() => match decode_commands_limited(blob, MAX_SVG_BYTES) {
                         Ok(d) => Some(d),
                         Err(e @ PonteError::LimitExceeded(_)) => return Err(e),
                         Err(_) => None,
                     },
-                    None => None,
+                    _ => None,
                 };
                 slot.insert(d);
             }
-            let Some(d) = self.paths[&g.blob_index].as_deref().filter(|d| !d.is_empty()) else {
+            let Some(d) = self.paths[&g.blob_index].as_deref() else { continue };
+            // An empty outline is one too: that of shapes that do not meet, for example.
+            is_read = true;
+            if d.is_empty() {
                 continue;
-            };
+            }
             if self.out.len().saturating_add(d.len()) > MAX_SVG_BYTES {
                 return Err(too_large());
             }
@@ -147,11 +161,24 @@ impl SvgWriter<'_> {
             };
             let _ = writeln!(self.out, "    <path d=\"{d}\" fill=\"{fill}\"{rule} />");
         }
-        Ok(())
+        Ok(is_read)
     }
 
-    /// Draw one layer, without its children. `m` maps the layer into the SVG.
-    fn node(&mut self, node: &DesignNode, m: Matrix2D) -> Result<()> {
+    /// Draw a boolean shape without an outline in the file, if it can be worked out.
+    fn combined(&mut self, node: &DesignNode, group: &str, fill: &str, stroke: &str) -> Result<bool> {
+        let Some(SvgShape { d, even_odd }) = (self.combine)(node) else {
+            return Ok(false);
+        };
+        let rule = if even_odd { "evenodd" } else { "nonzero" };
+        self.push(format_args!(
+            "  <path transform=\"{group}\" d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{stroke} />\n"
+        ))?;
+        Ok(true)
+    }
+
+    /// Draw one layer, without its children. `m` maps the layer into the SVG. Returns whether the
+    /// layer already shows what its children are for, like a boolean shape.
+    fn node(&mut self, node: &DesignNode, m: Matrix2D) -> Result<bool> {
         let fill = first_visible_solid(&node.fills).unwrap_or_else(|| "none".to_string());
         let stroke = first_visible_solid(&node.strokes);
         let s_attr = stroke
@@ -176,12 +203,22 @@ impl SvgWriter<'_> {
         };
 
         if !node.fill_geometry.is_empty() || !node.stroke_geometry.is_empty() {
+            let start = self.out.len();
             self.push(format_args!("  <g transform=\"{group}\">\n"))?;
-            self.geometry(&node.fill_geometry, &fill, true)?;
+            let is_read = self.geometry(&node.fill_geometry, &fill, true)?;
+            if node.is_boolean() && !is_read {
+                self.out.truncate(start);
+                return self.combined(node, &group, &fill, &s_attr);
+            }
             if let Some(ref sc) = stroke {
                 self.geometry(&node.stroke_geometry, sc, false)?;
             }
-            return self.push(format_args!("  </g>\n"));
+            self.push(format_args!("  </g>\n"))?;
+            return Ok(node.is_boolean());
+        }
+
+        if node.is_boolean() && self.combined(node, &group, &fill, &s_attr)? {
+            return Ok(true);
         }
 
         if let Some(vn) = node.vector_network {
@@ -209,12 +246,12 @@ impl SvgWriter<'_> {
                     }
                     self.push(format_args!("  </g>\n"))?;
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
 
         if fill == "none" && stroke.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let (w, h) = (node.width, node.height);
         match node.node_type.as_str() {
@@ -244,7 +281,8 @@ impl SvgWriter<'_> {
                 }
             },
             _ => Ok(()),
-        }
+        }?;
+        Ok(false)
     }
 }
 
@@ -286,7 +324,18 @@ enum Step {
     Close,
 }
 
+/// Export a layer as SVG. A boolean shape without an outline in the file shows its operands: this
+/// crate cannot combine them.
 pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
+    export_node_svg_with(doc, guid, &|_| None)
+}
+
+/// [`export_node_svg`], with `combine` for boolean shapes without an outline in the file.
+pub fn export_node_svg_with(
+    doc: &FigDocument,
+    guid: &Guid,
+    combine: &dyn Fn(&DesignNode) -> Option<SvgShape>,
+) -> Result<String> {
     let node = doc
         .get_node(guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
@@ -300,6 +349,7 @@ pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
     let h = bounds.height.max(1.0);
     let mut writer = SvgWriter {
         doc,
+        combine,
         out: format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.2} {h:.2}\">\n"
         ),
@@ -331,8 +381,9 @@ pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
             writer.push(format_args!("  <g opacity=\"{:.3}\">\n", node.opacity))?;
             stack.push(Step::Close);
         }
-        writer.node(node, to_svg.multiply(world))?;
-        stack.extend(node.children.iter().rev().map(|c| Step::Draw(*c, world)));
+        if !writer.node(node, to_svg.multiply(world))? {
+            stack.extend(node.children.iter().rev().map(|c| Step::Draw(*c, world)));
+        }
     }
     writer.push(format_args!("</svg>\n"))?;
     Ok(writer.out)

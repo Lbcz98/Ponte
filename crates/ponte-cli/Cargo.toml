@@ -17,6 +17,7 @@ ponte-lint.workspace = true
 ponte-live.workspace = true
 ponte-code.workspace = true
 ponte-render.workspace = true
+ponte-sync.workspace = true
 ponte-mcp.workspace = true
 ponte-verify.workspace = true
 clap.workspace = true

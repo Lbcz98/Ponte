@@ -7,6 +7,7 @@ use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMo
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
+use crate::boolean;
 use crate::derive::{self, Outline, ScaledBlobs};
 use crate::edit::{filled_axes, plan, Change, Prop};
 use crate::file::{NodePatch, Source};
@@ -232,6 +233,13 @@ impl Document {
     pub fn changed_layers(&self, steps: usize) -> BTreeSet<Guid> {
         let steps = self.undo.iter().rev().take(steps);
         steps.flat_map(|s| &s.changes).map(|c| c.guid).collect()
+    }
+
+    /// The layers that differ from the `.fig`, each as it is there and as it is now.
+    pub fn edited_layers(&self) -> Vec<(&DesignNode, &DesignNode)> {
+        let mut layers: Vec<_> = self.base.values().filter_map(|old| Some((old, self.fig.get_node(&old.guid)?))).collect();
+        layers.sort_by_key(|(old, _)| old.guid);
+        layers
     }
 
     /// Back to the original design, without any undo history. Returns the layers that had edits:
@@ -640,6 +648,15 @@ impl Document {
     }
 
     fn refresh_outlines(&mut self, guid: Guid) {
+        // The outline of a boolean shape also depends on its operands.
+        for shape in boolean::shapes_around(&self.fig, guid) {
+            self.node_mut(shape);
+            self.refresh_outline(shape);
+        }
+        self.refresh_outline(guid);
+    }
+
+    fn refresh_outline(&mut self, guid: Guid) {
         let (Some(base), Some(&idx)) = (self.base.get(&guid), self.fig.guid_to_idx.get(&guid))
         else {
             return;
@@ -651,7 +668,8 @@ impl Document {
             return;
         }
         let owner = guid.to_string();
-        let mut resolve = |refs: &[_]| match derive::outline(base, node) {
+        let outline = boolean::outline(&self.fig, &self.base, base, node);
+        let mut resolve = |refs: &[_]| match outline {
             Outline::Keep => refs.to_vec(),
             Outline::Redraw => Vec::new(),
             Outline::Scale(x, y) => {
@@ -761,6 +779,7 @@ fn changes_copies(old: &DesignNode, new: &DesignNode) -> bool {
         || old.auto_layout != new.auto_layout
         || old.layout_child != new.layout_child
         || old.children != new.children
+        || old.boolean_operation != new.boolean_operation
 }
 
 /// The instances that may show each component: as their own, or in place of one inside them.

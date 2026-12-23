@@ -51,6 +51,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-fig", &["ponte-core"][..]),
         ("ponte-code", &["ponte-core"][..]),
         ("ponte-git", &["ponte-core"][..]),
+        ("ponte-sync", &["ponte-code", "ponte-core", "ponte-git"][..]),
         ("ponte-layout", &["ponte-core"][..]),
         ("ponte-verify", &["ponte-core", "ponte-layout"][..]),
         (
@@ -62,6 +63,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-git",
                 "ponte-layout", // tests only
                 "ponte-lint",
+                "ponte-shader",
             ][..],
         ),
         ("ponte-live", &["ponte-code", "ponte-core", "ponte-fig", "ponte-verify"][..]),
@@ -72,8 +74,9 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ),
         (
             "ponte-render",
-            &["ponte-core", "ponte-fig", "ponte-layout"][..],
+            &["ponte-core", "ponte-fig", "ponte-layout", "ponte-shader"][..],
         ),
+        ("ponte-shader", &["ponte-core"][..]),
         (
             "ponte-mcp",
             &[
@@ -83,6 +86,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-doc",
                 "ponte-fig",
                 "ponte-render",
+                "ponte-sync",
             ][..],
         ),
         (
@@ -97,6 +101,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-live",
                 "ponte-mcp",
                 "ponte-render",
+                "ponte-sync",
                 "ponte-verify",
             ][..],
         ),
@@ -109,6 +114,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-fig",
                 "ponte-live",
                 "ponte-render",
+                "ponte-sync",
             ][..],
         ),
     ]);
@@ -163,10 +169,16 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                     "{dep_name} is only allowed in ponte-render, found in {name}"
                 );
             }
-            if matches!(dep_name, "eframe" | "egui" | "egui_extras" | "wgpu" | "rfd") {
+            if matches!(dep_name, "eframe" | "egui" | "egui_extras" | "rfd") {
                 assert_eq!(
                     name, "ponte-app",
                     "{dep_name} is only allowed in ponte-app, found in {name}"
+                );
+            }
+            if matches!(dep_name, "wgpu" | "naga") {
+                assert_eq!(
+                    name, "ponte-shader",
+                    "{dep_name} is only allowed in ponte-shader, found in {name}"
                 );
             }
             if dep_name == "axum" {

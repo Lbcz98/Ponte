@@ -35,6 +35,7 @@ impl Folder {
             fig: self.0.join(fig),
             edits: edits.map(|e| self.0.join(e)),
             accept_new_export: false,
+            code: None,
             libs: LibraryIndex::new(),
             ds: DesignSystemWorkspace::new(),
             export_dir: Some(self.0.join("exports")),
@@ -159,4 +160,36 @@ fn a_new_export_stops_edits_and_a_broken_file_does_not_stop_reading() {
     write_fig(&folder.0.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
     let refused = call(&state, "ponte_propose_edits", edits).unwrap_err();
     assert!(refused.contains("exported again"), "{refused}");
+}
+
+/// The edited shape is worked out by the renderer, which this crate connects with the edits.
+#[test]
+fn an_agent_changes_a_boolean_shape() {
+    let dir = Folder::new("boolean");
+    let layer = |id, parent, kind, width| Node::new(id, Some(parent), kind).pair("size", width, 40.0);
+    write_fig(
+        &dir.0.join("shape.fig"),
+        vec![
+            Node::new(1, None, "CANVAS"),
+            layer(2, 1, "BOOLEAN_OPERATION", 60.0).name("booleanOperation", "UNION").grey(0.0),
+            layer(3, 2, "RECTANGLE", 60.0),
+            layer(4, 2, "RECTANGLE", 25.0),
+        ],
+    );
+    let state = dir.serve("shape.fig", Some("shape.ponte"));
+    let svg = || call(&state, "ponte_export_asset", json!({ "node_id": "1:2" })).unwrap();
+    let operation = || json_call(&state, "ponte_get_node_spec", json!({ "node_id": "1:2" }))["boolean_operation"].clone();
+    let before = svg();
+    assert_eq!(operation(), "union");
+    assert!(!before.contains("25"), "{before}");
+
+    let edits = json!([{ "op": "boolean", "guid": "1:2", "operation": "subtract" }]);
+    let review = json_call(&state, "ponte_propose_edits", json!({ "reason": "Cut", "edits": edits }));
+    assert_eq!(review["can_apply"], true, "{review}");
+    json_call(&state, "ponte_apply_edits", json!({ "proposal_id": review["proposal_id"] }));
+    assert_eq!(operation(), "subtract");
+    assert!(svg().contains("25"), "{}", svg());
+
+    json_call(&state, "ponte_undo_edits", json!({}));
+    assert_eq!((operation(), svg()), (json!("union"), before));
 }

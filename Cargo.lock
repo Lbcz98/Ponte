@@ -2694,6 +2694,7 @@ dependencies = [
  "ponte-git",
  "ponte-layout",
  "ponte-lint",
+ "ponte-shader",
  "serde",
  "serde_json",
 ]
@@ -2711,6 +2712,7 @@ dependencies = [
  "ponte-fig",
  "ponte-live",
  "ponte-render",
+ "ponte-sync",
  "rfd",
  "serde_json",
 ]
@@ -2729,6 +2731,7 @@ dependencies = [
  "ponte-live",
  "ponte-mcp",
  "ponte-render",
+ "ponte-sync",
  "ponte-verify",
  "serde",
  "serde_json",
@@ -2836,6 +2839,7 @@ dependencies = [
  "ponte-doc",
  "ponte-fig",
  "ponte-render",
+ "ponte-sync",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2849,10 +2853,30 @@ dependencies = [
  "ponte-core",
  "ponte-fig",
  "ponte-layout",
+ "ponte-shader",
  "serde",
  "serde_json",
  "skia-safe",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ponte-shader"
+version = "0.1.0"
+dependencies = [
+ "ponte-core",
+ "wgpu",
+]
+
+[[package]]
+name = "ponte-sync"
+version = "0.1.0"
+dependencies = [
+ "ponte-code",
+ "ponte-core",
+ "ponte-git",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
