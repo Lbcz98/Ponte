@@ -234,6 +234,8 @@ enum Then {
     BreaksLater,
     /// It reports an error only once, while the code is being built.
     BreaksOnce,
+    /// It reports an error every other time.
+    BreaksSometimes,
     /// The story is no longer there, which it does not report as an error.
     Forgets,
 }
@@ -268,6 +270,7 @@ fn serve(demo: &Demo, then: Then) -> String {
                     let since = changed.get_or_init(Instant::now).elapsed();
                     more = match then {
                         Then::BreaksLater if since > Duration::from_millis(1200) => "BREAK",
+                        Then::BreaksSometimes if !is_first.fetch_xor(true, Ordering::SeqCst) => "BREAK",
                         Then::BreaksOnce if is_first.swap(false, Ordering::SeqCst) => "BREAK",
                         Then::Forgets => "GONE",
                         _ => "",
@@ -337,6 +340,11 @@ fn an_error_that_comes_later_counts_but_not_one_that_goes_away() {
 
     let (is_ok, text) = demo.check_for("0", &serve(&demo, Then::BreaksOnce), "welcome--default", &[]).unwrap();
     assert!(is_ok && text.contains("has changed and reports no error"), "{text}");
+    assert_ne!(demo.code(), [CARD, PAGE]);
+
+    demo.run(&["undo", "--repo", "repo"]);
+    let (is_ok, text) = demo.check_for("0", &serve(&demo, Then::BreaksSometimes), "welcome--default", &[]).unwrap();
+    assert!(!is_ok && text.contains("only sometimes") && text.contains("The change is still there"), "{text}");
     assert_ne!(demo.code(), [CARD, PAGE]);
 }
 

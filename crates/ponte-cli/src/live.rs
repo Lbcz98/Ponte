@@ -325,13 +325,14 @@ impl Check {
         let since = Instant::now();
         // A picture may show a state in between, so only one that stays counts.
         let mut last: Option<(LivePicture, Instant)> = None;
-        let mut has_failed = false;
+        let (mut has_failed, mut late_errors) = (false, 0);
         loop {
             let picture = Self::picture(&self.storybook, &mut self.browser, &self.story, &self.options);
             let is_late = since.elapsed() > wait;
             match picture {
                 Ok(_) if !self.is_steady && is_late => return Ok(Seen::Unsteady),
                 Ok(picture) if self.is_steady && !picture.is_same(&self.before) => {
+                    has_failed = false;
                     last = match last {
                         Some((same, from)) if same.is_same(&picture) => {
                             if from.elapsed() >= REST {
@@ -349,7 +350,13 @@ impl Check {
                     self.storybook.check_answer(&mut self.browser)?;
                     return Err(why);
                 }
-                Err(PonteError::Story(_)) => (last, has_failed) = (None, true),
+                Err(PonteError::Story(why)) => {
+                    late_errors += usize::from(is_late);
+                    if late_errors == MAX_LOOKS {
+                        return Err(PonteError::Browser(format!("the story works only sometimes: {why}")));
+                    }
+                    (last, has_failed) = (None, true);
+                }
                 Err(why) if is_late => return Err(why),
                 Ok(_) if is_late => return Ok(Seen::Same),
                 _ => (last, has_failed) = (None, false),
