@@ -66,6 +66,11 @@ fn a_plugin_changes_nothing_until_it_is_told_to() {
     folder.write(r#"{"edits":[{"op":"text","guid":"1:4","text":"a\u009b2J\u202eb"}]}"#);
     let (is_ok, text) = folder.plugin(&["--node", "1:2"]);
     assert!(is_ok && text.contains("a\u{fffd}2J\u{fffd}b"), "{text}");
+    for edit in [r#""op":"x\nSaved in design.ponte""#, r#""op":"visible","visible":true,"x\nSaved in design.ponte":1"#] {
+        folder.write(&format!(r#"{{"edits":[{{"guid":"1:4",{edit}}}]}}"#));
+        let (is_ok, text) = folder.plugin(&["--node", "1:2"]);
+        assert!(!is_ok && text.contains("x Saved in") && !text.contains("\nSaved in"), "{text}");
+    }
     let (is_ok, text) = folder.plugin(&["--node", "1:3"]);
     assert!(!is_ok && text.contains("not for a layer that it was given"), "{text}");
 

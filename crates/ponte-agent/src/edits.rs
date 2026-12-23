@@ -1,5 +1,5 @@
 use ponte_code::parse_color;
-use ponte_core::{Color, Edit, Paint, PonteError, Result};
+use ponte_core::{printable, Color, Edit, Paint, PonteError, Result};
 use serde_json::{json, Value};
 
 use crate::session::MAX_EDITS;
@@ -28,7 +28,8 @@ pub fn parse_edits(value: &Value) -> Result<Vec<Edit>> {
                     PonteError::Json(e) => e.to_string(),
                     e => e.to_string(),
                 };
-                PonteError::InvalidArgument(format!("edit {i}: {why}"))
+                // It repeats names from the edit, which could look like lines of Ponte.
+                PonteError::InvalidArgument(format!("edit {i}: {}", printable(&why)))
             })
         })
         .collect()

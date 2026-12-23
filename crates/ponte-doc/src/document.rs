@@ -141,28 +141,40 @@ impl Document {
         Ok(self.record(step))
     }
 
-    /// Apply edits as one undo step, or none of them if one is refused. Returns whether they changed
-    /// anything.
+    /// Apply edits in order as one undo step, or none of them if one fails. Returns whether they
+    /// changed anything.
     pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
+        if edits.len() > MAX_UNDO_STEPS {
+            return Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")));
+        }
         self.end_gesture();
-        let mut steps: Vec<Step> = Vec::new();
-        for edit in edits {
-            match self.perform(edit) {
-                Ok(step) => steps.extend(step),
-                Err(e) => {
-                    for step in steps.iter_mut().rev() {
-                        self.swap(step, true);
-                    }
-                    return Err(e);
-                }
-            }
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        let result = edits.iter().try_for_each(|edit| self.edit(edit).map(drop));
+        if result.is_err() {
+            while self.undo().is_some() {}
         }
-        let mut steps = steps.into_iter();
-        let mut all = steps.next();
-        if let Some(first) = &mut all {
-            first.changes.extend(steps.flat_map(|s| s.changes));
-        }
-        Ok(self.record(all))
+        let made = std::mem::replace(&mut self.undo, undo);
+        self.redo = redo;
+        result?;
+        let Some(guid) = made.front().map(|step| step.guid) else {
+            return Ok(false);
+        };
+        let changes = made.into_iter().flat_map(|step| step.changes).collect();
+        self.push_step(Step { id: self.next_step, guid, changes });
+        Ok(true)
+    }
+
+    /// Let `work` edit the document, and take everything back. What can be undone and redone stays
+    /// the same too, and a running gesture goes on. `work` must not save or reload, nor make more than [`MAX_UNDO_STEPS`] edits.
+    pub fn attempt<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let gesture = self.gesture.take();
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        let oldest_state = self.oldest_state;
+        let result = work(self);
+        while self.undo().is_some() {}
+        (self.undo, self.redo, self.oldest_state) = (undo, redo, oldest_state);
+        self.gesture = gesture;
+        result
     }
 
     /// Apply an edit that is part of a drag or slider movement. Consecutive edits of the same kind
@@ -391,8 +403,12 @@ impl Document {
 
     /// Note a step that was just made. Returns whether there was one.
     fn record(&mut self, step: Option<Step>) -> bool {
-        let Some(mut step) = step else { return false };
-        step.id = self.next_step;
+        let Some(step) = step else { return false };
+        self.push_step(Step { id: self.next_step, ..step });
+        true
+    }
+
+    fn push_step(&mut self, step: Step) {
         self.next_step += 1;
         self.redo.clear();
         self.undo.push_back(step);
@@ -401,7 +417,6 @@ impl Document {
         {
             self.oldest_state = dropped.id;
         }
-        true
     }
 
     /// Solve the layout around an edit. The document still has the geometry from before it.
