@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use ponte_core::{PonteError, Result};
+use ponte_core::{lock_folder, PonteError, Result};
 
 /// Larger files are most likely exports or media, not something to keep copies of.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -82,22 +82,37 @@ pub(crate) fn read(path: &Path) -> Result<Option<Content>> {
     }))
 }
 
-/// Replaces a file in one step, so that a failure leaves the old one.
-pub(crate) fn write(path: &Path, content: &Content) -> Result<()> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(folder)?;
+/// Replaces a file in one step, or removes it for `None`, but only if it is still `expected`. A program
+/// that locks the folder while it saves, as Ponte does, cannot save between the comparison and the
+/// replacement. For any other, that moment is as short as possible.
+pub(crate) fn replace(path: &Path, expected: Option<&Content>, content: Option<&Content>) -> Result<()> {
+    let is_as_expected = || match read(path)?.as_ref() == expected {
+        true => Ok(()),
+        false => Err(PonteError::InvalidArgument("it has changed in the meantime".into())),
+    };
+    if content == expected {
+        return is_as_expected();
+    }
+    let Some(content) = content else {
+        let _lock = lock_folder(path)?;
+        is_as_expected()?;
+        return Ok(fs::remove_file(path)?);
+    };
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     let temporary = temporary(path);
     let result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         file.write_all(&content.bytes)?;
         file.sync_all()?;
+        let _lock = lock_folder(path)?;
+        is_as_expected()?;
         set_mode(&temporary, path, content.executable)?;
-        fs::rename(&temporary, path)
+        Ok(fs::rename(&temporary, path)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    Ok(result?)
+    result
 }
 
 fn temporary(path: &Path) -> PathBuf {
