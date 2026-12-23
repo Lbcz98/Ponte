@@ -429,3 +429,41 @@ fn a_colour_for_dark_mode_is_named() {
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["plan"]["changes"][0]["dark"], "dark:bg-gray-900", "{json}");
 }
+
+/// Over stdio, as an agent uses it: everything on stdout is an answer.
+#[test]
+fn an_agent_writes_code_only_with_the_flag() {
+    let demo = Demo::new("mcp");
+    let ask = |more: &[&str], requests: &[serde_json::Value]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponte"));
+        command.current_dir(&demo.0).env("PONTE_DATA_DIR", demo.0.join("data")).args(["mcp", "--fig", "design.fig"]).args(more);
+        command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut server = command.spawn().unwrap();
+        let mut stdin = server.stdin.take().unwrap();
+        requests.iter().for_each(|r| writeln!(stdin, "{r}").unwrap());
+        drop(stdin);
+        let out = server.wait_with_output().unwrap();
+        let answers = String::from_utf8(out.stdout).unwrap();
+        answers.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<serde_json::Value>>()
+    };
+    let call = |tool: &str, args: serde_json::Value| {
+        let params = serde_json::json!({ "name": tool, "arguments": args });
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params })
+    };
+    let requests = [
+        call("ponte_propose_code_change", serde_json::json!({ "node_ids": ["1:3"] })),
+        call("ponte_write_code_change", serde_json::json!({ "proposal_id": "code-1" })),
+    ];
+    let old = demo.code();
+    let answers = ask(&["--repo", "repo"], &requests);
+    assert!(answers.len() == 2 && answers.iter().all(|a| a["error"]["code"] == -32602), "{answers:?}");
+    assert_eq!(demo.code(), old);
+
+    let answers = ask(&["--write-code", "repo"], &requests);
+    assert!(answers.len() == 2 && answers.iter().all(|a| a["result"]["isError"] == false), "{answers:?}");
+    assert!(demo.code()[1].contains("New sentence"));
+    // The user can take it back, too.
+    assert!(demo.run(&["undo", "--repo", "repo"]).0);
+    assert_eq!(demo.code(), old);
+    assert!(ask(&["--write-code", "missing"], &requests).is_empty());
+}

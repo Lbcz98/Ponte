@@ -12,6 +12,7 @@ use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
 use ponte_render::text_fit;
 use serde_json::{json, Value};
 
+use crate::code;
 use crate::state::McpState;
 
 const OUTLINE_CHAR_BUDGET: usize = 2_400;
@@ -237,11 +238,14 @@ fn fit_node_spec_json(payload: &mut Value, max_bytes: usize) -> Result<String> {
     Ok(serde_json::to_string_pretty(payload)?)
 }
 
-/// The tools of a server, with those that edit the design if it `can_edit`.
-pub fn tool_definitions(can_edit: bool) -> Vec<Value> {
+/// The tools of a server, with those that change something only if it may.
+pub fn tool_definitions(state: &McpState) -> Vec<Value> {
     let mut tools = read_tools();
-    if can_edit {
+    if state.can_edit() {
         tools.extend(edit_tools());
+    }
+    if state.can_write_code() {
+        tools.extend(code::definitions());
     }
     tools
 }
@@ -457,8 +461,8 @@ fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
 }
 
 pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
-    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits");
-    // A file that cannot be read stops edits. Reading goes on with what was read before.
+    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits") || code::is_code_tool(name);
+    // A file that cannot be read stops changes. Reading goes on with what was read before.
     let stale = match name {
         "ponte_get_design_system" => None,
         _ => match state.sync() {
@@ -686,6 +690,10 @@ fn call_tool_inner(
     if let Some(result) = call_edit_tool(state, name, args) {
         return result;
     }
+    if code::is_code_tool(name) {
+        state.check_design()?;
+        return Ok(serde_json::to_string_pretty(&state.code_tool(name, args)?)?);
+    }
     let doc = state.doc()?;
     let doc: &FigDocument = &doc;
     match name {
@@ -722,6 +730,7 @@ fn call_tool_inner(
                 "media": doc.media_stats,
                 "load_timings_ms": doc.load_timings,
                 "can_edit": state.can_edit(),
+                "can_write_code": state.can_write_code(),
                 "design_system": {
                     "sources": state.ds.sources,
                     "platform": state.ds.platform,

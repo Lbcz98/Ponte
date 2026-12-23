@@ -226,6 +226,11 @@ async fn handle_mcp_post(
     }
 }
 
+/// Any program or local web page can reach a loopback port, so changing anything asks for a key.
+fn needs_key(state: &McpState) -> bool {
+    state.can_edit() || state.can_write_code()
+}
+
 pub async fn serve_http(state: Arc<McpState>, addr_str: &str) -> Result<()> {
     let addr: SocketAddr = addr_str
         .parse()
@@ -235,8 +240,7 @@ pub async fn serve_http(state: Arc<McpState>, addr_str: &str) -> Result<()> {
             "Refusing to bind non-loopback address '{addr}'; use 127.0.0.1 or [::1]."
         )));
     }
-    // Any program or local web page can reach a loopback port, so editing asks for a key.
-    let key = match state.can_edit() {
+    let key = match needs_key(&state) {
         true => Some(Arc::<str>::from(edit_key()?)),
         false => None,
     };
@@ -257,6 +261,10 @@ pub async fn serve_http(state: Arc<McpState>, addr_str: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::fig::design::{write_fig, Node};
+    use crate::{CodeOptions, McpOptions};
+    use ponte_code::DesignSystemWorkspace;
+    use ponte_fig::LibraryIndex;
 
     #[test]
     fn loopback_host_check_accepts_only_loopback() {
@@ -279,6 +287,30 @@ mod tests {
         assert!(sent("Bearer abc123"));
         assert!(!sent("Bearer abc124") && !sent("Bearer abc12") && !sent("abc123"));
         assert!(!has_key(&HeaderMap::new(), "abc123"));
+    }
+
+    #[test]
+    fn changing_the_design_or_code_needs_a_key() {
+        let dir = std::env::temp_dir().join(format!("ponte-mcp-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fig(&dir.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
+        let needs = |can_edit: bool, can_write_code: bool| {
+            let store = Some(dir.join("store"));
+            let code = CodeOptions { folder: dir.clone(), code_connect: None, checkpoint_store: store.clone() };
+            let options = McpOptions {
+                fig: dir.join("design.fig"),
+                edits: can_edit.then(|| dir.join("design.ponte")),
+                accept_new_export: false,
+                code: can_write_code.then_some(code),
+                libs: LibraryIndex::new(),
+                ds: DesignSystemWorkspace::new(),
+                export_dir: None,
+                checkpoint_store: store,
+            };
+            needs_key(&McpState::open(options).unwrap())
+        };
+        assert_eq!([needs(false, false), needs(true, false), needs(false, true)], [false, true, true]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

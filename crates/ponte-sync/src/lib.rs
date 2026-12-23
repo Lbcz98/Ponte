@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use ponte_code::source::{NewFile, Placed, Plan, Source, Value, Wish};
+use ponte_code::source::{Named, NewFile, NotChanged, Placed, Plan, Source, Value, Wish};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace, NodeLookup};
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_git::{Checkpoint, Checkpoints, NewText, Undone};
@@ -127,6 +127,7 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
         }
     }
     let places = source.places(&roots, design.get)?;
+    let mut hidden = Vec::new();
     let wishes: Vec<Wish> = match scope {
         Scope::Layers { nodes, only, values } => {
             let is_chosen = |placed: &&Placed| {
@@ -137,10 +138,22 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
             places.values.iter().filter(is_chosen).filter_map(wish).collect()
         }
         Scope::Values(values) => {
-            values.iter().filter_map(|(guid, value)| Some(Wish { guid: *guid, value: *value, to: (design.get)(guid)? })).collect()
+            let all = values.iter().filter_map(|(guid, value)| Some(Wish { guid: *guid, value: *value, to: (design.get)(guid)? }));
+            all.filter(|wish| {
+                let is_hidden = design.around(wish.guid).any(|n| !n.visible)
+                    && !places.values.iter().any(|p| (p.guid, p.value) == (wish.guid, wish.value));
+                if is_hidden {
+                    let what = Named { guid: wish.guid, layer: wish.to.name.clone(), value: wish.value };
+                    hidden.push(NotChanged { what, why: "the layer is hidden in the design".into() });
+                }
+                !is_hidden
+            })
+            .collect()
         }
     };
-    source.plan(&places, &wishes)
+    let mut plan = source.plan(&places, &wishes)?;
+    plan.refused.append(&mut hidden);
+    Ok(plan)
 }
 
 /// Whether two plans write the same.
@@ -148,9 +161,29 @@ pub fn is_same(a: &[NewFile], b: &[NewFile]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (&a.path, &a.before, &a.after) == (&b.path, &b.before, &b.after))
 }
 
-/// The values of a layer that an edit changed. Its size and place are left out: they also change
-/// when something around it does, and code has them from elsewhere.
-pub fn edited_values(before: &DesignNode, now: &DesignNode) -> Vec<Value> {
+/// What was edited in a design.
+#[derive(Debug, Default, PartialEq)]
+pub struct Edited {
+    pub values: Vec<(Guid, Value)>,
+    /// How many layers changed in a way that is never sent to code. They also count if they only
+    /// moved because of an edit next to them.
+    pub not_sent: usize,
+}
+
+impl Edited {
+    /// From layers as they were and as they are.
+    pub fn of<'a>(layers: impl IntoIterator<Item = (&'a DesignNode, &'a DesignNode)>) -> Self {
+        let mut all = Self::default();
+        for (before, now) in layers {
+            all.values.extend(edited_values(before, now).into_iter().map(|value| (now.guid, value)));
+            let rest = |n: &DesignNode| (n.width, n.height, n.transform.m02, n.transform.m12, n.visible);
+            all.not_sent += usize::from(rest(before) != rest(now));
+        }
+        all
+    }
+}
+
+fn edited_values(before: &DesignNode, now: &DesignNode) -> Vec<Value> {
     let padding = |n: &DesignNode| n.auto_layout.as_ref().map(|al| al.padding);
     let spacing = |n: &DesignNode| n.auto_layout.as_ref().map(|al| al.spacing);
     let fill = if now.node_type == "TEXT" { Value::TextColor } else { Value::Fill };
