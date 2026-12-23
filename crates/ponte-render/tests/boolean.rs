@@ -156,6 +156,19 @@ fn groups_and_shapes_inside_count_as_one_operand() {
     assert_eq!(along_the_diagonal(&doc, &places), "rrrrr");
 }
 
+/// The first without all the others, and not without what is left of the third and fourth.
+#[test]
+fn subtracting_takes_away_what_the_others_share() {
+    let layers = vec![
+        square(3, 2, "RECTANGLE", 0.0, 30.0),
+        square(4, 2, "RECTANGLE", 0.0, 5.0),
+        square(5, 2, "RECTANGLE", 10.0, 10.0),
+        square(6, 2, "RECTANGLE", 12.0, 10.0),
+    ];
+    let doc = design("boolean-subtract-many", "SUBTRACT", layers);
+    assert_eq!(along_the_diagonal(&doc, &[12, 17, 21, 26, 31, 35]), "-r---r");
+}
+
 #[test]
 fn a_shape_that_cannot_be_worked_out_is_counted_and_shows_its_layers() {
     let layers = vec![square(3, 2, "RECTANGLE", 0.0, 20.0), square(4, 2, "TEXT", 10.0, 20.0)];

@@ -34,6 +34,44 @@ pub(crate) fn outline(
     derive::outline(base, node)
 }
 
+/// Whether nothing happened to the operands of a shape but that they grew with it, so that a copy
+/// that did not grow still looks as in the file.
+pub(crate) fn is_only_scaled(
+    fig: &FigDocument,
+    originals: &HashMap<Guid, DesignNode>,
+    base: &DesignNode,
+    shape: &DesignNode,
+) -> bool {
+    if is_combined_differently(base, shape) || base.width <= 1e-3 || base.height <= 1e-3 {
+        return false;
+    }
+    let (x, y) = (shape.width / base.width, shape.height / base.height);
+    // Each edit of a drag rounds a little.
+    let near = |new: f32, old: f32| (new - old).abs() <= 0.01 + old.abs() * 1e-4;
+    let mut stack = shape.children.clone();
+    for _ in 0..MAX_OPERANDS {
+        let Some(node) = stack.pop().map(|g| fig.get_node(&g)) else { return true };
+        let Some(node) = node else { continue };
+        let old = originals.get(&node.guid).unwrap_or(node);
+        let (was, is) = (old.transform, node.transform);
+        if old.visible != node.visible
+            || old.corner_radii != node.corner_radii
+            || is_combined_differently(old, node)
+            || (was.m00, was.m01, was.m10, was.m11) != (is.m00, is.m01, is.m10, is.m11)
+            || !near(is.m02, was.m02 * x)
+            || !near(is.m12, was.m12 * y)
+            || !near(node.width, old.width * x)
+            || !near(node.height, old.height * y)
+        {
+            return false;
+        }
+        if node.is_boolean() || node.is_group() {
+            stack.extend(&node.children);
+        }
+    }
+    false
+}
+
 fn is_combined_differently(base: &DesignNode, node: &DesignNode) -> bool {
     base.boolean_operation != node.boolean_operation || base.children != node.children
 }
