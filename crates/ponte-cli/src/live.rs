@@ -15,7 +15,7 @@ use ponte_live::{
 };
 use ponte_render::{
     looks_different, render_node_with_margin, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, Sheet,
-    SheetCell,
+    SheetCell, SheetPlan,
 };
 use ponte_verify::{Browser, LaunchOptions};
 use serde_json::{json, Map, Value};
@@ -85,7 +85,8 @@ pub enum LiveCommands {
         node: String,
         #[arg(long = "lib")]
         libs: Vec<PathBuf>,
-        /// Save a picture with every variant, the design next to the real component
+        /// Save a picture with every variant, the design next to the real component. Many variants
+        /// need more files, which are called FILE-page-2.png and so on
         #[arg(long, short, value_name = "FILE.png")]
         out: Option<PathBuf>,
         #[command(flatten)]
@@ -205,9 +206,10 @@ pub fn run(command: LiveCommands) -> Result<()> {
                 print_variants(&set, &links, &pictures, &differences);
             }
             if let Some(out) = out {
-                let sheet = draw_variants(&set, &links, &pictures)?;
-                fs::write(&out, sheet.png()?)?;
-                eprintln!("{}", out.display());
+                let cells = variant_cells(&set, &links, &pictures);
+                for file in write_sheet(&cells, &out, || inputs(Some(&file), &libs, &ds))? {
+                    eprintln!("{}", file.display());
+                }
             }
             Ok(())
         }
@@ -406,6 +408,9 @@ fn find_set(doc: &FigDocument, libs: &LibraryIndex, node: &str) -> Result<Varian
 /// Pixels per point in pictures of variants.
 const SHARP: f32 = 2.0;
 
+/// How often to say how many variants are done.
+const PROGRESS: Duration = Duration::from_secs(5);
+
 struct VariantPictures {
     design: Option<LivePicture>,
     live: Option<LivePicture>,
@@ -424,7 +429,12 @@ fn picture_variants(
 ) -> Result<Vec<VariantPictures>> {
     let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
     let mut pictures = Vec::new();
+    let mut last_said = Instant::now();
     for (variant, link) in set.variants.iter().zip(links) {
+        if last_said.elapsed() > PROGRESS {
+            eprintln!("{} of {} variants", pictures.len(), set.variants.len());
+            last_said = Instant::now();
+        }
         let node = find(doc, &variant.uses[0].guid.to_string())?;
         let clear = Color::new(0.0, 0.0, 0.0, 0.0);
         let margin = PictureOptions::default().margin;
@@ -455,8 +465,8 @@ fn picture_variants(
     Ok(pictures)
 }
 
-fn draw_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures]) -> Result<Sheet> {
-    let cells: Vec<SheetCell> = pictures
+fn variant_cells<'a>(set: &VariantSet, links: &[Link], pictures: &'a [VariantPictures]) -> Vec<SheetCell<'a>> {
+    pictures
         .iter()
         .zip(set.variants.iter().zip(links))
         .map(|(shown, (variant, link))| SheetCell {
@@ -467,8 +477,32 @@ fn draw_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures])
             live: shown.live.as_ref(),
             missing: shown.missing.clone(),
         })
-        .collect();
-    Sheet::draw(&cells, 1600.0, SHARP)
+        .collect()
+}
+
+/// Saves the sheet as `out`. What does not fit into one picture goes into more files beside it.
+/// Returns all of them.
+fn write_sheet<'a, I: Iterator<Item = &'a Path>>(
+    cells: &[SheetCell],
+    out: &Path,
+    inputs: impl Fn() -> I,
+) -> Result<Vec<PathBuf>> {
+    let plan = SheetPlan::new(cells, 1600.0);
+    let pages = plan.pages(SHARP);
+    let name = |page: usize| match page {
+        1 => out.to_path_buf(),
+        _ => {
+            let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+            out.with_file_name(format!("{stem}-page-{page}.png"))
+        }
+    };
+    let files: Vec<PathBuf> = (1..=pages.len()).map(name).collect();
+    // Nobody has named these.
+    files[1..].iter().try_for_each(|file| check_png_output(file, inputs()))?;
+    for (rows, file) in pages.into_iter().zip(&files) {
+        fs::write(file, plan.draw(rows, SHARP)?.png()?)?;
+    }
+    Ok(files)
 }
 
 fn print_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures], differences: &Differences) {
@@ -616,4 +650,48 @@ fn write_suggestions(links: &[Link], path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_variants_are_saved_in_several_files() {
+        let dir = std::env::temp_dir().join(format!("ponte-cli-sheet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cell = |i| SheetCell {
+            title: format!("State={i}"),
+            notes: Vec::new(),
+            difference: None,
+            design: None,
+            live: None,
+            missing: "Not linked".into(),
+        };
+        let out = dir.join("all.png");
+        let save = |count| write_sheet(&(0..count).map(cell).collect::<Vec<_>>(), &out, std::iter::empty);
+        let saved = || {
+            let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(save(100).unwrap(), std::slice::from_ref(&out));
+        assert_eq!(saved(), ["all.png"]);
+        let few = fs::read(&out).unwrap();
+
+        // Another file of the user is in the way.
+        let second = dir.join("all-page-2.png");
+        fs::write(&second, "not a picture").unwrap();
+        assert!(save(200).unwrap_err().to_string().contains("all-page-2.png"));
+        assert_eq!((fs::read(&out).unwrap() == few, fs::read(&second).unwrap()), (true, b"not a picture".to_vec()));
+
+        fs::remove_file(&second).unwrap();
+        for _ in 0..2 {
+            assert_eq!(save(200).unwrap(), [out.clone(), second.clone()]);
+        }
+        assert_eq!(saved(), ["all-page-2.png", "all.png"]);
+        assert!([&out, &second].iter().all(|file| fs::read(file).unwrap().starts_with(b"\x89PNG")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
