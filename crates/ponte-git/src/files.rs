@@ -9,6 +9,7 @@ use ponte_core::{PonteError, Result};
 /// Larger files are most likely exports or media, not something to keep copies of.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Content {
     pub bytes: Vec<u8>,
     pub executable: bool,

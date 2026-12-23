@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ponte_git::Checkpoints;
+use ponte_git::{Checkpoints, NewText};
 
 /// An empty folder that is removed again.
 struct Temp(PathBuf);
@@ -203,4 +203,137 @@ fn links_and_permissions() {
     assert!(c.create(&["dir/run.sh"], "").is_err());
     assert!(c.restore(&saved.id).is_err());
     assert_eq!(fs::read_to_string(t.0.join("elsewhere/run.sh")).unwrap(), "theirs");
+}
+
+#[test]
+fn writes_can_be_undone_one_by_one() {
+    let temp = Temp::new("undo");
+    let checkpoints = temp.open();
+    assert!(checkpoints.undo().unwrap_err().to_string().contains("nothing to undo"));
+    temp.write("src/a.css", "one\r\n");
+    temp.write("src/b.css", "red\n");
+    let write = |path, before, after, message| checkpoints.write(&[NewText { path, before, after }], message);
+    write("src/a.css", "one\r\n", "two\r\n", "first").unwrap();
+    write("src/b.css", "red\n", "blue\n", "second").unwrap();
+    assert_eq!((temp.read("src/a.css"), temp.read("src/b.css")), ("two\r\n".into(), "blue\n".into()));
+
+    let undone = checkpoints.undo().unwrap();
+    assert_eq!((undone.message.as_str(), undone.restored.written), ("second", vec!["src/b.css".to_string()]));
+    assert_eq!((temp.read("src/a.css"), temp.read("src/b.css")), ("two\r\n".into(), "red\n".into()));
+    assert_eq!(checkpoints.undo().unwrap().message, "first");
+    assert_eq!(temp.read("src/a.css"), "one\r\n");
+    assert!(checkpoints.undo().is_err());
+}
+
+#[test]
+fn nobodys_work_is_overwritten() {
+    let temp = Temp::new("clash");
+    let checkpoints = temp.open();
+    temp.write("a.css", "one\n");
+    temp.write("b.css", "red\n");
+    // One file is not as expected, so none is written.
+    let texts = [
+        NewText { path: "a.css", before: "one\n", after: "two\n" },
+        NewText { path: "b.css", before: "green\n", after: "blue\n" },
+    ];
+    assert!(checkpoints.write(&texts, "both").unwrap_err().to_string().contains("Nothing was written"));
+    assert_eq!((temp.read("a.css"), temp.read("b.css")), ("one\n".into(), "red\n".into()));
+    assert!(checkpoints.write(&[NewText { path: "../x", before: "", after: "" }], "outside").is_err());
+
+    checkpoints.write(&texts[..1], "one").unwrap();
+    temp.write("a.css", "two, and more by hand\n");
+    let error = checkpoints.undo().unwrap_err().to_string();
+    assert!(error.contains("changed since: a.css"), "{error}");
+    assert_eq!(temp.read("a.css"), "two, and more by hand\n");
+}
+
+#[test]
+fn an_undo_knows_what_it_has_taken_back() {
+    let temp = Temp::new("again");
+    let checkpoints = temp.open();
+    temp.write("a.css", "0\n");
+    let write = |before: &str, after: &str| {
+        let text = NewText { path: "a.css", before: &format!("{before}\n"), after: &format!("{after}\n") };
+        checkpoints.write(&[text], &format!("{before} to {after}")).unwrap()
+    };
+    // Every state can be reached again, also one that was there twice.
+    let steps = ["0", "1", "2", "3", "2", "0", "1"];
+    steps.windows(2).for_each(|pair| drop(write(pair[0], pair[1])));
+    for pair in steps.windows(2).rev() {
+        assert_eq!(checkpoints.undo().unwrap().message, format!("{} to {}", pair[0], pair[1]));
+        assert_eq!(temp.read("a.css"), format!("{}\n", pair[0]));
+    }
+    assert!(checkpoints.undo().unwrap_err().to_string().contains("nothing to undo"));
+
+    // Also after a new write, and for one that was put back by hand.
+    write("0", "4");
+    write("4", "5");
+    checkpoints.undo().unwrap();
+    write("4", "6");
+    temp.write("a.css", "4\n");
+    assert_eq!(checkpoints.undo().unwrap().message, "0 to 4");
+    assert!(checkpoints.undo().is_err());
+}
+
+#[test]
+fn one_write_can_be_undone_whatever_came_after_it() {
+    let temp = Temp::new("one");
+    let checkpoints = temp.open();
+    temp.write("a.css", "a\n");
+    temp.write("b.css", "b\n");
+    let write = |path, before, after| checkpoints.write(&[NewText { path, before, after }], path).unwrap();
+    let first = write("a.css", "a\n", "a2\n");
+    write("b.css", "b\n", "b2\n");
+    assert_eq!(checkpoints.undo_write(&first.id).unwrap().unwrap().restored.written, ["a.css"]);
+    assert_eq!((temp.read("a.css"), temp.read("b.css")), ("a\n".into(), "b2\n".into()));
+    assert!(checkpoints.undo_write(&first.id).unwrap().is_none());
+    assert_eq!(checkpoints.undo().unwrap().message, "b.css");
+    assert!(checkpoints.undo().is_err());
+    let other = checkpoints.create(&["a.css"], "by hand").unwrap().0;
+    assert!(checkpoints.undo_write(&other.id).unwrap_err().to_string().contains("not a write"));
+}
+
+/// The state that is left when Ponte is killed: the write is known, but only one file has it.
+#[test]
+fn a_write_that_was_stopped_halfway_is_undone_first() {
+    let temp = Temp::new("halfway");
+    let checkpoints = temp.open();
+    ["a.css", "b.css", "c.css"].iter().for_each(|path| temp.write(path, "old\n"));
+    checkpoints.write(&[NewText { path: "c.css", before: "old\n", after: "new\n" }], "earlier").unwrap();
+    let both = ["a.css", "b.css"].map(|path| NewText { path, before: "old\n", after: "new\n" });
+    checkpoints.write(&both, "both").unwrap();
+    temp.write("b.css", "old\n");
+    let undone = checkpoints.undo().unwrap();
+    assert_eq!((undone.message.as_str(), undone.restored.written), ("both", vec!["a.css".to_string()]));
+    assert_eq!((temp.read("a.css"), temp.read("c.css")), ("old\n".into(), "new\n".into()));
+    assert_eq!(checkpoints.undo().unwrap().message, "earlier");
+}
+
+/// The second file cannot be written, so the first one gets its old text back.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = Temp::new("fails");
+    let checkpoints = temp.open();
+    temp.write("a.css", "old\n");
+    temp.write("locked/b.css", "old\n");
+    let folder = temp.root().join("locked");
+    let lock = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    lock(0o500);
+    // The administrator may write everywhere.
+    if fs::write(folder.join("test"), "").is_ok() {
+        fs::remove_file(folder.join("test")).unwrap();
+        // A folder with the name of the temporary file is in the way then.
+        fs::create_dir(folder.join(format!(".b.css.ponte-{}.tmp", std::process::id()))).unwrap();
+    }
+    let both = ["a.css", "locked/b.css"].map(|path| NewText { path, before: "old\n", after: "new\n" });
+    let result = checkpoints.write(&both, "both");
+    lock(0o700);
+    assert!(result.is_err());
+    assert_eq!((temp.read("a.css"), temp.read("locked/b.css")), ("old\n".into(), "old\n".into()));
+    // The same text, written by someone else later, stays.
+    temp.write("a.css", "new\n");
+    assert!(checkpoints.undo().unwrap_err().to_string().contains("nothing to undo"));
 }
