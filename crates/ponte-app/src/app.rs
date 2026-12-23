@@ -1690,7 +1690,7 @@ impl PonteApp {
             let result = self.doc.edit_live(&edit);
             self.edited(result, None);
         }
-        if is_typing {
+        if is_typing && !released {
             self.before_typing = Some(before);
         }
         if is_cancelled {
@@ -2112,6 +2112,19 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(screen.app.doc.undo(), Some(FRAME));
         }
+        assert_eq!(now(&screen), old);
+
+        // To the next field and back, without the pointer. What was typed first stays.
+        screen.show(vec![]);
+        screen.type_in("208", "300", Key::Tab);
+        let key = |modifiers| Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+        screen.show(vec![key(egui::Modifiers::SHIFT)]);
+        (0..2).for_each(|_| screen.show(vec![]));
+        ["9", "x"].into_iter().for_each(|letter| screen.show(vec![Event::Text(letter.into())]));
+        assert!(screen.app.before_typing.is_some(), "it is typed into a field");
+        assert_eq!(now(&screen).0, 300.0);
+        screen.show(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(screen.app.doc.undo(), Some(FRAME));
         assert_eq!(now(&screen), old);
 
         // Another layer was selected while the field is used.
