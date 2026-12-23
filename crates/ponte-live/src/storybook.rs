@@ -738,9 +738,13 @@ fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
     else {
         return Err(failed("the story shows nothing in its own area of the page"));
     };
-    let [left, top] = [x, y].map(|v| (v - options.margin).floor());
+    // Browsers shift and shrink pictures that begin before the page does.
+    let [left, top] = [x, y].map(|v| (v - options.margin).floor().max(0.0));
     let right = (x + width + options.margin).ceil();
     let bottom = (y + height + options.margin).ceil();
+    if x + width <= 0.0 || y + height <= 0.0 {
+        return Err(failed("the story shows the component outside the page"));
+    }
     let area = Rect::new(left, top, right - left, bottom - top);
     if area.width.max(area.height) * options.scale > MAX_PICTURE {
         return Err(failed(format!(
