@@ -2864,6 +2864,8 @@ dependencies = [
  "ponte-code",
  "ponte-core",
  "ponte-git",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

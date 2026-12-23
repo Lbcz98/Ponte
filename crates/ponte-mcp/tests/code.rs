@@ -330,9 +330,14 @@ fn all_texts_of_a_component_can_be_edited_at_once() {
     let new = PAGE.replace("Welcome to the demo", "Hello again").replace("Old words here", "New sentence");
     assert_eq!(project.code()[1], new);
 
-    // The texts from before are nowhere now, so only the new ones tell what the layers are.
     assert_eq!(call(&state, PROPOSE, json!({})).unwrap()["same_already"], 2);
     edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    assert_eq!(changed(&call(&state, PROPOSE, json!({})).unwrap()), (vec!["src/Card.jsx"], vec![]));
+
+    // Someone else wrote the texts. Those from before are nowhere now, so only the new ones tell what
+    // the layers are.
+    call(&state, UNDO, json!({})).unwrap();
+    fs::write(project.0.join("repo/src/Welcome.jsx"), format!("// By hand\n{new}")).unwrap();
     let proposal = call(&state, PROPOSE, json!({})).unwrap();
     let (files, unsure) = changed(&proposal);
     assert_eq!((files, unsure.len()), (vec!["src/Card.jsx"], 1), "{proposal}");
@@ -464,4 +469,150 @@ fn an_edited_layer_was_not_like_the_code_before() {
     edit(&state, json!([{ "op": "corner_radius", "guid": "1:6", "radius": 12 }]));
     let proposal = call(&state, PROPOSE, first).unwrap();
     assert!(changed(&proposal).0 == ["src/Card.jsx"] && proposal["no_longer_same"] == json!([]), "{proposal}");
+}
+
+/// The same words twice. The design is like Welcome, and like Other once its padding is 24.
+fn look_alikes(name: &str) -> Project {
+    let project = Project::new(name);
+    for (name, padding) in [("Welcome", "p-4"), ("Other", "p-6")] {
+        let code = format!(
+            "export const {name} = () => (\n  <section className=\"rounded-lg {padding} flex flex-col\">\n    \
+             <h1>Welcome to the demo</h1>\n    <p>Old words here</p>\n  </section>\n);\n"
+        );
+        fs::write(project.0.join(format!("repo/src/{name}.jsx")), code).unwrap();
+    }
+    project
+}
+
+fn look(radius: u32, padding: u32) -> Value {
+    json!([
+        { "op": "corner_radius", "guid": "1:3", "radius": radius },
+        { "op": "padding", "guid": "1:3", "padding": [padding, padding, padding, padding] },
+    ])
+}
+
+fn write_edits(state: &McpState) -> Value {
+    let proposal = call(state, PROPOSE, json!({})).unwrap();
+    call(state, WRITE, json!({ "proposal_id": proposal["proposal_id"] })).unwrap();
+    proposal
+}
+
+#[test]
+fn what_was_written_is_known_afterwards() {
+    let project = look_alikes("written");
+    let other = || fs::read_to_string(project.0.join("repo/src/Other.jsx")).unwrap();
+    let (old, untouched) = (project.code()[1].clone(), other());
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    write_edits(&state);
+    let written = old.replace("rounded-lg p-4", "rounded-xl p-8");
+    assert_eq!(project.code()[1], written);
+
+    // The same server, and a new one.
+    for state in [&state, &project.serve(true, true)] {
+        let again = call(state, PROPOSE, json!({})).unwrap();
+        assert!(again["same_already"] == 2 && again.get("diff").is_none(), "{again}");
+    }
+    let next = project.serve(true, true);
+    edit(&next, look(16, 24));
+    let proposal = write_edits(&next);
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    assert_eq!(project.code()[1], old.replace("rounded-lg p-4", "rounded-2xl p-6"));
+
+    // Back to the first write, and to none.
+    call(&next, UNDO, json!({})).unwrap();
+    edit(&next, look(8, 24));
+    assert_eq!(changed(&call(&next, PROPOSE, json!({})).unwrap()).0, ["src/Welcome.jsx"]);
+    assert_eq!(project.code()[1], written);
+    call(&state, UNDO, json!({})).unwrap();
+    assert_eq!(project.code()[1], old);
+    let proposal = write_edits(&next);
+    assert_eq!(changed(&proposal).0, ["src/Welcome.jsx"], "{proposal}");
+    assert_eq!(project.code()[1], old.replace("p-4", "p-6"));
+    assert_eq!(other(), untouched);
+}
+
+#[test]
+fn a_value_that_is_set_back_after_it_was_written_is_offered() {
+    let project = look_alikes("back");
+    let old = project.code();
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    write_edits(&state);
+    edit(&state, look(8, 16));
+    let proposal = write_edits(&state);
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    assert_eq!(project.code(), old);
+    assert!(call(&state, PROPOSE, json!({})).unwrap_err().contains("no value of the design was edited"));
+}
+
+#[test]
+fn a_write_that_the_projects_own_git_took_back_does_not_count() {
+    let project = look_alikes("reverted");
+    let old = project.code();
+    let state = project.serve(true, true);
+    // Two writes to the same file.
+    for (radius, padding) in [(12, 32), (16, 24)] {
+        edit(&state, look(radius, padding));
+        write_edits(&state);
+    }
+    for text in [&old[1], &old[1].replace("rounded-lg p-4", "rounded-xl p-8")] {
+        fs::write(project.0.join("repo/src/Welcome.jsx"), text).unwrap();
+        let proposal = call(&state, PROPOSE, json!({})).unwrap();
+        assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    }
+    // Other work on the file does not take the writes back.
+    let newer = old[1].replace("rounded-lg p-4", "rounded-2xl p-6 shadow");
+    fs::write(project.0.join("repo/src/Welcome.jsx"), newer).unwrap();
+    edit(&state, look(12, 16));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+}
+
+#[test]
+fn a_write_counts_only_for_its_own_design() {
+    let project = look_alikes("designs");
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    write_edits(&state);
+    // Its layers have the same ids, and it is like Other.
+    let theirs = Project::with("designs-2", "Page", Vec::new());
+    let fig = fs::read(theirs.0.join("design.fig")).unwrap();
+    fs::write(project.0.join("other.fig"), fig).unwrap();
+    let id = |name: &str| ponte_sync::DesignId::new(None, project.0.join(name).to_str().unwrap());
+    let folder = ponte_sync::Folder::open(&project.0.join("repo"), None, Some(&project.0.join("store"))).unwrap();
+    for (name, is_known) in [("design.fig", true), ("other.fig", false)] {
+        let doc = ponte_fig::FigDocument::open(project.0.join(name)).unwrap();
+        let pages: Vec<_> = doc.visible_pages().iter().map(|page| page.guid).collect();
+        let id = id(name);
+        let design = ponte_sync::Design { id: &id, pages: &pages, get: &|guid| doc.get_node(guid), edited: &[] };
+        // The design was never edited here, so all that differs is what was written.
+        assert_eq!(folder.edited(design).unwrap().len(), if is_known { 2 } else { 0 }, "{name}");
+    }
+}
+
+/// Two copies of the same frame in the design, which are one component in the code.
+#[test]
+fn a_write_also_counts_for_other_layers_with_the_same_code() {
+    let copy = Node::new(6, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL").grey(0.0);
+    let text = |id, words: &str| Node::new(id, Some(6), "TEXT").pair("size", 150.0, 20.0).text(words);
+    let copy = copy.float("cornerRadius", 8.0).float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
+    let more = vec![copy, text(7, "Welcome to the demo"), text(8, "Old words here")];
+    let project = Project::with("copies", "Page", more);
+    let alike = look_alikes("copies-code");
+    for name in ["Welcome", "Other"] {
+        fs::copy(alike.0.join(format!("repo/src/{name}.jsx")), project.0.join(format!("repo/src/{name}.jsx"))).unwrap();
+    }
+    let state = project.serve(true, true);
+    let for_copy = |edits: Value| serde_json::from_str::<Value>(&edits.to_string().replace("1:3", "1:6")).unwrap();
+    edit(&state, look(8, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(proposal["no_longer_same"][0]["guid"], "1:6", "{proposal}");
+    // Nobody edited the copy, so its old padding is not wanted back.
+    let again = call(&state, PROPOSE, json!({})).unwrap();
+    assert!(again["same_already"] == 1 && again["changes"] == json!([]) && again["refused"] == json!([]), "{again}");
+    // With 24 it looks like Other.
+    edit(&state, for_copy(look(8, 24)));
+    let proposal = call(&state, PROPOSE, json!({ "node_ids": ["1:6"] })).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
 }

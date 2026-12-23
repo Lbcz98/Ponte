@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use ponte_code::source::{NewFile, Plan};
+use ponte_code::source::NewFile;
 use ponte_core::{Guid, PonteError, Result};
 use ponte_doc::Document;
-use ponte_sync::{Design, Edited, Folder, Scope, CHECK_IT, WRITABLE};
+use ponte_fig::FigDocument;
+use ponte_sync::{Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
 use serde_json::{json, Value};
 
 const PROPOSE: &str = "ponte_propose_code_change";
@@ -107,19 +108,30 @@ impl CodeAccess {
         }
     }
 
-    fn plan(&self, doc: &Document, scope: &Scope) -> Result<Plan> {
+    /// Without a scope, for all edits.
+    fn plan(&self, doc: &Document, scope: Option<Scope>) -> Result<(Planned, Scope)> {
+        let fig: &FigDocument = doc;
+        let id = DesignId::new(fig.origin_file_key.as_deref(), &fig.path);
         let pages: Vec<Guid> = doc.visible_pages().iter().map(|page| page.guid).collect();
-        self.folder.plan(Design { pages: &pages, get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() }, scope)
+        let design = Design { id: &id, pages: &pages, get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() };
+        let scope = scope.map_or_else(|| self.folder.edited(design).map(Scope::Values), Ok)?;
+        if matches!(&scope, Scope::Values(values) if values.is_empty()) {
+            return Err(PonteError::InvalidArgument(
+                "no value of the design was edited. Name layers with 'node_ids' to compare them with the code".into(),
+            ));
+        }
+        Ok((self.folder.plan(design, &scope)?, scope))
     }
 
     fn propose(&mut self, doc: &Document, args: &Value) -> Result<Value> {
-        let (scope, not_sent) = scope(doc, args)?;
+        let scope = scope(args)?;
+        let not_sent = if scope.is_none() { Edited::of(doc.edited_layers()).not_sent } else { 0 };
+        let (Planned { plan, .. }, scope) = self.plan(doc, scope)?;
         let first = match &scope {
             Scope::Layers { nodes, .. } => nodes.first(),
             Scope::Values(values) => values.first().map(|(guid, _)| guid),
         };
         let name = first.and_then(|guid| doc.get_node(guid)).map(|n| n.name.clone()).unwrap_or_default();
-        let plan = self.plan(doc, &scope)?;
         let mut answer = json!({
             "changes": shown(&plan.changes)?,
             "refused": shown(&plan.refused)?,
@@ -156,13 +168,14 @@ impl CodeAccess {
         let at = self.proposals.iter().position(|p| p.id == id);
         let at = at.ok_or_else(|| PonteError::InvalidArgument(format!("there is no proposal '{id}'")))?;
         let proposal = &self.proposals[at];
-        let plan = self.plan(doc, &proposal.scope)?;
+        let (planned, _) = self.plan(doc, Some(proposal.scope.clone()))?;
+        let plan = &planned.plan;
         if !ponte_sync::is_same(&plan.files, &proposal.files) {
             return Err(PonteError::InvalidArgument(format!(
                 "the code or the design changed after '{id}' was proposed. Nothing was written: propose it again"
             )));
         }
-        let checkpoint = self.folder.write(&plan, &proposal.name)?;
+        let checkpoint = self.folder.write(&planned, &proposal.name)?;
         self.proposals.remove(at);
         self.written.push(checkpoint.id.clone());
         let files: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
@@ -182,8 +195,8 @@ impl CodeAccess {
     }
 }
 
-/// What the agent asks for, and how many layers have edits that cannot be sent.
-fn scope(doc: &Document, args: &Value) -> Result<(Scope, usize)> {
+/// What the agent asks for. `None` for all edits.
+fn scope(args: &Value) -> Result<Option<Scope>> {
     let invalid = |why: &str| PonteError::InvalidArgument(why.into());
     let list = |key: &str| match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -199,11 +212,7 @@ fn scope(doc: &Document, args: &Value) -> Result<(Scope, usize)> {
         if only || values.is_some() {
             return Err(invalid("'only' and 'values' need 'node_ids'"));
         }
-        let Edited { values, not_sent } = Edited::of(doc.edited_layers());
-        if values.is_empty() {
-            return Err(invalid("no value of the design was edited. Name layers with 'node_ids' to compare them with the code"));
-        }
-        return Ok((Scope::Values(values), not_sent));
+        return Ok(None);
     };
     let guid = |id: &Value| id.as_str().ok_or_else(|| invalid("'node_ids' has to be a list of texts"))?.parse::<Guid>();
     let nodes = nodes.iter().map(guid).collect::<Result<_>>()?;
@@ -215,7 +224,7 @@ fn scope(doc: &Document, args: &Value) -> Result<(Scope, usize)> {
         Some(names) => names.iter().map(value).collect::<Result<_>>()?,
         None => WRITABLE.to_vec(),
     };
-    Ok((Scope::Layers { nodes, only, values }, 0))
+    Ok(Some(Scope::Layers { nodes, only, values }))
 }
 
 /// The first entries, and how many there are if that is not all.

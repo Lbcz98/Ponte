@@ -4,13 +4,18 @@
 //! [`Folder::plan`] only reads. [`Folder::write`] writes nothing outside the folder, and
 //! [`Folder::undo_write`] takes it back.
 
+mod memory;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ponte_code::source::{Answer, Named, NewFile, NotChanged, Placed, Places, Plan, Refusal, Source, Value, Wish};
+use ponte_code::source::{Answer, Named, NewFile, NotChanged, Placed, Places, Plan, Refusal, Source, Spot, Value, Wish};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace, NodeLookup};
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_git::{Checkpoint, Checkpoints, NewText, Undone};
+
+pub use memory::DesignId;
+use memory::{Known, Written};
 
 /// What to say with every change.
 pub const CHECK_IT: &str = "Check this change: the code was read, not run, so what a script or another package does to the \
@@ -22,11 +27,11 @@ pub const WRITABLE: [Value; 5] = [Value::Text, Value::TextColor, Value::Fill, Va
 /// The layers of a design.
 #[derive(Clone, Copy)]
 pub struct Design<'g, 'a> {
+    pub id: &'g DesignId,
     /// Those that the user can see.
     pub pages: &'g [Guid],
     pub get: NodeLookup<'g, 'a>,
-    /// The layers that were edited, each as it was and as it is. The code still has them as
-    /// they were.
+    /// The layers that were edited, each as it was and as it is.
     pub edited: &'g [(&'a DesignNode, &'a DesignNode)],
 }
 
@@ -41,6 +46,15 @@ pub enum Scope {
     },
     /// Exactly these, such as those that were edited.
     Values(Vec<(Guid, Value)>),
+}
+
+/// A plan that can be written.
+#[derive(Default)]
+pub struct Planned {
+    pub plan: Plan,
+    design: DesignId,
+    /// What the code has of the design once this is written.
+    written: Vec<Written>,
 }
 
 /// A folder with source code that the user named.
@@ -75,16 +89,49 @@ impl Folder {
     }
 
     /// How the code changes to have the values of the design. Nothing is written.
-    pub fn plan(&self, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> {
-        plan(&self.read()?, design, scope)
+    pub fn plan(&self, design: Design<'_, '_>, scope: &Scope) -> Result<Planned> {
+        let layers = self.as_written(&design, true)?;
+        let edited: Vec<_> = layers.iter().filter_map(|before| Some((before, (design.get)(&before.guid)?))).collect();
+        let (id, pages, get) = (design.id, design.pages, |guid: &Guid| (design.get)(guid));
+        let (plan, written) = plan(&self.read()?, Design { id, pages, get: &get, edited: &edited }, scope)?;
+        Ok(Planned { plan, design: id.clone(), written })
+    }
+
+    /// The values that were edited, and those that the code has from an earlier write and that are
+    /// others in the design now, such as one that was set back.
+    pub fn edited(&self, design: Design<'_, '_>) -> Result<Vec<(Guid, Value)>> {
+        let mut values: BTreeSet<_> = Edited::of(design.edited.iter().copied()).values.into_iter().collect();
+        for before in self.as_written(&design, false)? {
+            let now = (design.get)(&before.guid).into_iter().flat_map(|now| edited_values(&before, now));
+            values.extend(now.map(|value| (before.guid, value)));
+        }
+        Ok(values.into_iter().collect())
+    }
+
+    /// The layers that the code does not have as they are in the design, each as the code has it.
+    fn as_written(&self, design: &Design<'_, '_>, with_others: bool) -> Result<Vec<DesignNode>> {
+        // Without a place for checkpoints, nothing was written.
+        let notes = self.checkpoints().map_or(Ok(Vec::new()), |checkpoints| checkpoints.notes())?;
+        let known = Known::read(&notes, design.id, &self.root)?;
+        let mut layers: Vec<DesignNode> =
+            design.edited.iter().map(|(before, now)| known.as_written(before, now, with_others)).collect();
+        let edited: HashSet<Guid> = layers.iter().map(|n| n.guid).collect();
+        let others = known.layers().filter(|guid| !edited.contains(guid)).filter_map(|guid| (design.get)(guid));
+        let others = others.map(|now| (known.as_written(now, now, with_others), now));
+        layers.extend(others.filter(|(before, now)| !edited_values(before, now).is_empty()).map(|(before, _)| before));
+        layers.sort_by_key(|n| n.guid);
+        Ok(layers)
     }
 
     /// Writes a plan. Nothing is written if one of its files is no longer as it was read. `name` says
     /// in the list of checkpoints what it was for.
-    pub fn write(&self, plan: &Plan, name: &str) -> Result<Checkpoint> {
+    pub fn write(&self, planned: &Planned, name: &str) -> Result<Checkpoint> {
+        let plan = &planned.plan;
         let texts: Vec<NewText> =
             plan.files.iter().map(|f| NewText { path: &f.path, before: &f.before, after: &f.after }).collect();
-        self.checkpoints()?.write(&texts, &format!("{} of {name}", count(plan.changes.len(), "value")))
+        let note = memory::note(&planned.design, &plan.files, &planned.written)?;
+        let message = format!("{} of {name}", count(plan.changes.len(), "value"));
+        self.checkpoints()?.write_with_note(&texts, &message, Some(&note))
     }
 
     /// Takes the latest write back, whoever made it.
@@ -112,7 +159,8 @@ pub fn read(root: &Path, code_connect: Option<&Path>) -> Result<Source> {
     Source::read(root, &ws)
 }
 
-fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> {
+/// `design.edited` has the layers from before as the code has them.
+fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<(Plan, Vec<Written>)> {
     // The whole design is compared, to tell what else would no longer be like it.
     let (mut roots, components) = design.roots();
     roots.extend(components);
@@ -159,6 +207,7 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
     };
     let mut plan = source.plan(&places, &wishes)?;
     plan.refused.append(&mut hidden);
+    let written = written(&plan, &places, &wishes);
     // Those were compared as they were before, and are not like the code any more.
     let edited = Edited::of(design.edited.iter().copied()).values;
     plan.no_longer_same.retain(|n| !edited.contains(&(n.guid, n.value)));
@@ -170,7 +219,40 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
             has_new_text.get(&key).map(|name| format!("{name} already has the new text, so this can be the wrong place"))
         };
     }
-    Ok(plan)
+    Ok((plan, written))
+}
+
+/// What the code has of the design after a plan was written.
+fn written(plan: &Plan, places: &Places, wishes: &[Wish<'_>]) -> Vec<Written> {
+    let nodes: BTreeMap<(Guid, Value), &DesignNode> = wishes.iter().map(|w| ((w.guid, w.value), w.to)).collect();
+    let mut files: BTreeMap<(Guid, Value), BTreeSet<&str>> = BTreeMap::new();
+    for change in &plan.changes {
+        files.entry((change.guid, change.value)).or_default().insert(&change.file);
+    }
+    let new = |(guid, value): (Guid, Value), from: (Guid, Value), is_asked, files: &BTreeSet<&str>| {
+        Some(Written::new(guid, value, nodes.get(&from)?, is_asked, files.iter().map(|f| f.to_string()).collect()))
+    };
+    let mut all: Vec<Written> = files.iter().filter_map(|(key, files)| new(*key, *key, true, files)).collect();
+    all.extend(plan.same.iter().filter_map(|one| new((one.guid, one.value), (one.guid, one.value), true, &BTreeSet::new())));
+    // Other layers with the same place in the code get the new value, too.
+    let mut spots: BTreeMap<(Guid, Value), &Vec<Spot>> = BTreeMap::new();
+    for placed in &places.values {
+        if let Answer::Found { spots: found, .. } = &placed.answer {
+            spots.insert((placed.guid, placed.value), found);
+        }
+    }
+    let at = |key: &(Guid, Value)| -> Vec<(&str, usize, Value)> {
+        let spots = spots.get(key).into_iter().flat_map(|spots| spots.iter());
+        spots.map(|spot| (spot.file.as_str(), spot.start, key.1)).collect()
+    };
+    let changed: BTreeMap<_, _> = files.keys().flat_map(|key| at(key).into_iter().map(move |at| (at, *key))).collect();
+    for other in &plan.no_longer_same {
+        let key = (other.guid, other.value);
+        if let Some(from) = at(&key).iter().find_map(|at| changed.get(at)) {
+            all.extend(new(key, *from, false, &files[from]));
+        }
+    }
+    all
 }
 
 /// Where the values of a design are in the code.
@@ -182,9 +264,9 @@ struct Found {
     has_new_text: BTreeMap<(Guid, Value), String>,
 }
 
-/// The code follows the design as it was before the edits, so the layers are searched like that. An
-/// edited one can look like another component. It is only used where nothing is like the layer from
-/// before, which is so once its new texts were written.
+/// The code has the design as it was before the edits, or as it was last written, so the layers are
+/// searched like that. An edited one can look like another component. It is only used where nothing
+/// is like the layer from before, such as after someone else took its new texts to the code.
 fn find(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Found> {
     let mut found = Found { places: Places::default(), by_new_text: BTreeSet::new(), has_new_text: BTreeMap::new() };
     if design.edited.is_empty() {
