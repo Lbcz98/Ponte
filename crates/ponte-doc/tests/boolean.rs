@@ -215,3 +215,78 @@ fn copies_keep_the_outline_of_a_shape_that_only_moves() {
     doc.edit(&shift(1, 5.0)).unwrap();
     assert_eq!([30, 31, 32].map(|n| outline_in(&doc, n)), before);
 }
+
+/// Copies 31 and 32 have an outline and a size of their own, and 32 also hides an operand.
+#[test]
+fn copies_that_keep_their_size_keep_their_outline() {
+    let mut d = component();
+    // The component is resized, and neither copy follows it.
+    d.at(31).width = 60.0;
+    d.at(31).derived_symbol_data[0].width = Some(60.0);
+    d.at(32).symbol_overrides =
+        vec![SymbolOverride { guid_path: vec![id(4)], visible: Some(false), ..SymbolOverride::default() }];
+    let grow = Edit::Resize { guid: id(20), width: 48.0, height: 48.0 };
+    let mut doc = d.open();
+    let before = state(&doc);
+    let outlines = [31, 32].map(|n| outline_in(&doc, n));
+    doc.edit(&grow).unwrap();
+    assert_rect(rect(&doc, 1), [0.0, 0.0, 48.0, 48.0]);
+    assert_eq!([31, 32].map(|n| outline_in(&doc, n)), outlines);
+    // This one grows with the component.
+    assert_eq!(outline_in(&doc, 30), []);
+
+    // A real edit after that counts, and so does one before.
+    doc.edit(&shift(2, 5.0)).unwrap();
+    assert_eq!([30, 31, 32].map(|n| outline_in(&doc, n)), [[], [], []]);
+    doc.undo();
+    assert_eq!([31, 32].map(|n| outline_in(&doc, n)), outlines);
+    doc.undo();
+    assert_same(&state(&doc), &before);
+    doc.edit(&operation(Subtract)).unwrap();
+    doc.edit(&grow).unwrap();
+    assert_eq!([30, 31, 32].map(|n| outline_in(&doc, n)), [[], [], []]);
+}
+
+/// Many small steps, as in a drag, round differently from one large one.
+#[test]
+fn copies_keep_their_outline_while_the_component_is_dragged_larger() {
+    let mut doc = component().open();
+    let outline = outline_in(&doc, 32);
+    for i in 1..200 {
+        let size = 40.0 + i as f32 * 0.37;
+        doc.edit_live(&Edit::Resize { guid: id(20), width: size, height: size * 0.9 }).unwrap();
+        assert_eq!(outline_in(&doc, 32), outline, "{size}");
+    }
+}
+
+/// Component 21 holds copy 22 of component 20, and copy 33 shows 21.
+#[test]
+fn a_copy_in_a_copy_shows_the_edited_shape() {
+    let mut d = component();
+    d.add(21, None, "SYMBOL", [0.0, 5000.0, 40.0, 40.0]).children = vec![id(22)];
+    let inner = d.add(22, None, "INSTANCE", [0.0, 0.0, 40.0, 40.0]);
+    (inner.parent, inner.symbol_id) = (Some(id(21)), Some(id(20)));
+    let outer = d.add(33, None, "INSTANCE", [0.0, 6000.0, 40.0, 40.0]);
+    outer.symbol_id = Some(id(21));
+    outer.derived_symbol_data = vec![SymbolOverride {
+        guid_path: vec![id(22), id(1)],
+        width: Some(40.0),
+        height: Some(40.0),
+        fill_geometry: Some(vec![outline(0)]),
+        ..SymbolOverride::default()
+    }];
+    let mut doc = d.open();
+    let before = state(&doc);
+    let shown = |doc: &Document| {
+        let copy = doc.get_node(&id(33)).unwrap();
+        let own = copy.derived_symbol_data.iter().chain(&copy.symbol_overrides);
+        own.filter(|o| o.guid_path == [id(22), id(1)]).filter_map(|o| o.fill_geometry.clone()).next_back()
+    };
+    assert!(shown(&doc).is_some_and(|o| !o.is_empty()));
+    doc.edit(&operation(Subtract)).unwrap();
+    // Either nothing of its own, or no outline: the shape of the component has none either.
+    assert!(shown(&doc).is_none_or(|o| o.is_empty()));
+    assert!(!has_outline(&doc));
+    doc.undo();
+    assert_same(&state(&doc), &before);
+}
