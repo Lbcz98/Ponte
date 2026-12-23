@@ -82,7 +82,7 @@ pub struct ChangeArgs {
     #[arg(long, requires = "write", value_name = "ID")]
     story: Option<String>,
     /// How many seconds the Storybook may take to build the changed code
-    #[arg(long, default_value_t = 20, value_name = "SECONDS")]
+    #[arg(long, default_value_t = 20, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(..=3600))]
     wait: u64,
     /// Picture of the first --node and the story, before and after
     #[arg(long, requires = "story", value_name = "FILE.png")]
@@ -201,36 +201,70 @@ fn change(args: ChangeArgs) -> Result<()> {
         chosen.iter().filter_map(|p| Some(Wish { guid: p.guid, value: p.value, to: doc.get_node(&p.guid)? })).collect();
     let plan = source.plan(&places, &wishes)?;
 
-    if args.json {
-        let diffs: Vec<String> = plan.files.iter().map(NewFile::diff).collect();
-        println!("{}", serde_json::to_string_pretty(&json!({ "note": CHECK_IT, "plan": plan, "diffs": diffs }))?);
-    } else {
+    if !args.json {
         print_plan(&plan, args.write);
     }
-    if plan.files.is_empty() || !args.write {
+    let mut done = Done::default();
+    let result = if !plan.files.is_empty() && args.write {
+        write(&args, &doc, &mut archive, nodes[0], &plan, &mut done)
+    } else {
         if !args.json {
             eprintln!("{}", if args.write { "There is nothing to write." } else { "Nothing was written." });
         }
-        return Ok(());
+        Ok(())
+    };
+    // Also if it failed, because something can be written then.
+    if args.json {
+        let diffs: Vec<String> = plan.files.iter().map(NewFile::diff).collect();
+        let Done { written, taken_back, story } = done;
+        let answer = json!({
+            "note": CHECK_IT, "plan": plan, "diffs": diffs, "written": written, "taken_back": taken_back, "story": story,
+        });
+        println!("{}", serde_json::to_string_pretty(&answer)?);
     }
+    result
+}
 
-    let first = doc.get_node(&nodes[0]).ok_or_else(|| PonteError::NodeNotFound(nodes[0].to_string()))?;
+/// What `ponte code change` did with the source code.
+#[derive(Default)]
+struct Done {
+    /// The checkpoint with the text before.
+    written: Option<String>,
+    taken_back: bool,
+    /// What the check of a story found.
+    story: Option<&'static str>,
+}
+
+fn write(args: &ChangeArgs, doc: &FigDocument, archive: &mut FigArchive, node: Guid, plan: &Plan, done: &mut Done) -> Result<()> {
+    let first = doc.get_node(&node).ok_or_else(|| PonteError::NodeNotFound(node.to_string()))?;
     // Nothing is written if the story does not work before.
-    let check = args.story.as_ref().map(|story| Check::start(&args.storybook, story, &doc, first)).transpose()?;
+    let check = args.story.as_ref().map(|story| Check::start(&args.storybook, story, doc, first)).transpose()?;
     let checkpoints = Checkpoints::open(&args.repo, &Checkpoints::default_store()?)?;
     let texts: Vec<NewText> =
         plan.files.iter().map(|f| NewText { path: &f.path, before: &f.before, after: &f.after }).collect();
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let written = checkpoints.write(&texts, &format!("{} of {}", count(plan.changes.len(), "value"), first.name))?;
     eprintln!("Written to {}. `ponte code undo --repo {}` takes it back.", count(texts.len(), "file"), args.repo.display());
-    let (Some(mut check), Some(story)) = (check, args.story) else {
+    done.written = Some(written.id.clone());
+    let (Some(mut check), Some(story)) = (check, &args.story) else {
         return Ok(());
     };
-    match check.after(Duration::from_secs(args.wait)) {
+    let seen = check.after(Duration::from_secs(args.wait));
+    done.story = Some(match &seen {
+        Ok(Seen::Changed(_)) => "changed",
+        Ok(Seen::Same) => "same",
+        Ok(Seen::Unsteady) => "unsteady",
+        Err(PonteError::Story(_)) => "broken",
+        Err(_) => "not_checked",
+    });
+    match seen {
         Err(PonteError::Story(why)) => {
             // Exactly this write: others may have written since.
             let end = match checkpoints.undo_write(&written.id) {
-                Ok(_) => "so the change was taken back".into(),
+                Ok(_) => {
+                    done.taken_back = true;
+                    "so the change was taken back".into()
+                }
                 Err(e) => format!("but the change could not be taken back: {e}"),
             };
             Err(PonteError::Story(format!("{why}. The story worked before, {end}")))
@@ -248,13 +282,13 @@ fn change(args: ChangeArgs) -> Result<()> {
             Ok(())
         }
         Ok(Seen::Unsteady) => {
-            eprintln!("{story} still works. It looks different every time, so whether it has changed is not known.");
+            eprintln!("{story} reports no error. It looks different every time, so whether it has changed is not known.");
             Ok(())
         }
         Ok(Seen::Changed(after)) => {
-            eprintln!("{story} still works and has changed.");
-            if let Some(out) = args.out {
-                fs::write(&out, check.sheet(&doc, &mut archive, first, &after)?)?;
+            eprintln!("{story} has changed and reports no error.");
+            if let Some(out) = &args.out {
+                fs::write(out, check.sheet(doc, archive, first, &after)?)?;
                 eprintln!("{}", out.display());
             }
             Ok(())

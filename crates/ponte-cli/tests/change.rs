@@ -9,8 +9,8 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use common::design::{write_fig, Node};
 use ponte_git::{Checkpoints, NewText};
@@ -43,7 +43,7 @@ const code = async (file) => {
 };
 const [card, page] = await Promise.all([code("repo/src/Card.jsx"), code("repo/src/Welcome.jsx")]);
 const id = new URLSearchParams(location.search).get("id");
-const isBroken = id.endsWith("--picky") && !card.includes(" p-4 ");
+const isBroken = card.includes("BREAK") || (id.endsWith("--picky") && !card.includes(" p-4 "));
 const root = document.querySelector("#storybook-root");
 const isOld = card.includes(" p-4 ");
 const styles = {
@@ -55,7 +55,8 @@ root.innerHTML = `<div style="${own ?? `background: #246; padding: ${card.match(
 root.firstChild.textContent = own ? "Fixed" : page.match(/<p>(.*)<\/p>/)[1];
 if (id.endsWith("--restless")) root.firstChild.textContent = Math.random();
 document.body.className = "sb-show-main";
-if (isBroken) fail("broken on purpose");
+if (isBroken) fail("broken on purpose\u001b[31m");
+if (card.includes("GONE")) document.body.className = "sb-show-nopreview";
 window.__STORYBOOK_PREVIEW__ = {
   currentRender: { id, phase: "finished" },
   loadStory: async () => ({ initialArgs: {}, argTypes: {}, parameters: { __isArgsStory: true }, moduleExport: {} }),
@@ -161,12 +162,12 @@ fn a_change_is_shown_then_written_then_undone() {
 
 /// The arguments for a check of a story, or `None` on a developer's machine without a browser. CI
 /// must have one.
-fn check(from: &str, story: &str) -> Option<Vec<String>> {
+fn check(wait: &str, from: &str, story: &str) -> Option<Vec<String>> {
     if ponte_verify::find_browser().is_none() && std::env::var_os("CI").is_none() {
         eprintln!("NOT TESTED: no browser found, name one in PONTE_CHROME");
         return None;
     }
-    let mut all: Vec<&str> = "--write --wait 2 --out check.png --from".split(' ').chain([from, "--story", story]).collect();
+    let mut all = vec!["--write", "--wait", wait, "--out", "check.png", "--from", from, "--story", story];
     if std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some() {
         all.push("--no-sandbox");
     }
@@ -176,8 +177,12 @@ fn check(from: &str, story: &str) -> Option<Vec<String>> {
 impl Demo {
     /// `None` without a browser.
     fn check(&self, from: &str, story: &str) -> Option<(bool, String)> {
-        let args = check(from, story)?;
-        Some(self.change(&args.iter().map(String::as_str).collect::<Vec<_>>()))
+        self.check_for("2", from, story, &[])
+    }
+
+    fn check_for(&self, wait: &str, from: &str, story: &str, more: &[&str]) -> Option<(bool, String)> {
+        let args = check(wait, from, story)?;
+        Some(self.change(&args.iter().map(String::as_str).chain(more.iter().copied()).collect::<Vec<_>>()))
     }
 }
 
@@ -195,7 +200,7 @@ fn a_story_that_breaks_takes_the_change_back() {
     assert_eq!(demo.code(), [CARD, PAGE]);
 
     let (is_ok, text) = demo.check(".", "welcome--default").unwrap();
-    assert!(is_ok && text.contains("still works and has changed"), "{text}");
+    assert!(is_ok && text.contains("has changed and reports no error"), "{text}");
     assert!(demo.0.join("check.png").exists());
     assert_ne!(demo.code(), [CARD, PAGE]);
     if let Some(keep) = std::env::var_os("PONTE_KEEP_CHECK") {
@@ -209,7 +214,7 @@ fn small_changes_of_a_story_count_but_not_its_own_moves() {
     let Some((is_ok, text)) = demo.check(".", "welcome--subtle") else {
         return;
     };
-    assert!(is_ok && text.contains("still works and has changed"), "{text}");
+    assert!(is_ok && text.contains("has changed and reports no error"), "{text}");
     assert!(demo.run(&["undo", "--repo", "repo"]).0);
     let (is_ok, text) = demo.check(".", "welcome--restless").unwrap();
     assert!(is_ok && text.contains("looks different every time"), "{text}");
@@ -225,6 +230,12 @@ enum Then {
     StopsHalfway,
     /// Another Ponte writes a file.
     Writes,
+    /// The story works for a moment, and then reports an error.
+    BreaksLater,
+    /// It reports an error only once, while the code is being built.
+    BreaksOnce,
+    /// The story is no longer there, which it does not report as an error.
+    Forgets,
 }
 
 /// Serves the folder of a demo.
@@ -234,8 +245,9 @@ fn serve(demo: &Demo, then: Then) -> String {
     let folder = demo.0.clone();
     std::thread::spawn(move || {
         let (is_cold, is_first) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+        let changed = Arc::new(OnceLock::new());
         for mut stream in listener.incoming().map_while(Result::ok) {
-            let (folder, is_cold, is_first) = (folder.clone(), is_cold.clone(), is_first.clone());
+            let (folder, is_cold, is_first, changed) = (folder.clone(), is_cold.clone(), is_first.clone(), changed.clone());
             std::thread::spawn(move || {
                 let mut request = String::new();
                 let _ = BufReader::new(&stream).read_line(&mut request);
@@ -251,6 +263,16 @@ fn serve(demo: &Demo, then: Then) -> String {
                         checkpoints.write(&[NewText { path: "src/other.css", before: "old", after: "new" }], "other").unwrap();
                     }
                 }
+                let mut more = "";
+                if card != CARD && path.ends_with("Card.jsx") {
+                    let since = changed.get_or_init(Instant::now).elapsed();
+                    more = match then {
+                        Then::BreaksLater if since > Duration::from_millis(1200) => "BREAK",
+                        Then::BreaksOnce if is_first.swap(false, Ordering::SeqCst) => "BREAK",
+                        Then::Forgets => "GONE",
+                        _ => "",
+                    };
+                }
                 let (kind, body) = match path {
                     "slow.svg" => {
                         if is_cold.swap(false, Ordering::SeqCst) {
@@ -262,7 +284,7 @@ fn serve(demo: &Demo, then: Then) -> String {
                     path => {
                         let kinds = [(".html", "text/html"), (".js", "text/javascript"), (".json", "application/json")];
                         let kind = kinds.iter().find(|(end, _)| path.ends_with(end)).map_or("text/plain", |(_, kind)| kind);
-                        (kind, fs::read(folder.join(path)).unwrap_or_default())
+                        (kind, [&fs::read(folder.join(path)).unwrap_or_default(), more.as_bytes()].concat())
                     }
                 };
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -276,7 +298,7 @@ fn serve(demo: &Demo, then: Then) -> String {
 /// The change is as good as before, so it stays.
 #[test]
 fn a_storybook_that_stops_does_not_take_the_change_back() {
-    for (name, then) in [("stops", Then::Stops), ("halfway", Then::StopsHalfway)] {
+    for (name, then) in [("stops", Then::Stops), ("halfway", Then::StopsHalfway), ("forgets", Then::Forgets)] {
         let demo = Demo::new(name);
         let address = serve(&demo, then);
         let Some((is_ok, text)) = demo.check(&address, "welcome--default") else {
@@ -302,6 +324,43 @@ fn only_the_change_of_the_broken_story_is_taken_back() {
     assert_eq!(fs::read_to_string(&other).unwrap(), "new");
 }
 
+#[test]
+fn an_error_that_comes_later_counts_but_not_one_that_goes_away() {
+    let demo = Demo::new("later");
+    let Some((is_ok, text)) = demo.check(&serve(&demo, Then::BreaksLater), "welcome--default") else {
+        return;
+    };
+    assert!(!is_ok && text.contains("so the change was taken back"), "{text}");
+    // It could be a command for the terminal.
+    assert!(text.contains("broken on purpose") && !text.contains('\u{1b}'), "{text}");
+    assert_eq!(demo.code(), [CARD, PAGE]);
+
+    let (is_ok, text) = demo.check_for("0", &serve(&demo, Then::BreaksOnce), "welcome--default", &[]).unwrap();
+    assert!(is_ok && text.contains("has changed and reports no error"), "{text}");
+    assert_ne!(demo.code(), [CARD, PAGE]);
+}
+
+#[test]
+fn json_says_what_was_written_and_seen() {
+    let demo = Demo::new("json");
+    let read = |text: &str| -> serde_json::Value { serde_json::Deserializer::from_str(text).into_iter().next().unwrap().unwrap() };
+    let done = |json: &serde_json::Value| ["written", "taken_back", "story"].map(|name| json[name].to_string());
+    let (_, text) = demo.change(&["--json"]);
+    assert_eq!(done(&read(&text)), ["null", "false", "null"], "{text}");
+    for (story, taken_back, seen) in [("picky", "true", "\"broken\""), ("restless", "false", "\"unsteady\""), ("missing", "false", "null")] {
+        let Some((_, text)) = demo.check_for("1", ".", &format!("welcome--{story}"), &["--json"]) else {
+            return;
+        };
+        let json = read(&text);
+        assert_eq!(json["written"].is_null(), story == "missing", "{text}");
+        assert_eq!(done(&json)[1..], [taken_back, seen], "{text}");
+        demo.run(&["undo", "--repo", "repo"]);
+    }
+    let address = serve(&demo, Then::Stops);
+    let (is_ok, text) = demo.check_for("1", &address, "welcome--default", &["--json"]).unwrap();
+    assert!(!is_ok && done(&read(&text))[1..] == ["false", "\"not_checked\""], "{text}");
+}
+
 /// Its background comes late, but only the first time.
 #[test]
 fn a_picture_that_loads_late_is_no_change() {
@@ -311,17 +370,44 @@ fn a_picture_that_loads_late_is_no_change() {
         return;
     };
     assert!(is_ok && text.contains("looks the same as before"), "{text}");
+
+    // One picture alone waits for it, too.
+    let address = serve(&demo, Then::Works);
+    let pictures = ["first.png", "second.png"].map(|out| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponte"));
+        command.current_dir(&demo.0).args(["live", "picture", "--story", "welcome--cold", "--from", &address, "--out", out]);
+        if std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some() {
+            command.arg("--no-sandbox");
+        }
+        assert!(command.output().unwrap().status.success());
+        fs::read(demo.0.join(out)).unwrap()
+    });
+    assert!(pictures[0] == pictures[1]);
 }
 
 #[test]
 fn a_picture_never_takes_the_place_of_the_design() {
     let demo = Demo::new("out");
     let before = fs::read(demo.0.join("design.fig")).unwrap();
-    for out in ["design.fig", "repo/src/Card.jsx"] {
-        assert!(!demo.change(&["--write", "--story", "welcome--default", "--out", out]).0);
+    for (out, why) in [("design.fig", "design"), ("repo/src/Card.jsx", "not a PNG"), ("no-such-folder/a.png", "no such folder")] {
+        let (is_ok, text) = demo.change(&["--write", "--story", "welcome--default", "--out", out]);
+        assert!(!is_ok && text.contains(why), "{out}: {text}");
     }
     assert_eq!(fs::read(demo.0.join("design.fig")).unwrap(), before);
+    let (is_ok, text) = demo.change(&["--write", "--story", "welcome--default", "--wait", "18446744073709551615"]);
+    assert!(!is_ok && text.contains("--wait"), "{text}");
     assert_eq!(demo.code(), [CARD, PAGE]);
+}
+
+/// The ends of lines on Windows are no hidden characters.
+#[test]
+fn a_file_with_windows_line_ends_is_shown_as_it_is() {
+    let demo = Demo::new("windows");
+    let old = CARD.replace('\n', "\r\n");
+    fs::write(demo.0.join("repo/src/Card.jsx"), &old).unwrap();
+    let (is_ok, text) = demo.change(&["--write"]);
+    assert!(is_ok && text.contains("flex flex-col") && !text.contains('\u{fffd}'), "{text}");
+    assert_eq!(demo.code()[0], old.replace("rounded-lg p-4", "rounded-2xl px-8 py-6"));
 }
 
 #[test]

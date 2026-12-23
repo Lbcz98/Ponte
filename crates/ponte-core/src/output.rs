@@ -55,6 +55,9 @@ fn check_kind<'a>(
     use std::io::Read;
 
     check_output(out, inputs)?;
+    if let Some(folder) = out.parent().filter(|folder| !folder.as_os_str().is_empty() && !folder.is_dir()) {
+        return Err(PonteError::InvalidArgument(format!("{}: there is no such folder", folder.display())));
+    }
     let mut start = Vec::new();
     // Reading a pipe or a terminal, such as `/dev/stdout`, would wait forever. What cannot be opened
     // is not there, or fails when it is written.
@@ -109,6 +112,8 @@ mod tests {
             assert!(check_png_output(&out, inputs).is_err(), "{}", out.display());
         }
 
+        assert!(check_png_output(&dir.join("lost/new.png"), inputs).is_err());
+        assert!(check_png_output(Path::new("new.png"), inputs).is_ok());
         let out = dir.join("new.png");
         assert!(check_png_output(&out, inputs).is_ok());
         for (content, is_fine) in [(&b""[..], true), (b"\x89PNG\r\n\x1a\nabc", true), (b"\x89PNG", false), (b"export {}", false)] {

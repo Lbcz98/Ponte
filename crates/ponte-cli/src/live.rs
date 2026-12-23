@@ -284,13 +284,15 @@ pub enum Seen {
     Changed(LivePicture),
     /// The change is not in this story, or not yet.
     Same,
-    /// The story works, but it looks different every time anyway.
+    /// The story reports no error, but it looks different every time anyway.
     Unsteady,
 }
 
 /// How often to look at a story that has not come to rest yet.
 const MAX_LOOKS: usize = 4;
 const PAUSE: Duration = Duration::from_millis(500);
+/// How long a story must stay the same after a change. An error can come a moment later.
+const REST: Duration = Duration::from_secs(2);
 
 impl Check {
     pub fn start(source: &Source, story: &str, doc: &FigDocument, node: &DesignNode) -> Result<Self> {
@@ -322,7 +324,7 @@ impl Check {
     pub fn after(&mut self, wait: Duration) -> Result<Seen> {
         let since = Instant::now();
         // A picture may show a state in between, so only one that stays counts.
-        let mut last: Option<LivePicture> = None;
+        let mut last: Option<(LivePicture, Instant)> = None;
         let mut has_failed = false;
         loop {
             let picture = Self::picture(&self.storybook, &mut self.browser, &self.story, &self.options);
@@ -330,13 +332,16 @@ impl Check {
             match picture {
                 Ok(_) if !self.is_steady && is_late => return Ok(Seen::Unsteady),
                 Ok(picture) if self.is_steady && !picture.is_same(&self.before) => {
-                    if last.is_some_and(|last| last.is_same(&picture)) {
-                        return Ok(Seen::Changed(picture));
-                    }
-                    if since.elapsed() > wait + 2 * PAUSE {
-                        return Ok(Seen::Unsteady);
-                    }
-                    last = Some(picture);
+                    last = match last {
+                        Some((same, from)) if same.is_same(&picture) => {
+                            if from.elapsed() >= REST {
+                                return Ok(Seen::Changed(picture));
+                            }
+                            Some((same, from))
+                        }
+                        Some(_) if is_late => return Ok(Seen::Unsteady),
+                        _ => Some((picture, Instant::now())),
+                    };
                 }
                 // It may fail while the code is being built, and when the Storybook ends: a page that
                 // cannot load its code reports that, too.
