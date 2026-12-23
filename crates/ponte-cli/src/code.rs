@@ -1,19 +1,16 @@
 //! `ponte code`: where the source code sets what a design shows, and changing it there.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use ponte_code::source::{
-    Answer, How, Named, NewFile, Placed, Places, Plan, Refusal, Shared, Source, Spot, Value, Wish,
-};
-use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace};
+use ponte_code::source::{Answer, How, Named, NewFile, Placed, Places, Plan, Refusal, Shared, Spot, Value};
 use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::{FigArchive, FigDocument};
-use ponte_git::{Checkpoints, NewText};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
+use ponte_sync::{count, Design, Folder, Scope, CHECK_IT};
 use serde_json::json;
 
 use crate::live::{Check, Seen};
@@ -88,10 +85,6 @@ pub struct ChangeArgs {
     json: bool,
 }
 
-/// What to do with the result of `ponte code change`.
-const CHECK_IT: &str = "Check this change: the code was read, not run, so what a script or another package does to the \
-    page is not known, and a text can be matched with an unrelated one.";
-
 /// The values that can be written.
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum Writable {
@@ -124,7 +117,7 @@ pub fn run(action: CodeCommands) -> Result<()> {
         }
         CodeCommands::Change(args) => change(args),
         CodeCommands::Undo { repo, json } => {
-            let undone = Checkpoints::open(&repo, &Checkpoints::default_store()?)?.undo()?;
+            let undone = Folder::open(&repo, None, None)?.undo()?;
             if json {
                 crate::print_json(&undone)?;
             } else {
@@ -140,68 +133,36 @@ fn check_picture(out: Option<&Path>, file: &Path, code_connect: Option<&Path>) -
     out.map_or(Ok(()), |out| check_png_output(out, std::iter::once(file).chain(code_connect)))
 }
 
-/// The design and the source code.
-struct Read {
-    doc: FigDocument,
-    archive: FigArchive,
-    source: Source,
+/// The layers that were named.
+fn parse_nodes(doc: &FigDocument, nodes: &[String]) -> Result<Vec<Guid>> {
+    let nodes = nodes.iter().map(|n| n.parse()).collect::<Result<Vec<Guid>>>()?;
+    match nodes.iter().find(|g| doc.get_node(g).is_none()) {
+        Some(missing) => Err(PonteError::NodeNotFound(missing.to_string())),
+        None => Ok(nodes),
+    }
 }
 
-impl Read {
-    fn new(file: &Path, repo: &Path, code_connect: Option<&Path>) -> Result<Self> {
-        let mut ws = DesignSystemWorkspace::new();
-        load_generic_repo(repo, &mut ws)?;
-        if let Some(path) = code_connect {
-            load_code_connect(path, &mut ws)?;
-        }
-        let (doc, archive) = FigDocument::open_with_archive(file)?;
-        Ok(Self { doc, archive, source: Source::read(repo, &ws)? })
-    }
-
-    fn nodes(&self, nodes: &[String]) -> Result<Vec<Guid>> {
-        let nodes = nodes.iter().map(|n| n.parse()).collect::<Result<Vec<Guid>>>()?;
-        match nodes.iter().find(|g| self.doc.get_node(g).is_none()) {
-            Some(missing) => Err(PonteError::NodeNotFound(missing.to_string())),
-            None => Ok(nodes),
-        }
-    }
-
-    /// All frames of the design, and the components used in them.
-    fn roots(&self) -> (Vec<Guid>, Vec<Guid>) {
-        let frames: Vec<Guid> = self.doc.visible_pages().iter().flat_map(|page| frames(&self.doc, page)).collect();
-        let components = used_components(&self.doc, &frames);
-        (frames, components)
-    }
+fn pages(doc: &FigDocument) -> Vec<Guid> {
+    doc.visible_pages().iter().map(|page| page.guid).collect()
 }
 
 fn change(args: ChangeArgs) -> Result<()> {
     check_picture(args.out.as_deref(), &args.file, args.code_connect.as_deref())?;
-    let read = Read::new(&args.file, &args.repo, args.code_connect.as_deref())?;
-    let nodes = read.nodes(&args.nodes)?;
+    let folder = Folder::open(&args.repo, args.code_connect.as_deref(), None)?;
+    let (doc, mut archive) = FigDocument::open_with_archive(&args.file)?;
+    let nodes = parse_nodes(&doc, &args.nodes)?;
+    let first = nodes[0];
     let values = if args.values.is_empty() { &Writable::ALL[..] } else { &args.values };
-    // The whole design is compared, to tell what else would no longer be like it.
-    let (mut roots, components) = read.roots();
-    roots.extend(components);
-    let Read { doc, mut archive, source } = read;
-    let get = |guid: &Guid| doc.get_node(guid);
-    roots.extend(nodes.iter().filter(|n| !around(&doc, **n).any(|g| roots.contains(&g))).copied().collect::<Vec<_>>());
-    let places = source.places(&roots, &get)?;
-    let is_chosen = |guid: Guid| if args.only { nodes.contains(&guid) } else { around(&doc, guid).any(|g| nodes.contains(&g)) };
-    let chosen: Vec<&Placed> = places
-        .values
-        .iter()
-        .filter(|p| is_chosen(p.guid) && values.iter().any(|v| v.value() == p.value))
-        .collect();
-    let wishes: Vec<Wish> =
-        chosen.iter().filter_map(|p| Some(Wish { guid: p.guid, value: p.value, to: doc.get_node(&p.guid)? })).collect();
-    let plan = source.plan(&places, &wishes)?;
+    let values = values.iter().map(|v| v.value()).collect();
+    let design = Design { pages: &pages(&doc), get: &|guid| doc.get_node(guid) };
+    let plan = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
 
     if !args.json {
         print_plan(&plan, args.write);
     }
     let mut done = Done::default();
     let result = if !plan.files.is_empty() && args.write {
-        write(&args, &doc, &mut archive, nodes[0], &plan, &mut done)
+        write(&args, &folder, &doc, &mut archive, first, &plan, &mut done)
     } else {
         if !args.json {
             eprintln!("{}", if args.write { "There is nothing to write." } else { "Nothing was written." });
@@ -230,16 +191,20 @@ struct Done {
     story: Option<&'static str>,
 }
 
-fn write(args: &ChangeArgs, doc: &FigDocument, archive: &mut FigArchive, node: Guid, plan: &Plan, done: &mut Done) -> Result<()> {
+fn write(
+    args: &ChangeArgs,
+    folder: &Folder,
+    doc: &FigDocument,
+    archive: &mut FigArchive,
+    node: Guid,
+    plan: &Plan,
+    done: &mut Done,
+) -> Result<()> {
     let first = doc.get_node(&node).ok_or_else(|| PonteError::NodeNotFound(node.to_string()))?;
     // Nothing is written if the story does not work before.
     let check = args.story.as_ref().map(|story| Check::start(&args.storybook, story, doc, first)).transpose()?;
-    let checkpoints = Checkpoints::open(&args.repo, &Checkpoints::default_store()?)?;
-    let texts: Vec<NewText> =
-        plan.files.iter().map(|f| NewText { path: &f.path, before: &f.before, after: &f.after }).collect();
-    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-    let written = checkpoints.write(&texts, &format!("{} of {}", count(plan.changes.len(), "value"), first.name))?;
-    eprintln!("Written to {}. `ponte code undo --repo {}` takes it back.", count(texts.len(), "file"), args.repo.display());
+    let written = folder.write(plan, &first.name)?;
+    eprintln!("Written to {}. `ponte code undo --repo {}` takes it back.", count(plan.files.len(), "file"), args.repo.display());
     done.written = Some(written.id.clone());
     let (Some(mut check), Some(story)) = (check, &args.story) else {
         return Ok(());
@@ -255,7 +220,7 @@ fn write(args: &ChangeArgs, doc: &FigDocument, archive: &mut FigArchive, node: G
     match seen {
         Err(PonteError::Story(why)) => {
             // Exactly this write: others may have written since.
-            let end = match checkpoints.undo_write(&written.id) {
+            let end = match folder.undo_write(&written.id) {
                 Ok(_) => {
                     done.taken_back = true;
                     "so the change was taken back".into()
@@ -323,19 +288,14 @@ fn print_plan(plan: &Plan, is_written: bool) {
         say!("\nNot changed:");
         plan.refused.iter().for_each(|r| say!("  {}: {}", name(&r.what), r.why));
     }
-    let count = |n: usize, what: &str| format!("{n} {what}");
-    say!("\n{}, {}, {}", count(plan.changes.len(), "to change"), count(plan.same.len(), "the same already"), count(plan.refused.len(), "not possible"));
+    let [changes, same, refused] = [plan.changes.len(), plan.same.len(), plan.refused.len()];
+    say!("\n{changes} to change, {same} the same already, {refused} not possible");
     if !plan.files.is_empty() {
         say!("{CHECK_IT}");
         if !is_written {
             say!("--write writes it.");
         }
     }
-}
-
-/// A layer and those around it.
-fn around(doc: &FigDocument, guid: Guid) -> impl Iterator<Item = Guid> + '_ {
-    std::iter::successors(doc.get_node(&guid), |n| n.parent.and_then(|p| doc.get_node(&p))).map(|n| n.guid).take(1000)
 }
 
 fn print_places(
@@ -346,11 +306,12 @@ fn print_places(
     out: Option<PathBuf>,
     json: bool,
 ) -> Result<()> {
-    let read = Read::new(&file, &repo, code_connect.as_deref())?;
-    let chosen = read.nodes(&nodes)?;
-    let (frames, components) = if chosen.is_empty() { read.roots() } else { (chosen.clone(), Vec::new()) };
-    let Read { doc, mut archive, source } = read;
+    let source = ponte_sync::read(&repo, code_connect.as_deref())?;
+    let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
+    let chosen = parse_nodes(&doc, &nodes)?;
     let get = |guid: &Guid| doc.get_node(guid);
+    let (frames, components) =
+        if chosen.is_empty() { Design { pages: &pages(&doc), get: &get }.roots() } else { (chosen.clone(), Vec::new()) };
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
     let places = source.places(&roots, &get)?;
 
@@ -427,29 +388,6 @@ fn print_places(
         println!("\n{}", out.display());
     }
     Ok(())
-}
-
-/// The frames of a page. Sections only group them.
-fn frames(doc: &FigDocument, page: &DesignNode) -> Vec<Guid> {
-    let children = page.children.iter().filter_map(|c| doc.get_node(c)).filter(|c| c.visible);
-    children.flat_map(|c| if c.node_type == "SECTION" { frames(doc, c) } else { vec![c.guid] }).collect()
-}
-
-/// The components of all copies in these layers, and of copies in those components.
-fn used_components(doc: &FigDocument, frames: &[Guid]) -> Vec<Guid> {
-    let (mut open, mut seen, mut used) = (frames.to_vec(), HashSet::new(), BTreeSet::new());
-    while let Some(node) = open.pop().and_then(|g| doc.get_node(&g)) {
-        if !node.visible || !seen.insert(node.guid) {
-            continue;
-        }
-        open.extend(&node.children);
-        if let Some(component) = node.overridden_symbol_id.or(node.symbol_id).filter(|c| doc.get_node(c).is_some()) {
-            used.insert(component);
-            open.push(component);
-        }
-    }
-    let is_in_frame = |guid: &Guid| around(doc, *guid).any(|g| frames.contains(&g));
-    used.into_iter().filter(|c| !is_in_frame(c)).collect()
 }
 
 fn full_name(doc: &FigDocument, node: &DesignNode) -> String {
