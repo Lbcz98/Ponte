@@ -25,6 +25,8 @@ use crate::file::SavedPlace;
 const MAX_CREATED: usize = 50_000;
 /// How deep below its page a layer can be put. Deeper ones would not be laid out or drawn.
 const MAX_DEPTH: usize = 60;
+/// How far out to look for a layer that moves.
+const MAX_ANCESTORS: usize = 256;
 /// Figma numbers its sessions from 0. Those of Ponte have this bit, so their GUIDs differ.
 const OWN_SESSION: u32 = 1 << 31;
 
@@ -197,8 +199,14 @@ fn height(fig: &FigDocument, guid: Guid, deleted: &BTreeSet<Guid>) -> usize {
     let mut height = 0;
     while !level.is_empty() && height <= MAX_DEPTH {
         height += 1;
-        let inside = level.iter().filter_map(|g| fig.get_node(g)).flat_map(|n| &n.children);
-        level = inside.filter(|g| !deleted.contains(g)).copied().collect();
+        let around = level.iter().filter_map(|g| fig.get_node(g));
+        // While a file is opened, a parent also lists the layers that are leaving it.
+        let is_inside = |c: &Guid, parent: Guid| fig.get_node(c).is_some_and(|c| c.parent == Some(parent));
+        level = around
+            .flat_map(|n| n.children.iter().filter(move |c| is_inside(c, n.guid)))
+            .filter(|c| !deleted.contains(c))
+            .copied()
+            .collect();
     }
     height
 }
@@ -292,7 +300,8 @@ impl Document {
             let guid = Guid::new(first.session_id, local_id);
             let is_used = self.fig.guid_to_idx.contains_key(&guid)
                 || self.base.contains_key(&guid)
-                || self.orphans.contains_key(&guid);
+                || self.orphans.contains_key(&guid)
+                || self.absent.contains(&guid);
             (!is_used).then_some(guid)
         };
         (0..count)
@@ -629,17 +638,40 @@ impl Document {
         self.shown_by = OnceLock::new();
     }
 
-    /// Take the layers that a file moves out of their parents, for [`Document::place`] to put each
-    /// where it belongs. Nothing then depends on where the others are on the way there.
+    /// The places in a file, each after those of what is around its parent and of the layer below it.
+    pub(crate) fn parents_first(&self, placed: Vec<SavedPlace>) -> Vec<SavedPlace> {
+        // The first one counts if a layer has several.
+        let by_guid: HashMap<Guid, usize> = placed.iter().enumerate().rev().map(|(i, p)| (p.guid, i)).collect();
+        // The parent can be in a layer that moves. Nothing can be put into one that is nested deeper.
+        let parent = |place: &SavedPlace| {
+            let around = around(&self.fig, place.parent).take(MAX_ANCESTORS).map(|n| n.guid);
+            std::iter::once(place.parent).chain(around).find_map(|g| by_guid.get(&g).copied())
+        };
+        let mut seen = vec![false; placed.len()];
+        let mut order = Vec::with_capacity(placed.len());
+        let mut stack = Vec::new();
+        for start in 0..placed.len() {
+            stack.push((start, false));
+            while let Some((i, is_ready)) = stack.pop() {
+                if is_ready {
+                    order.push(i);
+                } else if !std::mem::replace(&mut seen[i], true) {
+                    stack.push((i, true));
+                    let below = placed[i].after.and_then(|g| by_guid.get(&g).copied());
+                    stack.extend(below.into_iter().chain(parent(&placed[i])).map(|i| (i, false)));
+                }
+            }
+        }
+        let mut placed: Vec<Option<SavedPlace>> = placed.into_iter().map(Some).collect();
+        order.into_iter().filter_map(|i| placed[i].take()).collect()
+    }
+
+    /// Take the layers that a file moves off the page, for [`Document::place`] to put each where it
+    /// belongs. Nothing then depends on where the others are on the way there. Their old parents
+    /// list them until [`Document::leave_old_parents`], so that one can also stay where it is.
     pub(crate) fn lift(&mut self, placed: &[SavedPlace]) -> BTreeSet<Guid> {
         let moved = placed.iter().filter(|p| p.kind.is_none() && p.copy_of.is_none()).map(|p| p.guid);
         let lifted: BTreeSet<Guid> = moved.filter(|g| self.movable(*g).is_ok()).collect();
-        let parents: BTreeSet<Guid> = lifted.iter().filter_map(|g| self.fig.get_node(g)?.parent).collect();
-        for parent in parents {
-            if let Some(parent) = self.node_mut(parent) {
-                parent.children.retain(|c| !lifted.contains(c));
-            }
-        }
         for guid in &lifted {
             if let Some(node) = self.node_mut(*guid) {
                 node.parent = None;
@@ -648,20 +680,18 @@ impl Document {
         lifted
     }
 
-    /// Put a lifted layer back where the design has it.
-    fn put_back(&mut self, guid: Guid) {
-        let Some(parent) = self.base.get(&guid).and_then(|b| b.parent) else { return };
-        if let Some(node) = self.node_mut(guid) {
-            node.parent = Some(parent);
-        }
-        let below: Vec<Guid> = self
-            .base
-            .get(&parent)
-            .map(|b| b.children.iter().copied().take_while(|c| *c != guid).collect())
-            .unwrap_or_default();
-        if let Some(parent) = self.node_mut(parent) {
-            let at = below.iter().rev().find_map(|b| parent.children.iter().position(|c| c == b));
-            parent.children.insert(at.map_or(0, |i| i + 1), guid);
+    /// Take the layers `moved` off the lists of the parents they had in the design.
+    pub(crate) fn leave_old_parents<'a>(&mut self, moved: impl Iterator<Item = &'a Guid>) {
+        let old: BTreeSet<Guid> = moved.filter_map(|g| self.base.get(g)?.parent).collect();
+        for parent in old {
+            let is_inside = |c: &Guid| self.fig.get_node(c).is_some_and(|c| c.parent == Some(parent));
+            let Some(node) = self.fig.get_node(&parent) else { continue };
+            let children: Vec<Guid> = node.children.iter().copied().filter(is_inside).collect();
+            if children.len() != node.children.len()
+                && let Some(node) = self.node_mut(parent)
+            {
+                node.children = children;
+            }
         }
     }
 
@@ -702,8 +732,15 @@ impl Document {
             // What is inside it is not on a page now, and no parent for it either.
             let room = self.roomy_parent(parent, height(&self.fig, guid, deleted)).map(|_| ());
             if room.is_err() {
-                self.put_back(guid);
+                let old = self.base.get(&guid).and_then(|b| b.parent);
+                if let Some(node) = self.node_mut(guid) {
+                    node.parent = old;
+                }
                 return room;
+            }
+            // A newer export can have it there already.
+            if let Some(parent) = self.node_mut(parent) {
+                parent.children.retain(|c| *c != guid);
             }
         }
         if let Some(node) = self.node_mut(guid) {
@@ -795,12 +832,14 @@ impl Document {
         (!is_same).then(|| node.children.clone())
     }
 
-    /// The deleted layers of the `.fig`, without those inside others.
+    /// The deleted layers of the `.fig`, without those that went with one around them.
     pub(crate) fn deleted_layers(&self) -> BTreeSet<Guid> {
         let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
         let all = deleted.clone();
         let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
-        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)));
+        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)) && !self.absent.contains(g));
+        // One of these can be inside a layer that is only absent.
+        deleted.extend(&self.deleted_before);
         deleted
     }
 }

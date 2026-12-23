@@ -4,6 +4,7 @@ mod common;
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod fig;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -725,6 +726,89 @@ fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
     assert!(old.document.get_node(&copy).is_some() && old.document.get_node(&id(3)).is_none());
 }
 
+/// The layers without the order of their children, which a round trip through another export loses.
+fn unordered(doc: &Document) -> BTreeMap<Guid, String> {
+    let sorted = |node: &ponte_core::DesignNode| {
+        let mut node = node.clone();
+        node.children.sort();
+        (node.guid, format!("{node:?}"))
+    };
+    doc.guid_to_idx.values().map(|i| sorted(&doc.nodes[*i])).collect()
+}
+
+/// Save `doc`, open and save it with an export that lacks the layers `without`, and open it with the
+/// design again.
+fn through_another_export(dir: &Folder, doc: &mut Document, without: &[u32]) -> Opened {
+    let path = dir.path("a.ponte");
+    let _ = fs::remove_file(&path);
+    doc.save(&path).unwrap();
+    // Layer n is at n - 1.
+    let nodes = design().into_iter().zip(1..).filter(|(_, n)| !without.contains(n)).map(|(node, _)| node);
+    write_fig(&dir.path("new.fig"), nodes.collect());
+    let mut new = Document::open(&path, Some(&dir.path("new.fig")), Box::new(Mono)).unwrap();
+    check_tree(&new.document);
+    new.document.keep_new_export();
+    new.document.save(&path).unwrap();
+    Document::open(&path, Some(&dir.path("design.fig")), Box::new(Mono)).unwrap()
+}
+
+#[test]
+fn a_layer_that_goes_with_its_old_group_comes_back() {
+    let dir = Folder::new("group");
+    let mut doc = dir.open("design.fig").document;
+    // Group 6 goes, because all that was in it moved to frame 16, which the new export lacks.
+    for n in [7, 8] {
+        doc.edit(&reparent(n, 16)).unwrap();
+    }
+    assert!(doc.get_node(&id(6)).is_none());
+    let old = through_another_export(&dir, &mut doc, &[16]);
+    assert_eq!(old.missing, []);
+    assert_eq!(unordered(&old.document), unordered(&doc));
+
+    // The same for what was put into such a layer.
+    let mut doc = dir.open("design.fig").document;
+    doc.edit(&reparent(3, 16)).unwrap();
+    let new = create(&mut doc, id(3), None, NewLayer::new(LayerKind::Frame));
+    doc.edit(&Edit::Opacity { guid: new, opacity: 0.5 }).unwrap();
+    doc.edit(&delete(8)).unwrap();
+    doc.edit(&reparent(5, 3)).unwrap();
+    doc.edit(&delete(2)).unwrap();
+    let old = through_another_export(&dir, &mut doc, &[16]);
+    assert_eq!(old.missing, []);
+    assert_eq!(unordered(&old.document), unordered(&doc));
+}
+
+#[test]
+fn any_sequence_survives_another_export() {
+    let dir = Folder::new("exports");
+    for seed in 0..150 {
+        let mut rng = Rng(seed);
+        let mut doc = dir.open("design.fig").document;
+        for _ in 0..12 {
+            let edit = rng.edit(&mut doc);
+            let _ = doc.edit(&edit);
+        }
+        let without: &[u32] = [&[16][..], &[5, 6, 7, 8], &[2, 3, 4], &[3, 16]][seed as usize % 4];
+        let old = through_another_export(&dir, &mut doc, without);
+        assert_eq!(old.missing, [], "seed {seed}");
+        assert_eq!(unordered(&old.document), unordered(&doc), "seed {seed}");
+    }
+}
+
+#[test]
+fn the_order_of_places_in_a_file_does_not_matter() {
+    let dir = Folder::new("order");
+    let new = r#"{"guid":"2147483649:1","parent":"1:6","kind":"frame"}"#;
+    let moved = r#"{"guid":"1:5","parent":"1:16"}"#;
+    for places in [format!("{new}, {moved}"), format!("{moved}, {new}")] {
+        dir.write(2, &format!(r#""layers": [], "placed": [{places}]"#));
+        let opened = dir.open("a.ponte");
+        assert_eq!(opened.missing, []);
+        assert!(children(&opened.document, id(6)).contains(&Guid::new(2147483649, 1)));
+        assert_eq!(children(&opened.document, id(16)), [id(5)]);
+    }
+}
+
 #[test]
 fn files_cannot_nest_layers_without_end() {
     let dir = Folder::new("deep");
@@ -813,7 +897,7 @@ fn odd_files_do_no_harm() {
         (r#""layers": [], "deleted": ["1:1", "1:12", "1:13", "1:88"]"#.into(), 2),
         (r#""layers": [], "deleted": ["1:12"]"#.into(), 0),
         (r#""layers": [], "deleted": ["1:12", "1:14", "1:14", "1:5", "1:6"]"#.into(), 0),
-        (format!(r#"{}, "deleted": ["1:5"]"#, place(&new(own, "1:5"))), 0),
+        (format!(r#"{}, "deleted": ["1:5"]"#, place(&new(own, "1:5"))), 1),
     ] {
         dir.write(2, &fields);
         let mut opened = dir.open("a.ponte");

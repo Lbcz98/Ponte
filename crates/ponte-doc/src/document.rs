@@ -67,6 +67,11 @@ pub struct Document {
     /// Saved layers that could not be created, moved or deleted in the current `.fig`.
     pub(crate) orphan_places: Vec<SavedPlace>,
     pub(crate) orphan_deletions: BTreeSet<Guid>,
+    /// Those of `orphan_places` that are not here at all. Some went with a layer around them that the
+    /// file deletes, but only because this design has no place for them outside of it.
+    pub(crate) absent: BTreeSet<Guid>,
+    /// Layers that were already deleted in the file.
+    pub(crate) deleted_before: BTreeSet<Guid>,
     pub(crate) source: Option<Source>,
     pub(crate) path: Option<PathBuf>,
     /// Fingerprint of the `.ponte` file as this document last read or wrote it.
@@ -112,6 +117,8 @@ impl Document {
             orphans: BTreeMap::new(),
             orphan_places: Vec::new(),
             orphan_deletions: BTreeSet::new(),
+            absent: BTreeSet::new(),
+            deleted_before: BTreeSet::new(),
             source: None,
             path: None,
             on_disk: None,
@@ -314,6 +321,8 @@ impl Document {
         self.orphans.clear();
         self.orphan_places.clear();
         self.orphan_deletions.clear();
+        self.absent.clear();
+        self.deleted_before.clear();
         self.undo.clear();
         self.redo.clear();
         self.gesture = None;

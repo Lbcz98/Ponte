@@ -1,7 +1,7 @@
 //! The `.ponte` file: a readable JSON list of what differs from the original design. It refers to
 //! the `.fig` instead of copying it, so it stays small and works with plain-text diffs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
@@ -387,22 +387,32 @@ impl Document {
     /// Returns the layers whose edits do not fit the design.
     fn apply_saved(&mut self, saved: SavedLayers, mut touched: BTreeSet<Guid>) -> Vec<Guid> {
         let mut missing = BTreeSet::new();
-        let mut placed = BTreeSet::new();
-        let mut lifted = self.lift(&saved.placed);
-        for place in parents_first(saved.placed) {
+        let mut placed = BTreeMap::new();
+        let places = self.parents_first(saved.placed);
+        let mut lifted = self.lift(&places);
+        for place in places {
             if self.place(&place, &mut lifted, &saved.deleted).is_ok() {
                 touched.extend([place.guid, place.parent]);
-                placed.insert(place.guid);
+                placed.insert(place.guid, place);
             } else {
                 missing.insert(place.guid);
                 self.orphan_places.push(place);
             }
         }
+        self.leave_old_parents(placed.keys());
         // A layer that the design does not have either is no loss, but it may come back.
-        self.orphan_deletions = self.delete_saved(saved.deleted);
+        self.orphan_deletions = self.delete_saved(saved.deleted.clone());
+        self.deleted_before = &saved.deleted - &self.orphan_deletions;
+        // What went with a layer around it was not deleted itself, and has to come back with a design
+        // where it is somewhere else.
+        let is_gone = |g: &Guid| self.fig.get_node(g).is_none() && !saved.deleted.contains(g);
+        let gone: Vec<Guid> = placed.keys().copied().filter(is_gone).collect();
+        self.absent = self.orphan_places.iter().map(|p| p.guid).filter(is_gone).chain(gone.iter().copied()).collect();
+        self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));
+        missing.extend(gone);
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
         for (guid, mut patch) in saved.patches {
-            if placed.contains(&guid) {
+            if placed.contains_key(&guid) {
                 (patch.x, patch.y) = (None, None);
             }
             match self.node_mut(guid) {
@@ -466,9 +476,9 @@ impl Document {
                 }
             }
         }
-        let is_known = |g: &Guid| known.contains(g) || self.removed.contains_key(g);
-        placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         let mut deleted = self.deleted_layers();
+        let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
+        placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
         let has_layers = !placed.is_empty() || !deleted.is_empty();
         let saved = SavedDocument {
@@ -601,31 +611,6 @@ fn parse_layers(saved: SavedDocument) -> Result<SavedLayers> {
         placed: saved.placed,
         deleted: saved.deleted.iter().map(|g| g.parse()).collect::<Result<_>>()?,
     })
-}
-
-/// Each place after those of its parent and of the layer below it.
-fn parents_first(placed: Vec<SavedPlace>) -> Vec<SavedPlace> {
-    // The first one counts if a layer has several.
-    let by_guid: HashMap<Guid, usize> = placed.iter().enumerate().rev().map(|(i, p)| (p.guid, i)).collect();
-    let mut placed: Vec<Option<SavedPlace>> = placed.into_iter().map(Some).collect();
-    let mut seen = vec![false; placed.len()];
-    let mut sorted = Vec::with_capacity(placed.len());
-    let mut stack = Vec::new();
-    for start in 0..placed.len() {
-        stack.push((start, false));
-        while let Some((i, is_ready)) = stack.pop() {
-            if is_ready {
-                sorted.extend(placed[i].take());
-            } else if !std::mem::replace(&mut seen[i], true)
-                && let Some(place) = &placed[i]
-            {
-                stack.push((i, true));
-                let before = place.after.into_iter().chain([place.parent]);
-                stack.extend(before.filter_map(|g| by_guid.get(&g)).map(|i| (*i, false)));
-            }
-        }
-    }
-    sorted
 }
 
 fn source_crc32(path: &Path, saved: &SavedDocument) -> Result<u32> {
