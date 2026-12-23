@@ -119,6 +119,8 @@ pub struct LivePage {
     waits_for_details: bool,
     /// Stories that were asked for and are not known yet.
     unanswered: BTreeSet<String>,
+    /// Stories whose file has a mistake, and which. Until it is put right, Storybook shows none.
+    mistakes: HashMap<String, String>,
     now: u64,
 }
 
@@ -143,6 +145,7 @@ impl LivePage {
             asked: Vec::new(),
             waits_for_details: false,
             unanswered: BTreeSet::new(),
+            mistakes: HashMap::new(),
             now: 0,
         }
     }
@@ -164,7 +167,11 @@ impl LivePage {
                     self.asked.clear();
                     self.waits_for_details = false;
                     self.unanswered.clear();
+                    self.mistakes.clear();
                     self.matched = false;
+                }
+                Event::Mistake(stories) => {
+                    self.mistakes = stories.into_iter().map(|b| (b.id, b.reason)).collect();
                 }
                 Event::Details((good, bad)) => {
                     self.waits_for_details = false;
@@ -251,9 +258,13 @@ impl LivePage {
             let mut copy = before
                 .remove(&guid)
                 .unwrap_or(LiveCopy { guid, link: None, shot: None, shown: None, scale: 1.0 });
-            copy.aim(shot, &self.taken);
-            let is_known = !link.is_loading;
-            (copy.link, copy.scale) = (is_known.then_some(link), set.map_or(1.0, |s| s.scale));
+            copy.scale = set.map_or(1.0, |s| s.scale);
+            // While its stories are loaded again, it stays as it was.
+            let is_same = copy.link.as_ref().is_some_and(|l| l.design == link.design);
+            if !(link.is_loading && is_same) {
+                copy.aim(shot, &self.taken);
+                copy.link = Some(link).filter(|l| !l.is_loading);
+            }
             copies.push(copy);
         }
         self.variants = set.map(|set| {
@@ -399,9 +410,12 @@ impl LivePage {
     }
 
     pub fn state(&self, copy: &LiveCopy) -> CopyState {
-        let Some((key, _)) = &copy.shot else {
+        let Some((key, shot)) = &copy.shot else {
             return copy.link.as_ref().map_or(CopyState::Loading, |l| CopyState::Unlinked(l.problem()));
         };
+        if let Some(why) = self.mistakes.get(&shot.story) {
+            return CopyState::Failed(why.clone());
+        }
         match self.taken.get(key).filter(|t| t.fresh) {
             None => CopyState::Loading,
             Some(Taken { error: Some(why), .. }) => CopyState::Failed(why.clone()),

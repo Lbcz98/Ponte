@@ -431,7 +431,8 @@ fn development_server(folder: PathBuf) -> (String, Arc<Mutex<Vec<TcpStream>>>) {
                 (_, Err(_)) => ("text/plain", Vec::new()),
             };
             let length = body.len();
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            let status = if body.starts_with(b"Unable") { "500 Internal Server Error" } else { "200 OK" };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
             let _ = stream.write_all(&body);
         }
     });
@@ -458,6 +459,31 @@ fn a_page_follows_a_running_storybook() {
     assert_eq!(shown.height(31), Some(96.0));
     tell(r#"{"type":"update","updates":[]}"#);
     shown.until("the saved change", |s| s.height(31) == Some(120.0) && s.state(31) == CopyState::Live);
+
+    // With a mistake in one file of stories, Storybook shows none at all. Only that file is to blame.
+    let index = fs::read_to_string(folder.join("index.json")).unwrap();
+    let mistake = |file: &str| format!("Unable to index files:\n- ./src/{file}.stories.tsx:\n  SyntaxError: oops (2:7)\n    at Parser");
+    fs::write(folder.join("index.json"), mistake("Icon")).unwrap();
+    tell(r#"{"type":"update","updates":[]}"#);
+    let quiet = Instant::now() + Duration::from_millis(3000);
+    shown.until("a mistake elsewhere", |s| {
+        assert_eq!((s.state(31), s.height(31)), (CopyState::Live, Some(120.0)));
+        Instant::now() > quiet
+    });
+    fs::write(folder.join("index.json"), mistake("Button")).unwrap();
+    tell(r#"{"type":"update","updates":[]}"#);
+    let why = "./src/Button.stories.tsx: SyntaxError: oops (2:7)";
+    shown.until("a mistake in its own file", |s| s.state(31) == CopyState::Failed(why.into()));
+    assert_eq!(shown.height(31), Some(120.0), "the last picture stays");
+
+    // Put right without a word from the server. The stories take a while, and the picture stays.
+    replace(&folder.join("preview.js"), "async ({ storyId }) => {", "async ({ storyId }) => {\n  await new Promise((done) => setTimeout(done, 4000));");
+    replace(&folder.join("preview.js"), "5rem", "6rem");
+    fs::write(folder.join("index.json"), index).unwrap();
+    shown.until("put right", |s| {
+        assert!(s.height(31).is_some(), "{:?}", s.state(31));
+        s.state(31) == CopyState::Live && s.height(31) == Some(144.0)
+    });
     drop(shown);
     fs::remove_dir_all(&folder).unwrap();
 }
