@@ -2711,6 +2711,7 @@ dependencies = [
  "ponte-fig",
  "ponte-live",
  "ponte-render",
+ "ponte-sync",
  "rfd",
  "serde_json",
 ]

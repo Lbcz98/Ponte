@@ -60,6 +60,7 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
   │     ├── ponte-layout
   │     └── ponte-core
   ├── ponte-live    (the real components on the canvas)
+  ├── ponte-sync    (sends edits to source code)
   ├── ponte-render
   ├── ponte-fig
   ├── ponte-code
@@ -180,7 +181,7 @@ A checkpoint saves the current state of named files before something changes the
 
 ## Native Desktop Application (`ponte-app`)
 
-`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
+`ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, `ponte-sync`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
 
 - **Top Toolbar:** `Inspect | Edit (0 tokens)` mode toggle, `Design | Live | Compare` (see *Live on the Canvas*), Page selector, Variable Mode selector, Zoom controls (`-`, `%`, `+`, `Fit`), Undo/Redo (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`), Save (`Cmd/Ctrl+S`, asks before closing with unsaved edits), DS `cssBaseline` pill, and live render timing badge.
 - **Layers Sidebar:** Searchable collapsible hierarchy tree with click-to-select and double-click zoom-to-fit.
@@ -288,6 +289,7 @@ What it still cannot see, so check the diff:
 - **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
 - **After an edit:** a layer is searched in the code as the code has it, because with its new text or look it can be like another component. That is as it was before the edit, or as it was last written. The new state is only used where nothing in the code is like the old one, such as after someone else wrote its texts. A change is marked as `unsure` then, and also if the code already has the new text somewhere else.
 - **What was written (`memory`):** each write keeps the values that the code has after it, as a note in its checkpoint. So the app, the tools for agents and `ponte code change` know it, also after a restart. Other layers with the same place in the code are noted, too. A write that is not in its file any more does not count, whether Ponte took it back or someone else did. A value that was set back in the design after it was written is an edit again. Designs are told apart by the key that Figma gave them, or else by their path.
+- **In the app:** **Send to code…** compares the edits, or the selected layer, with the code in a folder that the user chose (`--repo` is only suggested), and shows what to look out for, the diff and what is not possible. It writes only on a click. The code is read again first: if the result is not what was shown, nothing is written, and the new diff is there to check. **Take back** undoes the latest write of this window. All of it runs in the background, and the app does not close in the middle of a write. The window does not look at a story in a browser. `ponte code change --story` does.
 - **Never:** a commit, a command of the project, or a file outside the folder.
 
 ## Local MCP Server Contract (`ponte-mcp`)
@@ -319,5 +321,5 @@ What it still cannot see, so check the diff:
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, for agents (`ponte mcp --write-code`).
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, from the app and for agents (`ponte mcp --write-code`).
 - **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has.

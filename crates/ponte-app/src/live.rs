@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -228,6 +228,10 @@ impl LiveView {
 
     pub fn settings(&self) -> LiveSettings {
         LiveSettings { start: self.view != View::Design, ..self.settings.clone() }
+    }
+
+    pub fn links(&self) -> Option<&Path> {
+        self.settings.links.as_deref()
     }
 
     /// What to draw in place of the design's components, in a view of the given width.

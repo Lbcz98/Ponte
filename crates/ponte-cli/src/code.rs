@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use ponte_code::source::{Answer, How, Named, NewFile, Placed, Places, Plan, Refusal, Shared, Spot, Value};
+use ponte_code::source::{Answer, How, NewFile, Placed, Places, Plan, Refusal, Spot, Value};
 use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
-use ponte_sync::{count, Design, DesignId, Folder, Planned, Scope, CHECK_IT};
+use ponte_sync::{all_uses, count, named, told, Design, DesignId, Folder, Planned, Scope, CHECK_IT};
 use serde_json::json;
 
 use crate::live::{Check, Seen};
@@ -265,38 +265,17 @@ fn write(
 
 fn print_plan(plan: &Plan, is_written: bool) {
     plan.files.iter().for_each(|file| say!("{}", file.diff()));
-    // Rows of a list are the same change.
-    let mut shown: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for change in &plan.changes {
-        let mut line = format!("{}:{} `{}` -> `{}`", change.file, change.line, change.before, change.after);
-        if let Some(shared) = &change.shared {
-            line += &format!("\n    changes {}", all_uses(shared));
-        }
-        if change.is_conditional {
-            line += "\n    only counts in some states of the component";
-        }
-        if let Some(dark) = &change.dark {
-            line += &format!("\n    only the light colour changes: `{dark}` stays for dark mode");
-        }
-        if !change.same_value.is_empty() {
-            line += &format!("\n    the same value: {}", change.same_value.join(", "));
-        }
-        if let Some(why) = &change.unsure {
-            line += &format!("\n    {why}");
-        }
-        shown.entry(line).or_default().push(format!("{} {} ({:?})", change.guid, change.layer, change.value));
+    for change in told(plan) {
+        let warnings: String = change.warnings.iter().map(|warning| format!("\n    {warning}")).collect();
+        say!("{}{warnings}\n    for {}", change.what, change.layers);
     }
-    for (line, layers) in shown {
-        say!("{line}\n    for {}", layers.join(", "));
-    }
-    let name = |n: &Named| format!("{} {} ({:?})", n.guid, n.layer, n.value);
     if !plan.no_longer_same.is_empty() {
         say!("\nLike the design now, but not after this:");
-        plan.no_longer_same.iter().for_each(|n| say!("  {}", name(n)));
+        plan.no_longer_same.iter().for_each(|n| say!("  {}", named(n)));
     }
     if !plan.refused.is_empty() {
         say!("\nNot changed:");
-        plan.refused.iter().for_each(|r| say!("  {}: {}", name(&r.what), r.why));
+        plan.refused.iter().for_each(|r| say!("  {}: {}", named(&r.what), r.why));
     }
     let [changes, same, refused] = [plan.changes.len(), plan.same.len(), plan.refused.len()];
     say!("\n{changes} to change, {same} the same already, {refused} not possible");
@@ -477,11 +456,6 @@ fn spot(spot: &Spot) -> String {
     };
     let shared = spot.shared.as_ref().map(|s| format!(", changes {}", all_uses(s)));
     format!("{}:{}:{} {what}{}", spot.file, spot.line, spot.column, shared.unwrap_or_default())
-}
-
-fn all_uses(shared: &Shared) -> String {
-    let places = if shared.places > shared.uses { format!(", {} places in all", shared.places) } else { String::new() };
-    format!("all {} uses of {}{places}", shared.uses, shared.component)
 }
 
 /// A box for each layer with values: green where all were found, amber for some, red for none.
