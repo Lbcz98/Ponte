@@ -171,7 +171,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
             let (mut browser, storybook) = source.open()?;
             let links = link_report(&doc, &components, &storybook, &mut browser, &mut ws)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&links)?);
+                crate::print_json(&links)?;
             } else {
                 print_links(&links);
             }
@@ -201,7 +201,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
                     variant["looks_different"] = json!(shown.difference.map(|d| looks_different(d).is_some()));
                 }
                 let answer = json!({ "component": set.name, "variants": variants, "differences": differences });
-                println!("{}", serde_json::to_string_pretty(&answer)?);
+                crate::print_json(&answer)?;
             } else {
                 print_variants(&set, &links, &pictures, &differences);
             }
@@ -586,7 +586,7 @@ fn stories(source: &Source, as_json: bool) -> Result<()> {
     if as_json {
         let ids: BTreeMap<_, Vec<_>> =
             components.iter().map(|(name, s)| (name, s.iter().map(|s| &s.id).collect())).collect();
-        println!("{}", serde_json::to_string_pretty(&json!(ids))?);
+        crate::print_json(&json!(ids))?;
         return Ok(());
     }
     println!("{} components, {} stories", components.len(), storybook.stories.len());

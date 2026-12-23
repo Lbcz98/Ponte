@@ -830,6 +830,38 @@ mod tests {
     }
 
     #[test]
+    fn layers_are_found_by_their_key() {
+        // The GUIDs are only in the design. Overrides use the keys, here 20 more.
+        let keyed = |mut node: DesignNode| {
+            node.override_key = Some(id(node.guid.local_id + 20));
+            node
+        };
+        let mut shrunk = instance(10, 1, 0.0, 100.0, Center);
+        shrunk.symbol_overrides = vec![SymbolOverride {
+            guid_path: vec![id(22), id(26)],
+            width: Some(50.0),
+            height: Some(50.0),
+            ..SymbolOverride::default()
+        }];
+        let mut frame = keyed(layer(6, "FRAME", 0.0, 100.0, Center));
+        frame.children = vec![id(7)];
+        let doc = fitted(
+            vec![
+                component(1, 100.0, &[2]),
+                keyed(instance(2, 5, 0.0, 100.0, Center)),
+                component(5, 100.0, &[6]),
+                frame,
+                keyed(layer(7, "ELLIPSE", 20.0, 40.0, Scale)),
+                shrunk,
+                instance(11, 1, 0.0, 100.0, Center),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(at(&doc, 10, &[22, 27]), Some((10.0, 20.0)));
+        assert!(doc.get_node(&id(11)).unwrap().derived_symbol_data.is_empty());
+    }
+
+    #[test]
     fn deep_nesting_does_not_stop_the_copies_inside() {
         // Each component holds a smaller copy of the next, down to one layer.
         // The first instance gets to component 25, but no further. The second one starts there.

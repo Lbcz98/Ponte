@@ -31,7 +31,7 @@ const NODE_CHANGE: i32 = PAINT + 7;
 const ENUMS: [(&str, &[&str]); 12] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE"]),
     ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
-    ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
+    ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE", ODD_NAME]),
     ("StackCounterAlign", &["MIN", "CENTER", "MAX", "STRETCH", "AUTO", "BASELINE"]),
     ("StackPositioning", &["AUTO", "ABSOLUTE"]),
     ("ConstraintType", &["MIN", "CENTER", "MAX", "STRETCH", "SCALE", "FIXED_MIN", "FIXED_MAX"]),
@@ -42,6 +42,9 @@ const ENUMS: [(&str, &[&str]); 12] = [
     ("ImageScaleMode", &SCALE_MODES),
     ("MaskType", &["ALPHA", "OUTLINE", "LUMINANCE"]),
 ];
+
+/// A file brings the names of its values, so they may hold commands for a terminal too.
+pub const ODD_NAME: &str = "ODD\u{9b}31m";
 
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
