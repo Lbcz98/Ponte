@@ -4,10 +4,10 @@
 //! [`Folder::plan`] only reads. [`Folder::write`] writes nothing outside the folder, and
 //! [`Folder::undo_write`] takes it back.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ponte_code::source::{Named, NewFile, NotChanged, Placed, Plan, Shared, Source, Value, Wish};
+use ponte_code::source::{Answer, Named, NewFile, NotChanged, Placed, Places, Plan, Refusal, Shared, Source, Value, Wish};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace, NodeLookup};
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_git::{Checkpoint, Checkpoints, NewText, Undone};
@@ -25,6 +25,9 @@ pub struct Design<'g, 'a> {
     /// Those that the user can see.
     pub pages: &'g [Guid],
     pub get: NodeLookup<'g, 'a>,
+    /// The layers that were edited, each as it was and as it is. Their texts from before tell where
+    /// they are in the code.
+    pub edited: &'g [(&'a DesignNode, &'a DesignNode)],
 }
 
 /// Which values the code should get from the design.
@@ -44,7 +47,7 @@ pub enum Scope {
 pub struct Folder {
     root: PathBuf,
     code_connect: Option<PathBuf>,
-    checkpoints: Checkpoints,
+    store: Option<PathBuf>,
 }
 
 impl Folder {
@@ -54,9 +57,12 @@ impl Folder {
         if !root.is_dir() {
             return Err(PonteError::InvalidArgument(format!("{} is not a folder", root.display())));
         }
-        let store = store.map_or_else(Checkpoints::default_store, |store| Ok(store.into()))?;
-        let checkpoints = Checkpoints::open(&root, &store)?;
-        Ok(Self { root, code_connect: code_connect.map(Path::to_path_buf), checkpoints })
+        Ok(Self { root, code_connect: code_connect.map(Path::to_path_buf), store: store.map(Path::to_path_buf) })
+    }
+
+    /// Where the text before a change is kept. Only needed to write, and to take that back.
+    pub fn checkpoints(&self) -> Result<Checkpoints> {
+        Checkpoints::open(&self.root, &self.store.clone().map_or_else(Checkpoints::default_store, Ok)?)
     }
 
     pub fn root(&self) -> &Path {
@@ -78,17 +84,17 @@ impl Folder {
     pub fn write(&self, plan: &Plan, name: &str) -> Result<Checkpoint> {
         let texts: Vec<NewText> =
             plan.files.iter().map(|f| NewText { path: &f.path, before: &f.before, after: &f.after }).collect();
-        self.checkpoints.write(&texts, &format!("{} of {name}", count(plan.changes.len(), "value")))
+        self.checkpoints()?.write(&texts, &format!("{} of {name}", count(plan.changes.len(), "value")))
     }
 
     /// Takes the latest write back, whoever made it.
     pub fn undo(&self) -> Result<Undone> {
-        self.checkpoints.undo()
+        self.checkpoints()?.undo()
     }
 
     /// Takes one write back. `None` if that was done before.
     pub fn undo_write(&self, id: &str) -> Result<Option<Undone>> {
-        self.checkpoints.undo_write(id)
+        self.checkpoints()?.undo_write(id)
     }
 }
 
@@ -126,7 +132,7 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
             });
         }
     }
-    let places = source.places(&roots, design.get)?;
+    let Found { places, by_new_text, has_new_text } = find(source, design, &roots)?;
     let mut hidden = Vec::new();
     let wishes: Vec<Wish> = match scope {
         Scope::Layers { nodes, only, values } => {
@@ -154,7 +160,61 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
     };
     let mut plan = source.plan(&places, &wishes)?;
     plan.refused.append(&mut hidden);
+    for change in &mut plan.changes {
+        let key = (change.guid, change.value);
+        change.unsure = if by_new_text.contains(&key) {
+            Some("found only by a text that was edited, which another component can have, too".into())
+        } else {
+            has_new_text.get(&key).map(|name| format!("{name} already has the new text, so this can be the wrong place"))
+        };
+    }
     Ok(plan)
+}
+
+/// Where the values of a design are in the code.
+struct Found {
+    places: Places,
+    /// Those that only a text shows that was edited.
+    by_new_text: BTreeSet<(Guid, Value)>,
+    /// Edited texts that the code already has somewhere else, by the component there.
+    has_new_text: BTreeMap<(Guid, Value), String>,
+}
+
+/// A text tells which component a layer is, and the code still has the one from before an edit. The
+/// new one can belong to something else. It is only used where nothing has the text from before, which
+/// is so once the new one was written.
+fn find(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Found> {
+    let mut old = HashMap::new();
+    for (before, now) in design.edited.iter().filter(|(before, now)| before.text != now.text) {
+        old.insert(now.guid, DesignNode { text: before.text.clone(), ..(*now).clone() });
+    }
+    let mut found = Found { places: Places::default(), by_new_text: BTreeSet::new(), has_new_text: BTreeMap::new() };
+    if old.is_empty() {
+        found.places = source.places(roots, design.get)?;
+        return Ok(found);
+    }
+    found.places = source.places(roots, &|guid| old.get(guid).or_else(|| (design.get)(guid)))?;
+    let new = source.places(roots, design.get)?;
+    let mut known: BTreeMap<_, _> = found.places.values.iter_mut().map(|p| ((p.guid, p.value), p)).collect();
+    for new in new.values {
+        let key = (new.guid, new.value);
+        let Some(old) = known.get_mut(&key) else {
+            continue;
+        };
+        let is_unknown = match old.answer {
+            Answer::Refused { why: Refusal::NoComponent } => true,
+            Answer::Refused { why: Refusal::NoElement } => old.component == new.component,
+            _ => false,
+        };
+        let has_it = matches!(new.answer, Answer::Found { agrees: true, .. });
+        if is_unknown {
+            found.by_new_text.insert(key);
+            **old = new;
+        } else if key.1 == Value::Text && has_it {
+            found.has_new_text.extend(new.component.map(|name| (key, name)));
+        }
+    }
+    Ok(found)
 }
 
 /// Changes in the same place, in words.
@@ -180,6 +240,7 @@ pub fn told(plan: &Plan) -> Vec<Told> {
         if !change.same_value.is_empty() {
             warnings.push(format!("the same value: {}", change.same_value.join(", ")));
         }
+        warnings.extend(change.unsure.clone());
         let layer = format!("{} {} ({:?})", change.guid, change.layer, change.value);
         all.entry((what, warnings)).or_default().push(layer);
     }

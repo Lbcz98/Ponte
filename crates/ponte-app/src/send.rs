@@ -101,17 +101,21 @@ struct Layers {
     nodes: Vec<DesignNode>,
     at: HashMap<Guid, usize>,
     pages: Vec<Guid>,
+    /// The edited ones as they were.
+    before: Vec<DesignNode>,
 }
 
 impl Layers {
     fn of(doc: &Document) -> Self {
         let pages = doc.visible_pages().iter().map(|page| page.guid).collect();
-        Self { nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages }
+        let before = doc.edited_layers().into_iter().map(|(before, _)| before.clone()).collect();
+        Self { nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages, before }
     }
 
     fn plan(&self, folder: &Folder, scope: &Scope) -> Result<Plan> {
         let get = |guid: &Guid| self.at.get(guid).map(|at| &self.nodes[*at]);
-        folder.plan(Design { pages: &self.pages, get: &get }, scope)
+        let edited: Vec<_> = self.before.iter().filter_map(|before| Some((before, get(&before.guid)?))).collect();
+        folder.plan(Design { pages: &self.pages, get: &get, edited: &edited }, scope)
     }
 }
 
@@ -579,6 +583,21 @@ export const Welcome = () => (
         assert_eq!(demo.code()[0], newer);
         assert!(demo.hand.has("changed since"), "{:?}", demo.hand.texts);
         assert_eq!(demo.send.settings().written.len(), 1);
+    }
+
+    #[test]
+    fn an_edited_text_is_found_by_the_one_before() {
+        let mut demo = Demo::new("texts");
+        let other = "export const Login = () => <main><h1>Sign in</h1><p>Your name</p></main>;\n";
+        fs::write(demo.dir.join("repo/src/Login.jsx"), other).unwrap();
+        demo.edit(&Edit::Text { guid: Guid::new(1, 4), text: "Sign in".into() });
+        demo.edit(&Edit::Text { guid: Guid::new(1, 5), text: "Your name".into() });
+        demo.settle();
+        assert!(demo.hand.has("2 to change") && demo.hand.has("Login already has the new text"), "{:?}", demo.hand.texts);
+        demo.click("Write 2 values to 1 file");
+        let new = PAGE.replace("Welcome to the demo", "Sign in").replace("Old words here", "Your name");
+        assert_eq!(demo.code()[1], new);
+        assert_eq!(fs::read_to_string(demo.dir.join("repo/src/Login.jsx")).unwrap(), other);
     }
 
     #[test]

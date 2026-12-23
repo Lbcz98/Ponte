@@ -430,6 +430,25 @@ fn a_colour_for_dark_mode_is_named() {
     assert_eq!(json["plan"]["changes"][0]["dark"], "dark:bg-gray-900", "{json}");
 }
 
+#[test]
+fn only_writing_needs_a_place_for_checkpoints() {
+    let demo = Demo::new("homeless");
+    let old = demo.code();
+    let change = |more: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponte"));
+        command.current_dir(&demo.0).args(["code", "change", "design.fig", "--repo", "repo", "--node", "1:3"]).args(more);
+        ["PONTE_DATA_DIR", "HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"].iter().for_each(|name| {
+            command.env_remove(name);
+        });
+        let out = command.output().unwrap();
+        (out.status.success(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    };
+    let (is_ok, text) = change(&[]);
+    assert!(is_ok && text.contains("--write writes it."), "{text}");
+    assert!(!change(&["--write"]).0);
+    assert_eq!(demo.code(), old);
+}
+
 /// Over stdio, as an agent uses it: everything on stdout is an answer.
 #[test]
 fn an_agent_writes_code_only_with_the_flag() {
