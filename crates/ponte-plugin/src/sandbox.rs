@@ -152,6 +152,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn work_is_counted_also_when_there_is_time() {
+        let limits = StoreLimitsBuilder::new().build();
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let mut store = Store::new(&Engine::new(&config), limits);
+        let mut budget = Budget { fuel: 3 * FUEL_AT_ONCE, end: Instant::now() + Duration::from_secs(3600) };
+        budget.refill(&mut store, 0).unwrap();
+        budget.refill(&mut store, 2 * FUEL_AT_ONCE).unwrap();
+        assert!(budget.refill(&mut store, 0).is_err());
+    }
+
+    #[test]
+    fn one_instruction_may_fill_the_whole_memory() {
+        let wat = r#"(module (memory (export "memory") 2048)
+            (func (export "alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "run") (param i32 i32) (result i64)
+                (memory.fill (i32.const 0) (i32.const 32) (i32.const 134217728)) (i64.const 2)))"#;
+        assert_eq!(Plugin::new(&wat::parse_str(wat).unwrap()).unwrap().call(b"{}").unwrap(), b"  ");
+    }
+
+    #[test]
     fn the_clock_stops_a_plugin_too() {
         let wat = r#"(module (memory (export "memory") 1)
             (func (export "alloc") (param i32) (result i32) (i32.const 0))
