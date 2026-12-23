@@ -41,13 +41,16 @@ In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents y
   without created, deleted or moved layers stay version 1, and older versions of Ponte still open them.
 - **A new export:** a created layer whose parent or original is gone stays in the file and is reported,
   like edits of missing layers now.
-- **Refused, with the reason:** pages, anything inside a copy, a component that still has copies, a
-  layer moved into itself, a boolean shape that could not be drawn afterwards, and for now anything
-  inside a main component (see 5.4) and duplicates of one.
+- **Deleted components:** a main component that copies still show leaves the page, but stays in the
+  document until the last copy is deleted. It cannot be edited or put back other than by undo.
+- **Refused, with the reason:** pages, anything inside a copy, a layer moved into itself, a boolean
+  shape that could not be drawn afterwards, and for now anything inside a main component (see 5.4) and
+  duplicates of one.
 - **Limits:** 50,000 created layers, nested 60 deep, because a `.ponte` file can come from anyone.
 
 Random sequences of all edits, undone completely, give exactly the original design, and saving and
 opening gives the same design as before saving (`crates/ponte-doc/tests/layers.rs`).
+`crates/ponte-mcp/tests/real_design.rs` tries the same on a real design.
 
 ### 5.2 What a new layer needs
 
@@ -117,8 +120,8 @@ system, the checks find no error, and one undo takes all of it back.
 | 5.4 | 5.1, and 5.3 for its part in the app | |
 | 5.5 | 5.2, and 5.4 for components | |
 
-## Decisions to confirm
+## Decisions
 
-1. A component that still has copies cannot be deleted. Figma allows it and keeps the copies.
+1. A main component that still has copies can be deleted, and the copies stay as they are, as in Figma.
 2. New layers stay in Ponte and do not go back to Figma.
-3. The app comes before agents. 5.5 could come before 5.3 if generating screens matters more.
+3. Still open: the app comes before agents. 5.5 could come before 5.3 if generating screens matters more.

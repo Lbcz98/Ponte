@@ -508,7 +508,8 @@ impl FigDocument {
                 if !page_name.to_ascii_lowercase().contains(page_q) {
                     continue;
                 }
-            } else if page_name == Some(INTERNAL_PAGE) {
+            } else if page_name == Some(INTERNAL_PAGE) || page_name.is_none() && node.node_type != "DOCUMENT" {
+                // Deleted main components that copies still show are on no page.
                 continue;
             }
             if let Some(ref qq) = q {

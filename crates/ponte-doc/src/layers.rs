@@ -65,6 +65,12 @@ pub(crate) struct Held {
     made_from: Option<DesignNode>,
 }
 
+struct Leaving {
+    gone: Vec<Guid>,
+    /// Main components that leave the page only.
+    kept: Vec<Guid>,
+}
+
 /// Layers to add or remove. Doing one leaves behind the other.
 #[derive(Debug, Clone)]
 pub(crate) enum Layers {
@@ -434,27 +440,79 @@ impl Document {
         let mut gone = children.remove(guid);
         gone.extend(subtree(&self.fig, guid));
         children.into_plan(&mut plan);
-        if let Some((component, copy)) = self.copies_left_without(&gone).first() {
-            return Err(refused(format!("{component} is a main component, and {copy} is a copy of it")));
+        let leaving = self.leaving(gone);
+        for component in leaving.kept {
+            plan.changes.push(Change { guid: component, prop: Prop::Parent(None) });
         }
-        plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Here(gone)) });
+        if !leaving.gone.is_empty() {
+            plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Here(leaving.gone)) });
+        }
         Ok(plan)
     }
 
-    /// The main components among `gone` that other layers show, each with one of those.
-    fn copies_left_without(&self, gone: &[Guid]) -> Vec<(Guid, Guid)> {
-        let is_component = |g: &&Guid| self.fig.get_node(g).is_some_and(|n| n.node_type == "SYMBOL");
-        let components: Vec<Guid> = gone.iter().filter(is_component).copied().collect();
-        if components.is_empty() {
-            return Vec::new();
+    /// What happens to layers that are deleted. As in Figma, a main component that a copy elsewhere
+    /// shows leaves the page but stays in the document, with the set it is a variant of. Once the last
+    /// copy is deleted, it goes too.
+    fn leaving(&self, mut gone: Vec<Guid>) -> Leaving {
+        let mut components: Vec<Guid> = Vec::new();
+        let mut inside: HashMap<Guid, Guid> = HashMap::new();
+        for guid in gone.iter().copied().chain(self.kept_components()) {
+            let is_component = self.fig.get_node(&guid).is_some_and(|n| n.node_type == "SYMBOL" || n.is_state_group);
+            if is_component && !inside.contains_key(&guid) {
+                components.push(guid);
+                inside.extend(subtree(&self.fig, guid).into_iter().map(|g| (g, guid)));
+            }
         }
-        let gone: HashSet<&Guid> = gone.iter().collect();
+        if components.is_empty() {
+            return Leaving { gone, kept: Vec::new() };
+        }
+
+        // Which components each of them shows, and those that a layer elsewhere shows.
+        let deleted: HashSet<Guid> = gone.iter().copied().collect();
+        let mut shows: HashMap<Guid, Vec<Guid>> = HashMap::new();
+        let mut needed: Vec<Guid> = Vec::new();
         let shown_by = self.shown_by();
-        let left = |component: Guid| {
-            let copy = shown_by.get(&component)?.iter().find(|c| !gone.contains(c))?;
-            Some((component, *copy))
-        };
-        components.into_iter().filter_map(left).collect()
+        for (layer, component) in &inside {
+            for copy in shown_by.get(layer).into_iter().flatten() {
+                match inside.get(copy) {
+                    Some(around) => shows.entry(*around).or_default().push(*component),
+                    None if deleted.contains(copy) => {}
+                    None => needed.push(*component),
+                }
+            }
+        }
+        let mut stay: HashSet<Guid> = HashSet::new();
+        while let Some(component) = needed.pop() {
+            if stay.insert(component) {
+                needed.extend(shows.get(&component).into_iter().flatten());
+            }
+        }
+
+        gone.retain(|g| !inside.get(g).is_some_and(|c| stay.contains(c)));
+        let mut kept = Vec::new();
+        for component in components {
+            match (deleted.contains(&component), stay.contains(&component)) {
+                (true, true) => kept.push(component),
+                (false, false) => gone.extend(subtree(&self.fig, component)),
+                _ => {}
+            }
+        }
+        Leaving { gone, kept }
+    }
+
+    /// The deleted main components, and sets of them, that copies still show.
+    fn kept_components(&self) -> impl Iterator<Item = Guid> {
+        self.base.keys().copied().filter(|g| self.is_kept(g))
+    }
+
+    fn is_kept(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| n.parent.is_none())
+            && self.base.get(guid).is_some_and(|b| b.parent.is_some())
+    }
+
+    /// Whether the layer belongs to a deleted main component that is only there for its copies.
+    pub fn is_deleted(&self, guid: &Guid) -> bool {
+        self.is_kept(&self.top_layer(*guid))
     }
 
     fn plan_reparent(&self, guid: Guid, parent: Guid, index: Option<usize>) -> Result<Plan> {
@@ -622,31 +680,25 @@ impl Document {
 
     /// Delete layers of the design as a file says. Returns those that could not be deleted.
     pub(crate) fn delete_saved(&mut self, layers: BTreeSet<Guid>) -> BTreeSet<Guid> {
-        let (mut going, mut staying): (BTreeSet<Guid>, BTreeSet<Guid>) =
+        let (going, staying): (BTreeSet<Guid>, BTreeSet<Guid>) =
             layers.into_iter().partition(|g| !self.is_created(g) && self.movable(*g).is_ok());
-        // A component can only go with all of its copies, so one that stays can keep others.
-        loop {
-            let all: Vec<Guid> = going.iter().flat_map(|g| subtree(&self.fig, *g)).collect();
-            let kept = self.copies_left_without(&all);
-            if kept.is_empty() {
-                for guid in &going {
-                    let parent = self.fig.get_node(guid).and_then(|n| n.parent);
-                    if let Some(parent) = parent.and_then(|p| self.node_mut(p)) {
-                        parent.children.retain(|c| c != guid);
-                    }
-                }
-                self.take_out(&all);
-                self.shown_by = OnceLock::new();
-                return staying;
-            }
-            for (component, _) in kept {
-                let holding = around(&self.fig, component).map(|n| n.guid).chain([component]);
-                for guid in holding.filter(|g| going.contains(g)).collect::<Vec<_>>() {
-                    going.remove(&guid);
-                    staying.insert(guid);
-                }
+        let mut seen = HashSet::new();
+        let all = going.iter().flat_map(|g| subtree(&self.fig, *g)).filter(|g| seen.insert(*g)).collect();
+        for guid in &going {
+            let parent = self.fig.get_node(guid).and_then(|n| n.parent);
+            if let Some(parent) = parent.and_then(|p| self.node_mut(p)) {
+                parent.children.retain(|c| c != guid);
             }
         }
+        let leaving = self.leaving(all);
+        for component in leaving.kept {
+            if let Some(node) = self.node_mut(component) {
+                node.parent = None;
+            }
+        }
+        self.take_out(&leaving.gone);
+        self.shown_by = OnceLock::new();
+        staying
     }
 
     /// Whether a layer has another parent than in the `.fig`, or is not in it.
@@ -694,9 +746,12 @@ impl Document {
         (!is_same).then(|| node.children.clone())
     }
 
-    /// The removed layers of the `.fig`, without those inside others.
+    /// The deleted layers of the `.fig`, without those inside others.
     pub(crate) fn deleted_layers(&self) -> BTreeSet<Guid> {
+        let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
+        let all = deleted.clone();
         let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
-        self.removed.keys().filter(|g| parent(g).is_none_or(|p| !self.removed.contains_key(&p))).copied().collect()
+        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)));
+        deleted
     }
 }

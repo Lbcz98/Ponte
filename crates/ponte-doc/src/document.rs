@@ -282,7 +282,7 @@ impl Document {
     /// The layers that differ from the `.fig`, each as it is there and as it is now. Created and
     /// deleted layers are only in one of the two, so they are left out.
     pub fn edited_layers(&self) -> Vec<(&DesignNode, &DesignNode)> {
-        let of_the_fig = self.base.iter().filter(|(guid, _)| !self.created.contains(guid));
+        let of_the_fig = self.base.iter().filter(|(guid, _)| !self.created.contains(guid) && !self.is_deleted(guid));
         let mut layers: Vec<_> = of_the_fig.filter_map(|(guid, old)| Some((old, self.fig.get_node(guid)?))).collect();
         layers.sort_by_key(|(old, _)| old.guid);
         layers
@@ -337,6 +337,9 @@ impl Document {
 
     /// Apply an edit. Returns the step that undoes it, if it changed anything.
     fn perform(&mut self, edit: &Edit) -> Result<Option<Step>> {
+        if self.is_deleted(&edit.guid()) {
+            return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
+        }
         let plan = if edit.is_structural() { self.plan_layers(edit)? } else { plan(&self.fig, edit)? };
         if plan.changes.is_empty() && plan.layout.is_empty() {
             return Ok(None);
@@ -641,7 +644,7 @@ impl Document {
     }
 
     /// Outermost layer that contains `guid`.
-    fn top_layer(&self, guid: Guid) -> Guid {
+    pub(crate) fn top_layer(&self, guid: Guid) -> Guid {
         let mut top = guid;
         for _ in 0..256 {
             let parent = self.fig.get_node(&top).and_then(|n| n.parent);

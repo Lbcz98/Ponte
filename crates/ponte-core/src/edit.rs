@@ -91,7 +91,7 @@ pub enum Edit {
         of: Guid,
     },
     /// Remove a layer with everything inside it. A group or boolean shape that would be left empty
-    /// goes too.
+    /// goes too. Copies of a main component keep showing it.
     Delete {
         #[serde(serialize_with = "guid_as_text")]
         guid: Guid,

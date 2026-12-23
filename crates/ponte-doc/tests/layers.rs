@@ -252,7 +252,6 @@ fn some_layers_have_to_stay() {
     d.add(53, Some(52), "FRAME", [0.0, 0.0, 10.0, 10.0]);
     let mut doc = d.open();
     refused(&mut doc, &delete(0), "page");
-    refused(&mut doc, &delete(10), "copy of it");
     refused(&mut doc, &delete(11), "main components");
     refused(&mut doc, &reparent(11, 0), "main components");
     refused(&mut doc, &reparent(51, 10), "main components");
@@ -267,17 +266,51 @@ fn some_layers_have_to_stay() {
 }
 
 #[test]
-fn a_component_can_go_once_its_copies_are_gone() {
+fn copies_keep_showing_a_deleted_component() {
     let mut doc = component().open();
     let before = state(&doc);
+    let shown = |doc: &Document| format!("{:?}", doc.get_node(&id(20)).unwrap());
+    let copy = shown(&doc);
     let changes = doc.component_changes();
-    let copy = duplicate(&mut doc, id(20));
-    for guid in [id(20), copy] {
-        refused(&mut doc, &delete(10), "copy of it");
-        doc.edit(&Edit::Delete { guid }).unwrap();
-    }
     doc.edit(&delete(10)).unwrap();
     assert_ne!(doc.component_changes(), changes);
+    assert_eq!(children(&doc, id(0)), [id(20)], "it left the page");
+    assert_eq!(shown(&doc), copy);
+    assert!(doc.is_deleted(&id(10)) && doc.is_deleted(&id(11)) && !doc.is_deleted(&id(20)));
+    assert!(doc.edited_layers().iter().all(|(old, _)| old.guid != id(10)));
+    refused(&mut doc, &delete(10), "deleted");
+    refused(&mut doc, &Edit::Opacity { guid: id(11), opacity: 0.5 }, "deleted");
+    refused(&mut doc, &reparent(10, 0), "deleted");
+    refused(&mut doc, &reparent(20, 10), "main components");
+    // It goes with its last copy.
+    let second = duplicate(&mut doc, id(20));
+    doc.edit(&delete(20)).unwrap();
+    assert!(doc.get_node(&id(12)).is_some());
+    doc.edit(&Edit::Delete { guid: second }).unwrap();
+    assert!(doc.get_node(&id(10)).is_none() && doc.get_node(&id(12)).is_none());
+    assert_eq!(doc.layer_count(), 1);
+    while doc.undo().is_some() {}
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn a_deleted_component_keeps_those_inside_it_and_its_variants() {
+    let mut d = component();
+    // Set 30 of components 31, with a copy of 10, and 32. Only 31 has a copy, 40.
+    d.add(30, None, "FRAME", [0.0, 100.0, 100.0, 100.0]).is_state_group = true;
+    d.add(31, Some(30), "SYMBOL", [0.0, 0.0, 80.0, 20.0]);
+    d.add(33, Some(31), "INSTANCE", [0.0, 0.0, 80.0, 20.0]).symbol_id = Some(id(10));
+    d.add(32, Some(30), "SYMBOL", [0.0, 50.0, 80.0, 20.0]);
+    d.add(40, None, "INSTANCE", [500.0, 0.0, 80.0, 20.0]).symbol_id = Some(id(31));
+    let mut doc = d.open();
+    let before = state(&doc);
+    for n in [20, 10, 30] {
+        doc.edit(&delete(n)).unwrap();
+    }
+    assert_eq!(children(&doc, id(0)), [id(40)]);
+    assert!([10, 12, 30, 31, 32, 33].iter().all(|n| doc.get_node(&id(*n)).is_some()));
+    doc.edit(&delete(40)).unwrap();
+    assert_eq!(doc.layer_count(), 1, "nothing shows any of them");
     while doc.undo().is_some() {}
     assert_same(&state(&doc), &before);
 }
@@ -670,7 +703,8 @@ fn odd_files_do_no_harm() {
         (place(&moved("1:1", "1:15")), 1),
         (place(&moved("1:13", "1:1")), 1),
         (place(&moved("1:14", "1:1")), 0),
-        (r#""layers": [], "deleted": ["1:1", "1:12", "1:13", "1:88"]"#.into(), 3),
+        (r#""layers": [], "deleted": ["1:1", "1:12", "1:13", "1:88"]"#.into(), 2),
+        (r#""layers": [], "deleted": ["1:12"]"#.into(), 0),
         (r#""layers": [], "deleted": ["1:12", "1:14", "1:14", "1:5", "1:6"]"#.into(), 0),
         (format!(r#"{}, "deleted": ["1:5"]"#, place(&new(own, "1:5"))), 0),
     ] {
