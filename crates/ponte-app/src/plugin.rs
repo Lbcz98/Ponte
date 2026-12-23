@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use egui::{Color32, RichText};
 use ponte_agent::{parse_edits, review, Review};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{printable, DesignNode, Edit, Guid, Paint, Result};
+use ponte_core::{printable, printable_lines, DesignNode, Edit, Guid, Paint, Result};
 use ponte_doc::Document;
 use ponte_lint::{Finding, Severity};
 use ponte_plugin::{Answer, Plugin, MAX_LAYERS};
@@ -84,7 +84,10 @@ impl Plugins {
                 self.plugin = Some(file);
             }
             match &self.plugin {
-                Some(file) => ui.add(egui::Label::new(file.display().to_string()).truncate()),
+                Some(file) => {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(file.display().to_string())
+                }
                 None => ui.label("No plugin yet. It is a .wasm file."),
             };
         });
@@ -144,6 +147,7 @@ impl Plugins {
 
     /// How the edits from [`Plugins::window`] went.
     pub fn applied(&mut self, result: &Result<bool>) {
+        self.said.clear();
         self.message = Some(match result {
             Ok(_) => (GREEN, "Applied. One Undo takes all of it back.".into()),
             Err(e) => (RED, format!("Nothing was changed: {}", printable(&e.to_string()))),
@@ -220,7 +224,7 @@ fn layers_in(doc: &Document, root: Guid) -> HashMap<Guid, DesignNode> {
 fn lines(doc: &Document, edits: &[Edit], review: &Review) -> Vec<(Color32, String)> {
     let finding = |f: &Finding| {
         let color = if f.severity == Severity::Error { RED } else { AMBER };
-        (color, format!("    {}", one_line(&f.message)))
+        (color, format!("    {}", printable(&f.message)))
     };
     let mut lines = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
@@ -228,7 +232,7 @@ fn lines(doc: &Document, edits: &[Edit], review: &Review) -> Vec<(Color32, Strin
         lines.push((GREY, format!("{}: {}", shorten(&node.name), describe(edit, node))));
         for about in review.edits.iter().filter(|about| about.index == i) {
             lines.extend(about.findings.iter().map(finding));
-            lines.extend(about.error.iter().map(|e| (RED, format!("    {}", one_line(e)))));
+            lines.extend(about.error.iter().map(|e| (RED, format!("    {}", printable(e)))));
         }
     }
     let moved = review.layers_total.saturating_sub(edits.len());
@@ -249,7 +253,8 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         Edit::Reorder { index, .. } => format!("move to place {}", index + 1),
         Edit::Text { text, .. } => {
             let before = node.text.as_deref().unwrap_or_default();
-            format!("text “{}” → “{}”", shorten(before), shorten(text))
+            let same = before.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
+            format!("text “{}” becomes “{}”", part(before, same), part(text, same))
         }
         Edit::Visible { visible: true, .. } => "show".into(),
         Edit::Visible { visible: false, .. } => "hide".into(),
@@ -270,18 +275,24 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
-    printable(text).replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
+/// A text around the first letter that changes, with every space that it has.
+fn part(text: &str, changed: usize) -> String {
+    let start = if changed < MAX_SHOWN_CHARS / 2 { 0 } else { changed - 10 };
+    let shown: String = text.chars().skip(start).take(MAX_SHOWN_CHARS).collect();
+    let shown = printable_lines(&shown).replace('\n', " / ").replace('\t', "    ");
+    let is_cut = text.chars().nth(start + MAX_SHOWN_CHARS).is_some();
+    format!("{}{shown}{}", if start > 0 { "…" } else { "" }, if is_cut { "…" } else { "" })
 }
+
 
 /// Names and texts are often long, and one of a plugin can be anything.
 fn shorten(text: &str) -> String {
     let start: String = text.chars().take(MAX_SHOWN_CHARS + 1).collect();
     if start.chars().count() <= MAX_SHOWN_CHARS {
-        return one_line(&start);
+        return printable(&start);
     }
     let cut: String = start.chars().take(MAX_SHOWN_CHARS).collect();
-    format!("{}…", one_line(&cut))
+    format!("{}…", printable(&cut))
 }
 
 #[cfg(test)]
@@ -375,7 +386,7 @@ mod tests {
     fn changes_are_shown_then_applied_and_undone_at_once() {
         let mut demo = Demo::new("plugin-apply");
         demo.run(BOTH);
-        for text in ["The plugin says: Done", "text “One” → “First”", "text “Two” → “Second”"] {
+        for text in ["The plugin says: Done", "text “One” becomes “First”", "text “Two” becomes “Second”"] {
             assert!(demo.hand.has(text), "{text}: {:?}", demo.hand.texts);
         }
         assert_eq!((demo.text(3), demo.doc.can_undo()), ("One", false));
@@ -384,6 +395,22 @@ mod tests {
         assert!(demo.hand.has("Applied.") && !demo.hand.has("Apply 2"));
         demo.doc.undo();
         assert_eq!((demo.text(3), demo.text(4), demo.doc.can_undo()), ("One", "Two", false));
+    }
+
+    #[test]
+    fn a_changed_text_shows_what_changes() {
+        let show = |before: &str, after: &str| {
+            let mut node = DesignNode::empty(Guid::new(1, 3), "TEXT");
+            node.text = Some(before.into());
+            describe(&Edit::Text { guid: node.guid, text: after.into() }, &node)
+        };
+        assert_eq!(show("Get   started ", "Get started"), "text “Get   started ” becomes “Get started”");
+        assert_eq!(show("a\nb\u{202e}", ""), "text “a / b\u{fffd}” becomes “”");
+        let long = "word ".repeat(40);
+        let (old, new) = (format!("{long}old {long}"), format!("{long}new"));
+        let text = show(&old, &new);
+        assert!(text.contains("“…word word old word") && text.ends_with("“…word word new”"), "{text}");
+        assert!(text.chars().count() < 200, "{text}");
     }
 
     #[test]
