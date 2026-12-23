@@ -216,7 +216,7 @@ impl SendToCode {
         }
         if edited.not_sent > 0 && !self.is_layer {
             let layers = count(edited.not_sent, "edited layer");
-            ui.small(format!("{layers} changed in size, place or visibility, which is not sent to code."));
+            ui.small(format!("{layers} changed in size, place, visibility or how shapes are combined, which is not sent to code."));
         }
         // What was compared before is only shown until there is something newer.
         let Some(review) = self.review.as_ref().filter(|_| asked.is_some()) else {

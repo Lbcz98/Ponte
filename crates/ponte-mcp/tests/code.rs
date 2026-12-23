@@ -256,6 +256,15 @@ fn edits_of_components_that_no_page_shows_are_found() {
 }
 
 #[test]
+fn another_boolean_operation_is_counted_as_not_sent() {
+    let before = ponte_core::DesignNode::empty(ponte_core::Guid::new(1, 9), "BOOLEAN_OPERATION");
+    let now = ponte_core::DesignNode { boolean_operation: Some(ponte_core::BooleanOperation::Exclude), ..before.clone() };
+    let edited = ponte_sync::Edited::of([(&before, &now)]);
+    assert!(edited.not_sent == 1 && edited.values.is_empty(), "{edited:?}");
+    assert_eq!(ponte_sync::Edited::of([(&now, &now)]), Default::default());
+}
+
+#[test]
 fn edits_of_hidden_layers_are_not_sent() {
     let project = Project::new("hidden");
     let state = project.serve(true, true);
