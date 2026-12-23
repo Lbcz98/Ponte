@@ -156,6 +156,12 @@ fn most_levels(src: &str) -> usize {
     bytes.iter().filter(opens).count() + bytes.split(|b| !is_part(b)).filter(nests).count() + escapes
 }
 
+/// How to read a source file, by its name. A `.js` file can have elements, too.
+pub(crate) fn source_type(path: &std::path::Path) -> oxc_span::SourceType {
+    let found = oxc_span::SourceType::from_path(path).unwrap_or_default();
+    if found.is_javascript() { found.with_jsx(true) } else { found }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,6 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
 use ponte_core::{DesignToken, Result, TailwindConfig, TailwindPackage, TailwindRules, TokenCategory, TokenTier};
 use walkdir::WalkDir;
 
@@ -223,9 +222,10 @@ struct TailwindConfigs {
 }
 
 impl TailwindConfigs {
-    /// `@config "../tailwind.config.js";`
+    /// `@config "../tailwind.config.js";`, and `@import "tailwindcss" prefix(tw);`, after which no class
+    /// has its usual name.
     fn add_css_configs(&mut self, src: &str, path: &str) {
-        if !src.contains("@config") {
+        if !src.contains("@config") && !src.contains("prefix(") {
             return;
         }
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
@@ -233,6 +233,10 @@ impl TailwindConfigs {
         for (at, word) in src.match_indices("@config") {
             let named = src[at + word.len()..].split([';', '\n']).next().unwrap_or("").trim().trim_matches(['"', '\'']);
             self.css_configs.push((path.to_string(), neighbour(folder, named).unwrap_or_default()));
+        }
+        let mut imports = src.split("@import").skip(1).map(|rest| rest.split(';').next().unwrap_or("").trim_start());
+        if imports.any(|import| import.trim_start_matches(['"', '\'']).starts_with("tailwindcss") && import.contains("prefix(")) {
+            self.css_configs.push((path.to_string(), String::new()));
         }
     }
 
@@ -540,7 +544,7 @@ fn extract_tailwind(
     configs: &mut TailwindConfigs,
 ) {
     let alloc = Allocator::default();
-    let st = SourceType::from_path(path).unwrap_or_default();
+    let st = crate::guard::source_type(path);
     let parsed = Parser::new(&alloc, src, st).parse();
 
     let rel = path
