@@ -2694,6 +2694,7 @@ dependencies = [
  "ponte-git",
  "ponte-layout",
  "ponte-lint",
+ "ponte-shader",
  "serde",
  "serde_json",
 ]
@@ -2852,10 +2853,19 @@ dependencies = [
  "ponte-core",
  "ponte-fig",
  "ponte-layout",
+ "ponte-shader",
  "serde",
  "serde_json",
  "skia-safe",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ponte-shader"
+version = "0.1.0"
+dependencies = [
+ "ponte-core",
+ "wgpu",
 ]
 
 [[package]]

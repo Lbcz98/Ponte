@@ -322,7 +322,8 @@ fn is_paint_visible(p: &PontePaint) -> bool {
         | PontePaint::GradientRadial { visible, .. }
         | PontePaint::GradientAngular { visible, .. }
         | PontePaint::Image { visible, .. }
-        | PontePaint::Video { visible, .. } => *visible,
+        | PontePaint::Video { visible, .. }
+        | PontePaint::Shader { visible, .. } => *visible,
         PontePaint::Other { .. } => false,
     }
 }
@@ -407,7 +408,7 @@ pub fn draw_text_node(
     let mut glyph_failures = 0usize;
     let mut paints = Vec::with_capacity(fills.len());
     for fill in fills {
-        if let Some(paint) = build_sk_paint(fill, w, h, image_cache, archive.as_deref_mut(), false, 0.0) {
+        if let Some(paint) = build_sk_paint(fill, w, h, image_cache, archive.as_deref_mut(), false, 0.0, canvas) {
             paints.push(paint);
         } else if is_paint_visible(fill) {
             paint_failures += 1;

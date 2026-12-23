@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use ponte_core::{
@@ -43,6 +44,34 @@ fn is_matrix_finite(m: Matrix2D) -> bool {
         && m.m12.is_finite()
 }
 
+/// What to call a visible paint that Ponte cannot draw. Names from the file are not passed on: they
+/// can be anything.
+fn unsupported_paint(paint: &PontePaint) -> Option<&'static str> {
+    let PontePaint::Other { paint_type, visible: true } = paint else { return None };
+    Some(match paint_type.as_str() {
+        "CUSTOM" => "Figma shader fill",
+        "NOISE" => "noise fill",
+        "PATTERN" => "pattern fill",
+        "GRADIENT_DIAMOND" => "diamond gradient",
+        "MESH_GRADIENT" => "mesh gradient",
+        "EMOJI" => "emoji fill",
+        _ => "unknown fill",
+    })
+}
+
+fn unsupported_effect(effect: &Effect) -> Option<&'static str> {
+    let Effect::Other { effect_type, visible: true } = effect else { return None };
+    Some(match effect_type.as_str() {
+        "CUSTOM" => "Figma shader effect",
+        "NOISE" => "noise effect",
+        "GRAIN" => "grain effect",
+        "GLASS" => "glass effect",
+        "REPEAT" => "repeat effect",
+        "SYMMETRY" => "symmetry effect",
+        _ => "unknown effect",
+    })
+}
+
 #[inline]
 fn is_paint_visible(p: &PontePaint) -> bool {
     match p {
@@ -51,7 +80,8 @@ fn is_paint_visible(p: &PontePaint) -> bool {
         | PontePaint::GradientRadial { visible, .. }
         | PontePaint::GradientAngular { visible, .. }
         | PontePaint::Image { visible, .. }
-        | PontePaint::Video { visible, .. } => *visible,
+        | PontePaint::Video { visible, .. }
+        | PontePaint::Shader { visible, .. } => *visible,
         PontePaint::Other { .. } => false,
     }
 }
@@ -109,6 +139,18 @@ pub struct RenderStats {
     pub dropped_vectors: usize,
     /// Videos shown as a stand-in instead of their first frame.
     pub video_stand_ins: usize,
+    /// Fills, strokes and effects of kinds that Ponte does not draw yet, by kind.
+    pub not_drawn: BTreeMap<&'static str, usize>,
+    /// Why a shader fill is missing, for the first one. It also counts as a paint failure.
+    pub shader_problem: Option<String>,
+}
+
+impl RenderStats {
+    /// [`Self::not_drawn`] as text, such as "2 x noise fill, 1 x glass effect".
+    pub fn not_drawn_list(&self) -> String {
+        let kinds: Vec<String> = self.not_drawn.iter().map(|(kind, n)| format!("{n} x {kind}")).collect();
+        kinds.join(", ")
+    }
 }
 
 pub(crate) struct DrawCtx<'a> {
@@ -133,6 +175,7 @@ pub(crate) struct DrawCtx<'a> {
     paint_failures: usize,
     glyph_failures: usize,
     dropped_vectors: usize,
+    not_drawn: BTreeMap<&'static str, usize>,
 }
 
 impl<'a> DrawCtx<'a> {
@@ -162,6 +205,16 @@ impl<'a> DrawCtx<'a> {
             paint_failures: 0,
             glyph_failures: 0,
             dropped_vectors: 0,
+            not_drawn: BTreeMap::new(),
+        }
+    }
+
+    /// Note what the picture of `node` lacks because Ponte cannot draw that kind yet.
+    fn note_not_drawn(&mut self, node: &DesignNode, eff: &EffectiveProps<'_>) {
+        let strokes = eff.strokes.iter().filter(|_| node.stroke_weight > 0.0);
+        let paints = eff.fills.iter().chain(strokes).filter_map(unsupported_paint);
+        for kind in paints.chain(node.effects.iter().filter_map(unsupported_effect)) {
+            *self.not_drawn.entry(kind).or_default() += 1;
         }
     }
 
@@ -505,6 +558,7 @@ fn draw_node_recursive(
     }
 
     ctx.nodes_drawn += 1;
+    ctx.note_not_drawn(node, &eff);
 
     let is_container = matches!(
         node.node_type.as_str(),
@@ -556,6 +610,7 @@ fn draw_node_recursive(
                 ctx.archive.as_deref_mut(),
                 false,
                 0.0,
+                canvas,
             ) {
                 for p in &cached_fill_paths {
                     if charge(ctx, p) {
@@ -694,6 +749,7 @@ fn draw_strokes(
                 ctx.archive.as_deref_mut(),
                 false,
                 0.0,
+                canvas,
             ) {
                 for p in &decoded_paths {
                     if charge(ctx, p) {
@@ -716,6 +772,7 @@ fn draw_strokes(
             ctx.archive.as_deref_mut(),
             true,
             weight,
+            canvas,
         ) {
             for p in fill_paths {
                 if charge(ctx, p) {
@@ -752,6 +809,10 @@ fn draw_children_with_masks(
                         masks.push(ActiveMask::Layer { child, path: child_path, layer_pixels });
                         continue;
                     }
+                }
+                // An outline has no fills to lack.
+                if child.mask_type != MaskType::Outline {
+                    ctx.note_not_drawn(child, &eff);
                 }
                 let paths = if child.node_type == "TEXT" {
                     text_outlines(
@@ -984,6 +1045,8 @@ fn draw_node(
         glyph_failures: ctx.glyph_failures,
         dropped_vectors: ctx.dropped_vectors,
         video_stand_ins: ctx.image_cache.stand_ins(),
+        not_drawn: std::mem::take(&mut ctx.not_drawn),
+        shader_problem: ctx.image_cache.shader_problem().map(Into::into),
     };
     Ok((surface.image_snapshot(), stats))
 }
@@ -1088,6 +1151,8 @@ pub fn render_live_viewport_rgba(
             glyph_failures: ctx.glyph_failures,
             dropped_vectors: ctx.dropped_vectors,
             video_stand_ins: ctx.image_cache.stand_ins(),
+            not_drawn: std::mem::take(&mut ctx.not_drawn),
+            shader_problem: ctx.image_cache.shader_problem().map(Into::into),
         },
     ))
 }
@@ -2383,6 +2448,35 @@ mod tests {
     fn rgb(pixels: &[u8], x: usize, y: usize) -> [u8; 3] {
         let at = (y * 40 + x) * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2]]
+    }
+
+    #[test]
+    fn what_cannot_be_drawn_yet_is_reported() {
+        let paint = |kind: &str, visible| PontePaint::Other { paint_type: kind.into(), visible };
+        let effect = |kind: &str, visible| Effect::Other { effect_type: kind.into(), visible };
+        let mut one = shape(1, 0, "RECTANGLE", 0.0, 40.0);
+        one.fills = vec![solid(1.0, 0.0, 0.0, 1.0), paint("CUSTOM", true), paint("NOISE", false)];
+        // A border without a width is not to be seen anyway.
+        (one.strokes, one.stroke_weight) = (vec![paint("PATTERN", true)], 0.0);
+        one.effects = vec![effect("GLASS", true), effect("CUSTOM", false)];
+        let mut two = shape(2, 0, "TEXT", 0.0, 40.0);
+        two.fills = vec![paint("CUSTOM", true)];
+        two.effects = vec![effect("\u{1b}[31m", true)];
+        let mut hidden = shape(3, 0, "RECTANGLE", 0.0, 40.0);
+        (hidden.visible, hidden.fills) = (false, vec![paint("CUSTOM", true)]);
+
+        let mask = |id: u32, mask_type| {
+            let mut mask = shape(id, 0, "RECTANGLE", 0.0, 40.0);
+            (mask.is_mask, mask.mask_type, mask.fills) = (true, mask_type, vec![paint("NOISE", true)]);
+            mask
+        };
+        let (_, stats) = view(vec![mask(1, MaskType::Alpha), mask(2, MaskType::Outline)], Vec::new());
+        assert_eq!(stats.not_drawn_list(), "1 x noise fill");
+
+        let (pixels, stats) = view(vec![one, two, hidden], Vec::new());
+        assert_eq!(rgb(&pixels, 20, 20), [255, 0, 0]);
+        assert_eq!(stats.not_drawn_list(), "2 x Figma shader fill, 1 x glass effect, 1 x unknown effect");
+        assert_eq!(stats.paint_failures, 0);
     }
 
     #[test]

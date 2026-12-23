@@ -42,12 +42,16 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \
+            mesa-vulkan-drivers \
             ffmpeg
       - name: Install ffmpeg on macOS
         if: runner.os == 'macOS'
         run: brew install ffmpeg
       # Tests that need ffmpeg fail rather than being skipped.
       - run: echo PONTE_TEST_FFMPEG=1 >> "$GITHUB_ENV"
+      # Mesa draws shaders without a GPU.
+      - if: runner.os == 'Linux'
+        run: echo PONTE_TEST_GPU=1 >> "$GITHUB_ENV"
       - name: Install the Rust toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

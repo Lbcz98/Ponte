@@ -1,5 +1,5 @@
 use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{why_shape_is_fixed, MAX_LENGTH,
+use ponte_core::{why_shape_is_fixed, MAX_LENGTH, MAX_SHADER_BYTES,
     Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
     TokenMatchVerdict,
 };
@@ -58,7 +58,7 @@ fn finite_transform(paint: &Paint) -> bool {
         | Paint::GradientAngular { transform, .. }
         | Paint::Image { transform, .. }
         | Paint::Video { transform, .. } => transform,
-        Paint::Solid { .. } | Paint::Other { .. } => return true,
+        Paint::Solid { .. } | Paint::Shader { .. } | Paint::Other { .. } => return true,
     };
     transform.is_none_or(|m| [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12].iter().all(|v| v.is_finite()))
 }
@@ -308,6 +308,12 @@ impl<'a> Check<'a, '_> {
                 }
                 Paint::Image { opacity, .. } | Paint::Video { opacity, .. } => {
                     invalid |= !(0.0..=1.0).contains(opacity);
+                }
+                Paint::Shader { source, opacity, .. } => {
+                    invalid |= !(0.0..=1.0).contains(opacity);
+                    if source.len() > MAX_SHADER_BYTES {
+                        self.error(Rule::InvalidValue, "The shader is too long.");
+                    }
                 }
                 Paint::Other { .. } => {}
             }

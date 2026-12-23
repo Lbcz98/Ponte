@@ -7,6 +7,7 @@ use ponte_core::{PonteError, Result};
 use ponte_fig::FigArchive;
 use skia_safe::{Data, Image};
 
+use crate::shader::Shaders;
 use crate::video::{find_ffmpeg, first_frame, Limits, Worker};
 
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -51,6 +52,7 @@ pub struct ImageCache {
     missing: HashSet<String>,
     /// When the current render has no time left for videos that it waits for.
     budget: Option<Instant>,
+    shaders: Shaders,
 }
 
 impl Default for ImageCache {
@@ -85,16 +87,17 @@ impl ImageCache {
             stand_ins: 0,
             missing: HashSet::new(),
             budget: None,
+            shaders: Shaders::default(),
         }
     }
 
-    /// Do not wait for the frames of videos: draw a stand-in until [`ImageCache::new_frames`].
+    /// Do not wait for shaders and the frames of videos: draw a stand-in until [`ImageCache::new_frames`].
     pub fn read_videos_in_background(mut self) -> Self {
         self.read_in_background = true;
         self
     }
 
-    /// Wait for videos, or draw a stand-in until they are there. An export waits.
+    /// Wait for shaders and videos, or draw a stand-in until they are there. An export waits.
     pub fn set_videos_in_background(&mut self, background: bool) {
         self.read_in_background = background;
     }
@@ -114,6 +117,26 @@ impl ImageCache {
         self.worker.as_ref().is_some_and(Worker::is_busy)
     }
 
+    /// Whether shaders are still being drawn in the background.
+    pub fn is_drawing_shaders(&self) -> bool {
+        self.shaders.is_drawing()
+    }
+
+    /// Why the last render lacks a shader fill, if it does.
+    pub fn shader_problem(&self) -> Option<&str> {
+        self.shaders.problem.as_deref()
+    }
+
+    /// Why the shader fill `source` is not shown, if it is not.
+    pub fn problem_of_shader(&self, source: &str) -> Option<&str> {
+        self.shaders.problem_of(source)
+    }
+
+    /// See [`Shaders::picture`].
+    pub(crate) fn shader(&mut self, source: &str, size: (f32, f32), scale: f32) -> Option<Image> {
+        self.shaders.picture(source, size, scale, self.read_in_background)
+    }
+
     /// Whether a video on screen is a stand-in because the others leave no memory for it.
     pub fn out_of_room(&self) -> bool {
         self.out_of_room
@@ -126,10 +149,12 @@ impl ImageCache {
         self.stand_ins = 0;
         self.missing.clear();
         self.budget = Some(Instant::now() + RENDER_BUDGET);
+        self.shaders.begin_pass();
     }
 
     /// Now that everything on screen is known, read the frames that there is room for again.
     pub(crate) fn end_pass(&mut self) {
+        self.shaders.end_pass();
         // Videos that are no longer on screen do not hold up those that are.
         if self.read_in_background
             && let Some(worker) = &mut self.worker
@@ -152,11 +177,11 @@ impl ImageCache {
         shown.map(|e| e.bytes).fold(bytes, usize::saturating_add) <= self.max_bytes
     }
 
-    /// Take in the frames that were read in the background. Returns whether there were any, and
+    /// Take in the frames and shaders that were made in the background. Returns whether there were any, and
     /// the design should be drawn again.
     pub fn new_frames(&mut self) -> bool {
         let done = self.worker.as_mut().map(Worker::finished).unwrap_or_default();
-        let mut any = false;
+        let mut any = self.shaders.new_pictures();
         for (hash, frame) in done {
             let Some((image, len)) = self.decode_frame(&hash, frame) else {
                 continue;
