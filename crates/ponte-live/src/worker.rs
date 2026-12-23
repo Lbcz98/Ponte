@@ -11,7 +11,7 @@ use ponte_core::Result;
 use ponte_verify::{Browser, LaunchOptions, Stopper};
 
 use crate::storybook::{
-    failed, Details, Loading, LoadingDetails, Location, Picture, Shot, Story, Storybook, Watch,
+    failed, BrokenStory, Details, List, Loading, LoadingDetails, Location, Picture, Shot, Story, Storybook, Watch,
 };
 
 /// Stories that load at the same time.
@@ -23,6 +23,8 @@ const SLOW: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How often to look whether the code changed. A change is reported once it was seen twice.
 const LOOK: Duration = Duration::from_millis(200);
+/// How often to ask for the list of stories while it has a mistake.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 enum Request {
     Details(Vec<String>),
@@ -32,6 +34,8 @@ enum Request {
 pub(crate) enum Event {
     /// The stories, at first and whenever the code changed. What was known before is out of date.
     Stories(Vec<Story>),
+    /// Storybook shows nothing until these are put right. Then [`Event::Stories`] follows.
+    Mistake(Vec<BrokenStory>),
     /// What is known of the stories that were asked for. More may follow, if some are slow.
     Details(Details),
     Picture(Shot, std::result::Result<Picture, String>),
@@ -133,8 +137,10 @@ fn work(
     let mut shots: VecDeque<Shot> = VecDeque::new();
     let mut loading: Vec<(Shot, Loading)> = Vec::new();
     let mut next_look = Instant::now() + LOOK;
+    // Whether Storybook shows nothing because of a mistake, and when to look at its list again.
+    let mut ask_again: Option<Instant> = None;
     loop {
-        let wait = if can_start(&loading) && !shots.is_empty() {
+        let wait = if ask_again.is_none() && can_start(&loading) && !shots.is_empty() {
             Duration::ZERO
         } else if loading.is_empty() && details.is_done() {
             next_look.saturating_duration_since(Instant::now())
@@ -161,19 +167,31 @@ fn work(
         }
 
         if Instant::now() >= next_look {
-            if code_changed(&storybook, &mut browser, &mut watch)? {
+            // Not every change is reported, so a mistake may be gone without a word.
+            let is_due = ask_again.is_some_and(|at| Instant::now() >= at);
+            if code_changed(&storybook, &mut browser, &mut watch)? || is_due {
                 details.stop(&mut browser);
                 (found, give_at) = (Details::default(), None);
                 shots.clear();
                 for (_, story) in loading.drain(..) {
                     let _ = story.close(&mut browser);
                 }
-                // While its list has a mistake, Storybook does not give any. The stories then
-                // say themselves what is wrong.
-                let _ = storybook.read_stories(&mut browser);
-                tell(Event::Stories(storybook.stories.clone()));
+                // Without an answer, the stories say themselves what is wrong.
+                match storybook.read_stories(&mut browser) {
+                    Ok(List::Mistake(stories)) => {
+                        ask_again = Some(Instant::now() + ASK_AGAIN);
+                        tell(Event::Mistake(stories));
+                    }
+                    Ok(List::New) | Err(_) => {
+                        ask_again = None;
+                        tell(Event::Stories(storybook.stories.clone()));
+                    }
+                }
             }
             next_look = Instant::now() + LOOK;
+        }
+        if ask_again.is_some() {
+            continue;
         }
         details.look(&storybook, &mut browser, &mut found);
         check(&browser)?;

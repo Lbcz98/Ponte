@@ -99,6 +99,14 @@ pub struct Shot {
     pub options: PictureOptions,
 }
 
+/// What Storybook answers when it is asked for its stories.
+pub(crate) enum List {
+    New,
+    /// While one file of stories has a mistake, Storybook shows none at all, also not those of other
+    /// files. Has the stories of the file.
+    Mistake(Vec<BrokenStory>),
+}
+
 /// Stories with their props, and those that do not load.
 pub type Details = (Vec<StoryDetails>, Vec<BrokenStory>);
 
@@ -275,13 +283,32 @@ impl Storybook {
         Ok(storybook)
     }
 
-    /// Reads the list of stories again. It stays as it was if that fails.
-    pub(crate) fn read_stories(&mut self, browser: &mut Browser) -> Result<()> {
+    /// Reads the list of stories again. It stays as it was if there is no new one.
+    pub(crate) fn read_stories(&mut self, browser: &mut Browser) -> Result<List> {
         let tab = browser.open_tab([800, 600], 1.0)?;
-        let index = read_index(browser, &tab, &self.url);
+        let answer = ask_index(browser, &tab, &self.url);
         browser.close_tab(tab)?;
-        self.stories = stories(&index?)?;
-        Ok(())
+        match answer? {
+            (500, text) => Ok(List::Mistake(self.stories_named_in(&text))),
+            (_, text) => {
+                self.stories = stories(&text)?;
+                Ok(List::New)
+            }
+        }
+    }
+
+    /// The stories whose file an error names, with what it says about the file.
+    fn stories_named_in(&self, error: &str) -> Vec<BrokenStory> {
+        let names = |line: &str, file: &str| {
+            line.find(file).is_some_and(|i| !line[i + file.len()..].starts_with(|c: char| c.is_alphanumeric()))
+        };
+        let broken = |story: &Story| {
+            let mut lines = error.lines().skip_while(|line| !names(line, &story.file));
+            let first = lines.next()?.trim_start_matches(['-', ' ']);
+            let reason = first_line(&format!("{first} {}", lines.next().unwrap_or("").trim()));
+            Some(BrokenStory { id: story.id.clone(), reason })
+        };
+        self.stories.iter().filter(|s| !s.file.is_empty()).filter_map(broken).collect()
     }
 
     pub(crate) fn watch(&self, browser: &mut Browser) -> Result<Watch> {
@@ -671,6 +698,14 @@ pub fn by_component<'a>(
 }
 
 fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
+    match ask_index(browser, tab, url)? {
+        (500, text) => Err(failed(format!("Storybook cannot list its stories: {}", first_line(&text)))),
+        (_, text) => Ok(text),
+    }
+}
+
+/// The list of stories with status 200, or with 500 what is wrong with it.
+fn ask_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<(u64, String)> {
     let address = format!("{url}/index.json");
     browser.go_to(tab, &address).map_err(|_| {
         failed(format!("no Storybook answers at {url}. Is it running on this machine?"))
@@ -678,11 +713,8 @@ fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
     let script = "fetch(location.href).then(async r => [r.status, await r.text()])";
     let answer = browser.evaluate(tab, script)?.unwrap_or_default();
     match (answer[0].as_u64(), answer[1].as_str()) {
-        (Some(200), Some(text)) if text.trim_start().starts_with('{') => Ok(text.to_string()),
-        (Some(500), Some(text)) => Err(failed(format!(
-            "Storybook cannot list its stories: {}",
-            first_line(text)
-        ))),
+        (Some(200), Some(text)) if text.trim_start().starts_with('{') => Ok((200, text.to_string())),
+        (Some(500), Some(text)) => Ok((500, text.to_string())),
         _ => Err(failed(format!(
             "{address} is not a list of stories. Ponte needs Storybook 7 or later"
         ))),
