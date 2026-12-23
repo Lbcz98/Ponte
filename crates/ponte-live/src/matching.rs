@@ -302,13 +302,22 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
     let mut state = None;
     for (property, value) in &wanted.variants {
         let (wanted_key, wanted_stem) = (key(property), stem(property));
+        let mut shows_or_hides_text = false;
         let by_name = story.props.iter().find_map(|(name, prop)| {
             let same = same_group(&SAME_NAME, &key(name), &wanted_key) || stem(name) == wanted_stem;
-            let value = same.then(|| typed(prop, own(name), value))??;
-            Some((name.clone(), value))
+            let typed = same.then(|| typed(prop, own(name), value))??;
+            // `Label=True` says that there is a label. What it says is in a text layer.
+            if typed.is_string() && prop.options.is_empty() && switch(value).is_some() {
+                shows_or_hides_text = true;
+                return None;
+            }
+            Some((name.clone(), typed))
         });
         if let Some((name, value)) = by_name {
             args.entry(name).or_insert(value);
+            continue;
+        }
+        if shows_or_hides_text {
             continue;
         }
         let word = stem(value);
@@ -463,6 +472,28 @@ mod tests {
         let quiet = pick(&[("Property 1", "Quiet"), ("Shape", "Round")]);
         assert_eq!(args(&quiet), json!({ "tone": "quiet" }));
         assert_eq!(quiet.unmatched, BTreeMap::from([("Shape".into(), "Round".into())]));
+    }
+
+    #[test]
+    fn a_switch_of_the_design_does_not_become_a_text() {
+        let pick = |variant: (&str, &str), props: Value| {
+            let story = json!({ "id": "a", "args": { "label": "Go" }, "props": props, "own_render": false, "uses_args": true });
+            choose(&wanted(&[variant]), [&serde_json::from_value(story).unwrap()]).unwrap()
+        };
+        let label = json!({ "label": { "kind": "string" } });
+        for value in ["True", "false", "On", "No"] {
+            // The text of the design is an A.
+            let choice = pick(("Label", value), label.clone());
+            assert_eq!((args(&choice), choice.unmatched.len()), (json!({ "label": "A" }), 0), "{value}");
+        }
+        assert_eq!(args(&pick(("Label", "Buy"), label)), json!({ "label": "Buy" }));
+        // The prop for the switch comes after the one for the text.
+        let both = json!({ "label": { "kind": "string" }, "showLabel": { "kind": "boolean" } });
+        assert_eq!(args(&pick(("Label", "False"), both)), json!({ "label": "A", "showLabel": false }));
+        let choice = json!({ "label": { "kind": "enum", "options": ["on", "off"] } });
+        assert_eq!(args(&pick(("Label", "On"), choice)), json!({ "label": "on" }));
+        // Without a counterpart it is still missing.
+        assert_eq!(pick(("Badge", "True"), json!({})).unmatched.len(), 1);
     }
 
     #[test]
