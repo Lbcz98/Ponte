@@ -236,14 +236,15 @@ impl TailwindConfigs {
             self.css_configs.push((path.to_string(), neighbour(folder, named).unwrap_or_default()));
         }
         for import in src.split("@import").skip(1).map(|rest| rest.split(';').next().unwrap_or("")) {
-            let Some(name) = import.split(['"', '\'']).nth(1) else {
+            // `"a.css"`, `url("a.css")` or `url(a.css)`
+            let name = import.split(['"', '\'']).nth(1).or_else(|| import.split_once("url(")?.1.split(')').next()).unwrap_or("").trim();
+            if name.is_empty() || name.contains("://") || name.starts_with("//") {
                 continue;
-            };
+            }
             if name.starts_with("tailwindcss") && import.contains("prefix(") {
                 self.css_configs.push((path.to_string(), String::new()));
             }
-            let name = if name.starts_with('.') { neighbour(folder, name).map(|path| format!("./{path}")) } else { Some(name.into()) };
-            self.css_imports.push((path.to_string(), name.unwrap_or_default()));
+            self.css_imports.push((path.to_string(), name.trim_start_matches('~').to_string()));
         }
     }
 
@@ -860,7 +861,8 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     let mut configs = TailwindConfigs::default();
     // Folder of a `package.json` that asks for Tailwind, and the version.
     let mut versions: Vec<(String, Option<u32>)> = Vec::new();
-    let mut names = BTreeSet::new();
+    // Packages of this repository, and those that it asks for.
+    let (mut own_packages, mut others) = (BTreeSet::new(), BTreeSet::new());
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -907,12 +909,28 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
                 let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).unwrap_or(Path::new(""));
                 versions.push((folder.to_string_lossy().replace('\\', "/"), version));
             }
-            names.extend(package["name"].as_str().map(String::from));
+            own_packages.extend(package["name"].as_str().map(String::from));
+            for kind in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                for (name, version) in package[kind].as_object().into_iter().flatten() {
+                    let is_here = ["file:", "link:", "portal:", "workspace:"].iter().any(|start| version.as_str().is_some_and(|v| v.starts_with(start)));
+                    let to = if is_here { &mut own_packages } else { &mut others };
+                    to.insert(name.clone());
+                }
+            }
         }
     }
-    // One from elsewhere says nothing about the Tailwind of this repository.
-    let is_here = |import: &str| names.iter().any(|name| import.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
-    configs.css_imports.retain(|(_, import)| import.is_empty() || import.starts_with("./") || import.starts_with("tailwindcss") || is_here(import));
+    configs.css_imports.retain_mut(|(css, import)| {
+        let folder = css.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let is_next_to_it = !import.starts_with(['.', '/', '@']) && root.join(folder).join(&*import).is_file();
+        if import.starts_with('.') || is_next_to_it {
+            *import = neighbour(folder, &format!("./{import}")).map(|path| format!("./{path}")).unwrap_or_default();
+            return true;
+        }
+        // A package from elsewhere says nothing about the Tailwind of this repository. Another name can
+        // stand for a folder in it.
+        let end = import.match_indices('/').nth(usize::from(import.starts_with('@'))).map_or(import.len(), |(at, _)| at);
+        import.starts_with("tailwindcss") || own_packages.contains(&import[..end]) || !others.contains(&import[..end])
+    });
     configs.version = versions.iter().filter_map(|(_, version)| *version).min();
     for config in &mut configs.all {
         // The package that the configuration is in, or the only version there is.

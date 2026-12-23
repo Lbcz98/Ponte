@@ -952,23 +952,31 @@ fn the_theme_of_tailwind_4_is_the_one_in_css() {
     }
     // Another package gives the classes other names, or names a configuration that is not found.
     let import = "@import \"tailwindcss\";";
+    let more = "\"tw-animate-css\":\"1.0.0\",\"@from/npm\":\"^2\",\"@demo/ui\":\"*\",\"other-name\":\"file:../ui\",\"tailwindcss\"";
+    let npm = v4.replace("\"tailwindcss\"", more);
     for (i, (version, css, expected)) in [
         (&v3, "", own), (&v4, import, own), (&v4, "@import url('tailwindcss') layer(x); @import './more.css';", own),
-        (&v4, "@import \"tailwindcss\"; @import \"tw-animate-css\"; @import url(\"https://example.com/font.css\");", own),
+        (&npm, "@import \"tailwindcss\"; @import \"tw-animate-css\"; @import \"~@from/npm/a.css\"; @import \"more.css\";", own),
+        (&v4, "@import \"tailwindcss\"; @import url(\"https://example.com/font.css\"); @import url(//example.com/font.css);", own),
+        (&v4, "@import \"tailwindcss\"; @import url(./more.css); @import url( 'more.css' );", own),
         // It may load that stylesheet.
         (&v4, "", UNCLEAR), (&v4, "@import './more.css';", UNCLEAR), (&v4, "@import 'tailwindcss'; @import '../../ui/a.css';", UNCLEAR),
         (&v4, "@import 'tailwindcss'; @import '@demo/ui/a.css';", UNCLEAR), (&v3, "@import '@demo/ui/a.css';", UNCLEAR),
         (&v4, "@import 'tailwindcss' prefix(tw);", UNCLEAR), (&v4, "@import 'tailwindcss'; @config './lost.js';", UNCLEAR),
+        // A name that is no package can stand for a folder.
+        (&v4, "@import 'tailwindcss'; @import '@ui/a.css';", UNCLEAR), (&v4, "@import 'tailwindcss'; @import '~@ui/a.css';", UNCLEAR),
+        (&v4, "@import 'tailwindcss'; @import url(../../ui/a.css);", UNCLEAR), (&npm, "@import 'tailwindcss'; @import 'ui/a.css';", UNCLEAR),
+        (&npm, "@import 'tailwindcss'; @import '@demo/ui/a.css';", UNCLEAR), (&npm, "@import 'tailwindcss'; @import 'other-name/a.css';", UNCLEAR),
         (&v3, "@config './lost.js';", UNCLEAR), (&latest, import, UNCLEAR),
     ].into_iter().enumerate() {
         let ui = v4.replace("\"demo\"", "\"@demo/ui\"");
         for (j, other) in ["@import \"tailwindcss\" prefix(ui);", "@import \"tailwindcss\"; @config \"./lost.js\";"].into_iter().enumerate() {
             let files = [
                 ("package.json", "{\"name\":\"mono\"}"), ("ui/package.json", &*ui), ("ui/a.css", other), ("web/package.json", version),
-                ("web/src/page.css", css), ("web/src/Page.jsx", &plain), ("docs/package.json", &v4), ("docs/tailwind.config.js", config),
+                ("web/src/page.css", css), ("web/src/more.css", "p { margin: 0 }"), ("web/src/Page.jsx", &plain), ("docs/package.json", &v4), ("docs/tailwind.config.js", config),
             ];
             // Also with a configuration that is not for this package.
-            for (name, files) in [("none", &files[..6]), ("docs", &files[..])] {
+            for (name, files) in [("none", &files[..7]), ("docs", &files[..])] {
                 let source = read(&format!("packages-{i}-{j}-{name}"), files, Vec::new());
                 let found = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0.join("; ");
                 // Tailwind 3 makes no classes without a configuration, so it is not known which one it has.
