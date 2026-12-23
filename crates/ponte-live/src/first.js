@@ -47,6 +47,9 @@
     return ready ? "" : null;
   };
 
+  // Whether the problem is an error in the story.
+  const hasFailed = () => document.body.classList.contains("sb-show-errordisplay");
+
   const details = async (ids) => {
     const preview = window.__STORYBOOK_PREVIEW__;
     const store = [preview, preview?.storyStoreValue, preview?.storyStore].find((s) => s?.loadStory);
@@ -111,6 +114,26 @@
   // How far a box is from the shape of another one. 0 is the same shape.
   const bend = (box, width, height) => Math.abs(Math.log((box[2] * height) / (box[3] * width)));
 
+  // Pictures that the styles of the page show. The page tells nothing about those itself.
+  const backgrounds = () => {
+    const names = ["background-image", "border-image-source", "list-style-image", "mask-image"];
+    const urls = new Set();
+    for (const element of document.body.querySelectorAll("*")) {
+      for (const part of [null, "::before", "::after"]) {
+        const style = getComputedStyle(element, part);
+        for (const name of names) {
+          // One that starts with # is a part of the page.
+          for (const [, url] of style.getPropertyValue(name).matchAll(/url\("([^"#](?:[^"\\]|\\.)*)"\)/g)) urls.add(url);
+        }
+      }
+    }
+    return [...urls].map((url) => {
+      const image = new Image();
+      image.src = url.replace(/\\(.)/g, "$1");
+      return image;
+    });
+  };
+
   // `width` is the one that the component gets. With a `height` too, a component that has the
   // shape of the two by itself keeps its own size: a round button would turn into an oval.
   const settle = async (width, height) => {
@@ -126,7 +149,10 @@
     };
     if (width) resize(`${width}px`);
     await frame();
-    const loaded = [document.fonts.ready, ...[...document.images].map((i) => i.decode().catch(() => {}))];
+    // One that waits until it is scrolled to would never load.
+    for (const image of document.images) image.loading = "eager";
+    const images = [...document.images, ...backgrounds()];
+    const loaded = [document.fonts.ready, ...images.map((i) => i.decode().catch(() => {}))];
     await Promise.race([Promise.all(loaded), wait(10000)]);
     await frame();
     frozen = true;
@@ -158,5 +184,5 @@
     return around();
   };
 
-  window.__ponte = { problem, details, setProps, settle, version };
+  window.__ponte = { problem, hasFailed, details, setProps, settle, version };
 })();

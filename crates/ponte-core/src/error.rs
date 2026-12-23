@@ -48,6 +48,10 @@ pub enum PonteError {
     #[error("Browser error: {0}")]
     Browser(String),
 
+    /// A story reports an error of its own. The browser and the Storybook work.
+    #[error("Story error: {0}")]
+    Story(String),
+
     #[error("Checkpoint error: {0}")]
     Git(String),
 
@@ -76,6 +80,7 @@ impl PonteError {
             Self::LimitExceeded(_) => "PONTE_LIMIT_EXCEEDED",
             Self::Document(_) => "PONTE_DOCUMENT",
             Self::Browser(_) => "PONTE_BROWSER",
+            Self::Story(_) => "PONTE_STORY",
             Self::Git(_) => "PONTE_GIT",
             Self::Render(_) => "PONTE_RENDER",
             Self::Internal(_) => "PONTE_INTERNAL",

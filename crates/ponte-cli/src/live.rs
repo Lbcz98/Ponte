@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use ponte_code::DesignSystemWorkspace;
@@ -35,7 +36,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn open(&self) -> Result<(Browser, Storybook)> {
+    pub fn open(&self) -> Result<(Browser, Storybook)> {
         let location: Location = self.from.parse()?;
         let mut browser = Browser::launch(&LaunchOptions {
             executable: self.browser.clone(),
@@ -264,6 +265,109 @@ pub fn run(command: LiveCommands) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// A story before and after a change of its code.
+pub struct Check {
+    browser: Browser,
+    storybook: Storybook,
+    story: String,
+    options: PictureOptions,
+    before: LivePicture,
+    /// Whether it looks the same every time.
+    is_steady: bool,
+}
+
+/// What a check found.
+pub enum Seen {
+    Changed(LivePicture),
+    /// The change is not in this story, or not yet.
+    Same,
+    /// The story works, but it looks different every time anyway.
+    Unsteady,
+}
+
+/// How often to look at a story that has not come to rest yet.
+const MAX_LOOKS: usize = 4;
+const PAUSE: Duration = Duration::from_millis(500);
+
+impl Check {
+    pub fn start(source: &Source, story: &str, doc: &FigDocument, node: &DesignNode) -> Result<Self> {
+        let (mut browser, storybook) = source.open()?;
+        let options = PictureOptions { scale: SHARP, ..design_options(doc, node) };
+        let mut before = Self::picture(&storybook, &mut browser, story, &options)?;
+        let mut is_steady = false;
+        for _ in 1..MAX_LOOKS {
+            let again = Self::picture(&storybook, &mut browser, story, &options)?;
+            is_steady = again.is_same(&before);
+            before = again;
+            if is_steady {
+                break;
+            }
+        }
+        Ok(Self { browser, storybook, story: story.into(), options, before, is_steady })
+    }
+
+    fn picture(storybook: &Storybook, browser: &mut Browser, story: &str, options: &PictureOptions) -> Result<LivePicture> {
+        let picture = storybook.picture(browser, story, &Map::new(), options)?;
+        let decoded = DecodedPicture::new(&picture.png, picture.component, options.scale);
+        decoded.map(LivePicture::from).ok_or_else(|| PonteError::Browser(format!("{story}: the picture is empty")))
+    }
+
+    /// Waits until the story looks different, for as long as a Storybook may take to build the
+    /// changed code. A finished build of a Storybook stays the same. Fails with
+    /// [`PonteError::Story`] only if the story itself reports an error, and with another one if it
+    /// is not known whether it still works.
+    pub fn after(&mut self, wait: Duration) -> Result<Seen> {
+        let since = Instant::now();
+        // A picture may show a state in between, so only one that stays counts.
+        let mut last: Option<LivePicture> = None;
+        let mut has_failed = false;
+        loop {
+            let picture = Self::picture(&self.storybook, &mut self.browser, &self.story, &self.options);
+            let is_late = since.elapsed() > wait;
+            match picture {
+                Ok(_) if !self.is_steady && is_late => return Ok(Seen::Unsteady),
+                Ok(picture) if self.is_steady && !picture.is_same(&self.before) => {
+                    if last.is_some_and(|last| last.is_same(&picture)) {
+                        return Ok(Seen::Changed(picture));
+                    }
+                    if since.elapsed() > wait + 2 * PAUSE {
+                        return Ok(Seen::Unsteady);
+                    }
+                    last = Some(picture);
+                }
+                // It may fail while the code is being built, and when the Storybook ends: a page that
+                // cannot load its code reports that, too.
+                Err(why @ PonteError::Story(_)) if is_late && has_failed => {
+                    self.storybook.check_answer(&mut self.browser)?;
+                    return Err(why);
+                }
+                Err(PonteError::Story(_)) => (last, has_failed) = (None, true),
+                Err(why) if is_late => return Err(why),
+                Ok(_) if is_late => return Ok(Seen::Same),
+                _ => (last, has_failed) = (None, false),
+            }
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    /// The story before and after, each next to the design.
+    pub fn sheet(&self, doc: &FigDocument, archive: &mut FigArchive, node: &DesignNode, after: &LivePicture) -> Result<Vec<u8>> {
+        let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+        let (clear, margin) = (Color::new(0.0, 0.0, 0.0, 0.0), self.options.margin);
+        let (png, _) = render_node_with_margin(doc, Some(archive), &mut images, &mut glyphs, node.guid, SHARP, margin, clear)?;
+        let design = LivePicture::of_layer(&png, (node.width, node.height), margin);
+        let cell = |title: &str, live| SheetCell {
+            title: title.into(),
+            notes: Vec::new(),
+            difference: design.as_ref().map(|d| d.difference(live)),
+            design: design.as_ref(),
+            live: Some(live),
+            missing: String::new(),
+        };
+        Sheet::draw(&[cell("Before", &self.before), cell("After", after)], 1600.0, SHARP)?.png()
     }
 }
 

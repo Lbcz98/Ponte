@@ -11,11 +11,11 @@ use skia_safe::{
 };
 
 pub struct LivePicture {
-    image: Image,
+    pub(crate) image: Image,
     /// Where the image goes, seen from the top left corner of the component.
     place: SkRect,
     /// The component's size.
-    size: (f32, f32),
+    pub(crate) size: (f32, f32),
     painted: OnceCell<SkRect>,
 }
 
