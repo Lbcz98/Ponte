@@ -419,9 +419,8 @@ impl Document {
         if !outdated.contains(guid) {
             return Some(Followed { inst: inst.clone(), outlines: Vec::new() });
         }
-        let old = Design { fig: &self.fig, originals: Some(&self.base) };
         let filled = filled_axes(&self.fig, inst);
-        let designs = [old, Design::now(&self.fig)];
+        let designs = [Design::before(&self.fig, &self.base), Design::now(&self.fig, &self.base)];
         Some(instance::follow_component(designs, inst, filled, &mut self.copy_layouts, self.measurer.as_mut()))
     }
 
@@ -513,7 +512,8 @@ impl Document {
         if (0..2).all(|a| hug[a] || (own[a] - size[a]).abs() <= EPSILON) {
             return Some(own);
         }
-        instance::fit(&self.fig, base, size, hug, self.measurer.as_mut()).map(|f| f.size)
+        let design = Design::now(&self.fig, &self.base);
+        instance::fit(design, base, size, hug, self.measurer.as_mut()).map(|f| f.size)
     }
 
     fn swap(&mut self, step: &mut Step, reverse: bool) {
@@ -674,7 +674,13 @@ impl Document {
         let node = &self.fig.nodes[idx];
         if !derive::same_size(&base, node)
             && let Some(fit) =
-                instance::fit(&self.fig, &base, size, [false, false], self.measurer.as_mut())
+                instance::fit(
+                    Design::now(&self.fig, &self.base),
+                    &base,
+                    size,
+                    [false, false],
+                    self.measurer.as_mut(),
+                )
         {
             for layer in fit.layers {
                 let owner = owner(guid, &layer.path);

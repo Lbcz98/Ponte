@@ -29,18 +29,45 @@ type Size = [f32; 2];
 /// A design as it is now, or as it was before its edits.
 #[derive(Clone, Copy)]
 pub(crate) struct Design<'a> {
-    pub fig: &'a FigDocument,
-    /// Edited layers as they were. Without them, this is the design as it is now.
-    pub originals: Option<&'a HashMap<Guid, DesignNode>>,
+    fig: &'a FigDocument,
+    /// Edited layers as they were.
+    originals: &'a HashMap<Guid, DesignNode>,
+    is_now: bool,
 }
 
 impl<'a> Design<'a> {
-    pub fn now(fig: &'a FigDocument) -> Self {
-        Self { fig, originals: None }
+    pub fn now(fig: &'a FigDocument, originals: &'a HashMap<Guid, DesignNode>) -> Self {
+        Self { fig, originals, is_now: true }
+    }
+
+    pub fn before(fig: &'a FigDocument, originals: &'a HashMap<Guid, DesignNode>) -> Self {
+        Self { fig, originals, is_now: false }
     }
 
     fn node(self, guid: &Guid) -> Option<&'a DesignNode> {
-        self.originals.and_then(|o| o.get(guid)).or_else(|| self.fig.get_node(guid))
+        let original = self.originals.get(guid).filter(|_| !self.is_now);
+        original.or_else(|| self.fig.get_node(guid))
+    }
+
+    /// Auto-layout settings of an instance. The file may store them on the copy too, so one that
+    /// agrees with the component before the edits is not the copy's own, and follows them.
+    fn layout(self, inst: &DesignNode) -> Option<AutoLayout> {
+        let component = self.main_component(inst)?;
+        let Some(own) = &inst.auto_layout else {
+            return component.auto_layout.clone();
+        };
+        let mut layout = own.clone();
+        let before = self.originals.get(&component.guid).filter(|_| self.is_now);
+        if let Some((old, new)) = before.and_then(|b| b.auto_layout.as_ref().zip(component.auto_layout.as_ref())) {
+            let follow = |own: &mut f32, old: f32, new: f32| {
+                if *own == old {
+                    *own = new;
+                }
+            };
+            follow(&mut layout.spacing, old.spacing, new.spacing);
+            (0..4).for_each(|i| follow(&mut layout.padding[i], old.padding[i], new.padding[i]));
+        }
+        Some(layout)
     }
 
     /// The component an instance shows, taking a swap on the instance itself into account.
@@ -53,7 +80,9 @@ impl<'a> Design<'a> {
 pub(crate) fn layout_of<'a>(fig: &'a FigDocument, node: &'a DesignNode) -> Option<&'a AutoLayout> {
     match node.auto_layout {
         Some(ref al) => Some(al),
-        None if node.node_type == "INSTANCE" => Design::now(fig).main_component(node)?.auto_layout.as_ref(),
+        None if node.node_type == "INSTANCE" => {
+            fig.get_node(&node.overridden_symbol_id.or(node.symbol_id)?)?.auto_layout.as_ref()
+        }
         None => None,
     }
 }
@@ -490,7 +519,7 @@ fn changes(
     let mut lay_out = |design: Design<'_>, template: &Template| {
         let sized = if follows { design.main_component(inst)? } else { inst };
         let size = [sized.width, sized.height].map(|v| v / scale(inst));
-        Some(template.lay_out(inst, own, size, filled, measurer))
+        Some(template.lay_out(inst, design.layout(inst), own, size, filled, measurer))
     };
     let changes = before.zip(after.clone()).and_then(|(before, edited)| {
         if laid_out.as_ref().is_none_or(|(axes, _)| *axes != filled) {
@@ -576,6 +605,7 @@ impl Template {
     fn lay_out(
         &self,
         inst: &DesignNode,
+        layout: Option<AutoLayout>,
         own: &HashMap<Vec<Guid>, Own>,
         size: Size,
         filled: [bool; 2],
@@ -584,7 +614,7 @@ impl Template {
         let component = &self.layers[0].node;
         let mut root = DesignNode { guid: component.guid, ..layout_part(inst) };
         root.children.clone_from(&component.children);
-        root.auto_layout = root.auto_layout.or_else(|| component.auto_layout.clone());
+        root.auto_layout = layout;
         as_root(&mut root, |al, axis| al.hugs(axis) && !filled[axis]);
         (root.width, root.height) = (component.width, component.height);
         let root_guid = root.guid;
@@ -869,9 +899,7 @@ impl<'a> Expansion<'a> {
             return None;
         }
         self.symbols.push(sym.guid);
-        if inst.auto_layout.is_none() {
-            inst.auto_layout = sym.auto_layout.clone();
-        }
+        inst.auto_layout = self.design.layout(&inst);
         let children = self.children(&sym.children, inst.guid, path, all, component);
         self.symbols.pop();
         inst.children = children?;
@@ -965,13 +993,12 @@ impl<'a> Expansion<'a> {
 /// Reflow the content of `base`, an instance as Figma stored it, for a new `size`. Axes marked in
 /// `hug` follow the content instead.
 pub(crate) fn fit(
-    fig: &FigDocument,
+    design: Design<'_>,
     base: &DesignNode,
     size: [f32; 2],
     hug: [bool; 2],
     measurer: &mut dyn TextMeasurer,
 ) -> Option<Fit> {
-    let design = Design::now(fig);
     let mut expansion = Expansion::new(design);
     let root_guid = expansion.root(layout_part(base), &Scope::copy(design, base), None)?;
     as_root(&mut expansion.layers[0].node, |_, axis| hug[axis]);

@@ -269,6 +269,83 @@ fn hidden_and_shown_layers_make_room_in_a_copy_of_another_size() {
     undoes(&mut doc, 4, &before);
 }
 
+/// Component 1 is a row of 2 and 3, 10 apart. Copy 10 stores the same settings, 11 has a spacing of
+/// its own, and 12 is wider and stores the same settings, but hugs its height.
+fn rows_with_settings() -> Doc {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 100.0, 20.0]).auto_layout = Some(row(10.0, 0.0));
+    d.add(2, Some(1), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(3, Some(1), "RECTANGLE", [30.0, 0.0, 20.0, 20.0]);
+    copy(&mut d, 10, 1, [100.0, 20.0], Vec::new());
+    copy(&mut d, 11, 1, [100.0, 20.0], vec![stored(&[3], [25.0, 0.0, 20.0, 20.0])]);
+    copy(&mut d, 12, 1, [200.0, 20.0], Vec::new());
+    d.at(10).auto_layout = Some(row(10.0, 0.0));
+    d.at(11).auto_layout = Some(row(5.0, 0.0));
+    let mut hugs = row(10.0, 0.0);
+    hugs.counter_sizing = Some("RESIZE_TO_FIT".into());
+    d.at(12).auto_layout = Some(hugs);
+    d
+}
+
+#[test]
+fn a_copy_with_stored_settings_follows_those_that_it_does_not_change() {
+    let mut doc = rows_with_settings().open();
+    let before = state(&doc);
+    doc.edit(&Edit::Spacing { guid: id(1), spacing: 40.0 }).unwrap();
+    assert_rect(drawn(&doc, 10, &[3]), [60.0, 0.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 11, &[3]), [25.0, 0.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 12, &[3]), [60.0, 0.0, 20.0, 20.0]);
+    doc.edit(&Edit::Padding { guid: id(1), padding: [3.0, 0.0, 1.0, 4.0] }).unwrap();
+    assert_rect(drawn(&doc, 10, &[3]), [64.0, 3.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 11, &[3]), [29.0, 3.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 12, &[3]), [64.0, 3.0, 20.0, 20.0]);
+    // Only the one that says so hugs its content.
+    let height = |n| rect(&doc, n)[3];
+    assert_eq!([10, 11, 12].map(height), [20.0, 20.0, 24.0]);
+    // They are laid out in the same way when their own size changes.
+    doc.edit(&resize(10, 150.0, 20.0)).unwrap();
+    doc.edit(&resize(11, 150.0, 20.0)).unwrap();
+    assert_rect(drawn(&doc, 10, &[3]), [64.0, 3.0, 20.0, 20.0]);
+    assert_rect(drawn(&doc, 11, &[3]), [29.0, 3.0, 20.0, 20.0]);
+    undoes(&mut doc, 4, &before);
+}
+
+#[test]
+fn a_copy_with_stored_settings_follows_inside_other_copies() {
+    let mut d = rows_with_settings();
+    d.add(30, None, "SYMBOL", [0.0, 0.0, 120.0, 20.0]);
+    for (n, spacing) in [(31, 10.0), (32, 5.0)] {
+        let x = if n == 31 { 30.0 } else { 25.0 };
+        copy(&mut d, n, 1, [100.0, 20.0], vec![stored(&[3], [x, 0.0, 20.0, 20.0])]);
+        let inner = d.at(n);
+        inner.auto_layout = Some(row(spacing, 0.0));
+        inner.parent = Some(id(30));
+        inner.transform.m12 = 0.0;
+        inner.layout_child.horizontal = Stretch;
+        d.at(30).children.push(id(n));
+    }
+    let inside = |x| {
+        let wide = |n: u32| stored(&[n], [0.0, 0.0, 180.0, 20.0]);
+        vec![wide(31), wide(32), stored(&[31, 3], [x, 0.0, 20.0, 20.0]), stored(&[32, 3], [25.0, 0.0, 20.0, 20.0])]
+    };
+    copy(&mut d, 40, 30, [200.0, 20.0], inside(30.0));
+    copy(&mut d, 41, 30, [120.0, 20.0], Vec::new());
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&Edit::Spacing { guid: id(1), spacing: 40.0 }).unwrap();
+    for n in [40, 41] {
+        assert_rect(drawn(&doc, n, &[31, 3]), [60.0, 0.0, 20.0, 20.0]);
+        assert_rect(drawn(&doc, n, &[32, 3]), [25.0, 0.0, 20.0, 20.0]);
+    }
+    doc.edit(&resize(40, 300.0, 20.0)).unwrap();
+    doc.edit(&resize(41, 300.0, 20.0)).unwrap();
+    for n in [40, 41] {
+        assert_rect(drawn(&doc, n, &[31, 3]), [60.0, 0.0, 20.0, 20.0]);
+        assert_rect(drawn(&doc, n, &[32, 3]), [25.0, 0.0, 20.0, 20.0]);
+    }
+    undoes(&mut doc, 3, &before);
+}
+
 #[test]
 fn own_text_stays_and_its_surroundings_follow() {
     let mut d = centered_row();
