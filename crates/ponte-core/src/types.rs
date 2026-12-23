@@ -915,6 +915,11 @@ pub struct TailwindRules {
     /// classes another prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub css_configs: Vec<(String, String)>,
+    /// What stylesheets import of Tailwind and of other files in the repository, with the path of the
+    /// stylesheet. A path starts with `./` and is seen from the root, others are names of packages or
+    /// of something that the build puts in their place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub css_imports: Vec<(String, String)>,
     /// The variables in `@theme`, such as `--color-ink` or `--color-*`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub theme_names: BTreeSet<String>,
