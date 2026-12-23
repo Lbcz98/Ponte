@@ -629,7 +629,7 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
             m.guid,
             m.size_delta,
             m.child_delta,
-            serde_json::to_string(&layout)?
+            ponte_core::printable_json(&serde_json::to_string(&layout)?)
         );
     }
     Ok(())
@@ -788,7 +788,7 @@ async fn run() -> Result<()> {
                         "mode": mode,
                     }),
                 )?;
-                println!("{out}");
+                println!("{}", ponte_core::printable_json(&out));
             }
             FigCommands::Render {
                 file,
