@@ -554,7 +554,13 @@ export const Welcome = () => (
     #[test]
     fn nothing_is_written_that_was_not_shown() {
         let mut demo = Demo::new("stale");
+        demo.radius(12.0);
+        demo.settle();
+        assert!(demo.hand.has("Write 1 value to 1 file"));
+        // An edit that was not compared yet cannot be written.
         demo.radius(16.0);
+        demo.show(vec![]);
+        assert!(demo.hand.has("Write 0 values to 0 files"));
         demo.settle();
         let theirs = CARD.replace("p-4", "p-4 shadow");
         fs::write(demo.dir.join("repo/src/Card.jsx"), &theirs).unwrap();
@@ -565,10 +571,6 @@ export const Welcome = () => (
         demo.click("Write 1 value to 1 file");
         assert_eq!(demo.code()[0], theirs.replace("rounded-lg", "rounded-2xl"));
 
-        // An edit that was not compared yet cannot be written.
-        demo.radius(12.0);
-        demo.show(vec![]);
-        assert!(demo.hand.has("Write 0 values to 0 files"));
         // Work since then is not lost.
         let newer = format!("{}// More\n", demo.code()[0]);
         fs::write(demo.dir.join("repo/src/Card.jsx"), &newer).unwrap();

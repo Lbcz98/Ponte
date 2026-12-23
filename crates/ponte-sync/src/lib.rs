@@ -132,7 +132,8 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
         Scope::Layers { nodes, only, values } => {
             let is_chosen = |placed: &&Placed| {
                 let is_in = |n: &DesignNode| nodes.contains(&n.guid);
-                values.contains(&placed.value) && design.around(placed.guid).take(if *only { 1 } else { MAX_DEPTH }).any(is_in)
+                let depth = if *only { 1 } else { MAX_DEPTH };
+                values.contains(&placed.value) && design.around(placed.guid).take(depth).any(is_in)
             };
             let wish = |p: &Placed| Some(Wish { guid: p.guid, value: p.value, to: (design.get)(&p.guid)? });
             places.values.iter().filter(is_chosen).filter_map(wish).collect()
@@ -190,7 +191,8 @@ pub fn named(value: &Named) -> String {
 }
 
 pub fn all_uses(shared: &Shared) -> String {
-    let places = if shared.places > shared.uses { format!(", {} places in all", shared.places) } else { String::new() };
+    let is_nested = shared.places > shared.uses;
+    let places = if is_nested { format!(", {} places in all", shared.places) } else { String::new() };
     format!("all {} uses of {}{places}", shared.uses, shared.component)
 }
 
