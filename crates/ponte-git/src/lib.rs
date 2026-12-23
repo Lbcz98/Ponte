@@ -4,6 +4,7 @@
 //! git commands on that repository are used, and none of them knows the project folder, so the
 //! user's repository, index, branches, hooks and settings are neither read nor changed.
 
+mod changes;
 mod files;
 mod git;
 
@@ -18,12 +19,13 @@ use serde::Serialize;
 use files::Content;
 use git::{first_line, Git};
 
+pub use changes::{NewText, Undone};
 pub use files::MAX_FILE_BYTES;
 
 const REF: &str = "refs/heads/checkpoints";
-/// Names the project folder inside the store.
 /// How often to try again when another process gets there first.
 const MAX_ATTEMPTS: u64 = 20;
+/// Names the project folder inside the store.
 const ROOT_FILE: &str = "ponte-root";
 
 /// A saved state of some files.
@@ -43,6 +45,9 @@ pub struct Restored {
     pub written: Vec<String>,
     pub removed: Vec<String>,
 }
+
+/// Files with their content. `None` for one that does not exist.
+type State = Vec<(String, Option<Content>)>;
 
 /// The checkpoints of one project folder.
 pub struct Checkpoints {
@@ -92,14 +97,19 @@ impl Checkpoints {
         if paths.is_empty() {
             return Err(PonteError::InvalidArgument("a checkpoint needs at least one file".into()));
         }
-        let current = self.read_files(&paths)?;
+        self.save(&self.read_files(&paths)?, message, false)
+    }
+
+    /// Saves files with this content. `always` adds a checkpoint even if it is like the latest one.
+    fn save(&self, state: &State, message: &str, always: bool) -> Result<(Checkpoint, bool)> {
         self.ensure_store()?;
-        let tree = self.write_tree(&current)?;
+        let tree = self.write_tree(state)?;
         // Another process may add a checkpoint at the same moment: then this one goes on top.
         let mut attempt = 0;
         loop {
             let head = self.head()?;
             if let Some(head) = &head
+                && !always
                 && self.git.line(&["rev-parse", &format!("{head}^{{tree}}")], b"")? == tree
             {
                 return Ok((self.describe(head)?, false));
@@ -153,19 +163,34 @@ impl Checkpoints {
     /// first. Other files are left alone.
     pub fn restore(&self, id: &str) -> Result<Restored> {
         let id = self.resolve(id)?;
-        let paths = self.paths(&id)?;
-        // Everything is read before anything is written.
-        let mut saved = Vec::new();
+        let now = self.read_files(&self.paths(&id)?)?;
+        self.restore_from(&id, now)
+    }
+
+    /// The files of a checkpoint as they were.
+    fn state(&self, id: &str) -> Result<State> {
+        let id = self.resolve(id)?;
+        let mut state: State = self.missing(&id)?.into_iter().map(|path| (path, None)).collect();
         for e in self.entries(&id)? {
-            let content = Content {
-                bytes: self.git.run(&["cat-file", "blob", &e.blob], b"")?,
-                executable: e.executable,
-            };
-            saved.push((e.path, content));
+            let content = Content { bytes: self.git.run(&["cat-file", "blob", &e.blob], b"")?, executable: e.executable };
+            state.push((e.path, Some(content)));
         }
-        let missing = self.missing(&id)?;
-        let paths: Vec<_> = paths.iter().collect();
-        let (before, _) = self.create(&paths, &format!("Before restoring {}", &id[..10]))?;
+        Ok(state)
+    }
+
+    /// `now` is how the caller has read the files. One that is different by now is not replaced.
+    fn restore_from(&self, id: &str, now: State) -> Result<Restored> {
+        let id = self.resolve(id)?;
+        // Everything is read before anything is written.
+        let saved = self.state(&id)?;
+        let (before, _) = self.save(&now, &format!("Before restoring {}", &id[..10]), false)?;
+        let is_as_read = |path: &str| -> Result<()> {
+            let read = now.iter().find(|(p, _)| p == path).and_then(|(_, content)| content.as_ref());
+            if files::read(&self.root.join(path))?.as_ref() == read {
+                return Ok(());
+            }
+            Err(PonteError::InvalidArgument("it has changed in the meantime".into()))
+        };
 
         let mut done = Restored {
             before,
@@ -179,25 +204,25 @@ impl Checkpoints {
             ))
         };
         for (path, content) in saved {
+            is_as_read(&path).map_err(|e| explain(&path, e))?;
             let full = self.root.join(&path);
-            let same = files::read(&full)?
-                .is_some_and(|c| c.bytes == content.bytes && c.executable == content.executable);
-            if !same {
+            let Some(content) = content else {
+                match fs::remove_file(&full) {
+                    Ok(()) => done.removed.push(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(explain(&path, e.into())),
+                }
+                continue;
+            };
+            if files::read(&full)?.as_ref() != Some(&content) {
                 files::write(&full, &content).map_err(|e| explain(&path, e))?;
                 done.written.push(path);
-            }
-        }
-        for path in missing {
-            match fs::remove_file(self.root.join(&path)) {
-                Ok(()) => done.removed.push(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(explain(&path, e.into())),
             }
         }
         Ok(done)
     }
 
-    fn read_files(&self, paths: &BTreeSet<String>) -> Result<Vec<(String, Option<Content>)>> {
+    fn read_files(&self, paths: &BTreeSet<String>) -> Result<State> {
         paths
             .iter()
             .map(|p| {
@@ -227,7 +252,7 @@ impl Checkpoints {
     }
 
     /// Stores files as a tree with a folder `files` and a list `missing`.
-    fn write_tree(&self, current: &[(String, Option<Content>)]) -> Result<String> {
+    fn write_tree(&self, current: &State) -> Result<String> {
         let mut index = Vec::new();
         let mut missing = Vec::new();
         for (path, content) in current {
