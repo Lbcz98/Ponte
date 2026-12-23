@@ -25,6 +25,7 @@ use ponte_render::{
 
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
+use crate::plugin::{self, Plugins};
 use crate::send::{self, SendSettings, SendToCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,7 @@ pub struct PonteApp {
     conflict: bool,
     live: LiveView,
     send: SendToCode,
+    plugins: Plugins,
 }
 
 /// The shortcut to open a design.
@@ -200,6 +202,7 @@ impl PonteApp {
             conflict: false,
             live,
             send: SendToCode::new(send),
+            plugins: Plugins::default(),
         }
     }
 
@@ -384,6 +387,29 @@ impl PonteApp {
         // A live edit may also have taken back the previous one.
         self.history_gen = self.history_gen.wrapping_add(1);
         self.dirty = true;
+    }
+
+    /// Changes with every edit, also with Undo and when the document is replaced.
+    fn edits_made(&self) -> (u64, u64) {
+        (self.history_gen, self.doc.times_replaced())
+    }
+
+    fn show_plugins(&mut self, ctx: &egui::Context) {
+        let edits = self.edits_made();
+        let shown = plugin::Shown {
+            doc: &mut self.doc,
+            ws: &self.ws,
+            selected: self.selected,
+            page: self.current_page,
+            edits,
+        };
+        if let Some(edits) = self.plugins.window(ctx, shown) {
+            let result = self.doc.edit_all(&edits);
+            let error = result.as_ref().err().map(|e| e.to_string());
+            self.edited(result, Some("Applied the plugin"));
+            self.plugins.applied(error, self.edits_made());
+            self.reload_edit_buffers();
+        }
     }
 
     fn save(&mut self) -> bool {
@@ -857,6 +883,9 @@ impl PonteApp {
             }
             if ui.button("Send to code…").on_hover_text("Bring source code in line with the design").clicked() {
                 self.send.is_open = true;
+            }
+            if ui.button("Plugins…").on_hover_text("Run a plugin on layers").clicked() {
+                self.plugins.is_open = true;
             }
 
             ui.separator();
@@ -1962,10 +1991,11 @@ impl eframe::App for PonteApp {
         let shown = send::Shown {
             doc: &self.doc,
             selected: self.selected,
-            edits: (self.history_gen, self.doc.times_replaced()),
+            edits: self.edits_made(),
             links: self.live.links(),
         };
         self.send.window(&ctx, &shown);
+        self.show_plugins(&ctx);
 
         if self.dirty {
             ctx.request_repaint();

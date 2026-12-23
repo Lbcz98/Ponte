@@ -11,7 +11,7 @@ mod session;
 pub use edits::parse_edits;
 pub use manifest::manifest;
 pub use session::{
-    Applied, Bounds, EditReview, LayerChange, Review, Session, Undone, MAX_EDITS, MAX_FINDINGS, MAX_LAYERS,
+    review, Applied, Bounds, EditReview, LayerChange, Review, Session, Undone, MAX_EDITS, MAX_FINDINGS, MAX_LAYERS,
 };
 
 /// The default folder for the checkpoints a [`Session`] makes.

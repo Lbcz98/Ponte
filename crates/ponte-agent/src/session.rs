@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
@@ -158,71 +158,11 @@ impl Session {
         reason: &str,
         fit: TextFit<'_>,
     ) -> Result<Review> {
-        if edits.is_empty() || edits.len() > MAX_EDITS {
-            return Err(PonteError::InvalidArgument(format!("a proposal has 1 to {MAX_EDITS} edits")));
-        }
         self.sync(doc)?;
 
-        let mut reviews = Vec::new();
-        let mut steps = 0;
-        for (index, edit) in edits.iter().enumerate() {
-            let findings = lint_edit(edit, |g| doc.get_node(g), ws);
-            let mut error = None;
-            // The edits after a broken one are still checked, as far as possible.
-            if !findings.iter().any(|f| f.severity == Severity::Error) {
-                match doc.edit(edit) {
-                    Ok(changed) => steps += usize::from(changed),
-                    Err(e) => error = Some(e.to_string()),
-                }
-            }
-            if !findings.is_empty() || error.is_some() {
-                reviews.push(EditReview { index, findings, error });
-            }
-        }
-
-        let changed = doc.changed_layers(steps);
-        let pages: BTreeSet<Guid> = changed.iter().filter_map(|g| page_of(doc, *g)).collect();
-        let after: Vec<_> = changed.iter().filter_map(|g| doc.get_node(g).map(bounds)).collect();
-        let mut layout_findings = lint_pages(doc, &pages, fit);
-        for _ in 0..steps {
-            doc.undo();
-        }
-        let known = lint_pages(doc, &pages, fit);
-        layout_findings.retain(|f| !known.contains(f));
-        // Errors first: the list may be cut.
-        layout_findings.sort_by_key(|f| f.severity);
-
-        let can_apply = steps > 0
-            && layout_findings.iter().all(|f| f.severity != Severity::Error)
-            && reviews
-                .iter()
-                .all(|r| r.error.is_none() && r.findings.iter().all(|f| f.severity != Severity::Error));
-        let proposal_id = can_apply.then(|| self.remember(edits, reason));
-        let layers = changed
-            .iter()
-            .filter_map(|g| doc.get_node(g))
-            .zip(after)
-            .take(MAX_LAYERS)
-            .map(|(node, after)| {
-                let before = bounds(node);
-                LayerChange {
-                    guid: node.guid,
-                    before,
-                    after: (after != before).then_some(after),
-                }
-            })
-            .collect();
-        let layout_findings_total = layout_findings.len();
-        layout_findings.truncate(MAX_FINDINGS);
-        Ok(Review {
-            proposal_id,
-            can_apply,
-            edits: reviews,
-            layout_findings,
-            layout_findings_total,
-            layers,
-            layers_total: changed.len(),
-        })
+        let mut review = review(doc, ws, &edits, fit)?;
+        review.proposal_id = review.can_apply.then(|| self.remember(edits, reason));
+        Ok(review)
     }
 
     /// Make the edits of a proposal and save them, after a checkpoint of the file. On error, the
@@ -340,6 +280,67 @@ impl Session {
         });
         id
     }
+}
+
+/// Try the edits in order and check the result. The document stays as it was. The review has no
+/// `proposal_id`.
+pub fn review(doc: &mut Document, ws: &DesignSystemWorkspace, edits: &[Edit], fit: TextFit<'_>) -> Result<Review> {
+    if edits.is_empty() || edits.len() > MAX_EDITS {
+        return Err(PonteError::InvalidArgument(format!("a proposal has 1 to {MAX_EDITS} edits")));
+    }
+    let mut reviews = Vec::new();
+    let (changed, pages, after, mut layout_findings) = doc.attempt(|doc| {
+        let mut steps = 0;
+        for (index, edit) in edits.iter().enumerate() {
+            let findings = lint_edit(edit, |g| doc.get_node(g), ws);
+            let mut error = None;
+            // The edits after a broken one are still checked, as far as possible.
+            if !findings.iter().any(|f| f.severity == Severity::Error) {
+                match doc.edit(edit) {
+                    Ok(changed) => steps += usize::from(changed),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            if !findings.is_empty() || error.is_some() {
+                reviews.push(EditReview { index, findings, error });
+            }
+        }
+        let changed = doc.changed_layers(steps);
+        let pages: BTreeSet<Guid> = changed.iter().filter_map(|g| page_of(doc, *g)).collect();
+        let after: Vec<_> = changed.iter().filter_map(|g| doc.get_node(g).map(bounds)).collect();
+        let findings = lint_pages(doc, &pages, &mut *fit);
+        (changed, pages, after, findings)
+    });
+    let known: HashSet<Finding> = lint_pages(doc, &pages, fit).into_iter().collect();
+    layout_findings.retain(|f| !known.contains(f));
+    // Errors first: the list may be cut.
+    layout_findings.sort_by_key(|f| f.severity);
+
+    let is_error = |f: &Finding| f.severity == Severity::Error;
+    let can_apply = !changed.is_empty()
+        && !layout_findings.iter().any(is_error)
+        && reviews.iter().all(|r| r.error.is_none() && !r.findings.iter().any(is_error));
+    let layers = changed
+        .iter()
+        .filter_map(|g| doc.get_node(g))
+        .zip(after)
+        .take(MAX_LAYERS)
+        .map(|(node, after)| {
+            let before = bounds(node);
+            LayerChange { guid: node.guid, before, after: (after != before).then_some(after) }
+        })
+        .collect();
+    let layout_findings_total = layout_findings.len();
+    layout_findings.truncate(MAX_FINDINGS);
+    Ok(Review {
+        proposal_id: None,
+        can_apply,
+        edits: reviews,
+        layout_findings,
+        layout_findings_total,
+        layers,
+        layers_total: changed.len(),
+    })
 }
 
 fn bounds(node: &DesignNode) -> Bounds {

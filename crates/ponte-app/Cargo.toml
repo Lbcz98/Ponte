@@ -9,11 +9,14 @@ name = "ponte-app"
 path = "src/main.rs"
 
 [dependencies]
+ponte-agent.workspace = true
 ponte-core.workspace = true
 ponte-fig.workspace = true
 ponte-doc.workspace = true
 ponte-code.workspace = true
+ponte-lint.workspace = true
 ponte-live.workspace = true
+ponte-plugin.workspace = true
 ponte-render.workspace = true
 ponte-sync.workspace = true
 clap.workspace = true
@@ -21,6 +24,9 @@ eframe.workspace = true
 egui.workspace = true
 rfd.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
 
 [lints]
 workspace = true
