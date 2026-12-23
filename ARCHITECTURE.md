@@ -284,6 +284,7 @@ What it still cannot see, so check the diff:
 
 - **What is sent:** the values of chosen layers, or everything that was edited in a `.ponte` document. An edit that cannot be written, such as an opacity, is listed with its reason. Changes of size, place and visibility are never sent. They are only counted, because auto-layout also moves layers that nobody edited.
 - **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
+- **After a text was edited:** a layer is searched in the code with its text from before the edit, because the new one can belong to another component. The new one is only used where nothing in the code has the old one, as after a write. A change is marked as `unsure` then, and also if the code already has the new text somewhere else.
 - **Never:** a commit, a command of the project, or a file outside the folder.
 
 ## Local MCP Server Contract (`ponte-mcp`)

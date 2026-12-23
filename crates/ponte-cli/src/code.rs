@@ -154,7 +154,7 @@ fn change(args: ChangeArgs) -> Result<()> {
     let first = nodes[0];
     let values = if args.values.is_empty() { &Writable::ALL[..] } else { &args.values };
     let values = values.iter().map(|v| v.value()).collect();
-    let design = Design { pages: &pages(&doc), get: &|guid| doc.get_node(guid) };
+    let design = Design { pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &[] };
     let plan = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
 
     if !args.json {
@@ -274,6 +274,9 @@ fn print_plan(plan: &Plan, is_written: bool) {
         if !change.same_value.is_empty() {
             line += &format!("\n    the same value: {}", change.same_value.join(", "));
         }
+        if let Some(why) = &change.unsure {
+            line += &format!("\n    {why}");
+        }
         shown.entry(line).or_default().push(format!("{} {} ({:?})", change.guid, change.layer, change.value));
     }
     for (line, layers) in shown {
@@ -311,7 +314,7 @@ fn print_places(
     let chosen = parse_nodes(&doc, &nodes)?;
     let get = |guid: &Guid| doc.get_node(guid);
     let (frames, components) =
-        if chosen.is_empty() { Design { pages: &pages(&doc), get: &get }.roots() } else { (chosen.clone(), Vec::new()) };
+        if chosen.is_empty() { Design { pages: &pages(&doc), get: &get, edited: &[] }.roots() } else { (chosen.clone(), Vec::new()) };
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
     let places = source.places(&roots, &get)?;
 

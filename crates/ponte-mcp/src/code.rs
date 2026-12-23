@@ -49,11 +49,16 @@ pub(crate) fn is_code_tool(name: &str) -> bool {
     [PROPOSE, WRITE, UNDO].contains(&name)
 }
 
+/// Whether a tool for source code reads the design.
+pub(crate) fn needs_design(name: &str) -> bool {
+    [PROPOSE, WRITE].contains(&name)
+}
+
 pub(crate) fn definitions() -> [Value; 3] {
     [
         json!({
             "name": PROPOSE,
-            "description": "Work out how the source code has to change to have the values of the design: texts, colors, corners and padding. Nothing is written. Returns the diff, what each change is for, what cannot be changed and why, and a proposal_id if there is something to write. Without node_ids, it takes all edits that were made to the design. Look at 'shared' (a component that is used elsewhere changes there, too), 'is_conditional', 'dark' (the dark mode color stays) and 'no_longer_same'. Show the diff to the user before writing.",
+            "description": "Work out how the source code has to change to have the values of the design: texts, colors, corners and padding. Nothing is written. Returns the diff, what each change is for, what cannot be changed and why, and a proposal_id if there is something to write. Without node_ids, it takes all edits that were made to the design. Look at 'shared' (a component that is used elsewhere changes there, too), 'is_conditional', 'dark' (the dark mode color stays), 'unsure' (it can be the code of another component) and 'no_longer_same'. Show the diff to the user before writing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,6 +91,8 @@ pub(crate) fn definitions() -> [Value; 3] {
 impl CodeAccess {
     pub fn open(options: &CodeOptions) -> Result<Self> {
         let folder = Folder::open(&options.folder, options.code_connect.as_deref(), options.checkpoint_store.as_deref())?;
+        // An agent should not find out later that nothing can be written.
+        folder.checkpoints()?;
         Ok(Self { folder, proposals: VecDeque::new(), next_id: 1, written: Vec::new() })
     }
 
@@ -102,7 +109,7 @@ impl CodeAccess {
 
     fn plan(&self, doc: &Document, scope: &Scope) -> Result<Plan> {
         let pages: Vec<Guid> = doc.visible_pages().iter().map(|page| page.guid).collect();
-        self.folder.plan(Design { pages: &pages, get: &|guid| doc.get_node(guid) }, scope)
+        self.folder.plan(Design { pages: &pages, get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() }, scope)
     }
 
     fn propose(&mut self, doc: &Document, args: &Value) -> Result<Value> {

@@ -284,3 +284,98 @@ fn wrong_arguments_are_told() {
     assert!(same.get("proposal_id").is_none() && same["same_already"].as_u64() > Some(2), "{same}");
     assert!(!Path::new(&project.0.join("repo/.git")).exists());
 }
+
+const LOGIN: &str = r#"export const Login = () => (
+  <main className="rounded-lg p-4 flex flex-col">
+    <h1>Sign in</h1>
+    <p>Type your name here</p>
+  </main>
+);
+"#;
+
+fn texts(heading: &str, sentence: &str) -> Value {
+    json!([{ "op": "text", "guid": "1:4", "text": heading }, { "op": "text", "guid": "1:5", "text": sentence }])
+}
+
+/// The files that a proposal changes, and why its changes may be for another component.
+fn changed(proposal: &Value) -> (Vec<&str>, Vec<&str>) {
+    let changes = proposal["changes"].as_array().unwrap();
+    let mut files: Vec<&str> = changes.iter().map(|c| c["file"].as_str().unwrap()).collect();
+    files.dedup();
+    (files, changes.iter().filter_map(|c| c["unsure"].as_str()).collect())
+}
+
+#[test]
+fn all_texts_of_a_component_can_be_edited_at_once() {
+    let project = Project::new("all-texts");
+    let state = project.serve(true, true);
+    edit(&state, texts("Hello again", "New sentence"));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    call(&state, WRITE, json!({ "proposal_id": proposal["proposal_id"] })).unwrap();
+    let new = PAGE.replace("Welcome to the demo", "Hello again").replace("Old words here", "New sentence");
+    assert_eq!(project.code()[1], new);
+
+    // The texts from before are nowhere now, so only the new ones tell what the layers are.
+    assert_eq!(call(&state, PROPOSE, json!({})).unwrap()["same_already"], 2);
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    let (files, unsure) = changed(&proposal);
+    assert_eq!((files, unsure.len()), (vec!["src/Card.jsx"], 1), "{proposal}");
+    assert!(unsure[0].contains("only by a text that was edited"));
+}
+
+#[test]
+fn a_component_that_already_has_the_new_text_is_not_taken_for_the_edited_one() {
+    let project = Project::new("other");
+    let login = project.0.join("repo/src/Login.jsx");
+    fs::write(&login, LOGIN).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, texts("Sign in", "Another sentence"));
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    let (files, unsure) = changed(&proposal);
+    assert_eq!(files, ["src/Card.jsx", "src/Welcome.jsx"], "{proposal}");
+    assert_eq!(unsure.len(), 1, "only the heading: {proposal}");
+    call(&state, WRITE, json!({ "proposal_id": proposal["proposal_id"] })).unwrap();
+    assert_eq!(fs::read_to_string(&login).unwrap(), LOGIN);
+    call(&state, UNDO, json!({})).unwrap();
+
+    // All of its texts.
+    edit(&state, texts("Sign in", "Type your name here"));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    let (files, unsure) = changed(&proposal);
+    assert_eq!((files, unsure.len()), (vec!["src/Card.jsx", "src/Welcome.jsx"], 2), "{proposal}");
+    assert!(unsure.iter().all(|why| why.contains("Login already has the new text")), "{unsure:?}");
+
+    // The heading is not in the code of the component that was edited.
+    fs::write(project.0.join("repo/src/Welcome.jsx"), PAGE.replace("    <h1>Welcome to the demo</h1>\n", "")).unwrap();
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!((&proposal["same_already"], &proposal["refused"][0]["guid"]), (&json!(0), &json!("1:4")), "{proposal}");
+}
+
+#[test]
+fn changes_need_the_design_as_it_was_opened_but_undo_does_not() {
+    let project = Project::new("exported");
+    let state = project.serve(true, true);
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    let first = call(&state, PROPOSE, json!({})).unwrap();
+    call(&state, WRITE, json!({ "proposal_id": first["proposal_id"] })).unwrap();
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 12 }]));
+    let next = call(&state, PROPOSE, json!({})).unwrap();
+    let written = project.code();
+
+    let (fig, edits) = (project.0.join("design.fig"), project.0.join("design.ponte"));
+    let (old_fig, old_edits) = (fs::read(&fig).unwrap(), fs::read(&edits).unwrap());
+    for (broken, old) in [(&fig, &old_fig), (&edits, &old_edits)] {
+        fs::write(broken, "not a design").unwrap();
+        assert!(call(&state, PROPOSE, json!({})).is_err(), "{}", broken.display());
+        assert!(call(&state, WRITE, json!({ "proposal_id": next["proposal_id"] })).is_err(), "{}", broken.display());
+        fs::write(broken, old).unwrap();
+    }
+    assert_eq!(project.code(), written);
+    fs::write(&fig, "not a design").unwrap();
+    fs::write(&edits, "not a design").unwrap();
+    call(&state, UNDO, json!({})).unwrap();
+    assert_eq!(project.code()[0], CARD);
+}

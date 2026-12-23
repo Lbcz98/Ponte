@@ -461,7 +461,7 @@ fn truncate_to_budget(mut text: String, max_chars: usize) -> String {
 }
 
 pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
-    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits") || code::is_code_tool(name);
+    let edits = matches!(name, "ponte_propose_edits" | "ponte_apply_edits" | "ponte_undo_edits") || code::needs_design(name);
     // A file that cannot be read stops changes. Reading goes on with what was read before.
     let stale = match name {
         "ponte_get_design_system" => None,
@@ -691,7 +691,9 @@ fn call_tool_inner(
         return result;
     }
     if code::is_code_tool(name) {
-        state.check_design()?;
+        if code::needs_design(name) {
+            state.check_design()?;
+        }
         return Ok(serde_json::to_string_pretty(&state.code_tool(name, args)?)?);
     }
     let doc = state.doc()?;
