@@ -124,10 +124,12 @@ fn along(m: usize, main: Option<f32>, cross: Option<f32>) -> Forced {
 
 /// How much the own axes of a turned layer grow when the space around it grows `by`. Exact for
 /// quarter turns and for equal growth. Otherwise it would have to be skewed, and this is close.
+/// Growing in several steps gives the same as growing at once.
 pub fn turned_growth(t: Matrix2D, by: [f32; 2]) -> [f32; 2] {
     [(t.m00, t.m10), (t.m01, t.m11)].map(|(x, y)| {
-        let length = x.hypot(y);
-        if length > 1e-6 { (x * by[0]).hypot(y * by[1]) / length } else { 1.0 }
+        let (x, y) = (x * x, y * y);
+        let length = x + y;
+        if length > 1e-12 { by[0].powf(x / length) * by[1].powf(y / length) } else { 1.0 }
     })
 }
 
