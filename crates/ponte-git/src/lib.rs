@@ -9,9 +9,10 @@ mod files;
 mod git;
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
 use serde::Serialize;
@@ -29,6 +30,8 @@ const MAX_ATTEMPTS: u64 = 20;
 const ROOT_FILE: &str = "ponte-root";
 /// Locked inside the store while files are written.
 const LOCK_FILE: &str = "ponte-lock";
+/// How long to wait for another process that writes files. It normally takes less than a second.
+const MAX_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// A saved state of some files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -176,13 +179,26 @@ impl Checkpoints {
         self.restore_from(&id, self.state(&id)?, now)
     }
 
-    /// Waits until no other process writes the files of this folder. The lock is gone with the result,
-    /// or with the process.
+    /// Waits until no other process writes the files of this folder, but not forever: that one may be
+    /// paused. The lock is gone with the result, or with the process.
     fn lock(&self) -> Result<fs::File> {
         self.ensure_store()?;
         let file = fs::OpenOptions::new().create(true).append(true).open(self.git.dir().join(LOCK_FILE))?;
-        file.lock()?;
-        Ok(file)
+        let since = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(why)) => return Err(why.into()),
+                Err(TryLockError::WouldBlock) if since.elapsed() >= MAX_WAIT => {
+                    return Err(PonteError::Git(format!(
+                        "Another Ponte is writing files in {} and does not finish. Nothing was changed. Close it if it is \
+                         paused or stuck, and try again",
+                        self.root.display()
+                    )));
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
 
     /// The files of a checkpoint as they were.

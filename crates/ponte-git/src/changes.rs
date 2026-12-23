@@ -6,7 +6,7 @@ use ponte_core::{PonteError, Result};
 use serde::Serialize;
 
 use crate::files::{self, Content};
-use crate::{Checkpoint, Checkpoints, File, Restored, State};
+use crate::{Checkpoint, Checkpoints, File, Restored, State, REF};
 
 /// The first word of the checkpoint of a write, and of the line that names the one before.
 const WROTE: &str = "Wrote: ";
@@ -17,7 +17,7 @@ const UNDID: &str = "Undid: ";
 /// Only Ponte starts the message of a checkpoint with these.
 pub(crate) const NOTES: [&str; 3] = [WROTE, UNDOING, UNDID];
 /// How far back an undo looks for writes.
-const MAX_UNDO: usize = 500;
+const MAX_UNDO: usize = if cfg!(test) { 20 } else { 500 };
 
 /// New text for a file.
 #[derive(Debug, Clone, Copy)]
@@ -123,7 +123,9 @@ impl Checkpoints {
         let write = Write::of(&checkpoint)
             .ok_or_else(|| PonteError::InvalidArgument(format!("checkpoint {id} is not a write")))?;
         let _lock = self.lock()?;
-        self.take_back(&checkpoint.id, &write, &self.list(MAX_UNDO)?)
+        // The notes about it are newer than the write itself.
+        let since = self.log(&format!("{}..{REF}", checkpoint.id), i32::MAX as usize)?;
+        self.take_back(&checkpoint.id, &write, &since)
     }
 
     /// `latest` are the checkpoints with the notes about it.
@@ -231,6 +233,42 @@ mod tests {
                 assert!(is_waiting, "{name} did not wait");
             });
         }
+
+        // It may be paused, and not finish for hours.
+        let notes = checkpoints.list(99).unwrap();
+        let _lock = checkpoints.lock().unwrap();
+        let all: [(&str, &(dyn Fn() -> Option<PonteError> + Sync)); 4] = [
+            ("write", &|| open().write(&again, "third").err()),
+            ("undo", &|| open().undo().err()),
+            ("undo_write", &|| open().undo_write(&id).err()),
+            ("restore", &|| open().restore(&id).err()),
+        ];
+        std::thread::scope(|threads| {
+            for (name, running) in all.map(|(name, run)| (name, threads.spawn(run))) {
+                let why = running.join().unwrap().unwrap_or_else(|| panic!("{name} worked")).to_string();
+                assert!(why.contains("Another Ponte is writing files"), "{name}: {why}");
+            }
+        });
+        assert_eq!(fs::read_to_string(dir.join("project/a.css")).unwrap(), "new");
+        assert_eq!(checkpoints.list(99).unwrap(), notes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The note that it was undone may be older than what an undo looks through.
+    #[test]
+    fn a_write_that_was_undone_long_ago_is_not_undone_again() {
+        let (dir, checkpoints) = folder("long-ago");
+        let write = || checkpoints.write(&[NewText { path: "a.css", before: "old", after: "new" }], "a").unwrap().id;
+        let first = write();
+        assert!(checkpoints.undo_write(&first).unwrap().is_some());
+        for i in 0..MAX_UNDO {
+            checkpoints.create(&["a.css"], &format!("checkpoint {i}")).unwrap();
+            fs::write(dir.join("project/a.css"), format!("{i}")).unwrap();
+        }
+        fs::write(dir.join("project/a.css"), "old").unwrap();
+        write();
+        assert_eq!(checkpoints.undo_write(&first).unwrap(), None);
+        assert_eq!(fs::read_to_string(dir.join("project/a.css")).unwrap(), "new");
         fs::remove_dir_all(&dir).unwrap();
     }
 
