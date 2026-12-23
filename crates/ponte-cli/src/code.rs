@@ -126,7 +126,7 @@ pub fn run(action: CodeCommands) -> Result<()> {
         CodeCommands::Undo { repo, json } => {
             let undone = Checkpoints::open(&repo, &Checkpoints::default_store()?)?.undo()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&undone)?);
+                crate::print_json(&undone)?;
             } else {
                 say!("undone: {}", undone.message);
                 undone.restored.written.iter().for_each(|file| say!("  {file}"));
@@ -215,7 +215,7 @@ fn change(args: ChangeArgs) -> Result<()> {
         let answer = json!({
             "note": CHECK_IT, "plan": plan, "diffs": diffs, "written": written, "taken_back": taken_back, "story": story,
         });
-        println!("{}", serde_json::to_string_pretty(&answer)?);
+        crate::print_json(&answer)?;
     }
     result
 }
@@ -368,7 +368,7 @@ fn print_places(
         let report = json!({
             "files": source.files(), "components": source.components(), "total": total.json(), "places": places,
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::print_json(&report)?;
         return Ok(());
     }
 

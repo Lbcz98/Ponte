@@ -85,6 +85,9 @@ fn names_cannot_give_commands_to_the_terminal() {
         ("fig summary named.fig", "Design\u{fffd}"),
         ("fig outline design.fig --depth 9", "Screen\u{fffd}"),
         ("fig lint design.fig", ""),
+        ("fig summary named.fig --json", "Design\\u001b[2J\\u001b]0;owned\\u0007\\u009b31m"),
+        ("fig export-evidence design.fig --id a", "textStyles"),
+        ("fig diff design.fig named.fig", "\\u009b"),
         ("code places design.fig --repo repo", "Screen\u{fffd}"),
         ("code places design.fig --repo repo --node 1:6", "Label\u{fffd}"),
         ("checkpoint --root . save FILE", "Saved"),
@@ -117,6 +120,7 @@ fn names_of_stories_cannot_give_commands_to_the_terminal() {
     for (command, shown) in [
         ("live stories --from .", "set--a"),
         ("live links design.fig --from .", "Lone\u{fffd}"),
+        ("live links design.fig --from . --json", "Lone\\u001b[2J\\u001b]0;owned\\u0007\\u009b31m"),
         ("live variants design.fig --node 1:7 --from .", "Big\u{fffd}"),
         ("live picture design.fig --node 1:7 --from . --out a.png", "with label=\"Hello"),
     ] {

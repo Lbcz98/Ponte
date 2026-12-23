@@ -6,7 +6,7 @@ mod lock;
 mod output;
 pub mod types;
 
-pub use data_dir::{data_dir, printable, printable_lines};
+pub use data_dir::{data_dir, printable, printable_json, printable_lines};
 pub use edit::{Edit, MAX_LENGTH};
 pub use error::{PonteError, Result};
 pub use layout::TextSizing;

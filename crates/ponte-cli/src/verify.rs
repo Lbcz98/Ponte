@@ -181,7 +181,7 @@ impl Total {
             out["differences_total"] = json!(differing);
             out["font_missing"] = json!(self.stand_in);
             out["needs_inner_element"] = json!(self.unfollowed);
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            crate::print_json(&out)?;
             return Ok(());
         }
         let design = if args.css_native { "Ponte's browser layout" } else { "the design" };
