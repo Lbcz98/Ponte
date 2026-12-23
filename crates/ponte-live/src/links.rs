@@ -329,12 +329,13 @@ pub fn link_report(
     let mut links = catalog.links(doc, components, ws);
     for link in &mut links {
         let first = link.picks.first().and_then(|p| Some((doc.get_node(&p.node)?, &p.choice)));
+        let Some((node, choice)) = first else { continue };
+        let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
         // A story that cannot be shown says so when its picture is taken.
-        link.sizes = first.and_then(|(node, choice)| {
-            let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
-            let picture = storybook.picture(browser, &choice.story, &choice.args, &options).ok()?;
-            let code = [picture.component.width, picture.component.height];
-            Some(Sizes { design: [node.width, node.height], code })
+        let picture = storybook.picture_or_reason(browser, &choice.story, &choice.args, &options)?.ok();
+        link.sizes = picture.map(|p| Sizes {
+            design: [node.width, node.height],
+            code: [p.component.width, p.component.height],
         });
     }
     links.sort_by_key(|l| std::cmp::Reverse(l.count));

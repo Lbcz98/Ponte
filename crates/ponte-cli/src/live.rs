@@ -440,9 +440,9 @@ fn picture_variants(
             None => (None, link.problem()),
             Some((pick, options)) => {
                 let options = PictureOptions { scale: SHARP, ..options };
-                match storybook.picture(browser, &pick.choice.story, &pick.choice.args, &options) {
+                match storybook.picture_or_reason(browser, &pick.choice.story, &pick.choice.args, &options)? {
                     Ok(p) => (DecodedPicture::new(&p.png, p.component, SHARP).map(LivePicture::from), String::new()),
-                    Err(e) => (None, e.to_string()),
+                    Err(why) => (None, why),
                 }
             }
         };
