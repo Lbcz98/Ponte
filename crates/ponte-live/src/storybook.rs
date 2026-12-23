@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
 
-use ponte_code::DesignSystemWorkspace;
+use ponte_code::{normalize_component_key, normalize_title, DesignSystemWorkspace};
 use ponte_core::{CodeComponent, PonteError, Rect, Result, StoryRef};
 use ponte_verify::{check_url, Browser, Question, Tab};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
-use crate::matching::StoryDetails;
+use crate::matching::{last_part, StoryDetails};
 use crate::serve::FolderServer;
 
 /// A development server may first have to compile the story.
@@ -666,12 +666,40 @@ impl Loading {
     }
 }
 
-/// The stories of each component, by the name that `ws` uses for it. A component that is only
-/// known from the stories is added to `ws`, and those of an earlier list are removed.
-pub fn by_component<'a>(
-    stories: &'a [Story],
-    ws: &mut DesignSystemWorkspace,
-) -> BTreeMap<String, Vec<&'a Story>> {
+/// The components of a Storybook.
+#[derive(Debug, Clone, Default)]
+pub struct Components {
+    /// The stories of each, by the name that the workspace has for it. Components that share a name
+    /// have their full title instead, such as `Atoms/Button` and `Molecules/Button`.
+    pub stories: BTreeMap<String, Vec<Story>>,
+    /// The titles behind each shared name, which is written as [`name_key`] does.
+    shared: BTreeMap<String, Vec<String>>,
+}
+
+impl Components {
+    /// The titles of the components that share this name.
+    pub(crate) fn sharing(&self, name: &str) -> Option<&Vec<String>> {
+        self.shared.get(&name_key(name))
+    }
+
+    /// The stories of each component with this name.
+    pub(crate) fn called(&self, name: &str) -> Vec<&Vec<Story>> {
+        match self.sharing(name) {
+            Some(titles) => titles.iter().filter_map(|title| self.stories.get(title)).collect(),
+            None => self.stories.get(name).into_iter().collect(),
+        }
+    }
+
+    /// The component with a story that `is_it`, if there is only one.
+    pub(crate) fn only(&self, is_it: impl Fn(&Story) -> bool) -> Option<&String> {
+        let mut found = self.stories.iter().filter(|(_, own)| own.iter().any(&is_it));
+        found.next().filter(|_| found.next().is_none()).map(|(name, _)| name)
+    }
+}
+
+/// Finds the components of `stories`. Those that `ws` does not know are added to it, and those of an
+/// earlier list are removed.
+pub fn by_component(stories: &[Story], ws: &mut DesignSystemWorkspace) -> Components {
     // Stories may have been renamed or deleted since.
     ws.components.retain(|_, component| component.source != FROM_LIST);
     let mut files: Vec<(String, String)> = Vec::new();
@@ -680,35 +708,82 @@ pub fn by_component<'a>(
             files.push((story.file.clone(), component.name.clone()));
         }
     }
-    let mut found: BTreeMap<String, Vec<&Story>> = BTreeMap::new();
+    // The components of each name, with the name as it is written.
+    let mut named: BTreeMap<String, Vec<(String, Vec<&Story>)>> = BTreeMap::new();
     for story in stories {
         let known = files.iter().filter(|(f, _)| same_file(f, &story.file));
         let name = known.max_by_key(|(f, _)| f.len()).map(|(_, name)| name.clone());
         let name = name.unwrap_or_else(|| component_name(story));
-        if !ws.components.contains_key(&name) {
-            ws.upsert_component(CodeComponent {
-                name: name.clone(),
-                file: story.component_file.clone(),
-                styles: None,
-                summary: Some(format!("Storybook: {}", story.title)),
-                when_to_use: Vec::new(),
-                when_not_to_use: Vec::new(),
-                props: Vec::new(),
-                states: Vec::new(),
-                stories: vec![StoryRef {
-                    name: story.name.clone(),
-                    title: story.title.clone(),
-                    file: story.file.clone(),
-                    figma_node_ids: Vec::new(),
-                    figma_file_key: None,
-                }],
-                anti_patterns: Vec::new(),
-                source: FROM_LIST.into(),
-            });
+        let same_name = named.entry(name_key(&name)).or_default();
+        match same_name.iter_mut().find(|(_, own)| own.iter().any(|s| is_same_component(s, story))) {
+            Some((_, own)) => own.push(story),
+            None => same_name.push((name, vec![story])),
         }
-        found.entry(name).or_default().push(story);
+    }
+    let mut found = Components::default();
+    for (key, same_name) in named {
+        let is_shared = same_name.len() > 1;
+        for (name, own) in same_name {
+            let title = &own[0].title;
+            if is_shared {
+                add_component(ws, title, Some(own[0]));
+                found.shared.entry(key.clone()).or_default().push(title.clone());
+            }
+            // Links still find the shared name, and are told that it is not enough.
+            add_component(ws, &name, (!is_shared).then_some(own[0]));
+            let name = if is_shared { title.clone() } else { name };
+            found.stories.entry(name).or_default().extend(own.into_iter().cloned());
+        }
     }
     found
+}
+
+/// Adds a component that `ws` does not know. Without a `story`, only its name is certain.
+fn add_component(ws: &mut DesignSystemWorkspace, name: &str, story: Option<&Story>) {
+    if ws.components.contains_key(name) {
+        return;
+    }
+    ws.upsert_component(CodeComponent {
+        name: name.into(),
+        file: story.and_then(|s| s.component_file.clone()),
+        styles: None,
+        summary: story.map(|s| format!("Storybook: {}", s.title)),
+        when_to_use: Vec::new(),
+        when_not_to_use: Vec::new(),
+        props: Vec::new(),
+        states: Vec::new(),
+        stories: story.map(story_ref).into_iter().collect(),
+        anti_patterns: Vec::new(),
+        source: FROM_LIST.into(),
+    });
+}
+
+fn story_ref(story: &Story) -> StoryRef {
+    StoryRef {
+        name: story.name.clone(),
+        title: story.title.clone(),
+        file: story.file.clone(),
+        figma_node_ids: Vec::new(),
+        figma_file_key: None,
+    }
+}
+
+/// Whether two stories whose components have the same name show the same one.
+fn is_same_component(a: &Story, b: &Story) -> bool {
+    if normalize_title(&a.title) == normalize_title(&b.title) {
+        return true;
+    }
+    match (&a.component_file, &b.component_file) {
+        (Some(a), Some(b)) => a == b,
+        // Without the files, only the code can have given two different titles the same name.
+        _ => name_key(last_part(&a.title)) != name_key(last_part(&b.title)),
+    }
+}
+
+/// A name as links compare it. One without any letters stays as it is, also as a part of a title.
+fn name_key(name: &str) -> String {
+    let key = normalize_component_key(name);
+    if key.is_empty() || name.contains('/') { name.into() } else { key }
 }
 
 fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
@@ -771,7 +846,7 @@ fn first_line(text: &str) -> String {
 }
 
 /// Whether two paths name the same file, seen from different folders.
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     let [a, b] = [a, b].map(|p| p.trim_start_matches("./"));
     let ends = |long: &str, short: &str| {
         !short.is_empty()
@@ -781,8 +856,7 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 fn component_name(story: &Story) -> String {
-    let last = story.title.rsplit('/').next().unwrap_or(&story.title);
-    let name: String = last.chars().filter(|c| c.is_alphanumeric()).collect();
+    let name: String = last_part(&story.title).chars().filter(|c| c.is_alphanumeric()).collect();
     if name.is_empty() { story.title.clone() } else { name }
 }
 

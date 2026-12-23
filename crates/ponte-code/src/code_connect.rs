@@ -142,6 +142,11 @@ impl CodeConnectConfig {
     }
 }
 
+/// A full title such as `Atoms / Button`, with each part as [`normalize_component_key`] writes it.
+pub fn normalize_title(title: &str) -> String {
+    title.split('/').map(normalize_component_key).collect::<Vec<_>>().join("/")
+}
+
 /// Normalize a component name by stripping diacritics (common Latin accents) and non-alphanumerics.
 pub fn normalize_component_key(s: &str) -> String {
     s.chars()

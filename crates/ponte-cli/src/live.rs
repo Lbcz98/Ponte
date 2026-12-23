@@ -545,7 +545,7 @@ fn describe(story: &str, args: &Map<String, Value>) -> String {
 fn stories(source: &Source, as_json: bool) -> Result<()> {
     let (_browser, storybook) = source.open()?;
     let mut ws = DesignSystemWorkspace::new();
-    let components = by_component(&storybook.stories, &mut ws);
+    let components = by_component(&storybook.stories, &mut ws).stories;
     if as_json {
         let ids: BTreeMap<_, Vec<_>> =
             components.iter().map(|(name, s)| (name, s.iter().map(|s| &s.id).collect())).collect();

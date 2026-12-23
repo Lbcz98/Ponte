@@ -277,7 +277,7 @@ fn icon_prop(story: &StoryDetails) -> Option<(&String, &Prop)> {
 }
 
 /// The last part of a name: `Back` in `Navigation / Back`.
-fn last_part(name: &str) -> &str {
+pub(crate) fn last_part(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name).trim()
 }
 
