@@ -96,8 +96,9 @@ pub enum Edit {
         #[serde(serialize_with = "guid_as_text")]
         guid: Guid,
     },
-    /// Move a layer into `parent`, which may be the one it is in, without moving it on the page. A
-    /// group or boolean shape that would be left empty is removed.
+    /// Move a layer into `parent`, which may be the one it is in. Its corner stays at the same place
+    /// on the page, but in a turned parent it turns too. A group or boolean shape that would be left
+    /// empty is removed.
     Reparent {
         #[serde(serialize_with = "guid_as_text")]
         guid: Guid,

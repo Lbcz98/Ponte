@@ -35,8 +35,9 @@ In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents y
 - **GUIDs:** each open document takes a random session number that Figma does not use. The app and an
   agent can then create layers at the same time, and so can several people later.
 - **Empty groups:** a group or boolean shape goes with its last layer, as in Figma.
-- **`.ponte` files:** a created layer is saved with its parent and the sibling before it, not only in a
-  list of children, so it keeps its place when the design is exported again. A duplicate names the
+- **`.ponte` files:** a created or moved layer is saved with its parent, its position there and the
+  sibling before it, not only in a list of children, so it keeps its place when the design is exported
+  again. If its new parent is gone, only its place has to wait, and its other edits still apply. A duplicate names the
   layer it comes from, so outlines and pictures stay in the `.fig`. Such files are version 2. Files
   without created, deleted or moved layers stay version 1, and older versions of Ponte still open them.
 - **A new export:** a created layer whose parent or original is gone stays in the file and is reported,

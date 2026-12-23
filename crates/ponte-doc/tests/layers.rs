@@ -282,6 +282,7 @@ fn copies_keep_showing_a_deleted_component() {
     refused(&mut doc, &Edit::Opacity { guid: id(11), opacity: 0.5 }, "deleted");
     refused(&mut doc, &reparent(10, 0), "deleted");
     refused(&mut doc, &reparent(20, 10), "main components");
+    assert!(doc.find_nodes(None, Some("SYMBOL"), None, 10).is_empty(), "it is on no page");
     // It goes with its last copy.
     let second = duplicate(&mut doc, id(20));
     doc.edit(&delete(20)).unwrap();
@@ -323,6 +324,41 @@ fn a_duplicated_copy_follows_its_component() {
     assert_eq!(doc.get_node(&copy).unwrap().width, 150.0);
     let content = |guid: Guid| format!("{:?}", doc.get_node(&guid).unwrap().derived_symbol_data);
     assert_eq!(content(copy), content(id(20)));
+}
+
+#[test]
+fn a_duplicate_is_not_the_layer_that_copies_of_a_component_change() {
+    let mut d = layers();
+    d.at(9).override_key = Some(id(77));
+    let mut doc = d.open();
+    let copy = duplicate(&mut doc, id(9));
+    assert_eq!(doc.get_node(&copy).unwrap().override_key, None);
+}
+
+#[test]
+fn a_moved_copy_follows_its_component_as_its_new_parent_allows() {
+    let mut d = component();
+    d.add(30, None, "FRAME", [0.0, 100.0, 80.0, 20.0]).auto_layout = Some(row(0.0, 0.0));
+    let filling = d.add(31, Some(30), "INSTANCE", [0.0, 0.0, 80.0, 20.0]);
+    filling.symbol_id = Some(id(10));
+    filling.layout_child.grow = 1.0;
+    d.at(20).layout_child.grow = 1.0;
+    let wider = Edit::Resize { guid: id(10), width: 150.0, height: 20.0 };
+    let mut doc = d.open();
+    doc.edit(&wider).unwrap();
+    assert_eq!(doc.get_node(&id(31)).unwrap().width, 80.0, "it fills the frame");
+    doc.undo();
+    doc.edit(&reparent(31, 0)).unwrap();
+    doc.edit(&wider).unwrap();
+    assert_eq!(doc.get_node(&id(31)).unwrap().width, 150.0);
+    doc.undo();
+    // Its content is that of a copy which was always on the page.
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello again".into() }).unwrap();
+    let shown = |n: u32| {
+        let copy = doc.get_node(&id(n)).unwrap();
+        format!("{} {:?}", copy.width, copy.derived_symbol_data)
+    };
+    assert_eq!(shown(31), shown(20));
 }
 
 #[test]
@@ -650,7 +686,9 @@ fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
     let copy = duplicate(&mut doc, id(16));
     let kept = create(&mut doc, id(2), Some(1), NewLayer::new(LayerKind::Rectangle));
     doc.edit(&delete(3)).unwrap();
+    doc.edit(&Edit::Text { guid: id(4), text: "my words".into() }).unwrap();
     doc.edit(&Edit::Reparent { guid: id(4), parent: id(5), index: None }).unwrap();
+    doc.edit(&Edit::Move { guid: id(4), x: 7.0, y: 9.0 }).unwrap();
     doc.save(&dir.path("a.ponte")).unwrap();
 
     // Without the frames 3, 5 and 16, and with another layer in frame 2.
@@ -669,15 +707,84 @@ fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
     check_tree(doc);
     assert!(children(doc, id(2)).contains(&kept) && children(doc, id(2)).contains(&id(4)));
     assert_eq!(rect(doc, 4)[1], 0.0, "its position was one in the missing frame");
+    assert_eq!(doc.get_node(&id(4)).unwrap().text.as_deref(), Some("my words"));
+    // What changes now takes nothing away from that.
+    doc.edit(&Edit::Opacity { guid: id(4), opacity: 0.5 }).unwrap();
+    doc.edit(&Edit::Reorder { guid: id(4), index: 2 }).unwrap();
+    assert!(rect(doc, 4)[0] > 7.0);
 
     // Everything is there again with the old design.
     doc.keep_new_export();
     doc.save(&dir.path("a.ponte")).unwrap();
     let old = Document::open(&dir.path("a.ponte"), Some(&dir.path("design.fig")), Box::new(Mono)).unwrap();
-    assert_eq!(old.missing, []);
+    assert_eq!(old.missing, [id(17)], "it moved, and only the new export has it");
     assert_eq!(old.document.get_node(&inside).unwrap().parent, Some(own));
-    assert_eq!(old.document.get_node(&id(4)).unwrap().parent, Some(id(5)));
+    let moved = old.document.get_node(&id(4)).unwrap();
+    assert_eq!((moved.parent, moved.text.as_deref(), moved.opacity), (Some(id(5)), Some("my words"), 0.5));
+    assert_eq!(rect(&old.document, 4)[..2], [7.0, 9.0]);
     assert!(old.document.get_node(&copy).is_some() && old.document.get_node(&id(3)).is_none());
+}
+
+#[test]
+fn files_cannot_nest_layers_without_end() {
+    let dir = Folder::new("deep");
+    // Two towers of frames in the design, 40 high.
+    let mut nodes = design();
+    for n in 0..80 {
+        let parent = if n % 40 == 0 { 1 } else { 100 + n - 1 };
+        nodes.push(Node::new(100 + n, Some(parent), "FRAME").pair("size", 10.0, 10.0));
+    }
+    write_fig(&dir.path("design.fig"), nodes);
+    let own = |n: usize| format!("2147483649:{}", n + 1);
+    let new = |n: usize, parent: &str| format!(r#"{{"guid":"{}","parent":"{parent}","kind":"frame"}}"#, own(n));
+    let moved = |guid: &str, parent: &str| format!(r#"{{"guid":"{guid}","parent":"{parent}"}}"#);
+    let deepest = |doc: &Document| {
+        let up = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
+        let depth = |g: Guid| std::iter::successors(Some(g), up).count() - 1;
+        doc.guid_to_idx.keys().map(|g| depth(*g)).max().unwrap()
+    };
+    let mut created: Vec<String> = (0..50).map(|n| new(n, &if n % 25 == 0 { "1:1".into() } else { own(n - 1) })).collect();
+    created.push(moved(&own(0), &own(49)));
+    for placed in [created.join(","), moved("1:100", "1:179"), moved("1:101", "1:178")] {
+        dir.write(2, &format!("\"layers\": [], \"placed\": [{placed}]"));
+        let opened = dir.open("a.ponte");
+        assert_eq!(opened.missing.len(), 1);
+        check_tree(&opened.document);
+        assert_eq!(deepest(&opened.document), 40);
+    }
+
+    // What leaves a layer before it moves does not count, whatever the order in the file.
+    for before in [delete(110), reparent(110, 5)] {
+        let mut doc = dir.open("design.fig").document;
+        doc.edit(&before).unwrap();
+        doc.edit(&reparent(100, 179)).unwrap();
+        assert_eq!(deepest(&doc), 50);
+        let _ = fs::remove_file(dir.path("a.ponte"));
+        doc.save(&dir.path("a.ponte")).unwrap();
+        let again = dir.open("a.ponte");
+        assert_eq!(again.missing, []);
+        assert!(by_guid(&again.document) == by_guid(&doc));
+    }
+}
+
+#[test]
+fn a_layer_that_cannot_move_keeps_what_was_put_into_it() {
+    let dir = Folder::new("back");
+    // Frame 5 cannot move, because the frame it goes to is gone. A new layer is inside it.
+    let new = r#"{"guid":"2147483649:1","parent":"1:5","kind":"frame"}"#;
+    for (parent, missing) in [("1:99", vec![id(5)]), ("1:16", vec![])] {
+        dir.write(2, &format!(r#""layers": [], "placed": [{new}, {{"guid":"1:5","parent":"{parent}"}}]"#));
+        let mut opened = dir.open("a.ponte");
+        assert_eq!(opened.missing, missing);
+        check_tree(&opened.document);
+        let own = Guid::new(2147483649, 1);
+        assert!(children(&opened.document, id(5)).contains(&own));
+        if !missing.is_empty() {
+            assert_eq!(children(&opened.document, id(1)), children(&dir.open("design.fig").document, id(1)));
+        }
+        opened.document.save(&dir.path("a.ponte")).unwrap();
+        assert_eq!(dir.open("a.ponte").missing, missing);
+    }
 }
 
 #[test]

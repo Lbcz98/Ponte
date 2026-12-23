@@ -1,7 +1,7 @@
 //! The `.ponte` file: a readable JSON list of what differs from the original design. It refers to
 //! the `.fig` instead of copying it, so it stays small and works with plain-text diffs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
@@ -47,7 +47,7 @@ struct SavedDocument {
     version: u32,
     source: SavedSource,
     layers: Vec<NodePatch>,
-    /// Created layers and those with another parent, each after its parent and the layer below it.
+    /// Created layers and those with another parent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placed: Vec<SavedPlace>,
     /// Layers of the design that were deleted, with everything still inside them.
@@ -66,6 +66,12 @@ pub(crate) struct SavedPlace {
     /// The layer below it in the parent, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
     pub after: Option<Guid>,
+    /// The position in the parent. It is saved here and not with the other properties, because it
+    /// means nothing in another parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<LayerKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,9 +387,12 @@ impl Document {
     /// Returns the layers whose edits do not fit the design.
     fn apply_saved(&mut self, saved: SavedLayers, mut touched: BTreeSet<Guid>) -> Vec<Guid> {
         let mut missing = BTreeSet::new();
-        for place in saved.placed {
-            if self.place(&place).is_ok() {
+        let mut placed = BTreeSet::new();
+        let mut lifted = self.lift(&saved.placed);
+        for place in parents_first(saved.placed) {
+            if self.place(&place, &mut lifted, &saved.deleted).is_ok() {
                 touched.extend([place.guid, place.parent]);
+                placed.insert(place.guid);
             } else {
                 missing.insert(place.guid);
                 self.orphan_places.push(place);
@@ -392,10 +401,11 @@ impl Document {
         // A layer that the design does not have either is no loss, but it may come back.
         self.orphan_deletions = self.delete_saved(saved.deleted);
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
-        for (guid, patch) in saved.patches {
-            // The position of a layer means nothing in another parent.
-            let node = if missing.contains(&guid) { None } else { self.node_mut(guid) };
-            match node {
+        for (guid, mut patch) in saved.patches {
+            if placed.contains(&guid) {
+                (patch.x, patch.y) = (None, None);
+            }
+            match self.node_mut(guid) {
                 Some(node) => patch.apply(node),
                 None => {
                     missing.insert(guid);
@@ -442,17 +452,20 @@ impl Document {
             .as_ref()
             .ok_or_else(|| PonteError::Unsupported("saving a design that has no .fig file".into()))?;
 
+        let mut placed = self.placed_layers();
+        let known: BTreeSet<Guid> = placed.iter().map(|p| p.guid).collect();
         let mut layers = self.orphans.clone();
         for (guid, base) in &self.base {
             if let Some(node) = self.get_node(guid) {
-                let patch = NodePatch::between(base, node, self.new_order(base, node));
+                let mut patch = NodePatch::between(base, node, self.new_order(base, node));
+                if known.contains(guid) {
+                    (patch.x, patch.y) = (None, None);
+                }
                 if !patch.is_empty() {
                     layers.insert(*guid, patch);
                 }
             }
         }
-        let mut placed = self.placed_layers();
-        let known: BTreeSet<Guid> = placed.iter().map(|p| p.guid).collect();
         let is_known = |g: &Guid| known.contains(g) || self.removed.contains_key(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         let mut deleted = self.deleted_layers();
@@ -588,6 +601,31 @@ fn parse_layers(saved: SavedDocument) -> Result<SavedLayers> {
         placed: saved.placed,
         deleted: saved.deleted.iter().map(|g| g.parse()).collect::<Result<_>>()?,
     })
+}
+
+/// Each place after those of its parent and of the layer below it.
+fn parents_first(placed: Vec<SavedPlace>) -> Vec<SavedPlace> {
+    // The first one counts if a layer has several.
+    let by_guid: HashMap<Guid, usize> = placed.iter().enumerate().rev().map(|(i, p)| (p.guid, i)).collect();
+    let mut placed: Vec<Option<SavedPlace>> = placed.into_iter().map(Some).collect();
+    let mut seen = vec![false; placed.len()];
+    let mut sorted = Vec::with_capacity(placed.len());
+    let mut stack = Vec::new();
+    for start in 0..placed.len() {
+        stack.push((start, false));
+        while let Some((i, is_ready)) = stack.pop() {
+            if is_ready {
+                sorted.extend(placed[i].take());
+            } else if !std::mem::replace(&mut seen[i], true)
+                && let Some(place) = &placed[i]
+            {
+                stack.push((i, true));
+                let before = place.after.into_iter().chain([place.parent]);
+                stack.extend(before.filter_map(|g| by_guid.get(&g)).map(|i| (*i, false)));
+            }
+        }
+    }
+    sorted
 }
 
 fn source_crc32(path: &Path, saved: &SavedDocument) -> Result<u32> {

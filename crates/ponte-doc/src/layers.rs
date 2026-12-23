@@ -191,13 +191,14 @@ fn depth(fig: &FigDocument, guid: Guid) -> usize {
         + usize::from(fig.get_node(&guid).is_some_and(|n| !n.is_page()))
 }
 
-/// How many levels of layers `guid` has, with itself.
-fn height(fig: &FigDocument, guid: Guid) -> usize {
+/// How many levels of layers `guid` has, with itself but without the `deleted` ones.
+fn height(fig: &FigDocument, guid: Guid, deleted: &BTreeSet<Guid>) -> usize {
     let mut level = vec![guid];
     let mut height = 0;
     while !level.is_empty() && height <= MAX_DEPTH {
         height += 1;
-        level = level.iter().filter_map(|g| fig.get_node(g)).flat_map(|n| &n.children).copied().collect();
+        let inside = level.iter().filter_map(|g| fig.get_node(g)).flat_map(|n| &n.children);
+        level = inside.filter(|g| !deleted.contains(g)).copied().collect();
     }
     height
 }
@@ -385,7 +386,7 @@ impl Document {
         let new: HashMap<Guid, Guid> =
             layers.iter().copied().zip(self.free_guids(guid, layers.len())?).collect();
         let parent = original.parent.ok_or_else(|| refused(format!("{of} is not on a page")))?;
-        let siblings = &self.roomy_parent(parent, height(&self.fig, of))?.children;
+        let siblings = &self.roomy_parent(parent, height(&self.fig, of, &BTreeSet::new()))?.children;
         let index = siblings.iter().position(|c| *c == of).map(|i| i + 1);
 
         let first = self.fig.nodes.len();
@@ -520,7 +521,7 @@ impl Document {
         if guid == parent || around(&self.fig, parent).any(|n| n.guid == guid) {
             return Err(refused(format!("{guid} cannot be moved into itself")));
         }
-        let new_parent = self.roomy_parent(parent, height(&self.fig, guid))?;
+        let new_parent = self.roomy_parent(parent, height(&self.fig, guid, &BTreeSet::new()))?;
         let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
         let mut plan = Plan { shapes: self.shapes_from(parent), ..Plan::default() };
         if node.parent == Some(parent) {
@@ -628,10 +629,50 @@ impl Document {
         self.shown_by = OnceLock::new();
     }
 
-    /// Create or move a layer as a file says.
-    pub(crate) fn place(&mut self, saved: &SavedPlace) -> Result<()> {
+    /// Take the layers that a file moves out of their parents, for [`Document::place`] to put each
+    /// where it belongs. Nothing then depends on where the others are on the way there.
+    pub(crate) fn lift(&mut self, placed: &[SavedPlace]) -> BTreeSet<Guid> {
+        let moved = placed.iter().filter(|p| p.kind.is_none() && p.copy_of.is_none()).map(|p| p.guid);
+        let lifted: BTreeSet<Guid> = moved.filter(|g| self.movable(*g).is_ok()).collect();
+        let parents: BTreeSet<Guid> = lifted.iter().filter_map(|g| self.fig.get_node(g)?.parent).collect();
+        for parent in parents {
+            if let Some(parent) = self.node_mut(parent) {
+                parent.children.retain(|c| !lifted.contains(c));
+            }
+        }
+        for guid in &lifted {
+            if let Some(node) = self.node_mut(*guid) {
+                node.parent = None;
+            }
+        }
+        lifted
+    }
+
+    /// Put a lifted layer back where the design has it.
+    fn put_back(&mut self, guid: Guid) {
+        let Some(parent) = self.base.get(&guid).and_then(|b| b.parent) else { return };
+        if let Some(node) = self.node_mut(guid) {
+            node.parent = Some(parent);
+        }
+        let below: Vec<Guid> = self
+            .base
+            .get(&parent)
+            .map(|b| b.children.iter().copied().take_while(|c| *c != guid).collect())
+            .unwrap_or_default();
+        if let Some(parent) = self.node_mut(parent) {
+            let at = below.iter().rev().find_map(|b| parent.children.iter().position(|c| c == b));
+            parent.children.insert(at.map_or(0, |i| i + 1), guid);
+        }
+    }
+
+    /// Create or move a layer as a file says, which deletes the layers `deleted` later.
+    pub(crate) fn place(
+        &mut self,
+        saved: &SavedPlace,
+        lifted: &mut BTreeSet<Guid>,
+        deleted: &BTreeSet<Guid>,
+    ) -> Result<()> {
         let (guid, parent) = (saved.guid, saved.parent);
-        self.roomy_parent(parent, 1)?;
         let made_from = match (saved.kind, saved.copy_of) {
             (Some(kind), _) => {
                 let blank = blank(guid, kind);
@@ -650,20 +691,26 @@ impl Document {
             (None, None) => None,
         };
         if let Some(made_from) = made_from {
+            self.roomy_parent(parent, 1)?;
             self.free_guids(guid, 1)?;
             let node = as_copy(&made_from, guid);
             self.put_in(Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) });
         } else {
-            let old = self.movable(guid)?.parent;
-            if guid == parent || around(&self.fig, parent).any(|n| n.guid == guid) {
-                return Err(refused(format!("{guid} cannot be moved into itself")));
+            if !lifted.remove(&guid) {
+                return Err(refused(format!("{guid} cannot be moved")));
             }
-            if let Some(old) = old.and_then(|p| self.node_mut(p)) {
-                old.children.retain(|c| *c != guid);
+            // What is inside it is not on a page now, and no parent for it either.
+            let room = self.roomy_parent(parent, height(&self.fig, guid, deleted)).map(|_| ());
+            if room.is_err() {
+                self.put_back(guid);
+                return room;
             }
         }
         if let Some(node) = self.node_mut(guid) {
             node.parent = Some(parent);
+            node.transform.m02 = saved.x.unwrap_or(node.transform.m02);
+            node.transform.m12 = saved.y.unwrap_or(node.transform.m12);
+            sanitize_node(node);
         }
         if let Some(parent) = self.node_mut(parent) {
             // Mostly the topmost one, so look from there.
@@ -724,6 +771,8 @@ impl Document {
                     guid: *guid,
                     parent,
                     after: i.checked_sub(1).map(|i| children[i]),
+                    x: Some(node.transform.m02),
+                    y: Some(node.transform.m12),
                     kind,
                     name: kind.map(|k| blank(*guid, k).name).filter(|n| *n != node.name).map(|_| node.name.clone()),
                     copy_of: made_from.map(|b| b.guid).filter(|g| g != guid),

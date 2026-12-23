@@ -17,6 +17,10 @@ pub fn lint_edit<'a>(
     ws: &DesignSystemWorkspace,
 ) -> Vec<Finding> {
     let guid = edit.guid();
+    if edit.is_structural() {
+        let why = "Edits that create, duplicate, delete or move whole layers cannot be checked yet.";
+        return vec![Finding::new(Rule::NotApplicable, Severity::Error, guid, why)];
+    }
     let Some(node) = get(&guid) else {
         return vec![Finding::new(
             Rule::UnknownLayer,
@@ -182,7 +186,7 @@ impl<'a> Check<'a, '_> {
                 }
                 al.padding != *padding
             }
-            // Agents cannot propose these yet, and the document checks them.
+            // Refused before this.
             Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => true,
         }
     }

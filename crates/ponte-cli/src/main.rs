@@ -1048,7 +1048,7 @@ async fn run() -> Result<()> {
                 warn!(
                     "ponte-mcp ready: {} ({} nodes, opened in {} ms), {symbols} lib symbols, {tokens} DS tokens, {components} DS components",
                     doc.meta.file_name.as_deref().unwrap_or(&doc.path),
-                    doc.nodes.len(),
+                    doc.layer_count(),
                     doc.load_timings.total_ms,
                 );
             }
