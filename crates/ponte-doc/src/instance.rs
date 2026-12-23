@@ -17,7 +17,7 @@ use ponte_fig::{
 };
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
-use crate::boolean;
+use crate::boolean::{self, Growth};
 use crate::derive::{self, Outline};
 
 /// Larger expansions are left as Figma stored them.
@@ -55,7 +55,7 @@ impl<'a> Design<'a> {
         let original = self.originals.get(&node.guid).filter(|_| self.is_now && node.is_boolean());
         match original {
             Some(o) if boolean::outline(self.fig, self.originals, o, node) == Outline::Redraw => {
-                if boolean::is_only_scaled(self.fig, self.originals, o, node) {
+                if boolean::growth(self.fig, self.originals, o, node) != Growth::Edited {
                     Redrawn::IfResized
                 } else {
                     Redrawn::Always
