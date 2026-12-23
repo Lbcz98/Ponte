@@ -38,6 +38,10 @@ impl Project {
     }
 
     fn on_page(name: &str, page: &str) -> Self {
+        Self::with(name, page, Vec::new())
+    }
+
+    fn with(name: &str, page: &str, more: Vec<Node>) -> Self {
         let dir = std::env::temp_dir().join(format!("ponte-mcp-code-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("repo/src")).unwrap();
@@ -50,13 +54,14 @@ impl Project {
         };
         let card = Node::new(3, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL").grey(0.0);
         let card = card.float("cornerRadius", 8.0).float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
-        let nodes = vec![
+        let mut nodes = vec![
             Node::new(1, None, "DOCUMENT"),
             Node::new(2, Some(1), "CANVAS").raw("name", |o| fig::cstr(page, o)),
             card,
             text(4, "Welcome to the demo"),
             text(5, "Old words here"),
         ];
+        nodes.extend(more);
         write_fig(&dir.join("design.fig"), nodes);
         Self(dir)
     }
@@ -322,7 +327,7 @@ fn all_texts_of_a_component_can_be_edited_at_once() {
     let proposal = call(&state, PROPOSE, json!({})).unwrap();
     let (files, unsure) = changed(&proposal);
     assert_eq!((files, unsure.len()), (vec!["src/Card.jsx"], 1), "{proposal}");
-    assert!(unsure[0].contains("only by a text that was edited"));
+    assert!(unsure[0].contains("only by the design after the edits"));
 }
 
 #[test]
@@ -378,4 +383,76 @@ fn changes_need_the_design_as_it_was_opened_but_undo_does_not() {
     fs::write(&edits, "not a design").unwrap();
     call(&state, UNDO, json!({})).unwrap();
     assert_eq!(project.code()[0], CARD);
+}
+
+#[test]
+fn a_component_that_already_has_the_new_look_is_not_taken_for_the_edited_one() {
+    let project = Project::new("look");
+    let one = |name: &str, corner: &str| {
+        format!("export const {name} = () => (\n  <section className=\"{corner} p-4 flex flex-col\">\n    <h1>Welcome to the demo</h1>\n    <p>Old words here</p>\n  </section>\n);\n")
+    };
+    fs::write(project.0.join("repo/src/Welcome.jsx"), one("Welcome", "rounded-lg")).unwrap();
+    fs::write(project.0.join("repo/src/Other.jsx"), one("Other", "rounded-2xl")).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal).0, ["src/Welcome.jsx"], "{proposal}");
+    assert!(proposal["diff"].as_str().unwrap().contains("rounded-2xl"), "{proposal}");
+}
+
+/// Another card with one text, below the first.
+fn second_card(edit: impl Fn(Node) -> Node) -> Vec<Node> {
+    let card = Node::new(6, Some(2), "FRAME").pair("size", 300.0, 60.0).name("stackMode", "VERTICAL").grey(0.0);
+    let card = card.float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
+    vec![edit(card), Node::new(7, Some(6), "TEXT").pair("size", 150.0, 20.0).text("See you soon")]
+}
+
+const BYE: &str = r#"export const Bye = () => (
+  <section className="bg-black p-4 flex flex-col">
+    <h1>See you soon</h1>
+  </section>
+);
+"#;
+
+#[test]
+fn a_value_that_is_new_or_gone_is_compared_where_the_layer_was() {
+    let project = Project::with("gone", "Page", second_card(|card| card));
+    fs::write(project.0.join("repo/src/Bye.jsx"), BYE).unwrap();
+    let state = project.serve(true, true);
+    // Like the card after the edit.
+    let later = BYE.replace("Bye", "Later").replace("p-4", "rounded-lg pt-4 pr-4 pl-4 pb-5");
+    fs::write(project.0.join("repo/src/Later.jsx"), later).unwrap();
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:6", "radius": 8 }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(proposal["refused"][0]["why"], "nothing sets this in the code, see src/Bye.jsx:2", "{proposal}");
+    // From 8 to none.
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 0 }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert!(proposal["diff"].as_str().unwrap().contains("+  <section className=\"rounded-none p-4"), "{proposal}");
+}
+
+#[test]
+fn layers_that_were_hidden_are_compared_once_they_are_shown() {
+    let project = Project::with("shown", "Page", second_card(|card| card.raw("visible", |o| o.push(0))));
+    fs::write(project.0.join("repo/src/Bye.jsx"), BYE.replace("p-4", "p-6")).unwrap();
+    let state = project.serve(true, true);
+    let nodes = json!({ "node_ids": ["1:6"] });
+    assert!(call(&state, PROPOSE, nodes.clone()).unwrap().get("diff").is_none());
+    edit(&state, json!([{ "op": "visible", "guid": "1:6", "visible": true }]));
+    let proposal = call(&state, PROPOSE, nodes).unwrap();
+    assert_eq!(changed(&proposal).0, ["src/Bye.jsx"], "{proposal}");
+}
+
+#[test]
+fn an_edited_layer_was_not_like_the_code_before() {
+    let project = Project::with("others", "Page", second_card(|card| card.float("cornerRadius", 8.0)));
+    fs::write(project.0.join("repo/src/Bye.jsx"), "import { Card } from \"./Card\";\nexport const Bye = () => <Card><h1>See you soon</h1></Card>;\n").unwrap();
+    let state = project.serve(true, true);
+    let first = json!({ "node_ids": ["1:3"], "only": true });
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:3", "radius": 16 }]));
+    let proposal = call(&state, PROPOSE, first.clone()).unwrap();
+    assert_eq!(proposal["no_longer_same"][0]["guid"], "1:6", "{proposal}");
+    edit(&state, json!([{ "op": "corner_radius", "guid": "1:6", "radius": 12 }]));
+    let proposal = call(&state, PROPOSE, first).unwrap();
+    assert!(changed(&proposal).0 == ["src/Card.jsx"] && proposal["no_longer_same"] == json!([]), "{proposal}");
 }

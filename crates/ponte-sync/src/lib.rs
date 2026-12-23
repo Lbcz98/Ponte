@@ -25,8 +25,8 @@ pub struct Design<'g, 'a> {
     /// Those that the user can see.
     pub pages: &'g [Guid],
     pub get: NodeLookup<'g, 'a>,
-    /// The layers that were edited, each as it was and as it is. Their texts from before tell where
-    /// they are in the code.
+    /// The layers that were edited, each as it was and as it is. The code still has them as
+    /// they were.
     pub edited: &'g [(&'a DesignNode, &'a DesignNode)],
 }
 
@@ -160,10 +160,13 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
     };
     let mut plan = source.plan(&places, &wishes)?;
     plan.refused.append(&mut hidden);
+    // Those were compared as they were before, and are not like the code any more.
+    let edited = Edited::of(design.edited.iter().copied()).values;
+    plan.no_longer_same.retain(|n| !edited.contains(&(n.guid, n.value)));
     for change in &mut plan.changes {
         let key = (change.guid, change.value);
         change.unsure = if by_new_text.contains(&key) {
-            Some("found only by a text that was edited, which another component can have, too".into())
+            Some("found only by the design after the edits, which can be like another component".into())
         } else {
             has_new_text.get(&key).map(|name| format!("{name} already has the new text, so this can be the wrong place"))
         };
@@ -174,31 +177,34 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
 /// Where the values of a design are in the code.
 struct Found {
     places: Places,
-    /// Those that only a text shows that was edited.
+    /// Those that only the design after the edits shows.
     by_new_text: BTreeSet<(Guid, Value)>,
     /// Edited texts that the code already has somewhere else, by the component there.
     has_new_text: BTreeMap<(Guid, Value), String>,
 }
 
-/// A text tells which component a layer is, and the code still has the one from before an edit. The
-/// new one can belong to something else. It is only used where nothing has the text from before, which
-/// is so once the new one was written.
+/// The code follows the design as it was before the edits, so the layers are searched like that. An
+/// edited one can look like another component. It is only used where nothing is like the layer from
+/// before, which is so once its new texts were written.
 fn find(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Found> {
-    let mut old = HashMap::new();
-    for (before, now) in design.edited.iter().filter(|(before, now)| before.text != now.text) {
-        old.insert(now.guid, DesignNode { text: before.text.clone(), ..(*now).clone() });
-    }
     let mut found = Found { places: Places::default(), by_new_text: BTreeSet::new(), has_new_text: BTreeMap::new() };
-    if old.is_empty() {
+    if design.edited.is_empty() {
         found.places = source.places(roots, design.get)?;
         return Ok(found);
     }
-    found.places = source.places(roots, &|guid| old.get(guid).or_else(|| (design.get)(guid)))?;
+    let old: HashMap<Guid, &DesignNode> = design.edited.iter().map(|(before, now)| (now.guid, *before)).collect();
+    found.places = source.places_before(roots, &|guid| old.get(guid).copied().or_else(|| (design.get)(guid)), design.get)?;
+    // Those that were hidden since.
+    let is_hidden = |n: &DesignNode| !n.visible && old.get(&n.guid).is_some_and(|before| before.visible);
+    found.places.values.retain(|placed| !design.around(placed.guid).any(is_hidden));
     let new = source.places(roots, design.get)?;
     let mut known: BTreeMap<_, _> = found.places.values.iter_mut().map(|p| ((p.guid, p.value), p)).collect();
+    let mut shown = Vec::new();
     for new in new.values {
         let key = (new.guid, new.value);
         let Some(old) = known.get_mut(&key) else {
+            found.by_new_text.insert(key);
+            shown.push(new);
             continue;
         };
         let is_unknown = match old.answer {
@@ -214,6 +220,7 @@ fn find(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Found
             found.has_new_text.extend(new.component.map(|name| (key, name)));
         }
     }
+    found.places.values.extend(shown);
     Ok(found)
 }
 

@@ -276,6 +276,12 @@ impl Source {
 
     /// Finds the places for all values in the layers `roots`.
     pub fn places(&self, roots: &[Guid], get: NodeLookup<'_, '_>) -> Result<Places> {
+        self.places_before(roots, get, get)
+    }
+
+    /// The same for a design that was edited, which the code does not follow yet. `get` has the
+    /// layers as they were, to find them. `now` only adds the values that a layer did not have then.
+    pub fn places_before(&self, roots: &[Guid], get: NodeLookup<'_, '_>, now: NodeLookup<'_, '_>) -> Result<Places> {
         let mut layers = Layers::default();
         for root in roots {
             layers.add(root, None, get, &self.links, 0);
@@ -314,7 +320,14 @@ impl Source {
         }
         let is_tied = self.ties(&found, &owner);
         for (i, layer) in layers.all.iter().enumerate() {
-            for (value, wanted) in values(layer.node, layer.parent.map(|p| layers.all[p].node), &layer.children, &layers) {
+            let values_of = |node| values(node, layer.parent.map(|p| layers.all[p].node), &layer.children, &layers);
+            let mut all: Vec<_> = values_of(layer.node).into_iter().map(|(value, wanted)| (layer.node, value, wanted)).collect();
+            if let Some(now) = now(&layer.node.guid).filter(|now| !std::ptr::eq(*now, layer.node)) {
+                let more = values_of(now).into_iter().filter(|(value, _)| !all.iter().any(|(_, had, _)| had == value));
+                let more: Vec<_> = more.map(|(value, wanted)| (now, value, wanted)).collect();
+                all.extend(more);
+            }
+            for (node, value, wanted) in all {
                 let mut set_by = Vec::new();
                 let answer = match owner[i] {
                     _ if wanted.is_empty() => Answer::Refused { why: Refusal::NotPlain },
@@ -330,7 +343,7 @@ impl Source {
                         let one = &found[index];
                         let parts = &self.components[one.component].parts;
                         let stack = Stack::new(parts, part, i, &one.pairs, &layers);
-                        self.answer(parts, &stack, &children, value, layer.node, &wanted, &mut set_by)
+                        self.answer(parts, &stack, &children, value, node, &wanted, &mut set_by)
                     }
                 };
                 let component = owner[i].map(|(f, _)| found[f].component);
@@ -339,7 +352,7 @@ impl Source {
                     guid: layer.node.guid,
                     layer: layer.node.name.clone(),
                     value,
-                    design: describe(value, layer.node, &wanted),
+                    design: describe(value, node, &wanted),
                     component: component.map(|c| self.components[c].name.clone()),
                     answer,
                     set_by,
