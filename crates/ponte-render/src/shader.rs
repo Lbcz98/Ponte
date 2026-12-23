@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +8,8 @@ use ponte_shader::{draw, MAX_SIDE};
 use skia_safe::{images, AlphaType, ColorType, Data, Image, ImageInfo};
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
-/// For one picture.
-const PICTURE_BUDGET: Duration = Duration::from_secs(3);
+/// How long one that is drawn in the background waits for its turn.
+const BACKGROUND_WAIT: Duration = Duration::from_secs(60);
 /// For all the shaders of one render that waits for them.
 const RENDER_BUDGET: Duration = Duration::from_secs(10);
 /// What was not drawn for this many renders makes way. More than one, because the canvas and the
@@ -37,9 +37,10 @@ impl Key {
         Some(Self { source: source.into(), size: [w, h].map(f32::to_bits), pixels: (pixels[0], pixels[1]) })
     }
 
-    fn draw(&self, until: Instant) -> Result<Vec<u8>> {
+    /// `None` if other shaders took the time until then.
+    fn draw(&self, until: Instant) -> Result<Option<Vec<u8>>> {
         let [w, h] = self.size.map(f32::from_bits);
-        draw(&self.source, (w, h), self.pixels, until.min(Instant::now() + PICTURE_BUDGET))
+        draw(&self.source, (w, h), self.pixels, until)
     }
 
     fn bytes(&self) -> usize {
@@ -55,7 +56,7 @@ struct Entry {
 }
 
 struct Job {
-    done: Receiver<(Key, Result<Vec<u8>>)>,
+    done: Receiver<(Key, Result<Option<Vec<u8>>>)>,
     /// Those that are not done.
     left: Vec<Key>,
 }
@@ -87,11 +88,12 @@ impl Shaders {
             return;
         }
         let left = std::mem::take(&mut self.wanted);
-        let (send, done) = channel();
+        // Goes on only when the pictures are taken in: a window that is not shown takes none.
+        let (send, done) = sync_channel(1);
         let keys = left.clone();
         std::thread::spawn(move || {
             for key in keys {
-                let drawn = key.draw(Instant::now() + PICTURE_BUDGET);
+                let drawn = key.draw(Instant::now() + BACKGROUND_WAIT);
                 if send.send((key, drawn)).is_err() {
                     return;
                 }
@@ -112,7 +114,10 @@ impl Shaders {
             match job.done.try_recv() {
                 Ok((key, drawn)) => {
                     job.left.retain(|k| *k != key);
-                    self.insert(key, drawn.map_err(|e| e.to_string()));
+                    // Without a turn, the next render asks for it again.
+                    if let Some(drawn) = drawn.transpose() {
+                        self.insert(key, drawn.map_err(|e| e.to_string()), KEPT_PASSES);
+                    }
                     any = true;
                 }
                 Err(TryRecvError::Empty) => {
@@ -121,7 +126,7 @@ impl Shaders {
                 }
                 Err(TryRecvError::Disconnected) => {
                     for key in job.left {
-                        self.insert(key, Err("drawing the shader failed".into()));
+                        self.insert(key, Err("drawing the shader failed".into()), KEPT_PASSES);
                     }
                     // The design may want others by now.
                     return true;
@@ -145,15 +150,12 @@ impl Shaders {
                 return entry.picture.clone().ok();
             }
             let until = self.until.unwrap_or_else(|| Instant::now() + RENDER_BUDGET);
-            let drawn = key.draw(until).map_err(|e| e.to_string());
-            if Instant::now() >= until
-                && let Err(why) = drawn
-            {
-                // The next render has time for it.
-                self.problem.get_or_insert(why);
+            let Some(drawn) = key.draw(until).transpose() else {
+                self.problem.get_or_insert_with(|| "other shaders took all the time there was: try again".into());
                 return None;
-            }
-            self.insert(key.clone(), drawn);
+            };
+            // Nothing else is on screen here, only what this render draws.
+            self.insert(key.clone(), drawn.map_err(|e| e.to_string()), 1);
         }
         let entry = self.entries.get_mut(&key)?;
         entry.pass = self.pass;
@@ -166,27 +168,34 @@ impl Shaders {
         }
     }
 
-    fn insert(&mut self, key: Key, drawn: std::result::Result<Vec<u8>, String>) {
+    /// Why the shader `source` is not shown, if it is not.
+    pub fn problem_of(&self, source: &str) -> Option<&str> {
+        let same = self.entries.iter().filter(|(k, _)| *k.source == *source);
+        same.max_by_key(|(_, e)| e.pass)?.1.picture.as_ref().err().map(String::as_str)
+    }
+
+    /// What was drawn in the last `kept` renders stays.
+    fn insert(&mut self, key: Key, drawn: std::result::Result<Vec<u8>, String>, kept: u64) {
         let mut picture = drawn.and_then(|rgba| {
             let size = (key.pixels.0 as i32, key.pixels.1 as i32);
             let info = ImageInfo::new(size, ColorType::RGBA8888, AlphaType::Premul, None);
             images::raster_from_data(&info, Data::new_copy(&rgba), key.pixels.0 as usize * 4)
                 .ok_or_else(|| "there is no memory for the shader".to_string())
         });
-        if picture.is_ok() && !self.make_room(key.bytes()) {
+        if picture.is_ok() && !self.make_room(key.bytes(), kept) {
             picture = Err("too many shaders to show at once".into());
         }
         self.entries.insert(key, Entry { picture, pass: self.pass });
     }
 
     /// Only what is not on screen makes way: anything else would be drawn again, without end.
-    fn make_room(&mut self, bytes: usize) -> bool {
+    fn make_room(&mut self, bytes: usize, kept: u64) -> bool {
         loop {
             let pictures = self.entries.iter().filter(|(_, e)| e.picture.is_ok());
             if pictures.clone().map(|(k, _)| k.bytes()).sum::<usize>() + bytes <= MAX_BYTES {
                 return true;
             }
-            let oldest = pictures.min_by_key(|(_, e)| e.pass).filter(|(_, e)| e.pass + KEPT_PASSES <= self.pass);
+            let oldest = pictures.min_by_key(|(_, e)| e.pass).filter(|(_, e)| e.pass + kept <= self.pass);
             let Some(oldest) = oldest.map(|(k, _)| k.clone()) else { return false };
             self.entries.remove(&oldest);
         }

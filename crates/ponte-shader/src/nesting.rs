@@ -28,6 +28,16 @@ impl Level {
     }
 }
 
+/// What the parser skips. Not the same as `char::is_whitespace`.
+pub(crate) fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `c` can be in a name. True for all that is not ASCII: the parser refuses the rest of it.
+pub(crate) fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !is_space(c))
+}
+
 /// Where the comment at `at` ends, if there is one.
 pub(crate) fn after_comment(code: &[char], at: usize) -> Option<usize> {
     let is_newline = |c: &char| matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
@@ -61,9 +71,8 @@ pub(crate) fn too_deep(source: &str) -> Option<String> {
             continue;
         }
         let start = i;
-        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
-        i += code[i..].iter().take_while(|c| is_word(c)).count().max(1);
-        if c.is_whitespace() {
+        i += code[i..].iter().take_while(|c| is_word(**c)).count().max(1);
+        if is_space(c) {
             continue;
         }
 

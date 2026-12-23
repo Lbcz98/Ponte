@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::nesting::after_comment;
+use crate::nesting::{after_comment, is_space, is_word};
 
 /// The words and signs of a shader, with every named constant and type written out.
 const MAX_WORDS: u32 = 100_000;
@@ -19,8 +19,8 @@ fn words(source: &str) -> Vec<String> {
             i = end;
             continue;
         }
-        let length = code[i..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').count().max(1);
-        if !code[i].is_whitespace() {
+        let length = code[i..].iter().take_while(|c| is_word(**c)).count().max(1);
+        if !is_space(code[i]) {
             words.push(code[i..i + length].iter().collect());
         }
         i += length;
@@ -32,9 +32,12 @@ fn words(source: &str) -> Vec<String> {
 #[derive(Default)]
 struct Declared<'a> {
     parts: Vec<&'a str>,
-    /// The largest number that it is, if it is always just a number.
-    number: Option<u32>,
     size: Size,
+    is_type: bool,
+    /// What it is set to, by each declaration.
+    values: Vec<&'a [String]>,
+    /// No more than this, if that is known.
+    most: Size,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,13 +62,9 @@ impl<'a> Names<'a> {
             let end = if is_struct { "}" } else { ";" };
             let body = &words[i + 2..];
             let body = &body[..body.iter().position(|w| w == end).unwrap_or(body.len())];
-            let is_new = !names.contains_key(name.as_str());
             let declared = names.entry(name).or_default();
-            let number = match body.iter().position(|w| w == "=").map(|at| &body[at + 1..]) {
-                Some([value]) => number(value),
-                _ => None,
-            };
-            declared.number = if is_new { number } else { declared.number.zip(number).map(|(a, b)| a.max(b)) };
+            declared.is_type |= is_struct || word == "alias";
+            declared.values.push(body.iter().position(|w| w == "=").map_or(&[], |at| &body[at + 1..]));
             // The name of a member is not a use of a constant with that name.
             let is_member = |at: usize| is_struct && body.get(at + 1).is_some_and(|next| next == ":");
             declared.parts.extend(body.iter().enumerate().filter(|(at, _)| !is_member(*at)).map(|(_, w)| w.as_str()));
@@ -78,8 +77,10 @@ impl<'a> Names<'a> {
         let mut size = 0u32;
         for (i, word) in parts.iter().enumerate() {
             let is_member = i > 0 && parts[i - 1] == ".";
+            // Only a type can be called, so this is a function: `const step = step(0.0, x);`.
+            let is_called = parts.get(i + 1) == Some(&"(");
             let written = match self.0.get_mut(word) {
-                Some(declared) if !is_member => match declared.size {
+                Some(declared) if !is_member && (declared.is_type || !is_called) => match declared.size {
                     Size::Known(size) => size,
                     Size::Counting => return Err(format!("`{word}` is made from something of the same name")),
                     Size::Unknown => {
@@ -99,7 +100,7 @@ impl<'a> Names<'a> {
     }
 
     /// The length in `<item, length>`, or 0 without one.
-    fn items(&self, after: &[&str]) -> Result<u32, String> {
+    fn items(&mut self, after: &[&str]) -> Result<u32, String> {
         if after.first() != Some(&"<") {
             return Ok(0);
         }
@@ -118,15 +119,44 @@ impl<'a> Names<'a> {
             }
             let Some(start) = start else { return Ok(0) };
             let length = after[start..i].strip_suffix(&[","]).unwrap_or(&after[start..i]);
-            let length = match length {
-                [word] => number(word).or_else(|| self.0.get(word)?.number),
-                _ => None,
-            };
-            return length.filter(|n| *n <= MAX_ITEMS).ok_or_else(|| {
-                format!("the length of an array is a number up to {MAX_ITEMS}, or the name of a constant that is one")
+            return self.at_most(length).filter(|n| *n <= MAX_ITEMS).ok_or_else(|| {
+                format!("the length of an array is at most {MAX_ITEMS}, made of numbers and constants with + and *")
             });
         }
         Ok(0)
+    }
+
+    /// A number that a sum or product is not above. For numbers from 2 on, the product is not below
+    /// the sum either.
+    fn at_most(&mut self, value: &[&str]) -> Option<u32> {
+        if let [word] = value {
+            return self.word_at_most(word);
+        }
+        let mut most = None;
+        for word in value.iter().filter(|w| !matches!(**w, "+" | "*" | "(" | ")")) {
+            most = Some(self.word_at_most(word)?.max(2).saturating_mul(most.unwrap_or(1)));
+        }
+        most
+    }
+
+    fn word_at_most(&mut self, word: &str) -> Option<u32> {
+        if let Some(number) = number(word) {
+            return Some(number);
+        }
+        let declared = self.0.get_mut(word)?;
+        match declared.most {
+            Size::Known(most) => return Some(most),
+            Size::Counting => return None,
+            Size::Unknown => declared.most = Size::Counting,
+        }
+        // Without an answer it stays as it is, which gives none again.
+        let mut most = 0;
+        for value in std::mem::take(&mut declared.values) {
+            let value: Vec<&str> = value.iter().map(String::as_str).collect();
+            most = most.max(self.at_most(&value)?);
+        }
+        self.0.get_mut(word)?.most = Size::Known(most);
+        Some(most)
     }
 }
 

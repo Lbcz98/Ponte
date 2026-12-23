@@ -83,6 +83,9 @@ pub(crate) fn limited(source: &str) -> Result<Module> {
     if own.global_variables.iter().any(|(_, v)| v.space != AddressSpace::Private) {
         return Err(invalid("only `var<private>` is available: there are no textures or buffers"));
     }
+    if own.overrides.iter().any(|(_, o)| o.init.is_none()) {
+        return Err(invalid("an `override` needs a value"));
+    }
     if let Some(name) = crate::growth::declared(source).into_iter().find(|n| FRAME_NAMES.contains(&n.as_str())) {
         return Err(invalid(format_args!("`{name}` is a name of WGSL itself: use another one")));
     }

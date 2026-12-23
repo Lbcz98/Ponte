@@ -97,6 +97,32 @@ fn a_shader_that_cannot_be_drawn_is_reported() {
 }
 
 #[test]
+fn each_shader_has_its_own_problem() {
+    let (broken, worse) = ("nonsense", "\nnonsense");
+    let cache = &mut ImageCache::new();
+    view(&design(vec![shader(broken), shader(worse), shader(HALVES)]), cache, 1.0);
+    assert!(cache.problem_of_shader(broken).unwrap().contains("line 1"));
+    assert!(cache.problem_of_shader(worse).unwrap().contains("line 2"));
+    if has_gpu() {
+        assert_eq!(cache.problem_of_shader(HALVES), None);
+    }
+}
+
+#[test]
+fn renders_that_wait_make_room_for_the_next() {
+    if !has_gpu() {
+        return;
+    }
+    // Three pictures of 16 MB each time, and room for 256 MB.
+    let cache = &mut ImageCache::new();
+    for i in 0..7 {
+        let fills = (0..3).map(|j| shader(&format!("{HALVES}\n// {i} {j}"))).collect();
+        let (_, stats) = view(&design(fills), cache, 51.2);
+        assert_eq!(stats.shader_problem, None, "render {i}");
+    }
+}
+
+#[test]
 fn the_app_draws_shaders_in_the_background() {
     if !has_gpu() {
         return;

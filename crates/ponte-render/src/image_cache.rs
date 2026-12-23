@@ -127,6 +127,11 @@ impl ImageCache {
         self.shaders.problem.as_deref()
     }
 
+    /// Why the shader fill `source` is not shown, if it is not.
+    pub fn problem_of_shader(&self, source: &str) -> Option<&str> {
+        self.shaders.problem_of(source)
+    }
+
     /// See [`Shaders::picture`].
     pub(crate) fn shader(&mut self, source: &str, size: (f32, f32), scale: f32) -> Option<Image> {
         self.shaders.picture(source, size, scale, self.read_in_background)

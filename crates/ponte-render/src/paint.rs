@@ -146,7 +146,6 @@ fn gradient_colors_and_pos(stops: &[ColorStop], opacity: f32) -> (Vec<Color4f>, 
     (colors, positions)
 }
 
-/// Construct a Skia `Paint` for a single visible Ponte `Paint` fill/stroke.
 /// How much larger the canvas shows what is drawn on it now.
 fn pixels_per_point(canvas: &Canvas) -> f32 {
     let m = canvas.local_to_device_as_3x3();
@@ -154,6 +153,7 @@ fn pixels_per_point(canvas: &Canvas) -> f32 {
     across.max(m.skew_x().hypot(m.scale_y()))
 }
 
+/// Construct a Skia `Paint` for a single visible Ponte `Paint` fill/stroke.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sk_paint(
     p: &PontePaint,

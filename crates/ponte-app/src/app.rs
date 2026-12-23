@@ -1821,7 +1821,7 @@ impl PonteApp {
                     }
                 });
                 let problem = self.shader_error.as_deref();
-                let problem = problem.or(self.image_cache.shader_problem().filter(|_| has_shader));
+                let problem = problem.or_else(|| self.image_cache.problem_of_shader(&self.edit_shader_from));
                 if let Some(why) = problem {
                     ui.colored_label(Color32::from_rgb(251, 191, 36), why);
                 }

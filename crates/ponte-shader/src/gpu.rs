@@ -1,35 +1,27 @@
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
 
-use crate::limit::{limited, FRAGMENT, VERTEX};
-use crate::MAX_SIDE;
+use crate::limit::{FRAGMENT, VERTEX};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The picture is drawn in squares. Each is a job of its own, small enough that even the slowest
 /// shader allowed does not hold the GPU, and with it the screen, for long.
 const TILE: u32 = 128;
 /// A square that takes this long means that the GPU or its driver hangs.
-const TILE_TIMEOUT: Duration = Duration::from_secs(10);
+const TILE_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct Gpu {
+pub(crate) const TOO_SLOW: &str = "the shader takes too long to draw";
+
+pub(crate) struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
-
-enum State {
-    Ready(Gpu),
-    /// Not tried again: it would take as long and fail again.
-    Missing(String),
-}
-
-/// One picture at a time.
-static GPU: OnceLock<Mutex<State>> = OnceLock::new();
 
 /// Without a browser, the futures of wgpu are ready at once.
 fn wait<F: Future>(future: F) -> F::Output {
@@ -43,13 +35,14 @@ fn wait<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn open() -> State {
+/// Or why there is none.
+pub(crate) fn open() -> std::result::Result<Gpu, String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(desc);
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
-        Err(_) => return State::Missing("this machine has no GPU to draw shaders with".into()),
+        Err(_) => return Err("this machine has no GPU to draw shaders with".into()),
     };
     let desc = wgpu::DeviceDescriptor {
         label: Some("ponte-shader"),
@@ -60,34 +53,15 @@ fn open() -> State {
         Ok((device, queue)) => {
             // By default these end the program. `draw` reports them with an error scope.
             device.on_uncaptured_error(Arc::new(|_| {}));
-            State::Ready(Gpu { device, queue })
+            Ok(Gpu { device, queue })
         }
-        Err(e) => State::Missing(format!("the GPU cannot be used: {e}")),
+        Err(e) => Err(format!("the GPU cannot be used: {e}")),
     }
-}
-
-/// See [`crate::draw`].
-pub(crate) fn draw(source: &str, size: (f32, f32), pixels: (u32, u32), until: Instant) -> Result<Vec<u8>> {
-    let sides = 1..=MAX_SIDE;
-    if !sides.contains(&pixels.0) || !sides.contains(&pixels.1) || !size.0.is_finite() || !size.1.is_finite() {
-        return Err(PonteError::InvalidArgument("a shader cannot be drawn at this size".into()));
-    }
-    let module = limited(source)?;
-    let state = GPU.get_or_init(|| Mutex::new(open()));
-    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-    let gpu = match &*state {
-        State::Ready(gpu) => gpu,
-        State::Missing(why) => return Err(PonteError::Unsupported(why.clone())),
-    };
-    let drawn = gpu.draw(module, size, pixels, until);
-    if let Err(PonteError::Unsupported(why)) = &drawn {
-        *state = State::Missing(why.clone());
-    }
-    drawn
 }
 
 impl Gpu {
-    fn draw(
+    /// Fails with [`PonteError::Unsupported`] if this connection to the GPU cannot be used again.
+    pub(crate) fn draw(
         &self,
         module: wgpu::naga::Module,
         size: (f32, f32),
@@ -168,7 +142,7 @@ impl Gpu {
         for y in (0..height).step_by(TILE as usize) {
             for x in (0..width).step_by(TILE as usize) {
                 if Instant::now() >= until {
-                    return Err(PonteError::LimitExceeded("the shader takes too long to draw".into()));
+                    return Err(PonteError::LimitExceeded(TOO_SLOW.into()));
                 }
                 let mut encoder = device.create_command_encoder(&Default::default());
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -233,7 +207,7 @@ impl Gpu {
         let poll = wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TILE_TIMEOUT) };
         match self.device.poll(poll) {
             Ok(_) => Ok(()),
-            Err(_) => Err(PonteError::Unsupported("the GPU stopped answering, so Ponte no longer uses it".into())),
+            Err(_) => Err(PonteError::Unsupported("the GPU stopped answering".into())),
         }
     }
 }

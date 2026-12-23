@@ -7,8 +7,9 @@ mod gpu;
 mod growth;
 mod limit;
 mod nesting;
+mod turn;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
 
@@ -22,12 +23,22 @@ pub fn check(source: &str) -> Result<()> {
     with_stack(|| limit::limited(source).map(drop))
 }
 
+/// The time that a shader has to be compiled and drawn, once it is its turn on the GPU.
+pub const DRAW_TIME: Duration = Duration::from_secs(3);
+
 /// Draw a fill of `size` points as `pixels`, in RGBA with premultiplied alpha.
 ///
+/// `None` if `until` passed first because of other shaders: it can be tried again.
+///
 /// Fails with [`PonteError::Unsupported`] without a GPU, [`PonteError::InvalidArgument`] if the
-/// shader is wrong, and [`PonteError::LimitExceeded`] if it does too much or `until` has passed.
-pub fn draw(source: &str, size: (f32, f32), pixels: (u32, u32), until: Instant) -> Result<Vec<u8>> {
-    with_stack(|| gpu::draw(source, size, pixels, until))
+/// shader is wrong, and [`PonteError::LimitExceeded`] if it does too much or takes [`DRAW_TIME`].
+pub fn draw(source: &str, size: (f32, f32), pixels: (u32, u32), until: Instant) -> Result<Option<Vec<u8>>> {
+    let sides = 1..=MAX_SIDE;
+    if !sides.contains(&pixels.0) || !sides.contains(&pixels.1) || !size.0.is_finite() || !size.1.is_finite() {
+        return Err(PonteError::InvalidArgument("a shader cannot be drawn at this size".into()));
+    }
+    let module = with_stack(|| limit::limited(source))?;
+    turn::draw(source, module, size, pixels, until)
 }
 
 /// Run `work` on a thread of its own. If it panics, that is an error like any other.

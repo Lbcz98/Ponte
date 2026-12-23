@@ -6,6 +6,7 @@ use ponte_shader::{check, draw};
 /// `None` without a GPU, unless PONTE_TEST_GPU says that there has to be one.
 fn picture(source: &str, size: (f32, f32), pixels: (u32, u32)) -> Option<Result<Vec<u8>>> {
     let drawn = draw(source, size, pixels, Instant::now() + Duration::from_secs(20));
+    let drawn = drawn.map(|rgba| rgba.expect("a turn within that time"));
     if matches!(drawn, Err(PonteError::Unsupported(_))) && std::env::var_os("PONTE_TEST_GPU").is_none() {
         eprintln!("skipped: {drawn:?}");
         return None;
@@ -90,12 +91,48 @@ fn endless_loops_end() {
     for source in shaders {
         let start = Instant::now();
         let Some(drawn) = picture(source, (128.0, 128.0), (128, 128)) else { return };
-        assert!(matches!(&drawn, Err(PonteError::LimitExceeded(why)) if why.contains("too much work")), "{drawn:?}");
+        // On a slow machine, the time is over before the work it may do.
+        let is_stopped = |why: &str| why.contains("too much work") || why.contains("takes too long");
+        assert!(matches!(&drawn, Err(PonteError::LimitExceeded(why)) if is_stopped(why)), "{drawn:?}");
         println!("{:?}", start.elapsed());
     }
     // The GPU still works.
     let red = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(1, 0, 0, 1); }";
     assert_eq!(picture(red, (1.0, 1.0), (1, 1)).unwrap().unwrap(), [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_slow_shader_does_not_take_others_with_it() {
+    let red = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(1, 0, 0, 1); }";
+    let draw_red = || picture(red, (1.0, 1.0), (1, 1));
+    if draw_red().is_none() {
+        return;
+    }
+    // On a processor, this takes much longer to compile than a shader may.
+    let slow = "fn fill(at: vec2f, size: vec2f) -> vec4f {
+        var x = at.x; for (var i = 0; i < 4000; i++) { x = sin(x) + 1.0; } return vec4f(x);
+    }";
+    let draw_slow = |side| {
+        let start = Instant::now();
+        let drawn = draw(slow, (9.0, 9.0), (side, side), start + Duration::from_secs(20));
+        (drawn, start.elapsed())
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| draw_slow(9));
+        for _ in 0..20 {
+            assert_eq!(draw_red().unwrap().unwrap(), [255, 0, 0, 255]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (drawn, took) = first.join().unwrap();
+        println!("{took:?} {:?}", drawn.as_ref().err());
+        if let Err(why) = drawn {
+            assert!(why.to_string().contains("takes too long"), "{why}");
+            // It is not compiled again for another size.
+            let (again, took) = draw_slow(18);
+            assert!(again.is_err() && took < Duration::from_secs(1), "{took:?}");
+        }
+    });
+    assert_eq!(draw_red().unwrap().unwrap(), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -105,7 +142,7 @@ fn a_shader_has_to_be_done_in_time() {
         return;
     }
     let late = draw(red, (9.0, 9.0), (9, 9), Instant::now());
-    assert!(matches!(late, Err(PonteError::LimitExceeded(_))), "{late:?}");
+    assert!(matches!(late, Ok(None)), "it did nothing wrong: {late:?}");
     for pixels in [(0, 9), (9, 4096)] {
         assert!(draw(red, (9.0, 9.0), pixels, Instant::now() + Duration::from_secs(9)).is_err());
     }
@@ -137,6 +174,7 @@ fn what_a_fill_may_not_do_is_refused() {
         assert!(with(global).contains("no textures or buffers"), "{global}");
     }
     assert!(check(&format!("enable f16;\n{fill}const x = 1.0h;")).is_err());
+    assert!(with("override x: f32;").contains("needs a value"));
     assert!(check(&format!("{fill}/*")).is_err());
     assert!(check(&format!("{fill}var<private> ponte_budget: u32;")).is_err());
     assert!(check(&format!("{fill}{}", " ".repeat(70_000))).is_err());
@@ -175,6 +213,8 @@ fn hostile_code_is_refused_quickly() {
         deep("1.0+", ""),
         format!("{fill}fn f() {{ {}{} }}", "{".repeat(9000), "}".repeat(9000)),
         deep("1.0/**/+", ""),
+        deep("-\u{200e}", ""),
+        format!("{fill}fn f() {{ {} {{}} }}", "if true {}\u{200f}else ".repeat(3000)),
         deep("1.0//\r+", ""),
         deep("1.0+ // +\n", ""),
         format!("{fill}fn f() {{ {} {{}} }}", "if true {} else ".repeat(3500)),
@@ -211,6 +251,11 @@ fn code_that_grows_when_it_is_read_is_refused_before_that() {
         format!("{fill}fn f() {{ {} let x = c39; }}", constants.concat()),
         format!("{fill}{}const x = -S39();", structs.concat()),
         format!("{fill}const a = array(1.0, 1.0); fn f() {{ {shadows} let x = a; {} }}", "}".repeat(40)),
+        // Spaces for the parser, though not for Rust, and signs that only it takes for a part of a name.
+        format!("{fill}{}fn f() {{ let x = c39; }}", constants.concat().replace("const ", "const\u{200e}")),
+        format!("{fill}{}fn f() {{ let x =\u{200f}c39; }}", constants.concat().replace("(c", "(\u{200f}c")),
+        format!("{fill}{}fn f() {{ let x = c\u{301}39; }}", constants.concat().replace('c', "c\u{301}").replace("c\u{301}onst", "const")),
+        format!("{fill}{}fn f() {{ let x = c\u{b7}39; }}", constants.concat().replace(" c", " c\u{b7}").replace("(c", "(c\u{b7}")),
         // Used often, instead of growing.
         format!("{fill}{}fn f() {{ {} }}", constants[..10].concat(), "_ = c9;".repeat(4000)),
         // Empty values are written out as well.
@@ -218,6 +263,8 @@ fn code_that_grows_when_it_is_read_is_refused_before_that() {
         format!("{fill}const x = -array<f32, 0xfffffff>();"),
         format!("{fill}const x = -array<f32, 1024 * 1024 * 256>();"),
         format!("{fill}const N = 300000000; const x = -array<f32, N>();"),
+        format!("{fill}const N = 0 - (0 - 300000000); const x = -array<f32, N>();"),
+        format!("{fill}const N = 1000 * M; const M = 1000 * 300; const x = -array<f32, N>();"),
         format!("{fill}const N = M; const M = 300000000; const x = -array<f32, N,>();"),
         format!("{fill}fn f() {{ const N = 4; }} fn g() {{ const N = 300000000; const x = -array<f32, N>(); }}"),
         format!("{fill}alias A = array/**/<f32, 300000000>; const x = -A();"),
@@ -239,7 +286,8 @@ fn code_that_grows_when_it_is_read_is_refused_before_that() {
          const size = Ray(vec2f(1.0), array(1.0, 2.0, 3.0, 4.0));
          fn far() -> f32 {{ const step = 0.5; return step * size.size.x; }}
          fn fill(at: vec2f, whole: vec2f) -> vec4f {{
-            const step = 2.0; var weights: Weights; weights[1][2] = step;
+            const step = step(0.0, 1.0); var weights: Weights; weights[1][2] = step;
+            const HALF = 4 * 2; var more = array<f32, HALF * (2 + HALF)>(); more[1] = step;
             var sum = colors[u32(at.x) % COUNT] * far();
             {}
             return vec4f(sum, weights[1][2]);

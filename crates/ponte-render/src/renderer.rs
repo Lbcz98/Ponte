@@ -810,6 +810,10 @@ fn draw_children_with_masks(
                         continue;
                     }
                 }
+                // An outline has no fills to lack.
+                if child.mask_type != MaskType::Outline {
+                    ctx.note_not_drawn(child, &eff);
+                }
                 let paths = if child.node_type == "TEXT" {
                     text_outlines(
                         ctx.doc,
@@ -2460,6 +2464,14 @@ mod tests {
         two.effects = vec![effect("\u{1b}[31m", true)];
         let mut hidden = shape(3, 0, "RECTANGLE", 0.0, 40.0);
         (hidden.visible, hidden.fills) = (false, vec![paint("CUSTOM", true)]);
+
+        let mask = |id: u32, mask_type| {
+            let mut mask = shape(id, 0, "RECTANGLE", 0.0, 40.0);
+            (mask.is_mask, mask.mask_type, mask.fills) = (true, mask_type, vec![paint("NOISE", true)]);
+            mask
+        };
+        let (_, stats) = view(vec![mask(1, MaskType::Alpha), mask(2, MaskType::Outline)], Vec::new());
+        assert_eq!(stats.not_drawn_list(), "1 x noise fill");
 
         let (pixels, stats) = view(vec![one, two, hidden], Vec::new());
         assert_eq!(rgb(&pixels, 20, 20), [255, 0, 0]);
