@@ -12,10 +12,10 @@ use ponte_fig::{
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
     surfaces, BlendMode, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, ImageInfo, Paint,
-    PaintStyle, PathBuilder, PathFillType, QuickReject, Rect as SkRect,
+    PaintJoin, PaintStyle, PathBuilder, QuickReject, Rect as SkRect,
 };
 
-use crate::extent::{masked_extent, node_extent, Extent, Extents};
+use crate::extent::{masked_extent, node_extent, stroke_reach, Extent, Extents};
 use crate::image_cache::ImageCache;
 use crate::live::LivePictures;
 use crate::paint::{
@@ -352,6 +352,8 @@ fn charge(ctx: &mut DrawCtx<'_>, path: &skia_safe::Path) -> bool {
     true
 }
 
+/// Draw a shadow over everything inside a path that the path itself leaves free once it is moved and
+/// made smaller, like an inset `box-shadow` in CSS.
 fn draw_inner_shadows(
     canvas: &Canvas,
     ctx: &mut DrawCtx<'_>,
@@ -359,67 +361,52 @@ fn draw_inner_shadows(
     effects: &[Effect],
 ) {
     for eff in effects {
-        if let Effect::InnerShadow {
-            color,
-            offset_x,
-            offset_y,
-            radius,
-            spread,
-            visible: true,
-        } = eff
-        {
-            let col = color
-                .map(|c| to_sk_color(c, 1.0))
-                .unwrap_or_else(|| SkColor::from_argb(64, 0, 0, 0));
-            let mf = if *radius > 0.5 {
-                skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, radius * 0.5, false)
-            } else {
-                None
-            };
-            let mut fill_paint = Paint::default();
-            fill_paint.set_anti_alias(true);
-            fill_paint.set_style(PaintStyle::Fill);
-            fill_paint.set_color(col);
-            if let Some(ref f) = mf {
-                fill_paint.set_mask_filter(f.clone());
+        let &Effect::InnerShadow { color, offset_x, offset_y, radius, spread, visible: true } = eff else {
+            continue;
+        };
+        let color = color.map_or(SkColor::from_argb(64, 0, 0, 0), |c| to_sk_color(c, 1.0));
+        // The light is taken out of a plain area. Blurring all that is outside the path instead does
+        // not work: Skia forgets that a rectangle is inverted when it blurs it.
+        let mut light = Paint::default();
+        light.set_blend_mode(BlendMode::DstOut);
+        if radius > 0.0 {
+            let sigma = radius * 0.5;
+            light.set_image_filter(skia_safe::image_filters::blur((sigma, sigma), None, None, None));
+        }
+        let mut fill = Paint::default();
+        fill.set_anti_alias(true);
+        let mut edge = fill.clone();
+        edge.set_style(PaintStyle::Stroke);
+        edge.set_stroke_width(spread.abs() * 2.0);
+        if spread > 0.0 {
+            // All that is this close to the outline. Outwards, pointed corners stay pointed.
+            edge.set_blend_mode(BlendMode::DstOut);
+            edge.set_stroke_join(PaintJoin::Round);
+        }
+
+        for p in paths {
+            if !charge(ctx, p) {
+                return;
             }
-
-            let mut spread_paint = if *spread > 0.1 {
-                let mut sp = Paint::default();
-                sp.set_anti_alias(true);
-                sp.set_style(PaintStyle::Stroke);
-                sp.set_stroke_width(*spread * 2.0);
-                sp.set_color(col);
-                if let Some(ref f) = mf {
-                    sp.set_mask_filter(f.clone());
-                }
-                Some(sp)
-            } else {
-                None
-            };
-
-            for p in paths {
-                if !charge(ctx, p) {
-                    return;
-                }
-                let mut inv = p.clone();
-                let inv_ft = match p.fill_type() {
-                    PathFillType::EvenOdd | PathFillType::InverseEvenOdd => {
-                        PathFillType::InverseEvenOdd
-                    }
-                    _ => PathFillType::InverseWinding,
-                };
-                inv.set_fill_type(inv_ft);
-
-                canvas.save();
-                canvas.clip_path(p, ClipOp::Intersect, true);
-                canvas.translate((*offset_x, *offset_y));
-                canvas.draw_path(&inv, &fill_paint);
-                if let Some(ref mut sp) = spread_paint {
-                    canvas.draw_path(p, sp);
+            canvas.save();
+            canvas.clip_path(p, ClipOp::Intersect, true);
+            // Room for both pictures at once: without the second, nothing would be taken out.
+            if let Some(pixels) = open_layer(canvas, ctx, Extent::of(*p.bounds()), &Paint::default(), 2) {
+                canvas.draw_color(color, BlendMode::Src);
+                canvas.translate((offset_x, offset_y));
+                let reach = stroke_reach((-spread).max(0.0) * 2.0);
+                let lit = Extent::of(p.bounds().with_outset((reach, reach))).layer_bounds(canvas);
+                let rec = SaveLayerRec::default().paint(&light);
+                canvas.save_layer(&lit.iter().fold(rec, |rec, bounds| rec.bounds(bounds)));
+                canvas.draw_path(p, &fill);
+                if spread != 0.0 {
+                    canvas.draw_path(p, &edge);
                 }
                 canvas.restore();
+                canvas.restore();
+                ctx.layer_pixels -= pixels;
             }
+            canvas.restore();
         }
     }
 }
@@ -2244,6 +2231,40 @@ mod tests {
         .unwrap();
         assert_eq!(stats.nodes_drawn as u64, MAX_LAYER_PIXELS / (8192 * 8192));
         assert_eq!(stats.nodes_skipped_depth, 1);
+    }
+
+    #[test]
+    fn inner_shadows_need_room_for_all_of_their_pictures() {
+        let doc = make_doc(Vec::new(), 0);
+        let square = skia_safe::Path::rect(SkRect::from_wh(20.0, 20.0), None);
+        let draw = |room: u64| {
+            let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+            let mut ctx = DrawCtx::new(&doc, None, &mut images, &mut glyphs);
+            let used = MAX_LAYER_PIXELS - room;
+            ctx.layer_pixels = used;
+            let mut surface = surfaces::raster_n32_premul((40, 40)).unwrap();
+            surface.canvas().clear(SkColor::WHITE);
+            let effects = vec![
+                Effect::InnerShadow {
+                    color: Some(Color::new(0.0, 0.0, 0.0, 1.0)),
+                    offset_x: 0.0,
+                    offset_y: 5.0,
+                    radius: 0.0,
+                    spread: 0.0,
+                    visible: true,
+                };
+                3
+            ];
+            draw_inner_shadows(surface.canvas(), &mut ctx, std::slice::from_ref(&square), &effects);
+            assert_eq!(ctx.layer_pixels, used);
+            let pixels = surface.peek_pixels().unwrap();
+            let is_dark = |y| pixels.get_color((10, y)) == SkColor::BLACK;
+            ([is_dark(2), is_dark(12)], ctx.nodes_skipped_depth)
+        };
+        // Each shadow gives its room back to the next one.
+        assert_eq!(draw(2 * 24 * 24), ([true, false], 0));
+        // Rather no shadow than one that nothing was taken out of.
+        assert_eq!(draw(24 * 24), ([false, false], 3));
     }
 
     #[test]

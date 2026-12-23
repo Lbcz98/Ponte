@@ -25,7 +25,8 @@ const GUID_PATH: i32 = PAINT + 2;
 const OVERRIDE: i32 = PAINT + 3;
 const SYMBOL_DATA: i32 = PAINT + 4;
 const COLOR: i32 = PAINT + 5;
-const NODE_CHANGE: i32 = PAINT + 6;
+const MATRIX: i32 = PAINT + 6;
+const NODE_CHANGE: i32 = PAINT + 7;
 
 const ENUMS: [(&str, &[&str]); 13] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE", "BOOLEAN_OPERATION", "RECTANGLE", "ELLIPSE"]),
@@ -46,7 +47,7 @@ const ENUMS: [(&str, &[&str]); 13] = [
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 34] = [
+const FIELDS: [(&str, i32); 35] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -81,6 +82,7 @@ const FIELDS: [(&str, i32); 34] = [
     ("stackHorizontalPadding", FLOAT),
     ("stackVerticalPadding", FLOAT),
     ("booleanOperation", FIRST_ENUM + 12),
+    ("derivedSymbolData", OVERRIDE),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
@@ -116,7 +118,13 @@ fn schema() -> Vec<u8> {
     def(&mut s, "Paint", 2, &paint);
     def(&mut s, "TextData", 2, &[("characters", STRING, false, 1)]);
     def(&mut s, "GUIDPath", 2, &[("guids", GUID, true, 1)]);
-    let symbol_override = [("guidPath", GUID_PATH, false, 1), ("textData", TEXT_DATA, false, 2)];
+    let symbol_override = [
+        ("guidPath", GUID_PATH, false, 1),
+        ("textData", TEXT_DATA, false, 2),
+        ("size", VECTOR, false, 3),
+        ("transform", MATRIX, false, 4),
+        ("overriddenSymbolID", GUID, false, 5),
+    ];
     def(&mut s, "SymbolOverride", 2, &symbol_override);
     let symbol_data = [
         ("symbolID", GUID, false, 1),
@@ -125,8 +133,11 @@ fn schema() -> Vec<u8> {
     ];
     def(&mut s, "SymbolData", 2, &symbol_data);
     def(&mut s, "Color", 1, &[("r", FLOAT, false, 1), ("g", FLOAT, false, 2), ("b", FLOAT, false, 3), ("a", FLOAT, false, 4)]);
+    let matrix = ["m00", "m01", "m02", "m10", "m11", "m12"];
+    let matrix: Vec<_> = (1u32..).zip(matrix).map(|(v, n)| (n, FLOAT, false, v)).collect();
+    def(&mut s, "Matrix", 1, &matrix);
     let fields: Vec<_> =
-        (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, t == PAINT, v)).collect();
+        (1u32..).zip(FIELDS).map(|(v, (n, t))| (n, t, t == PAINT || t == OVERRIDE, v)).collect();
     def(&mut s, "NodeChange", 2, &fields);
     def(&mut s, "Message", 2, &[("nodeChanges", NODE_CHANGE, true, 1)]);
     s
@@ -139,6 +150,55 @@ fn float(v: f32, out: &mut Vec<u8>) {
     } else {
         out.extend_from_slice(&bits.rotate_left(9).to_le_bytes());
     }
+}
+
+fn guid(id: u32, out: &mut Vec<u8>) {
+    encode_varuint(1, out);
+    encode_varuint(id, out);
+}
+
+/// What a copy changes about one layer inside it, or what Figma worked out about that layer.
+#[derive(Clone, Default)]
+pub struct Change {
+    /// The copies around the layer, and the layer itself.
+    pub path: Vec<u32>,
+    pub text: Option<String>,
+    pub size: Option<[f32; 2]>,
+    pub place: Option<[f32; 2]>,
+    /// The component that a copy inside shows instead.
+    pub swap: Option<u32>,
+}
+
+impl Change {
+    fn write(&self, o: &mut Vec<u8>) {
+        o.extend([1, 1]);
+        encode_varuint(self.path.len() as u32, o);
+        self.path.iter().for_each(|p| guid(*p, o));
+        o.push(0);
+        if let Some(text) = &self.text {
+            o.extend([2, 1]);
+            cstr(text, o);
+            o.push(0);
+        }
+        if let Some(size) = self.size {
+            o.push(3);
+            size.into_iter().for_each(|v| float(v, o));
+        }
+        if let Some([x, y]) = self.place {
+            o.push(4);
+            [1.0, 0.0, x, 0.0, 1.0, y].into_iter().for_each(|v| float(v, o));
+        }
+        if let Some(symbol) = self.swap {
+            o.push(5);
+            guid(symbol, o);
+        }
+        o.push(0);
+    }
+}
+
+fn write_changes(changes: &[Change], o: &mut Vec<u8>) {
+    encode_varuint(changes.len() as u32, o);
+    changes.iter().for_each(|c| c.write(o));
 }
 
 /// One `NodeChange`.
@@ -212,24 +272,24 @@ impl Node {
 
     /// Make this a copy of the component `symbol`, with other texts for some of its layers.
     pub fn copy_of(self, symbol: u32, texts: &[(u32, &str)]) -> Self {
-        let guid = |id: u32, o: &mut Vec<u8>| {
-            encode_varuint(1, o);
-            encode_varuint(id, o);
-        };
-        self.raw("symbolData", |o| {
+        let changes: Vec<Change> = texts
+            .iter()
+            .map(|(layer, text)| Change { path: vec![*layer], text: Some((*text).into()), ..Change::default() })
+            .collect();
+        self.changed_copy_of(symbol, &changes, &[])
+    }
+
+    /// Make this a copy of the component `symbol`, with what it changes about the layers inside
+    /// and what Figma worked out about them.
+    pub fn changed_copy_of(self, symbol: u32, changes: &[Change], derived: &[Change]) -> Self {
+        let node = self.raw("symbolData", |o| {
             o.push(1);
             guid(symbol, o);
             o.push(2);
-            encode_varuint(texts.len() as u32, o);
-            for (layer, text) in texts {
-                o.extend([1, 1, 1]);
-                guid(*layer, o);
-                o.extend([0, 2, 1]);
-                cstr(text, o);
-                o.extend([0, 0]);
-            }
+            write_changes(changes, o);
             o.push(0);
-        })
+        });
+        if derived.is_empty() { node } else { node.raw("derivedSymbolData", |o| write_changes(derived, o)) }
     }
 
     /// Make this a copy of the component `symbol` that was resized with the scale tool.
