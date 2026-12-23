@@ -140,8 +140,8 @@ enum Step {
     HasFailed(String),
     /// To come to rest, and where the component is then.
     Settles,
-    /// For the picture, with the component's box in it.
-    Paints(Rect),
+    /// For the picture, with the component's box in it and its scale.
+    Paints(Rect, f32),
 }
 
 /// The details of stories that are still being loaded.
@@ -164,7 +164,7 @@ struct Batch {
 pub struct PictureOptions {
     /// Size of the browser window, which breakpoints and the size of a rem depend on.
     pub window: [u32; 2],
-    /// Pixels of the picture per CSS pixel.
+    /// Pixels of the picture per CSS pixel. A large component gets as many as fit.
     pub scale: f32,
     /// The width that the design gives the component. Without it, the component decides.
     pub width: Option<f32>,
@@ -187,6 +187,8 @@ pub struct Picture {
     pub png: Vec<u8>,
     /// The component's box inside the picture, in CSS pixels.
     pub component: Rect,
+    /// Its pixels per CSS pixel, which may be fewer than were asked for.
+    pub scale: f32,
 }
 
 #[derive(Deserialize)]
@@ -651,15 +653,17 @@ impl Loading {
                 return Err(if answer == Some(Value::Bool(true)) { PonteError::Story(why) } else { failed(why) });
             }
             Step::Settles => {
-                let script = format!("__ponte.settle({}, {})", json!(options.width), json!(options.height));
+                let PictureOptions { width, height, margin, .. } = options;
+                let script = format!("__ponte.settle({}, {}, {margin})", json!(width), json!(height));
                 let Some(shown) = page.ask(browser, &script)? else {
                     return Ok(None);
                 };
-                let (area, component) = area(&shown.unwrap_or_default(), options)?;
-                page.question = Some((browser.start_picture(&page.tab, area)?, Instant::now()));
-                self.step = Step::Paints(component);
+                let (area, component, scale) = area(&shown.unwrap_or_default(), options)?;
+                let picture = browser.start_picture(&page.tab, area, scale / options.scale)?;
+                page.question = Some((picture, Instant::now()));
+                self.step = Step::Paints(component, scale);
             }
-            Step::Paints(component) => {
+            Step::Paints(component, scale) => {
                 let Some((question, _)) = &page.question else {
                     return Err(failed("the picture was taken already"));
                 };
@@ -667,7 +671,7 @@ impl Loading {
                     return Ok(None);
                 };
                 page.question = None;
-                return Ok(Some(Picture { png, component: *component }));
+                return Ok(Some(Picture { png, component: *component, scale: *scale }));
             }
         }
         Ok(None)
@@ -826,8 +830,8 @@ fn ask_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<(u64, String
     }
 }
 
-/// The part of the page to take a picture of, and the component's box in it.
-fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
+/// The part of the page to take a picture of, the component's box in it, and the scale that fits.
+fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect, f32)> {
     let number = |i: usize| shown[i].as_f64().map(|n| n as f32);
     let (Some(x), Some(y), Some(width), Some(height)) = (number(0), number(1), number(2), number(3))
     else {
@@ -841,13 +845,17 @@ fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
         return Err(failed("the story shows the component outside the page"));
     }
     let area = Rect::new(left, top, right - left, bottom - top);
-    if area.width.max(area.height) * options.scale > MAX_PICTURE {
+    // How large the component is in the code is only known now.
+    let fits = (MAX_PICTURE / area.width.max(area.height) * 100.0).floor() / 100.0;
+    if fits < options.scale.min(1.0) {
         return Err(failed(format!(
             "a picture of {:.0} × {:.0} at scale {} is too large",
-            area.width, area.height, options.scale
+            area.width,
+            area.height,
+            options.scale.min(1.0)
         )));
     }
-    Ok((area, Rect::new(x - left, y - top, width, height)))
+    Ok((area, Rect::new(x - left, y - top, width, height), options.scale.min(fits)))
 }
 
 /// What Storybook says about a file, in one line instead of two.

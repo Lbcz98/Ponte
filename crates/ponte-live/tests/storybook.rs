@@ -1,5 +1,6 @@
 //! From a design to pictures of components, with a small stand-in for a built Storybook.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -281,16 +282,25 @@ struct Shown {
     doc: FigDocument,
     ws: DesignSystemWorkspace,
     page: LivePage,
+    /// Screen pixels per pixel of the design.
+    zoom: f32,
+    /// How often there was something new.
+    news: usize,
 }
 
 impl Shown {
     fn new(name: &str, location: &str, launch: LaunchOptions) -> Self {
         let page = LivePage::start_with(location.parse().unwrap(), launch, || {});
-        Self { doc: design(name), ws: DesignSystemWorkspace::new(), page }
+        Self { doc: design(name), ws: DesignSystemWorkspace::new(), page, zoom: 1.0, news: 0 }
     }
 
     fn state(&self, id: u32) -> CopyState {
         self.page.copy(Guid::new(1, id)).map_or(CopyState::Loading, |c| self.page.state(c))
+    }
+
+    /// Picture pixels per CSS pixel.
+    fn scale(&self, id: u32) -> Option<f32> {
+        self.page.picture(self.page.copy(Guid::new(1, id))?).map(|(_, scale)| scale)
     }
 
     fn height(&self, id: u32) -> Option<f32> {
@@ -305,8 +315,9 @@ impl Shown {
             assert!(Instant::now() < deadline, "{what}: {:?} {:?}", self.state(31), self.height(31));
             let update = self.page.update();
             assert_eq!(update.stopped, None);
+            self.news += usize::from(update.redraw);
             self.page.find_stories(&self.doc, &LibraryIndex::new(), &mut self.ws, Guid::new(1, 1));
-            self.page.show(&self.doc, Rect::new(0.0, 0.0, 1920.0, 1080.0), 1.0);
+            self.page.show(&self.doc, Rect::new(0.0, 0.0, 1920.0, 1080.0), self.zoom);
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -679,4 +690,178 @@ fn a_page_follows_a_running_storybook() {
     assert_eq!(shown.page.paused(), None);
     drop(shown);
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn zooming_in_never_turns_a_picture_into_an_error() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-zoom");
+    let preview = folder.join("preview.js");
+    // Seven times as wide as in the design.
+    let text = "button.textContent = args.title;";
+    replace(&preview, text, &format!("{text}\n  button.style.minWidth = \"2100px\";"));
+    let mut shown = Shown::new("live-zoom", folder.to_str().unwrap(), launch.clone());
+    shown.until("the first picture", |s| s.state(31) == CopyState::Live);
+    assert_eq!(shown.scale(31), Some(1.0));
+    shown.zoom = 4.0;
+    shown.until("the largest that fits", |s| {
+        assert!(!matches!(s.state(31), CopyState::Failed(_)), "{:?}", s.state(31));
+        s.scale(31).is_some_and(|scale| scale > 3.5)
+    });
+    let (picture, scale) = shown.page.picture(shown.page.copy(Guid::new(1, 31)).unwrap()).unwrap();
+    let (picture, scale) = (picture.clone(), scale);
+    assert_eq!((picture.component.width, picture.component.height), (2100.0, 96.0));
+    // The button is where the picture says, at the scale that it says.
+    let mut browser = Browser::launch(&launch).unwrap();
+    let c = picture.component;
+    let at = |x: f32| [(x * scale) as u32, (c.center_y() * scale) as u32];
+    let found = pixels(&mut browser, &picture.png, &[at(c.x - 2.0), at(c.x + 2.0), at(c.right() - 2.0)]);
+    let (red, blue) = (json!([255, 0, 0, 255]), json!([0, 0, 255, 255]));
+    assert_eq!(found.as_array().unwrap()[1..], [red, blue.clone(), blue]);
+    assert!(found[0][0].as_f64().unwrap() <= 8192.0 && found[0][0].as_f64().unwrap() > 8100.0, "{}", found[0]);
+
+    // A story that only fails when it is larger keeps the picture that it has.
+    let broken = "if (id.endsWith(\"--broken\") && args.title === \"Example\")";
+    replace(&preview, broken, "if (devicePixelRatio > 1)");
+    replace(&folder.join("iframe.html"), "<body>", "<body >");
+    shown.zoom = 1.0;
+    shown.until("the new code", |s| s.state(31) == CopyState::Live && s.scale(31) == Some(1.0));
+    shown.zoom = 4.0;
+    let before = shown.news;
+    // Would never get quiet if it were asked for again and again.
+    let last = Cell::new((before, Instant::now()));
+    shown.until("the answers for sharper ones", |s| {
+        if s.news > last.get().0 {
+            last.set((s.news, Instant::now()));
+        }
+        s.news > before && last.get().1.elapsed() > Duration::from_secs(3)
+    });
+    assert_eq!((shown.state(31), shown.scale(31)), (CopyState::Live, Some(1.0)));
+    // For the next code, nothing is known that works.
+    replace(&folder.join("iframe.html"), "<body >", "<body>");
+    shown.until("an error of the new code", |s| matches!(s.state(31), CopyState::Failed(_)));
+    drop(shown);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Serves red pictures: `after-1500` after that many milliseconds, and those named `never` not at all.
+fn image_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let request = lines.next().unwrap_or_default();
+                lines.by_ref().take_while(|l| !l.is_empty()).for_each(drop);
+                if request.contains("never") {
+                    // Until the browser gives up.
+                    lines.for_each(drop);
+                    return;
+                }
+                let after = request.split("after-").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next());
+                std::thread::sleep(Duration::from_millis(after.and_then(|ms| ms.parse().ok()).unwrap_or(0)));
+                let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><path fill='red' d='M0 0h40v40H0z'/></svg>";
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close";
+                let _ = write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{svg}", svg.len());
+            });
+        }
+    });
+    address
+}
+
+/// Pictures of a story that shows some HTML.
+struct Html(PathBuf, Browser, Storybook);
+
+impl Html {
+    fn new(name: &str) -> Option<Self> {
+        let launch = launch_options()?;
+        let folder = own_storybook(name);
+        replace(&folder.join("preview.js"), "  root.replaceChildren(button);\n", "  root.innerHTML = args.title;\n");
+        let mut browser = Browser::launch(&launch).unwrap();
+        let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+        Some(Self(folder, browser, storybook))
+    }
+
+    /// The colours at some points of the component, and how long the picture took.
+    fn show(&mut self, html: &str, points: &[[u32; 2]]) -> (Vec<Value>, Duration) {
+        let args = Map::from_iter([("title".to_string(), json!(html))]);
+        let options = PictureOptions { scale: 1.0, margin: 0.0, ..PictureOptions::default() };
+        let start = Instant::now();
+        let picture = self.2.picture(&mut self.1, "components-button--default", &args, &options).unwrap();
+        let time = start.elapsed();
+        (pixels(&mut self.1, &picture.png, points).as_array().unwrap()[1..].to_vec(), time)
+    }
+}
+
+impl Drop for Html {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_image_that_never_loads_costs_little() {
+    let Some(mut html) = Html::new("live-silent-images") else { return };
+    let server = image_server();
+    let of = |inside: &str| {
+        let style = "position: relative; width: 40px; height: 40px; background: lime";
+        format!("<div style='{style}'>{}</div>", inside.replace("URL", &server))
+    };
+    let (red, lime) = (json!([255, 0, 0, 255]), json!([0, 255, 0, 255]));
+    let mut total = Duration::ZERO;
+    for i in 0..4 {
+        let (found, time) = html.show(&of(&format!("<img src='URL/never-{i}'>")), &[[39, 39]]);
+        println!("never: {time:.1?}");
+        assert_eq!(found, std::slice::from_ref(&lime));
+        total += time;
+    }
+    // Waiting ten seconds for each would take 40.
+    assert!(total < Duration::from_secs(25), "{total:?}");
+
+    // What the picture does not show is not waited for at all.
+    for (what, inside) in [
+        ("far away", "<img loading=lazy width=40 height=40 style='position: absolute; left: 20000px' src='URL/never'>"),
+        ("hidden", "<img style='display: none' src='URL/never'>"),
+        ("a background far away", "<p style='position: absolute; left: 20000px; width: 9px; height: 9px; background: url(URL/never)'></p>"),
+    ] {
+        let times = (0..5).map(|_| html.show(&of(inside), &[[39, 39]]).1);
+        let fastest = times.min().unwrap();
+        println!("{what}: {fastest:.1?}");
+        assert!(fastest < Duration::from_millis(2500), "{what}: {fastest:?}");
+    }
+
+    // Images that come one after the other get more time than one that does not come. Only the
+    // last one is at the right.
+    let one = |ms: u32| format!("<img style='position: absolute; left: -20px; top: 0' src='URL/after-{ms}'>");
+    let last = one(4500).replace("left: -20px", "left: 20px");
+    let (found, time) = html.show(&of(&(one(1500) + &one(3000) + &last)), &[[10, 10], [39, 10]]);
+    println!("one after the other: {time:.1?}");
+    assert_eq!(found, [red.clone(), red]);
+}
+
+#[test]
+fn a_picture_waits_for_slow_images() {
+    let Some(mut html) = Html::new("live-slow-images") else { return };
+    let slow = format!("{}/after-1000", image_server());
+    let red = json!([255, 0, 0, 255]);
+    for (i, (what, style, inside)) in [
+        ("an image", "", "<img style='display: block' src='URL'>"),
+        ("an image far below the window", "padding-top: 4000px", "<img loading=lazy style='display: block' src='URL'>"),
+        ("a background", "background: url(URL)", ""),
+        ("one of two backgrounds", "background: linear-gradient(transparent, transparent), url('URL')", ""),
+        ("a mask", "background: red; mask-image: url(URL)", ""),
+        ("a border", "border: 20px solid; box-sizing: border-box; border-image: url(URL) 20", ""),
+        ("a background before", "", "<style>.a::before { content: ''; display: block; height: 40px; background: url(URL) }</style>"),
+    ].into_iter().enumerate() {
+        // Each has an address of its own, so that none is there already.
+        let html_of = format!("<div class=a style=\"width: 40px; height: 40px; {style}\">{inside}</div>").replace("URL", &format!("{slow}?{i}"));
+        let y = if style.contains("4000px") { 4010 } else { 10 };
+        let (found, time) = html.show(&html_of, &[[10, y]]);
+        println!("{what}: {time:.1?}");
+        assert_eq!(found, std::slice::from_ref(&red), "{what}");
+    }
+    // Until it is there, the story has no size at all.
+    let (found, _) = html.show(&format!("<img src='{slow}?alone'>"), &[[10, 10]]);
+    assert_eq!(found, [red]);
 }

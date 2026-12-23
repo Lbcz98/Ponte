@@ -203,8 +203,18 @@ impl LivePage {
     fn keep(&mut self, shot: &Shot, result: Result<Picture, String>) {
         let (key, scale) = (key(shot), shot.options.scale);
         self.asked.retain(|a| *a != (key.clone(), scale));
+        if let (Err(_), Some(taken)) = (&result, self.taken.get_mut(&key))
+            && taken.fresh && taken.error.is_none()
+        {
+            // Only a sharper one does not work, and that is not tried again.
+            taken.tried = taken.tried.max(scale);
+            return;
+        }
         let (picture, error) = match result {
-            Ok(picture) => (Some((Arc::new(picture), scale)), None),
+            Ok(picture) => {
+                let scale = picture.scale;
+                (Some((Arc::new(picture), scale)), None)
+            }
             // What was there before stays.
             Err(why) => (self.taken.get(&key).and_then(|t| t.picture.clone()), Some(why)),
         };
