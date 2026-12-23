@@ -59,11 +59,22 @@
   // `ReactNode` that has another name in the code.
   const typeText = (type) => {
     const members = type?.name === "union" && Array.isArray(type.value) ? type.value : [];
-    // It leaves out which text a member is.
     if (!members.length || members.some((m) => m.value === "literal")) {
       return [type?.raw, type?.value].find((text) => typeof text === "string");
     }
     return members.map((m) => typeText(m) ?? m.name).join(" | ");
+  };
+
+  // The values that a type allows, if it is a choice. It still is one if it may also be empty.
+  const choices = (type) => {
+    if (type?.name !== "union" || !Array.isArray(type.value)) return type?.value;
+    const members = type.value.filter((m) => !["null", "undefined"].includes(m.value));
+    if (members.every((m) => m.name === "enum")) return members.flatMap((m) => m.value);
+    if (!members.every((m) => m.value === "literal")) return [];
+    // It leaves out which text a member is.
+    const texts = type.raw?.match(/"[^"\\]*"|'[^'\\]*'|-?\b\d+(\.\d+)?\b|\b(true|false)\b/g) ?? [];
+    if (texts.length !== members.length) return [];
+    return texts.map((text) => (/^["']/.test(text) ? text.slice(1, -1) : JSON.parse(text)));
   };
 
   // Loads the stories that were not asked for before, and gives those that have loaded since the
@@ -80,7 +91,7 @@
         const story = await store.loadStory({ storyId: id });
         const props = {};
         for (const [name, type] of Object.entries(story.argTypes ?? {})) {
-          const options = type.options ?? type.type?.value;
+          const options = type.options ?? choices(type.type);
           const own = story.initialArgs?.[name];
           // Storybook does not pass on what `IconProps["name"]` says.
           const written = story.component?.__docgenInfo?.props?.[name]?.tsType?.raw;

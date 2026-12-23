@@ -239,6 +239,10 @@ fn the_types_of_props_are_read() {
   mixed: { type: { name: "union", value: [{ name: "string" }, { name: "other", value: "node" }] }, table: { type: { summary: "union" } } },
   member: { type: { name: "string" }, table: { type: { summary: "union" } } },
   element: { type: { name: "other", value: "Slot" } },
+  named: { type: { name: "union", raw: "IconName | null", value: [{ name: "enum", raw: "keyof typeof paths", value: ["back", "home"] }, { name: "other", value: "null" }] } },
+  listed: { type: { name: "union", raw: "'a | b' | \"b\" | -1.5 | true | undefined", value: ["literal", "literal", "literal", "literal", "undefined"].map((value) => ({ name: "other", value })) } },
+  odd: { type: { name: "union", raw: "'it\\'s' | 1n | null", value: ["literal", "literal", "null"].map((value) => ({ name: "other", value })) } },
+  open: { type: { name: "union", raw: "IconName | string", value: [{ name: "enum", raw: "keyof typeof paths", value: ["back"] }, { name: "string" }] } },
   empty: { type: { name: "other", value: "Slot" } },
 };
 const component = { __docgenInfo: { props: { member: { tsType: { name: "union", raw: 'IconProps["name"]' } } } } };
@@ -255,6 +259,12 @@ const stories = {
     assert_eq!(source("alias"), "ReactNode | null");
     assert_eq!(source("mixed"), "string | node");
     assert_eq!(source("member"), "IconProps[\"name\"]");
+    let options = |name: &str| Value::Array(props[name].options.clone());
+    assert_eq!(options("named"), json!(["back", "home"]));
+    assert_eq!(options("listed"), json!(["a | b", "b", -1.5, true]));
+    for name in ["odd", "open", "mixed", "alias"] {
+        assert_eq!(options(name), json!([]), "{name}");
+    }
     let objects: Vec<_> = props.iter().filter(|(_, p)| p.is_object).map(|(name, _)| name.as_str()).collect();
     assert_eq!(objects, ["element"]);
     drop(browser);

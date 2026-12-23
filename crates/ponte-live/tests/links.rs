@@ -91,3 +91,15 @@ fn an_icon_is_not_written_where_an_element_belongs() {
     assert_eq!(args(element.clone(), &[]), json!({}));
     assert_eq!(args(alias.clone(), &[alias, element]), json!({}));
 }
+
+#[test]
+fn a_choice_of_another_component_gets_no_text() {
+    let doc = design("live-borrowed", &[("Round Button", &["Olá"], None)]);
+    let icon = ("icon--default", "Atoms/Icon", json!({ "name": "home" }), json!({ "name": { "kind": "enum", "options": ["back", "home"] } }));
+    let name = json!({ "name": { "kind": "string", "source": "IconProps[\"name\"]" } });
+    for own in ["home", "Unknown"] {
+        let button = ("round--default", "Atoms/Round Button", json!({ "name": own }), name.clone());
+        let links = links(&doc, &[icon.clone(), button], &mut DesignSystemWorkspace::new());
+        assert_eq!(first(&links).1, json!({}), "{own}");
+    }
+}

@@ -197,6 +197,26 @@ fn switch(value: &str) -> Option<bool> {
     }
 }
 
+/// Whether a prop shows the text that it gets. If the type does not say so, the story's own value
+/// may look like one of a few: `home` and `ArrowLeft` do, `Save` and `click me` do not.
+fn shows_text(name: &str, prop: Option<&Prop>, own: &str) -> bool {
+    if prop.is_some_and(|p| !p.options.is_empty()) {
+        return false;
+    }
+    let is_one_word = !own.is_empty() && own.chars().all(|c| c.is_alphanumeric() || "-_.:/".contains(c));
+    let has_hump = || own.chars().zip(own.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    let is_code = is_one_word && (own.starts_with(char::is_lowercase) || has_hump());
+    let takes_any = prop.and_then(|p| p.source.as_deref()).is_none_or(|source| {
+        names_in(source).any(|n| ["string", "any", "unknown"].contains(&n) || ELEMENTS.contains(&n))
+    });
+    // A `name` is as often one of an icon or a field as one of a person.
+    match (takes_any, key(name) == "name") {
+        (true, false) => true,
+        (false, true) => !is_one_word,
+        _ => !is_code,
+    }
+}
+
 /// `value` in the type of the prop, if the prop accepts it.
 fn typed(prop: &Prop, own: Option<&Value>, value: &str) -> Option<Value> {
     if !prop.options.is_empty() {
@@ -321,12 +341,26 @@ fn attempt(wanted: &Wanted, story: &StoryDetails) -> Attempt {
         }
     }
 
-    let texts: Vec<&String> = story
-        .args
-        .iter()
-        .filter(|(name, value)| value.is_string() && TEXT_PROPS.contains(&key(name).as_str()))
-        .map(|(name, _)| name)
-        .collect();
+    let named_for_text = story.args.iter().filter_map(|(name, own)| {
+        TEXT_PROPS.contains(&key(name).as_str()).then_some((name, own.as_str()?))
+    });
+    let (texts, others): (Vec<_>, Vec<_>) =
+        named_for_text.partition(|(name, own)| shows_text(name, story.props.get(*name), own));
+    let texts: Vec<&String> = texts.into_iter().map(|(name, _)| name).collect();
+    // A choice such as `new` or `sale` keeps its value, unless a text of the design is another one.
+    for (name, _) in &others {
+        let named = wanted.texts.iter().find(|(layer, _)| key(layer) == key(name));
+        let only = || match wanted.texts.as_slice() {
+            [only] if texts.is_empty() && others.len() == 1 => Some(only),
+            _ => None,
+        };
+        let prop = story.props.get(*name).filter(|p| !p.options.is_empty());
+        if let (Some(prop), Some((_, text))) = (prop, named.or_else(only))
+            && let Some(value) = typed(prop, own(name), text)
+        {
+            args.entry((*name).clone()).or_insert(value);
+        }
+    }
     if let ([(_, text)], [name]) = (wanted.texts.as_slice(), texts.as_slice()) {
         args.entry((*name).clone()).or_insert(text.as_str().into());
     } else if wanted.texts.is_empty() {
@@ -556,5 +590,58 @@ mod tests {
         // A rule wins over a guess.
         wanted.props = BTreeMap::from([("title".into(), "Rule".into()), ("gone".into(), "x".into())]);
         assert_eq!(args(&choose(&wanted, &stories).unwrap()), json!({ "title": "Rule" }));
+    }
+
+    /// What the design's texts change in a story with these own values, whose props have these types.
+    fn with_texts(texts: &[(&str, &str)], args: Value, props: Value) -> Value {
+        let story = json!({ "id": "a", "args": args, "props": props, "own_render": false, "uses_args": true });
+        let texts = texts.iter().map(|(layer, text)| (layer.to_string(), text.to_string())).collect();
+        let choice = choose(&Wanted { texts, ..Wanted::default() }, [&serde_json::from_value(story).unwrap()]);
+        Value::Object(choice.unwrap().args)
+    }
+
+    #[test]
+    fn a_choice_takes_only_its_own_values_from_a_text() {
+        let icon = json!({ "name": { "kind": "enum", "options": ["back", "home"] } });
+        let on_icon = |texts: &[(&str, &str)]| with_texts(texts, json!({ "name": "home" }), icon.clone());
+        assert_eq!(on_icon(&[]), json!({}));
+        assert_eq!(on_icon(&[("Layer 1", "Olá")]), json!({}));
+        assert_eq!(on_icon(&[("Layer 1", "Back")]), json!({ "name": "back" }));
+
+        let badge = json!({ "label": { "kind": "enum", "options": ["new", "sale"] }, "title": { "kind": "string" } });
+        let own = json!({ "label": "sale", "title": "A" });
+        let on_badge = |texts: &[(&str, &str)]| with_texts(texts, own.clone(), badge.clone());
+        // The only text belongs where any text can be.
+        assert_eq!(on_badge(&[("Layer 1", "New")]), json!({ "title": "New" }));
+        assert_eq!(on_badge(&[("Label", "New"), ("Title", "B")]), json!({ "label": "new", "title": "B" }));
+        assert_eq!(on_badge(&[]), json!({ "title": "" }));
+    }
+
+    #[test]
+    fn the_own_value_of_a_story_shows_a_choice_that_storybook_does_not_know() {
+        // Whether the design's text is used, and whether the sample goes away without one.
+        let takes_text = |name: &str, own: &str, source: Option<&str>| {
+            let prop = json!({ name: { "kind": "other", "source": source } });
+            let with = |texts: &[(&str, &str)]| with_texts(texts, json!({ name: own }), prop.clone());
+            let (text, empty) = (with(&[("Layer 1", "Olá")]), with(&[]));
+            assert_eq!(text == json!({ name: "Olá" }), empty == json!({ name: "" }), "{name}={own}: {source:?}");
+            text != json!({})
+        };
+        for (name, own, source) in [
+            ("name", "home", Some("IconName")), ("name", "Home", Some("IconName | null")),
+            ("name", "wifi-off", Some("IconProps[\"name\"]")), ("name", "arrow.left", None),
+            ("name", "home", Some("string")), ("name", "ArrowLeft", Some("string")),
+            ("label", "new", Some("BadgeLabel")), ("title", "veryNew", Some("BadgeTitle | undefined")),
+        ] {
+            assert!(!takes_text(name, own, source), "{name}={own}: {source:?}");
+        }
+        for (name, own, source) in [
+            ("name", "Maria", Some("string")), ("name", "Maria Silva", Some("UserName")), ("name", "Maria", None),
+            ("label", "save", Some("string")), ("label", "save", Some("string | null")), ("label", "save", None),
+            ("children", "save", Some("ReactNode")), ("children", "save", Some("any")),
+            ("label", "Save", Some("Translated")), ("label", "click me", Some("Translated")),
+        ] {
+            assert!(takes_text(name, own, source), "{name}={own}: {source:?}");
+        }
     }
 }
