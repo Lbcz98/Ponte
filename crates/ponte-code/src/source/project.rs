@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -49,6 +48,9 @@ pub struct Project {
     /// For every file, those that import it.
     loaded_by: Vec<Vec<usize>>,
     loads: Vec<Vec<usize>>,
+    /// For every file, the one that Next.js puts around it without an import, and the other way round.
+    layout: Vec<Option<usize>>,
+    pages: Vec<Vec<usize>>,
     /// For every CSS file, those that are on a page together with it: a bit for each file.
     together: HashMap<usize, OnceLock<Vec<u64>>>,
     /// Where each value is used as an element.
@@ -158,12 +160,12 @@ impl Project {
         self.importers(changed)
     }
 
-    /// Some files with all that import them, directly or not.
+    /// Some files with all that import them, or that have them as a layout, directly or not.
     fn importers(&self, files: impl Iterator<Item = usize>) -> HashSet<usize> {
         let mut open: Vec<usize> = files.collect();
         let mut all: HashSet<usize> = open.iter().copied().collect();
         while let Some(file) = open.pop() {
-            open.extend(self.loaded_by[file].iter().copied().filter(|by| all.insert(*by)));
+            open.extend(self.loaded_by[file].iter().chain(&self.pages[file]).copied().filter(|by| all.insert(*by)));
         }
         all
     }
@@ -172,6 +174,8 @@ impl Project {
     fn link(&mut self) {
         self.loaded_by = vec![Vec::new(); self.files.len()];
         self.loads = self.loaded_by.clone();
+        self.pages = self.loaded_by.clone();
+        self.layout = (0..self.files.len()).map(|file| self.framework_layout(file)).collect();
         for index in 0..self.files.len() {
             let file = &self.files[index];
             let loads = match &file.module {
@@ -187,9 +191,8 @@ impl Project {
                     self.loads[index].push(loaded);
                 }
             }
-            if let Some(around) = self.framework_layout(index) {
-                self.loaded_by[index].push(around);
-                self.loads[around].push(index);
+            if let Some(around) = self.layout[index] {
+                self.pages[around].push(index);
             }
         }
         let with_rules = self.css.values().flatten().map(|(file, _)| *file);
@@ -208,7 +211,8 @@ impl Project {
         self.together = with_rules.into_iter().map(|file| (file, OnceLock::new())).collect();
     }
 
-    /// The file that Next.js puts around this one without an import: the nearest `layout`, or `_app`.
+    /// The file that Next.js puts around this one without an import: the nearest `layout` or `template`,
+    /// which is inside of the layout next to it, or `_app`.
     fn framework_layout(&self, file: usize) -> Option<usize> {
         let path = &self.files[file].path;
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -219,11 +223,13 @@ impl Project {
         let above = std::iter::successors(Some(folder), |folder| {
             (!folder.is_empty()).then(|| folder.rsplit_once('/').map_or("", |(above, _)| above))
         });
+        let inner = |folder: &str| find(folder, "template").or_else(|| find(folder, "layout"));
         let layout = match name.split('.').next()? {
             _ if !is_source(name) => return None,
             "_app" => return None,
-            "layout" => above.clone().skip(1).find_map(|folder| find(folder, "layout")),
-            "page" | "template" | "loading" | "error" | "not-found" | "default" => above.clone().find_map(|folder| find(folder, "layout")),
+            "layout" => above.clone().skip(1).find_map(inner),
+            "template" => find(folder, "layout").or_else(|| above.clone().skip(1).find_map(inner)),
+            "page" | "loading" | "error" | "not-found" | "default" => above.clone().find_map(inner),
             _ => None,
         };
         let mut pages = above.filter(|folder| folder.rsplit('/').next() == Some("pages"));
@@ -240,19 +246,19 @@ impl Project {
             if self.loaded_by[css].is_empty() {
                 return Vec::new();
             }
-            self.all_loaded(self.importers(std::iter::once(css)).into_iter().collect())
+            self.all_loaded(self.importers(std::iter::once(css)).into_iter().collect(), |file| self.layout[file].iter())
         });
         has_bit(bits, file)
     }
 
-    /// Some files with all that they load, directly or not: a bit for each file.
-    fn all_loaded(&self, mut open: Vec<usize>) -> Vec<u64> {
+    /// Some files with all that they load, or have as `more`, directly or not: a bit for each file.
+    fn all_loaded<'a, I: Iterator<Item = &'a usize>>(&'a self, mut open: Vec<usize>, more: impl Fn(usize) -> I) -> Vec<u64> {
         let mut bits = vec![0u64; self.files.len().div_ceil(64)];
         while let Some(file) = open.pop() {
             let (word, bit) = (&mut bits[file / 64], 1 << (file % 64));
             if *word & bit == 0 {
                 *word |= bit;
-                open.extend(&self.loads[file]);
+                open.extend(self.loads[file].iter().chain(more(file)));
             }
         }
         bits
@@ -334,13 +340,13 @@ impl Project {
             || asked().is_some_and(|asked| has_bit(asked.below.get_or_init(|| self.below(&asked.files)), file))
     }
 
-    /// The files whose elements can be in one with a class that `files` write: all that these load, and
-    /// all that is loaded by one that uses them, as in `<Shell><Page /></Shell>`.
+    /// The files whose elements can be in one with a class that `files` write: all that these load, all
+    /// that is loaded by one that uses them, as in `<Shell><Page /></Shell>`, and the pages in a layout.
     fn below(&self, files: &[usize]) -> Vec<u64> {
         let own = self.shown_by(files.iter().copied());
         let users = self.shown_by(own.iter().flat_map(|file| self.loaded_by[*file].iter().copied()));
         let inside = users.into_iter().flat_map(|user| self.loads[user].iter().copied());
-        self.all_loaded(files.iter().copied().chain(own).chain(inside).collect())
+        self.all_loaded(files.iter().copied().chain(own).chain(inside).collect(), |file| self.pages[file].iter())
     }
 
     /// Those of the files that have elements. One without only passes names on, such as `index.js`, and
@@ -363,18 +369,19 @@ impl Project {
     fn find_asked(&mut self) {
         let lost = self.css.values().flatten().filter(|(css, _)| self.loaded_by[*css].is_empty());
         let names = lost.filter_map(|(_, rule)| rule.around.as_deref()).filter(|name| *name != ANY);
-        let mut asked: BTreeMap<&str, Vec<usize>> = names.map(|name| (name, Vec::new())).collect();
+        let mut asked: HashMap<&str, Vec<usize>> = names.map(|name| (name, Vec::new())).collect();
         if asked.is_empty() {
             return;
         }
         let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '{' | '}' | '<' | '>' | ',' | '(' | ')' | '[' | ']');
+        // The files that write only the start of a class.
+        let mut starts: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, file) in self.files.iter().enumerate().filter(|(_, file)| file.module.is_some()) {
             let add = |files: &mut Vec<usize>| {
                 if files.last() != Some(&index) {
                     files.push(index);
                 }
             };
-            let mut starts = HashSet::new();
             for word in file.src.split(is_end).filter(|word| !word.is_empty()) {
                 // `{ shell: true }`, and the start of `md:shell`.
                 let key = word.split_once(':').map(|(key, _)| key);
@@ -383,23 +390,30 @@ impl Project {
                         add(files);
                     }
                 }
-                // `shell-${kind}`
-                if let Some(start) = word.strip_suffix('$').filter(|start| !start.is_empty() && starts.insert(*start)) {
-                    let same = asked.range_mut::<str, _>((Bound::Included(start), Bound::Unbounded));
-                    same.take_while(|(name, _)| name.starts_with(start)).for_each(|(_, files)| add(files));
+                // `shell-${kind}`, and "shell-" + kind
+                let start = word.strip_suffix('$').or(word.ends_with(['-', '_']).then_some(word));
+                if let Some(start) = start.filter(|start| !start.is_empty()) {
+                    add(starts.entry(start).or_default());
                 }
             }
         }
-        // Many classes of a stylesheet are in the same files.
-        let mut groups: HashMap<Vec<usize>, usize> = HashMap::new();
+        // Many classes of a stylesheet are in the same files, or have the same start.
+        let mut groups: HashMap<(Vec<usize>, Vec<&str>), usize> = HashMap::new();
         let mut found = HashMap::new();
-        for (name, files) in asked.into_iter().filter(|(_, files)| !files.is_empty()) {
-            let next = groups.len();
-            found.insert(name.to_string(), *groups.entry(files).or_insert(next));
+        for (name, files) in asked {
+            let ends = name.char_indices().map(|(at, _)| at).skip(1).chain([name.len()]);
+            let own: Vec<&str> = ends.map(|end| &name[..end]).filter(|start| starts.contains_key(start)).collect();
+            if !files.is_empty() || !own.is_empty() {
+                let next = groups.len();
+                found.insert(name.to_string(), *groups.entry((files, own)).or_insert(next));
+            }
         }
         self.asked = found;
         self.asked_by = vec![Asked::default(); groups.len()];
-        for (files, group) in groups {
+        for ((mut files, own), group) in groups {
+            files.extend(own.iter().flat_map(|start| &starts[start]));
+            files.sort_unstable();
+            files.dedup();
             self.asked_by[group].files = files;
         }
     }

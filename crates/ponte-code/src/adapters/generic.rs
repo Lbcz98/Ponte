@@ -217,15 +217,16 @@ struct TailwindConfigs {
     screens: HashMap<String, f32>,
     all: Vec<TailwindConfig>,
     css_configs: Vec<(String, String)>,
+    css_imports: Vec<(String, String)>,
     theme_names: BTreeSet<String>,
     has_dark_class: bool,
 }
 
 impl TailwindConfigs {
     /// `@config "../tailwind.config.js";`, and `@import "tailwindcss" prefix(tw);`, after which no class
-    /// has its usual name.
+    /// has its usual name. Also what else it imports.
     fn add_css_configs(&mut self, src: &str, path: &str) {
-        if !src.contains("@config") && !src.contains("prefix(") {
+        if !src.contains("@config") && !src.contains("@import") {
             return;
         }
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
@@ -234,9 +235,15 @@ impl TailwindConfigs {
             let named = src[at + word.len()..].split([';', '\n']).next().unwrap_or("").trim().trim_matches(['"', '\'']);
             self.css_configs.push((path.to_string(), neighbour(folder, named).unwrap_or_default()));
         }
-        let mut imports = src.split("@import").skip(1).map(|rest| rest.split(';').next().unwrap_or("").trim_start());
-        if imports.any(|import| import.trim_start_matches(['"', '\'']).starts_with("tailwindcss") && import.contains("prefix(")) {
-            self.css_configs.push((path.to_string(), String::new()));
+        for import in src.split("@import").skip(1).map(|rest| rest.split(';').next().unwrap_or("")) {
+            let Some(name) = import.split(['"', '\'']).nth(1) else {
+                continue;
+            };
+            if name.starts_with("tailwindcss") && import.contains("prefix(") {
+                self.css_configs.push((path.to_string(), String::new()));
+            }
+            let name = if name.starts_with('.') { neighbour(folder, name).map(|path| format!("./{path}")) } else { Some(name.into()) };
+            self.css_imports.push((path.to_string(), name.unwrap_or_default()));
         }
     }
 
@@ -397,6 +404,7 @@ impl TailwindConfigs {
             configs: self.all,
             packages: Vec::new(),
             css_configs: self.css_configs,
+            css_imports: self.css_imports,
             theme_names: self.theme_names,
             has_dark_class: self.has_dark_class,
         })
@@ -488,12 +496,9 @@ fn major_version(range: &str) -> Option<u32> {
 
 /// The major version of Tailwind that a `package.json` asks for, or that is installed for it.
 /// Whether it asks for Tailwind at all.
-fn tailwind_version(path: &Path, root: &Path) -> (bool, Option<u32>) {
+fn tailwind_version(package: &serde_json::Value, path: &Path, root: &Path) -> (bool, Option<u32>) {
     let read = |path: &Path| -> Option<serde_json::Value> { serde_json::from_str(&fs::read_to_string(path).ok()?).ok() };
-    let package = read(path);
-    let range = package.as_ref().and_then(|package| {
-        ["dependencies", "devDependencies", "peerDependencies"].iter().find_map(|kind| package[kind]["tailwindcss"].as_str())
-    });
+    let range = ["dependencies", "devDependencies", "peerDependencies"].iter().find_map(|kind| package[kind]["tailwindcss"].as_str());
     let Some(range) = range else {
         return (false, None);
     };
@@ -855,6 +860,7 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
     let mut configs = TailwindConfigs::default();
     // Folder of a `package.json` that asks for Tailwind, and the version.
     let mut versions: Vec<(String, Option<u32>)> = Vec::new();
+    let mut names = BTreeSet::new();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -895,13 +901,18 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
             if let (Ok(src), Ok(path)) = (fs::read_to_string(path), path.strip_prefix(root)) {
                 configs.add_css_configs(&src, &path.to_string_lossy().replace('\\', "/"));
             }
-        } else if fname == "package.json"
-            && let (true, version) = tailwind_version(path, root)
-        {
-            let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).unwrap_or(Path::new(""));
-            versions.push((folder.to_string_lossy().replace('\\', "/"), version));
+        } else if fname == "package.json" {
+            let package = fs::read_to_string(path).ok().and_then(|src| serde_json::from_str(&src).ok()).unwrap_or_default();
+            if let (true, version) = tailwind_version(&package, path, root) {
+                let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).unwrap_or(Path::new(""));
+                versions.push((folder.to_string_lossy().replace('\\', "/"), version));
+            }
+            names.extend(package["name"].as_str().map(String::from));
         }
     }
+    // One from elsewhere says nothing about the Tailwind of this repository.
+    let is_here = |import: &str| names.iter().any(|name| import.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+    configs.css_imports.retain(|(_, import)| import.is_empty() || import.starts_with("./") || import.starts_with("tailwindcss") || is_here(import));
     configs.version = versions.iter().filter_map(|(_, version)| *version).min();
     for config in &mut configs.all {
         // The package that the configuration is in, or the only version there is.
