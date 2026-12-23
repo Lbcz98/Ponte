@@ -3,17 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ponte_code::{
-    normalize_component_key, resolve_component_for_file, CodeConnectConfig, CodeConnectRule,
+    normalize_component_key, normalize_title, resolve_component_for_file, CodeConnectConfig, CodeConnectRule,
     DesignSystemWorkspace,
 };
 use ponte_core::{ComponentMatch, DesignNode, Guid, Result};
 use ponte_fig::{instance_contents, FigDocument, LibraryIndex};
 use ponte_verify::Browser;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
-use crate::storybook::{by_component, BrokenStory, PictureOptions, Story, Storybook};
+use crate::storybook::{by_component, same_file, BrokenStory, Components, PictureOptions, Story, Storybook};
 
 /// Suggestions per component.
 const MAX_SUGGESTIONS: usize = 3;
@@ -87,6 +87,8 @@ pub enum LinkStatus {
     NoStory { component: String },
     /// Nothing in the code has this name.
     NoCode,
+    /// Several components have this name, and nothing says which one it is.
+    Ambiguous { component: String, titles: Vec<String> },
     /// None of its stories could be loaded.
     Broken { component: String, reason: String },
 }
@@ -113,6 +115,9 @@ pub struct Link {
     /// The stories of the component that load.
     #[serde(skip)]
     pub stories: Vec<String>,
+    /// All stories of the component, also those that do not load at the moment.
+    #[serde(skip)]
+    pub(crate) listed: Vec<String>,
     /// Whether nothing is known of its stories yet, because they are still being loaded.
     #[serde(skip)]
     pub is_loading: bool,
@@ -154,6 +159,13 @@ impl Link {
             LinkStatus::NoStory { component } => {
                 format!("{component} is in the code, but has no story here")
             }
+            LinkStatus::Ambiguous { component, titles } => {
+                let titles = titles.join(" or ");
+                format!(
+                    "the code has several components called {component}. Write in the links file which one it is: \
+                     {titles}"
+                )
+            }
             LinkStatus::Broken { component, reason } => {
                 format!("the stories of {component} do not load: {reason}")
             }
@@ -181,8 +193,7 @@ pub struct Catalog {
 struct Matches {
     /// The links between design and code that this belongs to.
     config: Option<CodeConnectConfig>,
-    /// From [`by_component`].
-    stories: BTreeMap<String, Vec<Story>>,
+    code: Components,
     /// The links of [`Catalog::links`] when it was last called.
     links: HashMap<Asked, Link>,
 }
@@ -191,9 +202,8 @@ impl Matches {
     /// Starts again if the links between design and code are others.
     fn follow(&mut self, stories: &[Story], ws: &mut DesignSystemWorkspace) {
         if self.config.as_ref() != Some(&ws.code_connect) {
-            let found = by_component(stories, ws).into_iter();
-            let stories = found.map(|(name, list)| (name, list.into_iter().cloned().collect())).collect();
-            *self = Self { config: Some(ws.code_connect.clone()), stories, links: HashMap::new() };
+            let code = by_component(stories, ws);
+            *self = Self { config: Some(ws.code_connect.clone()), code, links: HashMap::new() };
         }
     }
 }
@@ -248,34 +258,48 @@ impl Catalog {
         ws: &mut DesignSystemWorkspace,
     ) -> Vec<String> {
         self.matches.follow(&self.stories, ws);
-        let Matches { stories, links, .. } = &self.matches;
+        let Matches { code, links, .. } = &self.matches;
+        let stories = &code.stories;
         // Nothing was missing for a link that is known.
         let is_known = |c: &&DesignComponent| Asked::of(doc, c, ws).is_some_and(|a| links.contains_key(&a));
         let new = components.iter().filter(|c| links.is_empty() || !is_known(c));
         let found: BTreeSet<String> =
-            new.filter_map(|c| find_code(doc, c, ws)).map(|m| m.component_name).collect();
+            new.filter_map(|c| find_code(doc, c, ws, code)?.ok()).map(|m| m.component_name).collect();
         let mut ids: BTreeSet<&String> =
             found.iter().filter_map(|name| stories.get(name)).flatten().map(|s| &s.id).collect();
+        let is_new = |id: &&String| !self.details.contains_key(*id) && !self.broken.contains_key(*id);
 
         // Props whose values are a list of another component, such as the names of its icons.
         let mut borrowed: Vec<(String, String, Vec<Value>)> = Vec::new();
-        for (id, details) in self.details.iter().filter(|(id, _)| ids.contains(id)).collect::<Vec<_>>() {
-            for (name, prop) in &details.props {
+        for own in found.iter().filter_map(|name| stories.get(name)) {
+            let known: Vec<&StoryDetails> = own.iter().filter_map(|s| self.details.get(&s.id)).collect();
+            for (details, (name, prop)) in known.iter().flat_map(|d| d.props.iter().map(move |p| (d, p))) {
                 let Some((component, theirs)) = prop.same_as(name) else {
                     continue;
                 };
-                let owner = || stories.get(component).into_iter().flatten().map(|s| &s.id);
-                match owner().find_map(|id| self.details.get(id)?.props.get(theirs)) {
-                    // A story with another value shows that the lists differ.
-                    Some(found) if details.args.get(name).is_none_or(|own| found.options.contains(own)) => {
-                        borrowed.push((id.clone(), name.clone(), found.options.clone()));
+                // Another story of the component may show what the type does not say.
+                if known.iter().any(|d| d.props.get(name).is_some_and(|p| p.is_object)) {
+                    continue;
+                }
+                let mut lists: Vec<&Vec<Value>> = Vec::new();
+                let mut waits = false;
+                for owner in code.called(component) {
+                    match owner.iter().find_map(|s| self.details.get(&s.id)?.props.get(theirs)) {
+                        Some(found) => lists.push(&found.options),
+                        None => {
+                            waits |= owner.iter().any(|s| is_new(&&s.id));
+                            ids.extend(owner.iter().map(|s| &s.id));
+                        }
                     }
-                    Some(_) => {}
-                    None => ids.extend(owner()),
+                }
+                // A story with another value shows that the lists differ.
+                lists.retain(|list| !list.is_empty() && details.args.get(name).is_none_or(|own| list.contains(own)));
+                lists.dedup();
+                if let ([list], false) = (lists.as_slice(), waits) {
+                    borrowed.push((details.id.clone(), name.clone(), list.to_vec()));
                 }
             }
         }
-        let is_new = |id: &&String| !self.details.contains_key(*id) && !self.broken.contains_key(*id);
         let ids = ids.into_iter().filter(is_new).cloned().collect();
         for (id, name, options) in borrowed {
             if let Some(prop) = self.details.get_mut(&id).and_then(|d| d.props.get_mut(&name)) {
@@ -283,6 +307,14 @@ impl Catalog {
             }
         }
         ids
+    }
+
+    /// Forgets the values in `args` that a story has no props for any more. While the story does not
+    /// load, nothing is known of its props.
+    pub(crate) fn drop_unknown(&self, story: &str, args: &mut Map<String, Value>) {
+        if let Some(story) = self.details.get(story) {
+            args.retain(|name, _| story.props.contains_key(name) || story.args.contains_key(name));
+        }
     }
 
     /// Whether the Storybook lists a story, also if it does not load at the moment.
@@ -329,7 +361,7 @@ impl Catalog {
         let mut before = std::mem::take(&mut self.matches.links);
         let mut known: HashMap<Asked, Link> = HashMap::with_capacity(before.len());
         let find = |component: &DesignComponent| {
-            let new = || self.link(doc, component, &self.matches.stories, ws);
+            let new = || self.link(doc, component, &self.matches.code, ws);
             let Some(asked) = Asked::of(doc, component, ws) else {
                 return new();
             };
@@ -348,15 +380,17 @@ impl Catalog {
         &self,
         doc: &FigDocument,
         component: &DesignComponent,
-        stories: &BTreeMap<String, Vec<Story>>,
+        code: &Components,
         ws: &DesignSystemWorkspace,
     ) -> Link {
-        let (mut ids, mut is_loading) = (Vec::new(), false);
-        let (status, picks) = match find_code(doc, component, ws) {
+        let (mut ids, mut listed, mut is_loading) = (Vec::new(), Vec::new(), false);
+        let (status, picks) = match find_code(doc, component, ws, code) {
             None => (LinkStatus::NoCode, Vec::new()),
-            Some(m) => match stories.get(&m.component_name) {
+            Some(Err(status)) => (status, Vec::new()),
+            Some(Ok(m)) => match code.stories.get(&m.component_name) {
                 None => (LinkStatus::NoStory { component: m.component_name }, Vec::new()),
                 Some(list) => {
+                    listed = list.iter().map(|s| s.id.clone()).collect();
                     let loaded: Vec<&StoryDetails> =
                         list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
@@ -373,7 +407,7 @@ impl Catalog {
             },
         };
         let suggestions = match status {
-            LinkStatus::NoCode => suggest(&component.name, stories.keys()),
+            LinkStatus::NoCode => suggest(&component.name, code.stories.keys()),
             _ => Vec::new(),
         };
         Link {
@@ -382,6 +416,7 @@ impl Catalog {
             status,
             picks,
             stories: ids,
+            listed,
             is_loading,
             sizes: None,
             suggestions,
@@ -402,30 +437,54 @@ pub fn link_report(
     let mut links = catalog.links(doc, components, ws);
     for link in &mut links {
         let first = link.picks.first().and_then(|p| Some((doc.get_node(&p.node)?, &p.choice)));
+        let Some((node, choice)) = first else { continue };
+        let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
         // A story that cannot be shown says so when its picture is taken.
-        link.sizes = first.and_then(|(node, choice)| {
-            let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
-            let picture = storybook.picture(browser, &choice.story, &choice.args, &options).ok()?;
-            let code = [picture.component.width, picture.component.height];
-            Some(Sizes { design: [node.width, node.height], code })
+        let picture = storybook.picture_or_reason(browser, &choice.story, &choice.args, &options)?.ok();
+        link.sizes = picture.map(|p| Sizes {
+            design: [node.width, node.height],
+            code: [p.component.width, p.component.height],
         });
     }
     links.sort_by_key(|l| std::cmp::Reverse(l.count));
     Ok(links)
 }
 
+/// The code for a component, or [`LinkStatus::Ambiguous`].
 fn find_code(
     doc: &FigDocument,
     component: &DesignComponent,
     ws: &DesignSystemWorkspace,
-) -> Option<ComponentMatch> {
+    code: &Components,
+) -> Option<std::result::Result<ComponentMatch, LinkStatus>> {
     // Figma links in stories name the component itself, or one of its copies.
     let find = |u: &DesignUse, guid: Guid| {
         let names = [component.name.as_str(), u.name.as_str()];
         resolve_component_for_file(guid, doc.origin_file_key.as_deref(), &names, &u.variants, ws)
     };
-    let linked = component.uses.iter().find_map(|u| linked_layers(doc, u, ws).find_map(|g| find(u, g)));
-    linked.or_else(|| component.uses.first().and_then(|u| find(u, u.guid)))
+    let linked = component.uses.iter().find_map(|u| {
+        linked_layers(doc, u, ws).find_map(|g| Some((find(u, g)?, Some(&ws.figma_node_links.get(&g)?.1.file))))
+    });
+    let (mut found, file) = linked.or_else(|| component.uses.first().and_then(|u| Some((find(u, u.guid)?, None))))?;
+    let titles = code.sharing(&found.component_name);
+    if titles.is_none() && code.stories.contains_key(&found.component_name) {
+        return Some(Ok(found));
+    }
+    // The name alone is not enough. A link in a story is one to its file, and a rule may name the title.
+    let title = normalize_title(&found.component_name);
+    let meant = match file.filter(|_| found.match_reason.starts_with("storybook-figma-link")) {
+        Some(file) => code.only(|s| same_file(&s.file, file)),
+        None if found.match_reason.starts_with("code-connect") => code.only(|s| normalize_title(&s.title) == title),
+        None => None,
+    };
+    match (meant, titles) {
+        (Some(name), _) => found.component_name = name.clone(),
+        (None, Some(titles)) => {
+            return Some(Err(LinkStatus::Ambiguous { component: found.component_name, titles: titles.clone() }));
+        }
+        (None, None) => {}
+    }
+    Some(Ok(found))
 }
 
 /// Of a copy, its component and the set around it, those that a story names with a Figma link.

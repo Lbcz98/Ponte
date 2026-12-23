@@ -216,14 +216,6 @@ impl Checkpoints {
     /// is different by now is not replaced.
     fn restore_from(&self, id: &str, saved: State, now: State) -> Result<Restored> {
         let (before, _) = self.save(&now, &format!("Before restoring {}", id.get(..10).unwrap_or(id)), false)?;
-        let is_as_read = |path: &str| -> Result<()> {
-            let read = now.iter().find(|(p, _)| p == path).and_then(|(_, content)| content.as_ref());
-            if files::read(&self.root.join(path))?.as_ref() == read {
-                return Ok(());
-            }
-            Err(PonteError::InvalidArgument("it has changed in the meantime".into()))
-        };
-
         let mut done = Restored {
             before,
             written: Vec::new(),
@@ -236,19 +228,12 @@ impl Checkpoints {
             ))
         };
         for (path, content) in saved {
-            is_as_read(&path).map_err(|e| explain(&path, e))?;
-            let full = self.root.join(&path);
-            let Some(content) = content else {
-                match fs::remove_file(&full) {
-                    Ok(()) => done.removed.push(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(explain(&path, e.into())),
-                }
-                continue;
-            };
-            if files::read(&full)?.as_ref() != Some(&content) {
-                files::write(&full, &content).map_err(|e| explain(&path, e))?;
-                done.written.push(path);
+            let read = now.iter().find(|(p, _)| *p == path).and_then(|(_, content)| content.as_ref());
+            files::replace(&self.root.join(&path), read, content.as_ref()).map_err(|e| explain(&path, e))?;
+            match &content {
+                same if same.as_ref() == read => {}
+                Some(_) => done.written.push(path),
+                None => done.removed.push(path),
             }
         }
         Ok(done)

@@ -254,11 +254,14 @@ pub fn run(command: LiveCommands) -> Result<()> {
             }
             let picture = storybook.picture(&mut browser, &id, &args, &options)?;
             fs::write(&out, &picture.png)?;
-            println!("{} ({})", out.display(), describe(&id, &args));
+            say!("{} ({})", out.display(), describe(&id, &args));
             println!(
                 "component: {:.0} × {:.0} px in a {} × {} window",
                 picture.component.width, picture.component.height, options.window[0], options.window[1]
             );
+            if picture.scale < scale {
+                eprintln!("{} picture pixels per CSS pixel, because more would be too large", picture.scale);
+            }
             let code = [picture.component.width, picture.component.height];
             if let Some(sizes) = design_size.map(|design| Sizes { design, code })
                 && sizes.differ()
@@ -315,7 +318,7 @@ impl Check {
 
     fn picture(storybook: &Storybook, browser: &mut Browser, story: &str, options: &PictureOptions) -> Result<LivePicture> {
         let picture = storybook.picture(browser, story, &Map::new(), options)?;
-        let decoded = DecodedPicture::new(&picture.png, picture.component, options.scale);
+        let decoded = DecodedPicture::new(&picture.png, picture.component, picture.scale);
         decoded.map(LivePicture::from).ok_or_else(|| PonteError::Browser(format!("{story}: the picture is empty")))
     }
 
@@ -450,9 +453,9 @@ fn picture_variants(
             None => (None, link.problem()),
             Some((pick, options)) => {
                 let options = PictureOptions { scale: SHARP, ..options };
-                match storybook.picture(browser, &pick.choice.story, &pick.choice.args, &options) {
-                    Ok(p) => (DecodedPicture::new(&p.png, p.component, SHARP).map(LivePicture::from), String::new()),
-                    Err(e) => (None, e.to_string()),
+                match storybook.picture_or_reason(browser, &pick.choice.story, &pick.choice.args, &options)? {
+                    Ok(p) => (DecodedPicture::new(&p.png, p.component, p.scale).map(LivePicture::from), String::new()),
+                    Err(why) => (None, why),
                 }
             }
         };
@@ -503,28 +506,28 @@ fn write_sheet<'a, I: Iterator<Item = &'a Path>>(
 }
 
 fn print_variants(set: &VariantSet, links: &[Link], pictures: &[VariantPictures], differences: &Differences) {
-    println!("{}: {} variants", set.name, set.variants.len());
+    say!("{}: {} variants", set.name, set.variants.len());
     for ((variant, link), shown) in set.variants.iter().zip(links).zip(pictures) {
-        println!("\n{}", variant_title(&variant.uses[0].variants));
+        say!("\n{}", variant_title(&variant.uses[0].variants));
         match link.picks.first() {
-            None => println!("  {}", link.problem()),
+            None => say!("  {}", link.problem()),
             Some(pick) => {
-                println!("  {}", describe(&pick.choice.story, &pick.choice.args));
+                say!("  {}", describe(&pick.choice.story, &pick.choice.args));
                 if let Some(missing) = pick.choice.missing() {
-                    println!("  {missing}");
+                    say!("  {missing}");
                 }
                 if let Some(note) = shown.difference.and_then(looks_different) {
                     println!("  {note}");
                 }
                 if shown.live.is_none() {
-                    println!("  no picture: {}", shown.missing);
+                    say!("  no picture: {}", shown.missing);
                 }
             }
         }
     }
     println!();
     for (what, which) in differences.lines() {
-        println!("{what}: {which}");
+        say!("{what}: {which}");
     }
 }
 
@@ -559,7 +562,7 @@ fn choose_story(
         PonteError::InvalidArgument(format!("{}: {why}. Name one with --story", link.design))
     })?;
     if !pick.choice.unmatched.is_empty() {
-        eprintln!("not in the code: {}", list(&pick.choice.unmatched));
+        warn!("not in the code: {}", list(&pick.choice.unmatched));
     }
     Ok((pick.choice.story, pick.choice.args))
 }
@@ -579,7 +582,7 @@ fn describe(story: &str, args: &Map<String, Value>) -> String {
 fn stories(source: &Source, as_json: bool) -> Result<()> {
     let (_browser, storybook) = source.open()?;
     let mut ws = DesignSystemWorkspace::new();
-    let components = by_component(&storybook.stories, &mut ws);
+    let components = by_component(&storybook.stories, &mut ws).stories;
     if as_json {
         let ids: BTreeMap<_, Vec<_>> =
             components.iter().map(|(name, s)| (name, s.iter().map(|s| &s.id).collect())).collect();
@@ -588,9 +591,9 @@ fn stories(source: &Source, as_json: bool) -> Result<()> {
     }
     println!("{} components, {} stories", components.len(), storybook.stories.len());
     for (name, stories) in &components {
-        println!("\n{name}");
+        say!("\n{name}");
         for story in stories {
-            println!("  {}", story.id);
+            say!("  {}", story.id);
         }
     }
     Ok(())
@@ -609,21 +612,21 @@ fn print_links(links: &[Link]) {
         let LinkStatus::Linked { component, reason } = &link.status else {
             continue;
         };
-        println!("\n{} ×{} -> {component} [{reason}]", link.design, link.count);
+        say!("\n{} ×{} -> {component} [{reason}]", link.design, link.count);
         if let Some(sizes) = link.sizes.filter(Sizes::differ) {
             println!("  probably not the same component: {sizes}");
         }
         for pick in &link.picks {
-            println!("  {} ×{} -> {}", pick.node, pick.count, describe(&pick.choice.story, &pick.choice.args));
+            say!("  {} ×{} -> {}", pick.node, pick.count, describe(&pick.choice.story, &pick.choice.args));
             if !pick.choice.unmatched.is_empty() {
-                println!("    not in the code: {}", list(&pick.choice.unmatched));
+                say!("    not in the code: {}", list(&pick.choice.unmatched));
             }
         }
     }
     if linked.len() < links.len() {
         println!("\nWithout a story:");
         for link in links.iter().filter(|l| l.picks.is_empty()) {
-            println!("  {} ×{}: {}", link.design, link.count, link.problem());
+            say!("  {} ×{}: {}", link.design, link.count, link.problem());
         }
     }
 }

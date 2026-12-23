@@ -203,8 +203,18 @@ impl LivePage {
     fn keep(&mut self, shot: &Shot, result: Result<Picture, String>) {
         let (key, scale) = (key(shot), shot.options.scale);
         self.asked.retain(|a| *a != (key.clone(), scale));
+        if let (Err(_), Some(taken)) = (&result, self.taken.get_mut(&key))
+            && taken.fresh && taken.error.is_none()
+        {
+            // Only a sharper one does not work, and that is not tried again.
+            taken.tried = taken.tried.max(scale);
+            return;
+        }
         let (picture, error) = match result {
-            Ok(picture) => (Some((Arc::new(picture), scale)), None),
+            Ok(picture) => {
+                let scale = picture.scale;
+                (Some((Arc::new(picture), scale)), None)
+            }
             // What was there before stays.
             Err(why) => (self.taken.get(&key).and_then(|t| t.picture.clone()), Some(why)),
         };
@@ -247,7 +257,7 @@ impl LivePage {
             return false;
         }
         self.matched = true;
-        // What was chosen by hand stays while the code still has it.
+        // What was chosen by hand stays while the code still has it, also for other pages.
         self.changes.retain(|_, (story, _)| catalog.has(story));
         let links = catalog.links(doc, &components, ws);
         let variants_before = self.variants.take().map(|v| v.copies).unwrap_or_default();
@@ -262,6 +272,13 @@ impl LivePage {
                 None => doc.get_node(&guid).map(|node| design_options(doc, node)),
             };
             let designed = link.picks.first().map(|p| (p.choice.story.clone(), p.choice.args.clone()));
+            if let Some(by_hand) = self.changes.get_mut(&guid) {
+                catalog.drop_unknown(&by_hand.0, &mut by_hand.1);
+                // The copy may have become one of another component.
+                if !link.listed.contains(&by_hand.0) || designed.as_ref() == Some(by_hand) {
+                    self.changes.remove(&guid);
+                }
+            }
             let choice = designed.map(|designed| self.changes.get(&guid).cloned().unwrap_or(designed));
             let shot = choice.zip(options).map(|((story, args), options)| {
                 Shot { story, args, options: PictureOptions { scale: 1.0, ..options } }

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use ponte_core::{ComponentMatch, Guid};
+use ponte_core::{ComponentMatch, Guid, StoryRef};
 
-use crate::code_connect::normalize_component_key;
+use crate::code_connect::{normalize_component_key, normalize_title};
 use crate::workspace::DesignSystemWorkspace;
 
 fn map_variant_props(variant_props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -65,15 +65,24 @@ fn apply_rule_props(
     out
 }
 
+/// The component that a rule or an alias names, by its name or by the full title of its stories.
 fn find_code_component<'a>(
     name: &str,
     workspace: &'a DesignSystemWorkspace,
 ) -> Option<(&'a String, &'a ponte_core::CodeComponent)> {
+    let components = &workspace.components;
+    let title = name.contains('/').then(|| normalize_title(name));
+    let by_title = title.and_then(|title| {
+        let named = components.iter().find(|(k, _)| normalize_title(k) == title);
+        // One that has the stories of other titles too may be several.
+        named.or_else(|| {
+            let is_titled = |s: &StoryRef| normalize_title(&s.title) == title;
+            components.iter().find(|(_, c)| !c.stories.is_empty() && c.stories.iter().all(is_titled))
+        })
+    });
     let want = normalize_component_key(name);
-    workspace
-        .components
-        .iter()
-        .find(|(k, _)| normalize_component_key(k) == want)
+    let by_name = || components.iter().find(|(k, _)| normalize_component_key(k) == want);
+    components.get_key_value(name).or(by_title).or_else(by_name)
 }
 
 /// Resolve a Figma node/instance against Storybook links, Open Code Connect rules/aliases, and name matching.
@@ -269,6 +278,48 @@ mod tests {
         assert!((m.confidence - 0.98).abs() < 1e-4);
         assert_eq!(m.suggested_props.get("focused").map(String::as_str), Some("false"));
         assert_eq!(m.suggested_props.get("variant").map(String::as_str), Some("round"));
+    }
+
+    #[test]
+    fn a_rule_may_name_the_full_title() {
+        let mut ws = DesignSystemWorkspace::new();
+        let mut add = |name: &str, titles: &[&str]| {
+            let story = |title: &&str| StoryRef {
+                name: "Default".into(),
+                title: title.to_string(),
+                file: "a.stories.tsx".into(),
+                figma_node_ids: Vec::new(),
+                figma_file_key: None,
+            };
+            let component = CodeComponent {
+                name: name.into(),
+                file: None,
+                styles: None,
+                summary: None,
+                when_to_use: Vec::new(),
+                when_not_to_use: Vec::new(),
+                props: Vec::new(),
+                states: Vec::new(),
+                stories: titles.iter().map(story).collect(),
+                anti_patterns: Vec::new(),
+                source: "test".into(),
+            };
+            ws.components.insert(name.into(), component);
+        };
+        add("AtomsTag", &["Labels/Atoms Tag"]);
+        add("Tag", &["Atoms/Tag"]);
+        add("Button", &["Atoms/Button", "Molecules/Button"]);
+        add("Molecules/Card", &["Molecules/Card"]);
+        add("Card", &["Molecules/Card"]);
+        let mut target = |code: &str| {
+            ws.code_connect.aliases.insert("Design".into(), code.into());
+            resolve_component(Guid::new(9, 9), &["Design"], &BTreeMap::new(), &ws).unwrap().component_name
+        };
+        assert_eq!(target("atoms / tag"), "Tag");
+        assert_eq!(target("Atoms Tag"), "AtomsTag");
+        assert_eq!(target("molecules / card"), "Molecules/Card", "a name comes first");
+        // Which of the two it is, only the title says.
+        assert_eq!(target("Molecules/Button"), "Molecules/Button");
     }
 
     #[test]
