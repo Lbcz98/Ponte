@@ -467,6 +467,29 @@ fn a_choice_by_hand_belongs_to_the_component_of_the_copy() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn a_renamed_component_is_not_shown_under_its_old_name() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-renamed");
+    let mut shown = Shown::new("live-renamed", folder.to_str().unwrap(), launch);
+    let build = |from: &str, to: &str| {
+        replace(&folder.join("index.json"), from, to);
+        let page = fs::read_to_string(folder.join("iframe.html")).unwrap();
+        fs::write(folder.join("iframe.html"), page + "\n").unwrap();
+    };
+    shown.until("first pictures", |s| s.state(31) == CopyState::Live);
+    // The design has an avatar too, and the file stays the same.
+    build("\"Components/Button\"", "\"Components/Avatar\"");
+    let nothing = |s: &Shown, id| matches!(s.state(id), CopyState::Unlinked(why) if why == "nothing similar in the code");
+    shown.until("the new name", |s| nothing(s, 31) && s.state(35) == CopyState::Live);
+    build("\"Components/Avatar\"", "\"Components/Other\"");
+    shown.until("neither of them", |s| nothing(s, 31) && nothing(s, 35));
+    build("\"Components/Other\"", "\"Components/Button\"");
+    shown.until("the first name again", |s| s.state(31) == CopyState::Live && nothing(s, 35));
+    drop(shown);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The design has a button and an avatar. Whatever the avatar's story does, the button is shown.
 #[test]
 fn a_bad_story_does_not_stop_the_others() {

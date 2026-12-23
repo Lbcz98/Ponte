@@ -5,9 +5,9 @@ mod common;
 
 use common::design::{write_fig, Node};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::Guid;
+use ponte_core::{CodeComponent, Guid};
 use ponte_fig::{FigDocument, LibraryIndex};
-use ponte_live::{Catalog, DesignComponent, Link, Story};
+use ponte_live::{by_component, Catalog, DesignComponent, Link, LinkStatus, Story};
 use serde_json::{json, Value};
 
 /// A page with a copy of each component: its name, its texts, and the component inside it.
@@ -102,4 +102,55 @@ fn a_choice_of_another_component_gets_no_text() {
         let links = links(&doc, &[icon.clone(), button], &mut DesignSystemWorkspace::new());
         assert_eq!(first(&links).1, json!({}), "{own}");
     }
+}
+
+/// The component of a link, or why there is none.
+fn component(link: &Link) -> String {
+    match &link.status {
+        LinkStatus::Linked { component, .. } => component.clone(),
+        _ => link.problem(),
+    }
+}
+
+#[test]
+fn a_renamed_component_has_only_its_new_name() {
+    let doc = design("live-renamed", &[("Alpha", &[], None), ("Omega", &[], None)]);
+    let mut ws = DesignSystemWorkspace::new();
+    let mut linked = |titles: &[&str]| -> Vec<String> {
+        let mut stories: Vec<Story> = titles.iter().map(|title| story(title, title)).collect();
+        // Another title in the same file.
+        stories.iter_mut().for_each(|s| s.file = "./src/One.stories.tsx".into());
+        let mut catalog = Catalog::new(stories);
+        let details = |id: &&str| json!({ "id": id, "args": {}, "props": {}, "own_render": false, "uses_args": true });
+        catalog.add(titles.iter().map(|id| serde_json::from_value(details(id)).unwrap()).collect(), Vec::new());
+        catalog.links(&doc, &copies(&doc), &mut ws).iter().map(component).collect()
+    };
+    let nothing = "nothing similar in the code";
+    assert_eq!(linked(&["C/Alpha"]), ["Alpha", nothing]);
+    assert_eq!(linked(&["C/Omega"]), [nothing, "Omega"]);
+    assert_eq!(linked(&["C/Other"]), [nothing, nothing]);
+}
+
+#[test]
+fn components_of_the_code_stay_without_their_stories() {
+    let mut ws = DesignSystemWorkspace::new();
+    let own = CodeComponent {
+        name: "Alpha".into(),
+        file: Some("src/Alpha.tsx".into()),
+        styles: None,
+        summary: None,
+        when_to_use: Vec::new(),
+        when_not_to_use: Vec::new(),
+        props: Vec::new(),
+        states: Vec::new(),
+        stories: Vec::new(),
+        anti_patterns: Vec::new(),
+        source: "storybook".into(),
+    };
+    ws.upsert_component(own);
+    for title in ["C/Alpha", "C/Omega", "C/Beta"] {
+        by_component(&[story("a", title)], &mut ws);
+    }
+    let names: Vec<_> = ws.components.iter().map(|(name, c)| (name.as_str(), c.file.as_deref())).collect();
+    assert_eq!(names, [("Alpha", Some("src/Alpha.tsx")), ("Beta", None)]);
 }

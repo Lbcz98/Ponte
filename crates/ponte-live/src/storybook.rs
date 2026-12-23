@@ -26,6 +26,8 @@ const MAX_BATCHES: usize = 8;
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 const NO_ANSWER: &str = "the story keeps its page busy, as with an endless loop";
 const NOT_LOADED: &str = "the story did not finish loading";
+/// Marks the components of a workspace that only the list of stories knows.
+const FROM_LIST: &str = "storybook-list";
 /// Largest side of a picture in pixels.
 const MAX_PICTURE: f32 = 8192.0;
 
@@ -665,11 +667,13 @@ impl Loading {
 }
 
 /// The stories of each component, by the name that `ws` uses for it. A component that is only
-/// known from the stories is added to `ws`.
+/// known from the stories is added to `ws`, and those of an earlier list are removed.
 pub fn by_component<'a>(
     stories: &'a [Story],
     ws: &mut DesignSystemWorkspace,
 ) -> BTreeMap<String, Vec<&'a Story>> {
+    // Stories may have been renamed or deleted since.
+    ws.components.retain(|_, component| component.source != FROM_LIST);
     let mut files: Vec<(String, String)> = Vec::new();
     for component in ws.components.values() {
         for story in &component.stories {
@@ -699,7 +703,7 @@ pub fn by_component<'a>(
                     figma_file_key: None,
                 }],
                 anti_patterns: Vec::new(),
-                source: "storybook".into(),
+                source: FROM_LIST.into(),
             });
         }
         found.entry(name).or_default().push(story);
