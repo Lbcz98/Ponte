@@ -439,6 +439,25 @@ fn several_edits_are_one_step_or_none() {
     assert!(!doc.edit_all(&[]).unwrap());
 }
 
+#[test]
+fn an_attempt_leaves_no_layer_behind() {
+    let mut doc = component().open();
+    let copy = duplicate(&mut doc, id(20));
+    doc.undo();
+    let before = state(&doc);
+    doc.attempt(|doc| {
+        let new = create(doc, id(0), None, NewLayer::new(LayerKind::Frame));
+        doc.edit(&Edit::Duplicate { guid: copy, of: id(20) }).unwrap();
+        doc.edit(&Edit::Reparent { guid: id(20), parent: new, index: None }).unwrap();
+        doc.edit(&delete(10)).unwrap();
+        assert!(doc.is_deleted(&id(10)));
+        doc.edit(&Edit::Delete { guid: new }).unwrap();
+    });
+    assert_same(&state(&doc), &before);
+    assert!(!doc.is_deleted(&id(10)) && !doc.is_created(&copy) && !doc.can_undo());
+    assert!(doc.redo().is_some() && doc.is_created(&copy));
+}
+
 /// Small deterministic generator, so that failures can be reproduced from the seed.
 struct Rng(u64);
 

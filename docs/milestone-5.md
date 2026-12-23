@@ -103,9 +103,10 @@ system, the checks find no error, and one undo takes all of it back.
 
 - **Send to code (#56, #57):** a new layer has no place in the code. It must be listed as such, and never
   matched with a component that only looks like it.
-- **Plugins (Milestone 4):** they propose edits like agents, so these are refused until 5.5. By then, a
-  plugin may only name parents and originals that it was given, and the app's window has to list new
-  layers, which are not in the document yet.
+- **Plugins (Milestone 4):** they propose edits like agents, so these are refused until 5.5. A
+  parent or original that a plugin names must already be one it was given. By 5.5, the GUIDs of new
+  layers have to pass that check, and the app's window has to list them, although they are not in the
+  document yet.
 - **Multiplayer (Milestone 4):** it has to sync exactly these edits. Random session numbers and places
   given by a sibling are chosen with that in mind.
 
