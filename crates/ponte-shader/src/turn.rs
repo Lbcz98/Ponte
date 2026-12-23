@@ -114,10 +114,12 @@ fn take_turn(
     turns().at_work += 1;
     let at_work = AtWork;
     std::thread::Builder::new().stack_size(STACK).spawn(move || {
-        let _at_work = at_work;
+        let at_work = at_work;
         let drawn = work(&gpu, stop, &begins);
         // One that has failed is not used again.
         let gpu = (!matches!(drawn, Err(PonteError::Unsupported(_)))).then_some(gpu);
+        // First, so that it no longer counts when the next one looks.
+        drop(at_work);
         let _ = send.send((gpu, drawn));
     })?;
     let drawn = match done.recv_timeout((stop + GRACE).saturating_duration_since(Instant::now())) {
