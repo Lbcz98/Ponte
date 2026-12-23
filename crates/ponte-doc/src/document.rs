@@ -3,16 +3,17 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, Result};
+use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::boolean;
 use crate::derive::{self, Outline, ScaledBlobs};
 use crate::edit::{filled_axes, plan, Change, Prop};
-use crate::file::{NodePatch, Source};
+use crate::file::{NodePatch, SavedPlace, Source};
 use crate::flow::FlowSiblings;
 use crate::instance::{self, CopyLayouts, Design, Followed};
+use crate::layers::Guids;
 
 pub const MAX_UNDO_STEPS: usize = 500;
 
@@ -27,6 +28,12 @@ struct Step {
     changes: Vec<Change>,
 }
 
+impl Step {
+    fn guids(&self) -> BTreeSet<Guid> {
+        self.changes.iter().flat_map(Change::guids).collect()
+    }
+}
+
 /// A continuous gesture, such as a drag, whose edits become one undo step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Gesture {
@@ -38,20 +45,28 @@ struct Gesture {
 
 /// A design with edits. Reads like the [`FigDocument`] it wraps; changes go through [`Edit`]s.
 pub struct Document {
-    fig: FigDocument,
+    pub(crate) fig: FigDocument,
     measurer: Box<dyn TextMeasurer + Send + Sync>,
-    /// Edited layers as they are in the `.fig`.
+    /// Edited layers as they are in the `.fig`, and created ones as what they were made from.
     pub(crate) base: HashMap<Guid, DesignNode>,
     /// The layers in `base` that belong to a component, so finding them does not mean a walk over
     /// every edited layer.
     component_edits: Vec<Guid>,
-    /// The instances that may show each component. Edits never change them.
-    shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
+    /// Layers that the `.fig` does not have.
+    pub(crate) created: HashSet<Guid>,
+    /// Deleted layers of the `.fig`, with their slot in it. `base` has the layers.
+    pub(crate) removed: BTreeMap<Guid, usize>,
+    pub(crate) guids: Guids,
+    /// The instances that may show each component. Adding or removing layers changes them.
+    pub(crate) shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
     copy_layouts: CopyLayouts,
     /// Instances on the page that a running [`Document::edit_live`] still has to refresh.
     deferred: HashSet<Guid>,
     /// Saved edits for layers that the current `.fig` does not have.
     pub(crate) orphans: BTreeMap<Guid, NodePatch>,
+    /// Saved layers that could not be created, moved or deleted in the current `.fig`.
+    pub(crate) orphan_places: Vec<SavedPlace>,
+    pub(crate) orphan_deletions: BTreeSet<Guid>,
     pub(crate) source: Option<Source>,
     pub(crate) path: Option<PathBuf>,
     /// Fingerprint of the `.ponte` file as this document last read or wrote it.
@@ -62,7 +77,7 @@ pub struct Document {
     pub(crate) replaced: u64,
     /// Whether the edits are to be saved for another export of the design.
     new_source: bool,
-    component_changes: u64,
+    pub(crate) component_changes: u64,
     scaled: ScaledBlobs,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -88,10 +103,15 @@ impl Document {
             measurer,
             base: HashMap::new(),
             component_edits: Vec::new(),
+            created: HashSet::new(),
+            removed: BTreeMap::new(),
+            guids: Guids::new(),
             shown_by: OnceLock::new(),
             copy_layouts: CopyLayouts::default(),
             deferred: HashSet::new(),
             orphans: BTreeMap::new(),
+            orphan_places: Vec::new(),
+            orphan_deletions: BTreeSet::new(),
             source: None,
             path: None,
             on_disk: None,
@@ -117,7 +137,32 @@ impl Document {
     /// Apply an edit as its own undo step. Returns whether it changed anything.
     pub fn edit(&mut self, edit: &Edit) -> Result<bool> {
         self.end_gesture();
-        self.perform(edit)
+        let step = self.perform(edit)?;
+        Ok(self.record(step))
+    }
+
+    /// Apply edits as one undo step, or none of them if one is refused. Returns whether they changed
+    /// anything.
+    pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
+        self.end_gesture();
+        let mut steps: Vec<Step> = Vec::new();
+        for edit in edits {
+            match self.perform(edit) {
+                Ok(step) => steps.extend(step),
+                Err(e) => {
+                    for step in steps.iter_mut().rev() {
+                        self.swap(step, true);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let mut steps = steps.into_iter();
+        let mut all = steps.next();
+        if let Some(first) = &mut all {
+            first.changes.extend(steps.flat_map(|s| s.changes));
+        }
+        Ok(self.record(all))
     }
 
     /// Apply an edit that is part of a drag or slider movement. Consecutive edits of the same kind
@@ -129,8 +174,7 @@ impl Document {
             && let Some(mut step) = self.undo.pop_back()
         {
             self.swap_values(&mut step, true);
-            let changed = step.changes.iter().map(|c| c.guid).collect();
-            self.refresh_or_defer(changed, true);
+            self.refresh_or_defer(step.guids(), true);
         }
         // The previous edit of the gesture is gone, even if this one fails.
         let mut gesture = Gesture {
@@ -139,7 +183,7 @@ impl Document {
             has_step: false,
         };
         self.gesture = Some(gesture);
-        let performed = self.perform(edit);
+        let performed = self.perform(edit).map(|step| self.record(step));
         // Usually none, because the new edit reaches the same copies as the one it replaces.
         let left = std::mem::take(&mut self.deferred);
         if !left.is_empty() {
@@ -232,12 +276,14 @@ impl Document {
     /// The layers changed by the latest `steps` undo steps, including those that auto-layout moved.
     pub fn changed_layers(&self, steps: usize) -> BTreeSet<Guid> {
         let steps = self.undo.iter().rev().take(steps);
-        steps.flat_map(|s| &s.changes).map(|c| c.guid).collect()
+        steps.flat_map(Step::guids).collect()
     }
 
-    /// The layers that differ from the `.fig`, each as it is there and as it is now.
+    /// The layers that differ from the `.fig`, each as it is there and as it is now. Created and
+    /// deleted layers are only in one of the two, so they are left out.
     pub fn edited_layers(&self) -> Vec<(&DesignNode, &DesignNode)> {
-        let mut layers: Vec<_> = self.base.values().filter_map(|old| Some((old, self.fig.get_node(&old.guid)?))).collect();
+        let of_the_fig = self.base.iter().filter(|(guid, _)| !self.created.contains(guid));
+        let mut layers: Vec<_> = of_the_fig.filter_map(|(guid, old)| Some((old, self.fig.get_node(guid)?))).collect();
         layers.sort_by_key(|(old, _)| old.guid);
         layers
     }
@@ -246,6 +292,7 @@ impl Document {
     /// the caller must pass them to [`Document::refresh_layers`].
     pub(crate) fn reset(&mut self) -> BTreeSet<Guid> {
         let edited = self.base.keys().copied().collect();
+        self.reset_layers();
         for (guid, original) in self.base.drain() {
             if let Some(&idx) = self.fig.guid_to_idx.get(&guid) {
                 self.fig.nodes[idx] = original;
@@ -253,6 +300,8 @@ impl Document {
         }
         self.component_edits.clear();
         self.orphans.clear();
+        self.orphan_places.clear();
+        self.orphan_deletions.clear();
         self.undo.clear();
         self.redo.clear();
         self.gesture = None;
@@ -286,10 +335,11 @@ impl Document {
         }
     }
 
-    fn perform(&mut self, edit: &Edit) -> Result<bool> {
-        let plan = plan(&self.fig, edit)?;
+    /// Apply an edit. Returns the step that undoes it, if it changed anything.
+    fn perform(&mut self, edit: &Edit) -> Result<Option<Step>> {
+        let plan = if edit.is_structural() { self.plan_layers(edit)? } else { plan(&self.fig, edit)? };
         if plan.changes.is_empty() && plan.layout.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut step = Step {
             id: self.next_step,
@@ -299,7 +349,11 @@ impl Document {
         for change in &mut step.changes {
             self.swap_one(change);
         }
-        let mut pending = VecDeque::from([(edit.guid(), plan.layout)]);
+        if let Some(why) = plan.shapes.iter().find_map(|s| self.why_shape_is_broken(s)) {
+            self.swap_values(&mut step, true);
+            return Err(PonteError::InvalidArgument(why));
+        }
+        let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
         // Each round brings the size of a copy one component further out.
         for _ in 0..=MAX_INSTANCE_DEPTH {
@@ -329,10 +383,13 @@ impl Document {
             }
             pending.extend(self.resizes(unsettled));
         }
-        if step.changes.is_empty() {
-            return Ok(false);
-        }
+        Ok((!step.changes.is_empty()).then_some(step))
+    }
 
+    /// Note a step that was just made. Returns whether there was one.
+    fn record(&mut self, step: Option<Step>) -> bool {
+        let Some(mut step) = step else { return false };
+        step.id = self.next_step;
         self.next_step += 1;
         self.redo.clear();
         self.undo.push_back(step);
@@ -341,7 +398,7 @@ impl Document {
         {
             self.oldest_state = dropped.id;
         }
-        Ok(true)
+        true
     }
 
     /// Solve the layout around an edit. The document still has the geometry from before it.
@@ -391,7 +448,7 @@ impl Document {
             .collect()
     }
 
-    fn is_symbol(&self, guid: &Guid) -> bool {
+    pub(crate) fn is_symbol(&self, guid: &Guid) -> bool {
         self.fig.get_node(guid).is_some_and(|n| n.node_type == "SYMBOL")
     }
 
@@ -420,10 +477,14 @@ impl Document {
 
     /// Layout edits, by top layer, that give layers a new size.
     fn resizes(&self, sizes: Vec<(Guid, [f32; 2])>) -> Vec<(Guid, Vec<LayoutEdit>)> {
+        let resize = |(guid, [width, height]): (Guid, [f32; 2])| LayoutEdit::Resize { guid, width, height };
+        self.by_top_layer(sizes.into_iter().map(resize).collect())
+    }
+
+    fn by_top_layer(&self, edits: Vec<LayoutEdit>) -> Vec<(Guid, Vec<LayoutEdit>)> {
         let mut by_root: BTreeMap<Guid, Vec<LayoutEdit>> = BTreeMap::new();
-        for (guid, [width, height]) in sizes {
-            let edits = by_root.entry(self.top_layer(guid)).or_default();
-            edits.push(LayoutEdit::Resize { guid, width, height });
+        for edit in edits {
+            by_root.entry(self.top_layer(edit.guid())).or_default().push(edit);
         }
         by_root.into_iter().collect()
     }
@@ -431,7 +492,10 @@ impl Document {
     /// The original of an instance, brought up to date with the edits to its component. `outdated`
     /// are the instances that such edits reach.
     fn instance_base(&mut self, guid: &Guid, outdated: &HashSet<Guid>) -> Option<Followed> {
-        let inst = self.base.get(guid).or_else(|| self.fig.get_node(guid))?;
+        let now = self.fig.get_node(guid)?;
+        // It can be in another parent now, and what a created one was made from is another layer.
+        let original = self.base.get(guid).unwrap_or(now).clone();
+        let inst = &DesignNode { guid: now.guid, parent: now.parent, ..original };
         if !outdated.contains(guid) {
             return Some(Followed { inst: inst.clone(), outlines: Vec::new() });
         }
@@ -448,6 +512,10 @@ impl Document {
         self.copies_showing(edited).into_iter().collect()
     }
 
+    pub(crate) fn shown_by(&self) -> &HashMap<Guid, Vec<Guid>> {
+        self.shown_by.get_or_init(|| shown_by(&self.fig))
+    }
+
     /// Every instance that shows the component around one of `layers`, directly or in an instance
     /// inside. Those that others contain come first.
     fn copies_showing<'a>(&self, layers: impl Iterator<Item = &'a Guid>) -> Vec<Guid> {
@@ -455,7 +523,7 @@ impl Document {
         if components.is_empty() {
             return components;
         }
-        let shown_by = self.shown_by.get_or_init(|| shown_by(&self.fig));
+        let shown_by = self.shown_by();
         let mut seen: HashSet<Guid> = HashSet::new();
         // The copies, which of the components each one shows, and which are inside each component.
         let mut copies: Vec<Guid> = Vec::new();
@@ -550,6 +618,10 @@ impl Document {
     }
 
     fn swap_one(&mut self, change: &mut Change) {
+        if let Prop::Layers(layers) = &mut change.prop {
+            self.swap_layers(layers);
+            return;
+        }
         if let Some(node) = self.node_mut(change.guid) {
             change.prop.swap(node);
         }
@@ -560,7 +632,7 @@ impl Document {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
         if !self.base.contains_key(&guid) {
             self.base.insert(guid, self.fig.nodes[idx].clone());
-            // Edits never move a layer to another parent, so this stays true.
+            // Edits never move a layer into or out of a component, so this stays true.
             if self.component_around(guid).is_some() {
                 self.component_edits.push(guid);
             }
@@ -582,7 +654,7 @@ impl Document {
     }
 
     fn refresh(&mut self, step: &Step) -> Vec<(Guid, [f32; 2])> {
-        self.refresh_layers(step.changes.iter().map(|c| c.guid).collect())
+        self.refresh_layers(step.guids())
     }
 
     /// Bring everything that follows from the edited properties up to date. Returns the instances
@@ -594,7 +666,9 @@ impl Document {
     /// With `defer`, instances outside of components wait in `deferred`. No edit reads what is
     /// refreshed in them, and the next one of a gesture mostly refreshes them anyway.
     fn refresh_or_defer(&mut self, guids: BTreeSet<Guid>, defer: bool) -> Vec<(Guid, [f32; 2])> {
-        let roots: BTreeSet<Guid> = guids.iter().map(|g| self.top_layer(*g)).collect();
+        // The bounds of a page do not depend on its layers, which are there themselves if they changed.
+        let layers = guids.iter().filter(|g| self.fig.get_node(g).is_some_and(|n| !n.is_page()));
+        let roots: BTreeSet<Guid> = layers.map(|g| self.top_layer(*g)).collect();
         for root in &roots {
             self.fig.refresh_abs_bounds(root);
         }

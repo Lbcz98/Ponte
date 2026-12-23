@@ -1,24 +1,19 @@
 # Milestone 5: creating layers
 
-Status: proposed on 2026-12-23. Nothing is built yet.
+Status: phase 5.1 is built. The others are proposed.
 
 Ponte can change the layers of a design, but not add or delete any. After this milestone, people and
 agents can create layers and whole screens, with the undo, checks and `.ponte` files that edits have
 now. It serves two goals of `ARCHITECTURE.md`: direct editing without tokens, and design generation.
 
-Phases are named 5.1 to 5.5, because Milestones 3 and 4 both have a "Phase 13" at the moment.
+Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Milestones 3 and 4.
 
-## What stands in the way today
-
-Read in the code of `main` with #54 and `claude/shader-fills`:
+## What still stands in the way
 
 | Where | What it assumes |
 |---|---|
-| `FigDocument` (`ponte-fig/src/scene.rs`) | `guid_to_idx`, `pages` and `internal_canvas` are positions in `nodes`, so removing a layer would shift them |
-| `Prop` (`ponte-doc/src/edit.rs`) | An undo step swaps values of a layer that exists before and after it |
-| `Document::shown_by`, `component_edits` (`document.rs`) | Edits never add a copy of a component, and never move a layer to another parent |
-| `NodePatch` (`file.rs`) | A saved list of children only counts if it has exactly the children of the design |
-| `child_override_id` (`ponte-fig/src/instance.rs`) | Layers are told apart by `override_key`. A duplicate that keeps it would share the changes of a copy with its original |
+| `component_edits` (`ponte-doc/src/document.rs`) | Edits never move a layer into or out of a main component |
+| `child_override_id` (`ponte-fig/src/instance.rs`) | Copies find the layers of their component by `override_key`, which a duplicate does not have |
 | `Edit` (`ponte-core/src/edit.rs`) | No edit for auto-layout direction, alignment, hug and fill, strokes, or font and text size |
 | `LibraryIndex`, `ImageCache` | A library is only an index of names, and pictures come from one `.fig` |
 | `PonteApp::selected` | One layer at a time, so there is nothing to group |
@@ -28,17 +23,18 @@ Read in the code of `main` with #54 and `claude/shader-fills`:
 Each phase is a pull request of its own that is useful without the next one, except 5.1, which only
 tests use.
 
-### 5.1 Layers that come and go
+### 5.1 Layers that come and go (built)
 
 In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents yet.
 
 - **Edits:** `create` (frame, rectangle, ellipse, text), `duplicate`, `delete` and `reparent`. Several
   edits can be one undo step, which grouping needs.
-- **`FigDocument`:** one function to insert and one to remove a layer. Only they touch the positions.
-  The order of all other layers is the same again after an undo.
-- **Undo:** a new kind of change swaps a whole layer in and out.
-- **GUIDs:** each open document takes a random session number that the design does not use. The app and
-  an agent can then create layers at the same time, and so can several people later.
+- **`FigDocument`:** `take_node` and `put_node` remove and insert a layer. A removed layer leaves a gap,
+  so all others keep their position, and their order is the same again after an undo.
+- **Undo:** a new kind of change swaps whole layers in and out.
+- **GUIDs:** each open document takes a random session number that Figma does not use. The app and an
+  agent can then create layers at the same time, and so can several people later.
+- **Empty groups:** a group or boolean shape goes with its last layer, as in Figma.
 - **`.ponte` files:** a created layer is saved with its parent and the sibling before it, not only in a
   list of children, so it keeps its place when the design is exported again. A duplicate names the
   layer it comes from, so outlines and pictures stay in the `.fig`. Such files are version 2. Files
@@ -46,11 +42,12 @@ In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents y
 - **A new export:** a created layer whose parent or original is gone stays in the file and is reported,
   like edits of missing layers now.
 - **Refused, with the reason:** pages, anything inside a copy, a component that still has copies, a
-  layer moved into itself, and for now anything inside a main component (see 5.4).
-- **Limits:** on the number and depth of created layers, because a `.ponte` file can come from anyone.
+  layer moved into itself, a boolean shape that could not be drawn afterwards, and for now anything
+  inside a main component (see 5.4) and duplicates of one.
+- **Limits:** 50,000 created layers, nested 60 deep, because a `.ponte` file can come from anyone.
 
-Done when random sequences of all edits, undone completely, give exactly the original design, and
-saving and opening gives the same design as before saving.
+Random sequences of all edits, undone completely, give exactly the original design, and saving and
+opening gives the same design as before saving (`crates/ponte-doc/tests/layers.rs`).
 
 ### 5.2 What a new layer needs
 
@@ -103,8 +100,7 @@ system, the checks find no error, and one undo takes all of it back.
 - **Send to code (#56, #57):** a new layer has no place in the code. It must be listed as such, and never
   matched with a component that only looks like it.
 - **Multiplayer (Milestone 4):** it has to sync exactly these edits. Random session numbers and places
-  given by a sibling are chosen with that in mind. If it is started before 5.1 is done, both have to
-  agree on them first.
+  given by a sibling are chosen with that in mind.
 
 ## Not in this milestone
 
@@ -116,8 +112,7 @@ system, the checks find no error, and one undo takes all of it back.
 
 | Phase | Needs | Why |
 |---|---|---|
-| 5.1 | #54 and #56 merged | Both change `document.rs`; #54 also `edit.rs`, `file.rs` and `instance.rs` |
-| 5.2 | 5.1, #55, #57 and `claude/shader-fills` merged | These change `app.rs`, and the last one the checks in `ponte-lint` |
+| 5.2 | 5.1 | |
 | 5.3 | 5.2 | |
 | 5.4 | 5.1, and 5.3 for its part in the app | |
 | 5.5 | 5.2, and 5.4 for components | |

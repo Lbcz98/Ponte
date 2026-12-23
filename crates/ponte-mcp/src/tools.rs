@@ -717,7 +717,7 @@ fn call_tool_inner(
             let payload = json!({
                 "file": doc.meta.file_name.as_deref().unwrap_or(&doc.path),
                 "kiwi_version": doc.version,
-                "nodes": doc.nodes.len(),
+                "nodes": doc.layer_count(),
                 "pages": pages,
                 "symbols": doc.symbols_count,
                 "state_groups": doc.state_groups_count,

@@ -1,0 +1,696 @@
+//! Creating, duplicating, deleting and moving layers to another parent.
+
+mod common;
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod fig;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::{assert_same, glyph, hug, id, outline, rect, row, stack, state, Doc, Mono};
+use fig::design::{write_fig, Node};
+use ponte_core::AutoLayoutDirection::{Grid, Horizontal, Vertical};
+use ponte_core::{BooleanOperation, Guid, Matrix2D, Paint};
+use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
+
+/// Page 0 with stack 1 of 2 and 3, frame 4 with group 5 of 6 and 7, and frame 8 with 9.
+fn layers() -> Doc {
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 80.0, 30.0]).auto_layout = Some(hug(row(10.0, 5.0)));
+    d.add(2, Some(1), "FRAME", [5.0, 5.0, 30.0, 20.0]);
+    d.add(3, Some(1), "FRAME", [45.0, 5.0, 30.0, 20.0]);
+    d.add(4, None, "FRAME", [100.0, 100.0, 200.0, 200.0]);
+    d.add(5, Some(4), "GROUP", [10.0, 10.0, 50.0, 20.0]);
+    d.add(6, Some(5), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(7, Some(5), "RECTANGLE", [30.0, 0.0, 20.0, 20.0]);
+    d.add(8, None, "FRAME", [400.0, 50.0, 100.0, 100.0]);
+    d.add(9, Some(8), "RECTANGLE", [5.0, 5.0, 10.0, 10.0]);
+    d
+}
+
+/// Component 10, a row of 11 and 12 that hugs them, and copy 20 of it.
+fn component() -> Doc {
+    let mut d = Doc::default();
+    d.add(10, None, "SYMBOL", [0.0, 0.0, 80.0, 20.0]).auto_layout = Some(hug(row(10.0, 0.0)));
+    d.add(11, Some(10), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.text(12, 10, "Hello", "WIDTH_AND_HEIGHT", [30.0, 0.0, 50.0, 20.0]).derived_glyphs = vec![glyph(0.0)];
+    d.add(20, None, "INSTANCE", [500.0, 0.0, 80.0, 20.0]).symbol_id = Some(id(10));
+    d
+}
+
+fn create(doc: &mut Document, parent: Guid, index: Option<usize>, layer: NewLayer) -> Guid {
+    let guid = doc.new_guid();
+    assert!(doc.edit(&Edit::Create { guid, parent, index, layer }).unwrap());
+    guid
+}
+
+fn duplicate(doc: &mut Document, of: Guid) -> Guid {
+    let guid = doc.new_guid();
+    assert!(doc.edit(&Edit::Duplicate { guid, of }).unwrap());
+    guid
+}
+
+fn reparent(n: u32, parent: u32) -> Edit {
+    Edit::Reparent { guid: id(n), parent: id(parent), index: None }
+}
+
+fn delete(n: u32) -> Edit {
+    Edit::Delete { guid: id(n) }
+}
+
+fn children(doc: &Document, of: Guid) -> Vec<Guid> {
+    doc.get_node(&of).unwrap().children.clone()
+}
+
+/// The edit is refused for a reason that has `why` in it, and changes nothing.
+#[track_caller]
+fn refused(doc: &mut Document, edit: &Edit, why: &str) {
+    let before = state(doc);
+    let error = doc.edit(edit).unwrap_err().to_string();
+    assert!(error.contains(why), "{error}");
+    assert_same(&state(doc), &before);
+}
+
+#[test]
+fn a_new_layer_is_placed_by_its_parent() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let layer = NewLayer { width: Some(40.0), height: Some(30.0), ..NewLayer::new(LayerKind::Rectangle) };
+    let guid = create(&mut doc, id(1), Some(1), layer);
+    assert_eq!(children(&doc, id(1)), [id(2), guid, id(3)]);
+    let node = doc.get_node(&guid).unwrap();
+    assert_eq!((node.transform.m02, node.width), (45.0, 40.0));
+    assert_eq!((node.name.as_str(), node.fills.len()), ("Rectangle", 1));
+    assert_eq!((rect(&doc, 1)[2], rect(&doc, 1)[3]), (130.0, 40.0), "the parent hugs it");
+    assert!(doc.is_created(&guid) && doc.has_unsaved_changes());
+
+    let after = state(&doc);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(doc.get_node(&guid).is_none() && !doc.has_unsaved_changes());
+    doc.redo().unwrap();
+    assert_same(&state(&doc), &after);
+}
+
+#[test]
+fn a_new_text_is_as_large_as_its_content() {
+    let mut doc = layers().open();
+    let text = |width| NewLayer { text: Some("hello you".into()), width, ..NewLayer::new(LayerKind::Text) };
+    let size = |doc: &Document, guid| doc.get_node(&guid).map(|n| (n.width, n.height)).unwrap();
+    let free = create(&mut doc, id(8), None, text(None));
+    assert_eq!(size(&doc, free), (90.0, 20.0));
+    let narrow = create(&mut doc, id(8), None, text(Some(60.0)));
+    assert_eq!(size(&doc, narrow), (60.0, 40.0));
+    let guid = doc.new_guid();
+    let layer = NewLayer { text: Some("no".into()), ..NewLayer::new(LayerKind::Ellipse) };
+    refused(&mut doc, &Edit::Create { guid, parent: id(8), index: None, layer }, "only a text");
+}
+
+#[test]
+fn guids_are_used_once() {
+    let mut doc = layers().open();
+    let guid = create(&mut doc, id(8), None, NewLayer::new(LayerKind::Frame));
+    let create = |guid| Edit::Create { guid, parent: id(8), index: None, layer: NewLayer::new(LayerKind::Frame) };
+    refused(&mut doc, &create(guid), "already used");
+    refused(&mut doc, &create(id(77)), "not a GUID for a new layer");
+    refused(&mut doc, &create(Guid::new(u32::MAX, 1)), "not a GUID for a new layer");
+    let next = doc.new_guid();
+    assert!(next != guid && next.session_id == guid.session_id);
+    // The layers inside a duplicate take the GUIDs after its own.
+    let copy = duplicate(&mut doc, id(5));
+    assert!(doc.new_guid().local_id >= copy.local_id + 3);
+}
+
+#[test]
+fn a_duplicate_is_above_the_original_with_everything_inside() {
+    let mut doc = layers().open();
+    doc.edit(&Edit::Opacity { guid: id(6), opacity: 0.5 }).unwrap();
+    let before = state(&doc);
+    let copy = duplicate(&mut doc, id(5));
+    assert_eq!(children(&doc, id(4)), [id(5), copy]);
+    let inside = children(&doc, copy);
+    assert_eq!(inside.len(), 2);
+    let first = doc.get_node(&inside[0]).unwrap();
+    assert_eq!((first.opacity, first.parent), (0.5, Some(copy)));
+    // It is a layer of its own.
+    doc.edit(&Edit::Opacity { guid: inside[0], opacity: 0.2 }).unwrap();
+    assert_eq!(doc.get_node(&id(6)).unwrap().opacity, 0.5);
+    doc.undo();
+    doc.undo();
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn a_duplicate_keeps_outlines_and_glyphs() {
+    let mut d = layers();
+    d.add(20, Some(8), "STAR", [0.0, 0.0, 10.0, 20.0]).fill_geometry = vec![outline(1)];
+    d.text(21, 8, "hi", "NONE", [0.0, 0.0, 20.0, 20.0]).derived_glyphs = vec![glyph(0.0)];
+    let mut doc = d.open();
+    let star = duplicate(&mut doc, id(20));
+    let text = duplicate(&mut doc, id(21));
+    assert_eq!(doc.get_node(&star).unwrap().fill_geometry, [outline(1)]);
+    assert_eq!(doc.get_node(&text).unwrap().derived_glyphs.len(), 1);
+    // Each is scaled for itself.
+    doc.edit(&Edit::Resize { guid: star, width: 20.0, height: 20.0 }).unwrap();
+    doc.edit(&Edit::Resize { guid: id(20), width: 30.0, height: 20.0 }).unwrap();
+    let blob = |guid| doc.get_node(&guid).unwrap().fill_geometry[0].blob_index as usize;
+    assert_eq!(doc.blobs[blob(star)], common::line_blob(20.0, 20.0));
+    assert_eq!(doc.blobs[blob(id(20))], common::line_blob(30.0, 20.0));
+}
+
+#[test]
+fn deleting_closes_the_gap() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    assert!(doc.edit(&delete(2)).unwrap());
+    assert_eq!(rect(&doc, 1)[2], 40.0);
+    assert_eq!(rect(&doc, 3)[0], 5.0);
+    assert!(doc.get_node(&id(2)).is_none());
+    assert!(doc.edit(&delete(2)).is_err());
+    assert_eq!(doc.layer_count(), 9);
+    assert!(doc.find_nodes(None, None, None, 100).iter().all(|n| n.guid != Guid::new(u32::MAX, u32::MAX)));
+    assert!(doc.edited_layers().iter().all(|(old, _)| old.guid != id(2)));
+    doc.undo();
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn an_empty_group_goes_with_its_last_layer() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    doc.edit(&delete(6)).unwrap();
+    assert_eq!(rect(&doc, 5), [40.0, 10.0, 20.0, 20.0], "a group fits its layers");
+    doc.edit(&reparent(7, 8)).unwrap();
+    assert!(doc.get_node(&id(5)).is_none());
+    assert!(children(&doc, id(4)).is_empty());
+    doc.undo();
+    doc.undo();
+    assert_same(&state(&doc), &before);
+    // Frames stay.
+    doc.edit(&delete(9)).unwrap();
+    assert!(doc.get_node(&id(8)).is_some());
+}
+
+#[test]
+fn moving_out_of_an_inner_group_keeps_the_outer_one() {
+    let mut d = layers();
+    d.add(20, Some(8), "GROUP", [0.0, 0.0, 10.0, 10.0]);
+    d.add(21, Some(20), "GROUP", [0.0, 0.0, 10.0, 10.0]);
+    d.add(22, Some(21), "RECTANGLE", [0.0, 0.0, 10.0, 10.0]);
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&reparent(22, 20)).unwrap();
+    assert_eq!(children(&doc, id(20)), [id(22)]);
+    assert!(doc.get_node(&id(21)).is_none());
+    doc.undo();
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn a_moved_layer_stays_at_its_place_on_the_page() {
+    let mut d = layers();
+    // Turned by a quarter.
+    d.at(8).transform = Matrix2D { m00: 0.0, m01: -1.0, m02: 400.0, m10: 1.0, m11: 0.0, m12: 50.0 };
+    let mut doc = d.open();
+    let before = state(&doc);
+    let corner = |doc: &Document, n: u32| {
+        let t = doc.parent_world_transform(&id(n)).multiply(doc.get_node(&id(n)).unwrap().transform);
+        [t.m02, t.m12]
+    };
+    let was = corner(&doc, 7);
+    for parent in [8, 0, 4] {
+        doc.edit(&reparent(7, parent)).unwrap();
+        let is = corner(&doc, 7);
+        assert!((0..2).all(|a| (is[a] - was[a]).abs() < 1e-3), "{is:?} {was:?}");
+        assert_eq!(doc.get_node(&id(7)).unwrap().parent, Some(id(parent)));
+    }
+    for _ in 0..3 {
+        doc.undo();
+    }
+    assert_same(&state(&doc), &before);
+    // Auto-layout decides where it goes instead.
+    doc.edit(&Edit::Reparent { guid: id(7), parent: id(1), index: Some(0) }).unwrap();
+    assert_eq!(rect(&doc, 7), [5.0, 5.0, 20.0, 20.0]);
+}
+
+#[test]
+fn layers_can_be_stacked_in_another_order() {
+    let mut doc = layers().open();
+    let to = |index| Edit::Reparent { guid: id(6), parent: id(5), index };
+    assert!(!doc.edit(&to(Some(0))).unwrap());
+    assert!(doc.edit(&to(None)).unwrap());
+    assert_eq!(children(&doc, id(5)), [id(7), id(6)]);
+    assert_eq!(rect(&doc, 6), [0.0, 0.0, 20.0, 20.0]);
+}
+
+#[test]
+fn some_layers_have_to_stay() {
+    let mut d = component();
+    d.add(50, None, "FRAME", [0.0, 0.0, 10.0, 10.0]).auto_layout = Some(stack(Grid, 0.0, 0.0));
+    d.add(51, None, "RECTANGLE", [0.0, 0.0, 10.0, 10.0]);
+    d.add(52, None, "FRAME", [0.0, 0.0, 10.0, 10.0]);
+    d.add(53, Some(52), "FRAME", [0.0, 0.0, 10.0, 10.0]);
+    let mut doc = d.open();
+    refused(&mut doc, &delete(0), "page");
+    refused(&mut doc, &delete(10), "copy of it");
+    refused(&mut doc, &delete(11), "main components");
+    refused(&mut doc, &reparent(11, 0), "main components");
+    refused(&mut doc, &reparent(51, 10), "main components");
+    refused(&mut doc, &reparent(51, 20), "copy of a component");
+    refused(&mut doc, &reparent(51, 50), "grid");
+    refused(&mut doc, &reparent(52, 51), "cannot hold");
+    refused(&mut doc, &reparent(52, 53), "into itself");
+    refused(&mut doc, &reparent(52, 52), "into itself");
+    let guid = doc.new_guid();
+    refused(&mut doc, &Edit::Duplicate { guid, of: id(10) }, "main component");
+    refused(&mut doc, &Edit::Duplicate { guid, of: id(0) }, "page");
+}
+
+#[test]
+fn a_component_can_go_once_its_copies_are_gone() {
+    let mut doc = component().open();
+    let before = state(&doc);
+    let changes = doc.component_changes();
+    let copy = duplicate(&mut doc, id(20));
+    for guid in [id(20), copy] {
+        refused(&mut doc, &delete(10), "copy of it");
+        doc.edit(&Edit::Delete { guid }).unwrap();
+    }
+    doc.edit(&delete(10)).unwrap();
+    assert_ne!(doc.component_changes(), changes);
+    while doc.undo().is_some() {}
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn a_duplicated_copy_follows_its_component() {
+    let mut doc = component().open();
+    let copy = duplicate(&mut doc, id(20));
+    doc.edit(&Edit::Resize { guid: id(10), width: 150.0, height: 40.0 }).unwrap();
+    assert_eq!(doc.get_node(&copy).unwrap().width, 150.0);
+    let content = |guid: Guid| format!("{:?}", doc.get_node(&guid).unwrap().derived_symbol_data);
+    assert_eq!(content(copy), content(id(20)));
+}
+
+#[test]
+fn a_boolean_shape_follows_its_operands() {
+    let mut d = layers();
+    d.add(20, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation =
+        Some(BooleanOperation::Union);
+    d.add(21, Some(20), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(22, Some(20), "RECTANGLE", [20.0, 20.0, 20.0, 20.0]);
+    d.at(20).fill_geometry = vec![outline(1)];
+    d.text(23, 8, "hi", "NONE", [0.0, 0.0, 20.0, 20.0]);
+    let mut doc = d.open();
+    let before = state(&doc);
+    let has_outline = |doc: &Document, guid| !doc.get_node(&guid).unwrap().fill_geometry.is_empty();
+
+    let copy = duplicate(&mut doc, id(20));
+    assert!(has_outline(&doc, copy), "nothing in it changed");
+    let operand = children(&doc, copy)[0];
+    doc.edit(&Edit::Move { guid: operand, x: 3.0, y: 0.0 }).unwrap();
+    assert!(!has_outline(&doc, copy) && has_outline(&doc, id(20)));
+
+    doc.edit(&reparent(9, 20)).unwrap();
+    assert!(!has_outline(&doc, id(20)));
+    refused(&mut doc, &reparent(23, 20), "it contains text");
+    for n in [9, 21, 22] {
+        doc.edit(&delete(n)).unwrap();
+    }
+    assert!(doc.get_node(&id(20)).is_none(), "nothing is left to combine");
+    while doc.undo().is_some() {}
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn layers_cannot_be_nested_without_end() {
+    let mut doc = layers().open();
+    let mut parent = id(8);
+    let mut depth = 1;
+    loop {
+        let guid = doc.new_guid();
+        let layer = NewLayer::new(LayerKind::Frame);
+        if doc.edit(&Edit::Create { guid, parent, index: None, layer }).is_err() {
+            break;
+        }
+        parent = guid;
+        depth += 1;
+    }
+    assert_eq!(depth, 60);
+    refused(&mut doc, &reparent(8, 4), "nested");
+}
+
+#[test]
+fn several_edits_are_one_step_or_none() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let guid = doc.new_guid();
+    let layer = NewLayer { fills: Some(Vec::<Paint>::new()), ..NewLayer::new(LayerKind::Frame) };
+    // Wrap two layers in a new frame.
+    let wrap = [
+        Edit::Create { guid, parent: id(4), index: None, layer },
+        Edit::Reparent { guid: id(6), parent: guid, index: None },
+        Edit::Reparent { guid: id(7), parent: guid, index: None },
+    ];
+    let mut wrong = wrap.to_vec();
+    wrong.push(delete(99));
+    assert!(doc.edit_all(&wrong).is_err());
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+
+    assert!(doc.edit_all(&wrap).unwrap());
+    assert_eq!(children(&doc, id(4)), [guid]);
+    let after = state(&doc);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+    doc.redo().unwrap();
+    assert_same(&state(&doc), &after);
+    assert!(!doc.edit_all(&[]).unwrap());
+}
+
+/// Small deterministic generator, so that failures can be reproduced from the seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+
+    fn layer(&mut self, doc: &Document) -> Guid {
+        let mut all: Vec<Guid> = doc.guid_to_idx.keys().copied().collect();
+        all.sort();
+        all[self.below(all.len())]
+    }
+
+    fn edit(&mut self, doc: &mut Document) -> Edit {
+        let guid = self.layer(doc);
+        let index = [None, Some(self.below(3))][self.below(2)];
+        let v = self.below(150) as f32;
+        match self.below(14) {
+            0 | 1 => {
+                let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
+                let kind = kinds[self.below(4)];
+                let layer = NewLayer {
+                    x: v,
+                    width: (self.below(2) == 0).then_some(v),
+                    text: (kind == LayerKind::Text).then(|| "some words".into()),
+                    name: (self.below(3) == 0).then(|| "Mine".into()),
+                    ..NewLayer::new(kind)
+                };
+                Edit::Create { guid: doc.new_guid(), parent: guid, index, layer }
+            }
+            2 | 3 => Edit::Duplicate { guid: doc.new_guid(), of: guid },
+            4 | 5 => Edit::Delete { guid },
+            6..=8 => Edit::Reparent { guid, parent: self.layer(doc), index },
+            9 => Edit::Move { guid, x: v, y: 3.0 },
+            10 => Edit::Resize { guid, width: v, height: 30.0 },
+            11 => Edit::Reorder { guid, index: self.below(3) },
+            12 => Edit::Text { guid, text: "word ".repeat(self.below(5)) },
+            _ => Edit::Visible { guid, visible: self.below(2) == 0 },
+        }
+    }
+}
+
+/// Every layer refers to its parent, which has it once, and nothing refers to a missing one.
+#[track_caller]
+fn check_tree(doc: &Document) {
+    for (guid, &idx) in &doc.guid_to_idx {
+        let node = &doc.nodes[idx];
+        assert_eq!(node.guid, *guid);
+        if let Some(parent) = node.parent {
+            let siblings = &doc.get_node(&parent).unwrap().children;
+            assert_eq!(siblings.iter().filter(|c| *c == guid).count(), 1);
+        }
+        assert!(node.children.iter().all(|c| doc.get_node(c).is_some_and(|c| c.parent == Some(*guid))));
+    }
+}
+
+#[test]
+fn any_sequence_can_be_undone_and_redone() {
+    let mut structural = 0;
+    for seed in 0..250 {
+        let mut rng = Rng(seed);
+        let mut d = component();
+        d.nodes.extend(layers().nodes);
+        d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation =
+            Some(BooleanOperation::Subtract);
+        d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+        d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
+        d.at(30).fill_geometry = vec![outline(1)];
+        d.at(1).auto_layout.as_mut().unwrap().direction = [Horizontal, Vertical][seed as usize % 2];
+        let mut doc = d.open();
+        let mut states = vec![state(&doc)];
+        for _ in 0..25 {
+            let edit = rng.edit(&mut doc);
+            let changed = doc.edit(&edit).unwrap_or(false);
+            if changed {
+                structural += usize::from(edit.is_structural());
+                states.push(state(&doc));
+            }
+            assert!(state(&doc) == *states.last().unwrap(), "seed {seed}: {edit:?}");
+            check_tree(&doc);
+        }
+        for s in states.iter().rev().skip(1) {
+            doc.undo().unwrap();
+            assert!(state(&doc) == *s, "seed {seed}: undo");
+        }
+        assert!(!doc.can_undo() && !doc.has_unsaved_changes());
+        for s in &states[1..] {
+            doc.redo().unwrap();
+            assert!(state(&doc) == *s, "seed {seed}: redo");
+        }
+    }
+    assert!(structural > 1_000, "only {structural} edits were not refused");
+}
+
+#[test]
+fn a_layer_can_be_dragged_into_another_parent() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    doc.edit_live(&reparent(2, 8)).unwrap();
+    doc.edit_live(&reparent(2, 4)).unwrap();
+    doc.edit_live(&Edit::Reparent { guid: id(2), parent: id(1), index: None }).unwrap();
+    assert_eq!(children(&doc, id(1)), [id(3), id(2)]);
+    doc.cancel_gesture();
+    assert_same(&state(&doc), &before);
+    doc.edit_live(&reparent(2, 8)).unwrap();
+    doc.edit_live(&reparent(2, 4)).unwrap();
+    doc.end_gesture();
+    assert_eq!(children(&doc, id(4)), [id(5), id(2)]);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ponte-layers-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let folder = Self(dir);
+        write_fig(&folder.path("design.fig"), design());
+        folder
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn open(&self, name: &str) -> Opened {
+        Document::open(&self.path(name), None, Box::new(Mono)).unwrap()
+    }
+
+    /// Write a `.ponte` file with these fields for the design.
+    fn write(&self, version: u32, fields: &str) {
+        let mut doc = self.open("design.fig").document;
+        let _ = fs::remove_file(self.path("a.ponte"));
+        doc.save(&self.path("a.ponte")).unwrap();
+        let text = fs::read_to_string(self.path("a.ponte")).unwrap();
+        let text = text.replace("\"version\": 1", &format!("\"version\": {version}"));
+        fs::write(self.path("a.ponte"), text.replace("\"layers\": []", fields)).unwrap();
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn design() -> Vec<Node> {
+    let size = |n: u32, parent, kind: &str, w, h| Node::new(n, Some(parent), kind).pair("size", w, h);
+    vec![
+        Node::new(1, None, "CANVAS"),
+        size(2, 1, "FRAME", 100.0, 40.0)
+            .name("stackMode", "HORIZONTAL")
+            .name("stackPrimarySizing", "RESIZE_TO_FIT"),
+        size(3, 2, "FRAME", 60.0, 40.0),
+        size(4, 2, "TEXT", 40.0, 40.0).text("four"),
+        size(5, 1, "FRAME", 60.0, 40.0),
+        size(6, 5, "FRAME", 20.0, 20.0).raw("resizeToFit", |o| o.push(1)),
+        size(7, 6, "RECTANGLE", 20.0, 20.0),
+        size(8, 6, "ELLIPSE", 10.0, 10.0),
+        size(9, 1, "BOOLEAN_OPERATION", 20.0, 20.0).name("booleanOperation", "SUBTRACT"),
+        size(10, 9, "RECTANGLE", 20.0, 20.0),
+        size(11, 9, "RECTANGLE", 10.0, 10.0),
+        size(12, 1, "SYMBOL", 60.0, 20.0),
+        size(13, 12, "TEXT", 60.0, 20.0).text("label"),
+        size(14, 1, "INSTANCE", 60.0, 20.0).copy_of(12, &[(13, "other")]),
+        Node::new(15, None, "CANVAS"),
+        size(16, 15, "FRAME", 60.0, 40.0),
+    ]
+}
+
+/// The layers by GUID, whatever order they are stored in.
+fn by_guid(doc: &Document) -> String {
+    let mut nodes: Vec<_> = doc.guid_to_idx.values().map(|i| &doc.nodes[*i]).collect();
+    nodes.sort_by_key(|n| n.guid);
+    nodes.iter().map(|n| format!("{n:?}\n")).collect()
+}
+
+#[test]
+fn any_sequence_opens_the_same_after_saving() {
+    let dir = Folder::new("random");
+    for seed in 0..150 {
+        let mut rng = Rng(seed);
+        let mut doc = dir.open("design.fig").document;
+        for _ in 0..20 {
+            let edit = rng.edit(&mut doc);
+            let _ = doc.edit(&edit);
+        }
+        let path = dir.path(&format!("{seed}.ponte"));
+        doc.save(&path).unwrap();
+        let mut again = dir.open(&format!("{seed}.ponte"));
+        assert_eq!(again.missing, [], "seed {seed}");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(by_guid(&again.document) == by_guid(&doc), "seed {seed}: {saved}");
+        again.document.save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        // Both can go on, and back to the design.
+        let guid = again.document.new_guid();
+        assert_ne!(guid.session_id, doc.new_guid().session_id);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1")).unwrap();
+        again.document.reload().unwrap();
+        assert_same(&by_guid(&again.document), &by_guid(&dir.open("design.fig").document));
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn files_without_new_layers_stay_readable_for_older_versions() {
+    let dir = Folder::new("versions");
+    let path = dir.path("a.ponte");
+    let mut doc = dir.open("design.fig").document;
+    doc.edit(&Edit::Opacity { guid: id(3), opacity: 0.5 }).unwrap();
+    doc.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"version\": 1") && !text.contains("placed") && !text.contains("deleted"));
+    let copy = duplicate(&mut doc, id(6));
+    doc.edit(&delete(3)).unwrap();
+    doc.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"version\": 2") && text.contains(&format!("\"guid\": \"{copy}\"")));
+    assert!(text.contains("\"copy_of\": \"1:6\"") && text.contains("\"deleted\": [\n    \"1:3\"\n  ]"));
+    assert!(!text.contains("children"), "the places already say it: {text}");
+    doc.undo();
+    doc.undo();
+    doc.save(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("\"version\": 1"));
+
+    dir.write(1, "\"layers\": [], \"deleted\": [\"1:3\"]");
+    assert!(Document::open(&path, None, Box::new(Mono)).is_err());
+    dir.write(3, "\"layers\": []");
+    assert!(Document::open(&path, None, Box::new(Mono)).is_err());
+}
+
+#[test]
+fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
+    let dir = Folder::new("export");
+    let mut doc = dir.open("design.fig").document;
+    let own = create(&mut doc, id(5), None, NewLayer::new(LayerKind::Frame));
+    let inside = create(&mut doc, own, None, NewLayer::new(LayerKind::Ellipse));
+    let copy = duplicate(&mut doc, id(16));
+    let kept = create(&mut doc, id(2), Some(1), NewLayer::new(LayerKind::Rectangle));
+    doc.edit(&delete(3)).unwrap();
+    doc.edit(&Edit::Reparent { guid: id(4), parent: id(5), index: None }).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+
+    // Without the frames 3, 5 and 16, and with another layer in frame 2.
+    let mut nodes = design();
+    for i in [15, 7, 6, 5, 4, 2] {
+        nodes.remove(i);
+    }
+    nodes.push(Node::new(17, Some(2), "FRAME").pair("size", 10.0, 10.0));
+    write_fig(&dir.path("new.fig"), nodes);
+    let new = dir.path("new.fig");
+    let mut opened = Document::open(&dir.path("a.ponte"), Some(&new), Box::new(Mono)).unwrap();
+    let mut missing = vec![id(4), own, inside, copy];
+    missing.sort();
+    assert_eq!(opened.missing, missing);
+    let doc = &mut opened.document;
+    check_tree(doc);
+    assert!(children(doc, id(2)).contains(&kept) && children(doc, id(2)).contains(&id(4)));
+    assert_eq!(rect(doc, 4)[1], 0.0, "its position was one in the missing frame");
+
+    // Everything is there again with the old design.
+    doc.keep_new_export();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let old = Document::open(&dir.path("a.ponte"), Some(&dir.path("design.fig")), Box::new(Mono)).unwrap();
+    assert_eq!(old.missing, []);
+    assert_eq!(old.document.get_node(&inside).unwrap().parent, Some(own));
+    assert_eq!(old.document.get_node(&id(4)).unwrap().parent, Some(id(5)));
+    assert!(old.document.get_node(&copy).is_some() && old.document.get_node(&id(3)).is_none());
+}
+
+#[test]
+fn odd_files_do_no_harm() {
+    let dir = Folder::new("odd");
+    let own = "2147483649:1";
+    let place = |rest: &str| format!("\"layers\": [], \"placed\": [{rest}]");
+    let new = |guid: &str, parent: &str| format!(r#"{{"guid":"{guid}","parent":"{parent}","kind":"frame"}}"#);
+    let moved = |guid: &str, parent: &str| format!(r#"{{"guid":"{guid}","parent":"{parent}"}}"#);
+    // What does not fit is left out, and named.
+    for (fields, missing) in [
+        (place(&new("1:99", "1:1")), 1),
+        (place(&new("4294967295:4294967295", "1:1")), 1),
+        (place(&new(own, own)), 1),
+        (place(&new(own, "1:12")), 1),
+        (place(&new(own, "1:14")), 1),
+        (place(&new(own, "1:7")), 1),
+        (place(&format!("{},{}", new(own, "1:1"), new(own, "1:5"))), 1),
+        (place(&format!(r#"{{"guid":"{own}","parent":"1:1","copy_of":"1:12"}}"#)), 1),
+        (place(&format!(r#"{{"guid":"{own}","parent":"1:1","copy_of":"1:77"}}"#)), 1),
+        (place(&moved("1:5", "1:6")), 1),
+        (place(&moved("1:5", "1:5")), 1),
+        (place(&moved("1:1", "1:15")), 1),
+        (place(&moved("1:13", "1:1")), 1),
+        (place(&moved("1:14", "1:1")), 0),
+        (r#""layers": [], "deleted": ["1:1", "1:12", "1:13", "1:88"]"#.into(), 3),
+        (r#""layers": [], "deleted": ["1:12", "1:14", "1:14", "1:5", "1:6"]"#.into(), 0),
+        (format!(r#"{}, "deleted": ["1:5"]"#, place(&new(own, "1:5"))), 0),
+    ] {
+        dir.write(2, &fields);
+        let mut opened = dir.open("a.ponte");
+        assert_eq!(opened.missing.len(), missing, "{fields}: {:?}", opened.missing);
+        check_tree(&opened.document);
+        opened.document.edit(&Edit::Opacity { guid: id(2), opacity: 0.5 }).unwrap();
+        opened.document.save(&dir.path("a.ponte")).unwrap();
+        check_tree(&dir.open("a.ponte").document);
+    }
+    // What is no document at all is refused.
+    for fields in [
+        place(&new("x", "1:1")),
+        place(r#"{"guid":"2147483649:1","parent":"1:1","kind":"star"}"#),
+        place(r#"{"guid":"2147483649:1","parent":"1:1","kind":"frame","copy_of":"1:3"}"#),
+        place(r#"{"guid":"2147483649:1","parent":"1:1","color":"red"}"#),
+        r#""layers": [], "deleted": ["all"]"#.into(),
+    ] {
+        dir.write(2, &fields);
+        assert!(Document::open(&dir.path("a.ponte"), None, Box::new(Mono)).is_err(), "{fields}");
+    }
+}

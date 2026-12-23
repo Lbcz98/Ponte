@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use ponte_core::{DesignNode, Guid, Matrix2D, PonteError, Rect, Result};
+use ponte_core::{DesignNode, Guid, Matrix2D, PonteError, Rect, Result, INTERNAL_PAGE};
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{FigArchive, FigMeta, MediaStats};
@@ -53,6 +53,7 @@ pub struct FigDocument {
     pub meta: FigMeta,
     pub version: u32,
     pub origin_file_key: Option<String>,
+    /// Go through [`FigDocument::take_node`] and [`FigDocument::put_node`] to remove and add layers.
     pub nodes: Vec<DesignNode>,
     pub guid_to_idx: HashMap<Guid, usize>,
     pub blobs: Vec<Vec<u8>>,
@@ -63,6 +64,7 @@ pub struct FigDocument {
     pub bytes_consumed: usize,
     pub total_msg_bytes: usize,
     pub load_timings: LoadTimings,
+    /// This and the counts below are those of the file.
     pub styles_count: usize,
     pub state_groups_count: usize,
     pub symbols_count: usize,
@@ -175,7 +177,7 @@ impl FigDocument {
         let mut internal_canvas = None;
         for (i, n) in nodes.iter().enumerate() {
             if n.node_type == "CANVAS" {
-                if n.name == "Internal Only Canvas" {
+                if n.name == INTERNAL_PAGE {
                     internal_canvas = Some(i);
                 } else {
                     pages.push(i);
@@ -240,7 +242,7 @@ impl FigDocument {
                 {
                     instances_resolved_locally += 1;
                     let page = canvas_of(&nodes, &guid_to_idx, sidx, &mut canvases);
-                    if page.is_some_and(|i| nodes[i].name == "Internal Only Canvas") {
+                    if page.is_some_and(|i| nodes[i].name == INTERNAL_PAGE) {
                         instances_via_internal_canvas += 1;
                     }
                 }
@@ -286,6 +288,42 @@ impl FigDocument {
 
     pub fn get_node(&self, guid: &Guid) -> Option<&DesignNode> {
         self.guid_to_idx.get(guid).map(|&i| &self.nodes[i])
+    }
+
+    /// The number of layers. `nodes` can be longer, because removed layers leave a gap.
+    pub fn layer_count(&self) -> usize {
+        self.guid_to_idx.len()
+    }
+
+    /// Whether the slot at `idx` is a gap that [`FigDocument::take_node`] left.
+    pub fn is_gap(&self, idx: usize) -> bool {
+        self.nodes.get(idx).is_none_or(|n| self.guid_to_idx.get(&n.guid) != Some(&idx))
+    }
+
+    /// Take a layer out, and tell which slot it was in. It leaves a gap there, so that no other layer
+    /// gets another position. The caller updates the parent. Pages stay.
+    pub fn take_node(&mut self, guid: &Guid) -> Option<(usize, DesignNode)> {
+        let idx = *self.guid_to_idx.get(guid)?;
+        if self.pages.contains(&idx) || self.internal_canvas == Some(idx) {
+            return None;
+        }
+        self.guid_to_idx.remove(guid);
+        let node = std::mem::replace(&mut self.nodes[idx], gap());
+        while !self.nodes.is_empty() && self.is_gap(self.nodes.len() - 1) {
+            self.nodes.pop();
+        }
+        Some((idx, node))
+    }
+
+    /// Put a layer into the slot that [`FigDocument::take_node`] told, or behind all others if there
+    /// is one already. The caller updates the parent, and makes sure that the GUID is not used.
+    pub fn put_node(&mut self, slot: usize, node: DesignNode) {
+        let slot = if self.is_gap(slot) { slot } else { self.nodes.len() };
+        while self.nodes.len() <= slot {
+            self.nodes.push(gap());
+        }
+        self.guid_to_idx.insert(node.guid, slot);
+        self.nodes[slot] = node;
     }
 
     /// Transform from the node's parent space to page space.
@@ -455,6 +493,9 @@ impl FigDocument {
         let mut results = Vec::new();
         let mut canvases = HashMap::new();
         for (idx, node) in self.nodes.iter().enumerate() {
+            if self.is_gap(idx) {
+                continue;
+            }
             if let Some(ref want_type) = nt
                 && node.node_type != *want_type
             {
@@ -467,7 +508,7 @@ impl FigDocument {
                 if !page_name.to_ascii_lowercase().contains(page_q) {
                     continue;
                 }
-            } else if page_name == Some("Internal Only Canvas") {
+            } else if page_name == Some(INTERNAL_PAGE) {
                 continue;
             }
             if let Some(ref qq) = q {
@@ -595,6 +636,10 @@ fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
             ponte_core::Paint::Other { .. } => {}
         }
     }
+}
+
+fn gap() -> DesignNode {
+    DesignNode { visible: false, ..DesignNode::empty(Guid::new(u32::MAX, u32::MAX), "NONE") }
 }
 
 /// Replace values that cannot be drawn or laid out (non-finite, negative sizes, bad opacity).

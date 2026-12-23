@@ -72,7 +72,17 @@ fn valid_numbers(edit: &Edit) -> bool {
         Edit::CornerRadius { radii, .. } => finite(&corners(radii)),
         Edit::Spacing { spacing, .. } => finite(&[*spacing]),
         Edit::Padding { padding, .. } => finite(padding),
-        Edit::Fills { .. } | Edit::Reorder { .. } | Edit::Text { .. } | Edit::Visible { .. } | Edit::Boolean { .. } => true,
+        Edit::Create { layer, .. } => {
+            finite(&[layer.x, layer.y, layer.width.unwrap_or_default(), layer.height.unwrap_or_default()])
+        }
+        Edit::Fills { .. }
+        | Edit::Reorder { .. }
+        | Edit::Text { .. }
+        | Edit::Visible { .. }
+        | Edit::Boolean { .. }
+        | Edit::Duplicate { .. }
+        | Edit::Delete { .. }
+        | Edit::Reparent { .. } => true,
     }
 }
 
@@ -172,6 +182,8 @@ impl<'a> Check<'a, '_> {
                 }
                 al.padding != *padding
             }
+            // Agents cannot propose these yet, and the document checks them.
+            Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => true,
         }
     }
 
