@@ -51,6 +51,8 @@ pub struct Project {
     /// For every file, the one that Next.js puts around it without an import, and the other way round.
     layout: Vec<Option<usize>>,
     pages: Vec<Vec<usize>>,
+    /// Layouts whose pages can be shown together, because some are in a folder such as `@side`.
+    shows_several: Vec<bool>,
     /// For every CSS file, those that are on a page together with it: a bit for each file.
     together: HashMap<usize, OnceLock<Vec<u64>>>,
     /// Where each value is used as an element.
@@ -195,6 +197,18 @@ impl Project {
                 self.pages[around].push(index);
             }
         }
+        let has_side = |file: usize| {
+            let folder = self.files[file].path.rfind('/').map_or(0, |at| at + 1);
+            // Each page is in the folder of its layout.
+            self.pages[file].iter().any(|page| self.files[*page].path[folder..].split('/').any(|part| part.starts_with('@')))
+        };
+        let mut open: Vec<usize> = (0..self.files.len()).filter(|file| has_side(*file)).collect();
+        self.shows_several = vec![false; self.files.len()];
+        while let Some(file) = open.pop() {
+            if !std::mem::replace(&mut self.shows_several[file], true) {
+                open.extend(&self.pages[file]);
+            }
+        }
         let with_rules = self.css.values().flatten().map(|(file, _)| *file);
         let with_rules: HashSet<usize> = with_rules.chain(self.css_classes.values().flatten().copied()).collect();
         for (name, rules) in &self.css {
@@ -246,7 +260,8 @@ impl Project {
             if self.loaded_by[css].is_empty() {
                 return Vec::new();
             }
-            self.all_loaded(self.importers(std::iter::once(css)).into_iter().collect(), |file| self.layout[file].iter())
+            let with_it = |file: usize| self.layout[file].iter().chain(self.pages[file].iter().filter(move |_| self.shows_several[file]));
+            self.all_loaded(self.importers(std::iter::once(css)).into_iter().collect(), with_it)
         });
         has_bit(bits, file)
     }

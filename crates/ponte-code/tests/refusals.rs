@@ -1034,6 +1034,10 @@ fn elements_in_js_files_are_read() {
 }
 
 /// What an element sets for those in it, and a stylesheet that perhaps only an HTML page loads.
+fn layout_in(folder: &str) -> (String, String) {
+    (format!("{folder}/layout.jsx"), "export default function Layout({ children, side }) { return <div>{children}{side}</div>; }\n".into())
+}
+
 #[test]
 fn styles_from_elements_around_count() {
     let run = |name: &str, root: &str, text: &str, files: &[(&str, &str)]| {
@@ -1163,6 +1167,22 @@ fn styles_from_elements_around_count() {
         let found = next(&format!("next-pages-{i}"), &files);
         assert_eq!(found.ends_with(":4 text-white -> text-black"), is_own, "{page_at}: {found}");
     }
+    // Pages in a folder such as `@side` are shown together with the others.
+    let root = layout_in("app");
+    for (i, (css_at, page_at, is_own)) in [
+        ("app/@side", "app", false), ("app", "app/@side", false), ("app/@side/deep", "app/shop", false), ("app/shop", "app/@side", false),
+        ("app/shop/@side", "app/shop/more", false), ("app/shop/@side", "app", true),
+    ].into_iter().enumerate() {
+        let [home_at, home_css, shown_at] = [format!("{css_at}/page.jsx"), format!("{css_at}/home.css"), format!("{page_at}/page.jsx")];
+        let shop = layout_in("app/shop");
+        let files = [PACKAGE, (&*root.0, &*root.1), (&*shop.0, &*shop.1), (&*home_at, home), (&*home_css, "p { color: red !important }"), (&*shown_at, &*text)];
+        let found = next(&format!("next-side-{i}"), &files);
+        assert_eq!(found.ends_with(":4 text-white -> text-black"), is_own, "{css_at} {page_at}: {found}");
+    }
+    // The name of a package around all of it is something else.
+    let scoped = layout_in("@demo/web/app");
+    let files = [PACKAGE, (&*scoped.0, &*scoped.1), ("@demo/web/app/page.jsx", home), ("@demo/web/app/home.css", "p { color: red !important }"), ("@demo/web/app/shop/page.jsx", &*text)];
+    assert!(next("next-scope", &files).ends_with(":4 text-white -> text-black"));
 
     // It belongs to another page.
     let other = [("public/app.css", ".page h1 { color: red }"), ("src/other.css", ".page p { color: red }"), ("src/Other.jsx", "import \"./other.css\";\nexport const Other = () => <i>Other</i>;\n")];
