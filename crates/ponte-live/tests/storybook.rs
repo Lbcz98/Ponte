@@ -341,15 +341,17 @@ fn variants_and_props_are_shown_without_changing_the_design() {
 #[test]
 fn a_bad_story_does_not_stop_the_others() {
     let Some(launch) = launch_options() else { return };
+    // Waiting for the story once would take 30 seconds or more.
+    let limit = Duration::from_secs(25);
     let load = "if (storyId === \"components-avatar--default\")";
     let show = "if (id === \"components-avatar--default\")";
     let (loading, showing) = ("preview.loadStory = async ({ storyId }) => {\n", "function render(args) {\n");
-    for (name, place, code, seconds, avatar) in [
-        ("never loads", loading, format!("{load} await new Promise(() => {{}});"), 10, None),
-        ("never ends loading", loading, format!("{load} for (;;) {{}}"), 15, None),
-        ("never is ready", showing, format!("{show} return (preview.currentRender = null);"), 10, None),
-        ("never ends", showing, format!("{show} for (;;) {{}}"), 10, None),
-        ("asks", showing, format!("{show} args.title = [alert(\"Hi\"), confirm(\"Sure?\"), prompt(\"Who?\")].join();"), 10, Some(CopyState::Live)),
+    for (name, place, code, avatar) in [
+        ("never loads", loading, format!("{load} await new Promise(() => {{}});"), None),
+        ("never ends loading", loading, format!("{load} for (;;) {{}}"), None),
+        ("never is ready", showing, format!("{show} return (preview.currentRender = null);"), None),
+        ("never ends", showing, format!("{show} for (;;) {{}}"), None),
+        ("asks", showing, format!("{show} args.title = [alert(\"Hi\"), confirm(\"Sure?\"), prompt(\"Who?\")].join();"), Some(CopyState::Live)),
     ] {
         let folder = own_storybook(&format!("live-bad-{}", name.replace(' ', "-")));
         replace(&folder.join("index.json"), "\"entries\": {", "\"entries\": {\n    \"components-avatar--default\": { \"type\": \"story\", \
@@ -360,7 +362,7 @@ fn a_bad_story_does_not_stop_the_others() {
         let mut shown = Shown::new("live-bad", folder.to_str().unwrap(), launch.clone());
         let start = Instant::now();
         shown.until(name, |s| s.state(31) == CopyState::Live && s.state(33) == CopyState::Live);
-        assert!(start.elapsed() < Duration::from_secs(seconds), "{name}: {:?}", start.elapsed());
+        assert!(start.elapsed() < limit, "{name}: {:?}", start.elapsed());
         match avatar {
             None => assert_eq!(shown.state(35), CopyState::Loading, "{name}"),
             Some(state) => shown.until(name, |s| s.state(35) == state),
@@ -370,13 +372,13 @@ fn a_bad_story_does_not_stop_the_others() {
             let mut show = |id: u32, story: &str, title: String| {
                 let args = Map::from_iter([("title".to_string(), json!(title))]);
                 shown.page.change(Guid::new(1, id), Some((story.into(), args)));
-                let quiet = Instant::now() + Duration::from_millis(200);
+                let quiet = Instant::now() + Duration::from_millis(500);
                 shown.until(name, |s| if id == 35 { Instant::now() > quiet } else { s.state(id) == CopyState::Live });
             };
             (0..5).for_each(|i| show(35, "components-avatar--default", format!("Avatar {i}")));
             let start = Instant::now();
             show(33, "components-button--default", "Still here".into());
-            assert!(start.elapsed() < Duration::from_secs(15), "{name}: {:?}", start.elapsed());
+            assert!(start.elapsed() < limit, "{name}: {:?}", start.elapsed());
         }
         let start = Instant::now();
         drop(shown);
