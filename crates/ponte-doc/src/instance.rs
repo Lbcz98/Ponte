@@ -49,16 +49,19 @@ impl<'a> Design<'a> {
         original.or_else(|| self.fig.get_node(guid))
     }
 
-    /// Auto-layout settings of an instance. The file may store them on the copy too, so one that
-    /// agrees with the component before the edits is not the copy's own, and follows them.
-    fn layout(self, inst: &DesignNode) -> Option<AutoLayout> {
+    /// Auto-layout settings of `inst`, a version of the instance `guid`. The file may store them on
+    /// the copy too, so one that agrees with the component before the edits is not the copy's own,
+    /// and follows them. Edits only change how the copy itself hugs its content, but note all of
+    /// the component's settings with that, so the others are taken from the file.
+    fn layout(self, guid: Guid, inst: &DesignNode) -> Option<AutoLayout> {
         let component = self.main_component(inst)?;
-        let Some(own) = &inst.auto_layout else {
-            return component.auto_layout.clone();
-        };
-        let mut layout = own.clone();
+        let current = component.auto_layout.as_ref();
+        let original = self.originals.get(&guid).unwrap_or(inst);
+        let mut layout = original.auto_layout.as_ref().or(current)?.clone();
         let before = self.originals.get(&component.guid).filter(|_| self.is_now);
-        if let Some((old, new)) = before.and_then(|b| b.auto_layout.as_ref().zip(component.auto_layout.as_ref())) {
+        if original.auto_layout.is_some()
+            && let Some((old, new)) = before.and_then(|b| b.auto_layout.as_ref()).zip(current)
+        {
             let follow = |own: &mut f32, old: f32, new: f32| {
                 if *own == old {
                     *own = new;
@@ -66,6 +69,10 @@ impl<'a> Design<'a> {
             };
             follow(&mut layout.spacing, old.spacing, new.spacing);
             (0..4).for_each(|i| follow(&mut layout.padding[i], old.padding[i], new.padding[i]));
+        }
+        if let Some(own) = &inst.auto_layout {
+            layout.primary_sizing.clone_from(&own.primary_sizing);
+            layout.counter_sizing.clone_from(&own.counter_sizing);
         }
         Some(layout)
     }
@@ -519,7 +526,7 @@ fn changes(
     let mut lay_out = |design: Design<'_>, template: &Template| {
         let sized = if follows { design.main_component(inst)? } else { inst };
         let size = [sized.width, sized.height].map(|v| v / scale(inst));
-        Some(template.lay_out(inst, design.layout(inst), own, size, filled, measurer))
+        Some(template.lay_out(inst, design.layout(inst.guid, inst), own, size, filled, measurer))
     };
     let changes = before.zip(after.clone()).and_then(|(before, edited)| {
         if laid_out.as_ref().is_none_or(|(axes, _)| *axes != filled) {
@@ -827,6 +834,7 @@ impl<'a> Expansion<'a> {
 
     /// Expand `root`, a copy with everything it stores.
     fn root(&mut self, mut root: DesignNode, all: &Scope<'_>, component: Option<&Scope<'_>>) -> Option<Guid> {
+        root.auto_layout = self.design.layout(root.guid, &root);
         let guid = self.reserve(Vec::new());
         root.guid = guid;
         self.layers[guid.local_id as usize].node = self.frame(root, &[], all, component)?;
@@ -899,7 +907,6 @@ impl<'a> Expansion<'a> {
             return None;
         }
         self.symbols.push(sym.guid);
-        inst.auto_layout = self.design.layout(&inst);
         let children = self.children(&sym.children, inst.guid, path, all, component);
         self.symbols.pop();
         inst.children = children?;
@@ -976,7 +983,8 @@ impl<'a> Expansion<'a> {
                     c.enter(design, child, sym, path.len(), own.component_prop_assignments.as_ref())
                 });
                 // An instance that cannot be expanded keeps its stored content.
-                if let Some(frame) = self.frame(node.clone(), &path, &nested, inside.as_ref()) {
+                let inst = DesignNode { auto_layout: design.layout(child.guid, &node), ..node.clone() };
+                if let Some(frame) = self.frame(inst, &path, &nested, inside.as_ref()) {
                     node = frame;
                 }
             } else {

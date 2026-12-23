@@ -347,6 +347,48 @@ fn a_copy_with_stored_settings_follows_inside_other_copies() {
 }
 
 #[test]
+fn a_copy_that_was_resized_inside_a_component_still_follows() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 50.0, 20.0]).auto_layout = Some(hug(row(10.0, 0.0)));
+    d.add(2, Some(1), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(3, Some(1), "RECTANGLE", [30.0, 0.0, 20.0, 20.0]);
+    d.add(30, None, "SYMBOL", [0.0, 0.0, 300.0, 20.0]);
+    // One stores the settings of its component, and one does not.
+    for (n, own) in [(31, None), (32, Some(hug(row(10.0, 0.0))))] {
+        copy(&mut d, n, 1, [50.0, 20.0], Vec::new());
+        let inner = d.at(n);
+        inner.auto_layout = own;
+        inner.parent = Some(id(30));
+        inner.transform.m12 = 0.0;
+        inner.layout_child.horizontal = Stretch;
+        d.at(30).children.push(id(n));
+    }
+    // They only stretch with it once they no longer hug their content.
+    copy(&mut d, 40, 30, [400.0, 20.0], Vec::new());
+    let mut doc = d.open();
+    let before = state(&doc);
+    let spacing = |doc: &mut Document, spacing: f32| doc.edit(&Edit::Spacing { guid: id(1), spacing }).unwrap();
+    spacing(&mut doc, 20.0);
+    // The document notes on them that they have a fixed size, with all other settings.
+    doc.edit(&resize(31, 120.0, 20.0)).unwrap();
+    doc.edit(&resize(32, 120.0, 20.0)).unwrap();
+    for between in [40.0, 10.0, 25.0] {
+        spacing(&mut doc, between);
+        for n in [31, 32] {
+            assert_rect(drawn(&doc, 40, &[n, 3]), [20.0 + between, 0.0, 20.0, 20.0]);
+            assert_rect(drawn(&doc, n, &[3]), [20.0 + between, 0.0, 20.0, 20.0]);
+            assert_eq!(rect(&doc, n)[2], 120.0);
+            assert_eq!(drawn(&doc, 40, &[n])[2], 220.0);
+        }
+    }
+    doc.edit(&Edit::Padding { guid: id(1), padding: [0.0, 0.0, 0.0, 7.0] }).unwrap();
+    for n in [31, 32] {
+        assert_rect(drawn(&doc, 40, &[n, 3]), [52.0, 0.0, 20.0, 20.0]);
+    }
+    undoes(&mut doc, 7, &before);
+}
+
+#[test]
 fn own_text_stays_and_its_surroundings_follow() {
     let mut d = centered_row();
     let inside = &mut d.at(10).derived_symbol_data;
