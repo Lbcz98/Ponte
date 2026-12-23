@@ -188,8 +188,10 @@ impl Browser {
         self.process.child.clone()
     }
 
+    /// Whether it can still be asked something. When it ends, its connection may close a moment
+    /// before its process is gone.
     pub fn is_running(&self) -> bool {
-        !self.process.child.has_ended()
+        self.socket.can_read() && !self.process.child.has_ended()
     }
 
     /// Calls a DevTools method and waits for its result.
