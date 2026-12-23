@@ -257,6 +257,9 @@ pub fn run(command: LiveCommands) -> Result<()> {
                 "component: {:.0} × {:.0} px in a {} × {} window",
                 picture.component.width, picture.component.height, options.window[0], options.window[1]
             );
+            if picture.scale < scale {
+                eprintln!("{} picture pixels per CSS pixel, because more would be too large", picture.scale);
+            }
             let code = [picture.component.width, picture.component.height];
             if let Some(sizes) = design_size.map(|design| Sizes { design, code })
                 && sizes.differ()
@@ -313,7 +316,7 @@ impl Check {
 
     fn picture(storybook: &Storybook, browser: &mut Browser, story: &str, options: &PictureOptions) -> Result<LivePicture> {
         let picture = storybook.picture(browser, story, &Map::new(), options)?;
-        let decoded = DecodedPicture::new(&picture.png, picture.component, options.scale);
+        let decoded = DecodedPicture::new(&picture.png, picture.component, picture.scale);
         decoded.map(LivePicture::from).ok_or_else(|| PonteError::Browser(format!("{story}: the picture is empty")))
     }
 
@@ -441,7 +444,7 @@ fn picture_variants(
             Some((pick, options)) => {
                 let options = PictureOptions { scale: SHARP, ..options };
                 match storybook.picture(browser, &pick.choice.story, &pick.choice.args, &options) {
-                    Ok(p) => (DecodedPicture::new(&p.png, p.component, SHARP).map(LivePicture::from), String::new()),
+                    Ok(p) => (DecodedPicture::new(&p.png, p.component, p.scale).map(LivePicture::from), String::new()),
                     Err(e) => (None, e.to_string()),
                 }
             }
