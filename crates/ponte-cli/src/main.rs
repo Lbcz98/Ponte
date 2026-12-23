@@ -615,7 +615,8 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error [{}]: {}", err.code(), err);
+            // It may name layers, stories and files.
+            eprintln!("error [{}]: {}", err.code(), ponte_core::printable_lines(&err.to_string()));
             if let Some(hint) = err.hint() {
                 eprintln!("hint: {hint}");
             }

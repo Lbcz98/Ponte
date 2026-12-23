@@ -283,6 +283,14 @@ impl Storybook {
         Ok(files.iter().all(Option::is_some).then(|| format!("{files:?}")))
     }
 
+    /// Fails if the Storybook does not answer any more.
+    pub fn check_answer(&self, browser: &mut Browser) -> Result<()> {
+        let tab = browser.open_tab([800, 600], 1.0)?;
+        let index = read_index(browser, &tab, &self.url);
+        browser.close_tab(tab)?;
+        index.map(|_| ())
+    }
+
     pub fn story(&self, id: &str) -> Result<&Story> {
         self.stories
             .iter()
@@ -346,6 +354,7 @@ impl Storybook {
         loading.close(browser)?;
         picture.map_err(|e| match e {
             PonteError::Browser(why) => failed(format!("{id}: {why}")),
+            PonteError::Story(why) => PonteError::Story(format!("{id}: {why}")),
             other => other,
         })
     }
@@ -495,7 +504,8 @@ fn take_picture(
         };
     }
     if let Some(why) = problem {
-        return Err(failed(why));
+        let has_failed = browser.evaluate(tab, "window.__ponte?.hasFailed() ?? false")? == Some(Value::Bool(true));
+        return Err(if has_failed { PonteError::Story(why) } else { failed(why) });
     }
     let shown = browser.evaluate(tab, &format!("__ponte.settle({}, {})", json!(options.width), json!(options.height)))?;
     let shown = shown.unwrap_or_default();

@@ -11,7 +11,7 @@ pub fn printable(text: &str) -> String {
 
 /// The same for text with lines, such as code. What must not be printed is shown as `�`.
 pub fn printable_lines(text: &str) -> String {
-    text.chars().map(|c| if is_hidden(c) && !matches!(c, '\n' | '\t') { '\u{fffd}' } else { c }).collect()
+    text.replace("\r\n", "\n").chars().map(|c| if is_hidden(c) && !matches!(c, '\n' | '\t') { '\u{fffd}' } else { c }).collect()
 }
 
 fn is_hidden(c: char) -> bool {

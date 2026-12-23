@@ -61,6 +61,25 @@ impl LivePicture {
         different as f32 / painted.max(1) as f32
     }
 
+    /// Whether both pictures are the same, apart from the last digit of a colour. For two pictures of
+    /// the same program.
+    pub fn is_same(&self, other: &Self) -> bool {
+        if self.size != other.size || self.image.dimensions() != other.image.dimensions() {
+            return false;
+        }
+        let pixels = |picture: &Self| {
+            let (width, height) = (picture.image.width(), picture.image.height());
+            let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Premul, None);
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            let row = width as usize * 4;
+            picture.image.read_pixels(&info, &mut pixels, row, IPoint::default(), CachingHint::Disallow).then_some(pixels)
+        };
+        let (Some(a), Some(b)) = (pixels(self), pixels(other)) else {
+            return false;
+        };
+        a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 2)
+    }
+
     /// `None` if it shows nothing.
     fn small(&self) -> Option<Small> {
         // The component's box may have empty space around what it shows.
