@@ -32,7 +32,7 @@ use ponte_fig::{
 use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
-use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpOptions, McpState};
+use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, CodeOptions, McpOptions, McpState};
 use ponte_render::{export_svg, font_installed, render_node_to_png, text_fit, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
 
@@ -88,6 +88,11 @@ enum Commands {
         /// then ties it to the new one
         #[arg(long = "accept-new-export", requires = "edits")]
         accept_new_export: bool,
+        /// Let the agent propose changes to the source code in this folder, and write them. It gets
+        /// texts, colors, corners and padding from the design. Nothing else is written, nothing is
+        /// run or committed. Without this, the server changes no source code.
+        #[arg(long = "write-code", value_name = "FOLDER")]
+        write_code: Option<PathBuf>,
         #[arg(long = "lib")]
         libs: Vec<PathBuf>,
         #[command(flatten)]
@@ -1027,11 +1032,14 @@ async fn run() -> Result<()> {
             export_dir,
             edits,
             accept_new_export,
+            write_code,
         } => {
             let libs = load_libs(&libs)?;
+            let code_connect = ds.code_connect.clone();
+            let code = write_code.map(|folder| CodeOptions { folder, code_connect, checkpoint_store: None });
             let ds = load_ds(&ds)?;
             let (symbols, tokens, components) = (libs.symbol_count(), ds.tokens.len(), ds.components.len());
-            let state = McpState::open(McpOptions { fig, edits, accept_new_export, libs, ds, export_dir, checkpoint_store: None })?;
+            let state = McpState::open(McpOptions { fig, edits, accept_new_export, code, libs, ds, export_dir, checkpoint_store: None })?;
             {
                 let doc = state.doc()?;
                 warn!(

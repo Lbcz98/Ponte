@@ -20,7 +20,7 @@ use serde::Serialize;
 use files::Content;
 use git::{first_line, Git};
 
-pub use changes::{NewText, Undone};
+pub use changes::{NewText, Note, Undone};
 pub use files::MAX_FILE_BYTES;
 
 const REF: &str = "refs/heads/checkpoints";
@@ -108,13 +108,13 @@ impl Checkpoints {
                 "the message of a checkpoint cannot start with \"{word}\", which Ponte needs for undo: choose another"
             )));
         }
-        self.save(&self.read_files(&paths)?, message, false)
+        self.save(&self.read_files(&paths)?, message, false, None)
     }
 
     /// Saves files with this content. `always` adds a checkpoint even if it is like the latest one.
-    fn save(&self, state: &State, message: &str, always: bool) -> Result<(Checkpoint, bool)> {
+    fn save(&self, state: &State, message: &str, always: bool, note: Option<&str>) -> Result<(Checkpoint, bool)> {
         self.ensure_store()?;
-        let tree = self.write_tree(state)?;
+        let tree = self.write_tree(state, note)?;
         // Another process may add a checkpoint at the same moment: then this one goes on top.
         let mut attempt = 0;
         loop {
@@ -163,7 +163,7 @@ impl Checkpoints {
     pub fn diff(&self, id: &str) -> Result<String> {
         let id = self.resolve(id)?;
         let paths = self.paths(&id)?;
-        let now = self.write_tree(&self.read_files(&paths)?)?;
+        let now = self.write_tree(&self.read_files(&paths)?, None)?;
         let options = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
         let trees = [format!("{id}:files"), format!("{now}:files")];
         let args: Vec<&str> = options.into_iter().chain(trees.iter().map(String::as_str)).collect();
@@ -215,7 +215,7 @@ impl Checkpoints {
     /// Writes the files `saved` of the checkpoint `id`. `now` is how the caller has read them. One that
     /// is different by now is not replaced.
     fn restore_from(&self, id: &str, saved: State, now: State) -> Result<Restored> {
-        let (before, _) = self.save(&now, &format!("Before restoring {}", id.get(..10).unwrap_or(id)), false)?;
+        let (before, _) = self.save(&now, &format!("Before restoring {}", id.get(..10).unwrap_or(id)), false, None)?;
         let mut done = Restored {
             before,
             written: Vec::new(),
@@ -268,8 +268,8 @@ impl Checkpoints {
         Ok(())
     }
 
-    /// Stores files as a tree with a folder `files` and a list `missing`.
-    fn write_tree(&self, current: &State) -> Result<String> {
+    /// Stores files as a tree with a folder `files`, a list `missing`, and a `note` if there is one.
+    fn write_tree(&self, current: &State, note: Option<&str>) -> Result<String> {
         let mut index = Vec::new();
         let mut missing = Vec::new();
         for (path, content) in current {
@@ -291,7 +291,10 @@ impl Checkpoints {
         let _ = fs::remove_file(&file);
         let files = first_line(&result?);
         let missing = self.blob(&serde_json::to_vec(&missing)?)?;
-        let tree = format!("040000 tree {files}\tfiles\n100644 blob {missing}\tmissing\n");
+        let mut tree = format!("040000 tree {files}\tfiles\n100644 blob {missing}\tmissing\n");
+        if let Some(note) = note {
+            tree.push_str(&format!("100644 blob {}\tnote\n", self.blob(note.as_bytes())?));
+        }
         self.git.line(&["mktree"], tree.as_bytes())
     }
 
@@ -383,6 +386,11 @@ struct Entry {
     path: String,
     blob: String,
     executable: bool,
+}
+
+/// Tells texts apart. Stays the same between versions.
+pub fn fingerprint(bytes: &[u8]) -> String {
+    format!("{:016x}-{}", fnv1a(bytes), bytes.len())
 }
 
 /// A hash that stays the same between versions. The store names its folder, so that two folders

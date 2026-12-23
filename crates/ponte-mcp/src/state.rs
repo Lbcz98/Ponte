@@ -10,6 +10,9 @@ use ponte_core::{PonteError, Result};
 use ponte_doc::Document;
 use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
 use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
+use serde_json::Value;
+
+use crate::code::{CodeAccess, CodeOptions};
 
 /// Shared state served by `ponte mcp` over stdio or loopback HTTP.
 pub struct McpState {
@@ -19,6 +22,8 @@ pub struct McpState {
     fig: Option<Mutex<FigStamp>>,
     /// Present when the agent may edit the design.
     session: Option<Mutex<Session>>,
+    /// Present when the agent may write source code. Always locked last.
+    code: Option<Mutex<CodeAccess>>,
     manifest: OnceLock<String>,
     pub archive: Option<Mutex<FigArchive>>,
     pub image_cache: Mutex<ImageCache>,
@@ -37,6 +42,8 @@ pub struct McpOptions {
     pub edits: Option<PathBuf>,
     /// Use `edits` although they were saved for another export of the design.
     pub accept_new_export: bool,
+    /// Without it, the agent cannot change source code.
+    pub code: Option<CodeOptions>,
     pub libs: LibraryIndex,
     pub ds: DesignSystemWorkspace,
     pub export_dir: Option<PathBuf>,
@@ -62,6 +69,7 @@ fn poisoned<T>(_: T) -> PonteError {
 
 impl McpState {
     pub fn open(options: McpOptions) -> Result<Arc<Self>> {
+        let code = options.code.as_ref().map(CodeAccess::open).transpose()?;
         let measurer = Box::new(SkiaTextMeasurer);
         let (opened, session) = match &options.edits {
             None => (Document::open(&options.fig, None, measurer)?, None),
@@ -97,6 +105,7 @@ impl McpState {
         Ok(Self::build(
             opened.document,
             session,
+            code,
             fig,
             Some(opened.archive),
             options.libs,
@@ -134,6 +143,22 @@ impl McpState {
 
     pub(crate) fn can_edit(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(crate) fn can_write_code(&self) -> bool {
+        self.code.is_some()
+    }
+
+    /// Run one of the tools for source code.
+    pub(crate) fn code_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        let code = self.code.as_ref().ok_or_else(|| {
+            PonteError::Unsupported("this server was started without --write-code, so it changes no source code".into())
+        })?;
+        let doc = self.doc()?;
+        let mut code = code.lock().map_err(|_| PonteError::Internal("the source code lock is poisoned".into()))?;
+        // A panic must not leave the lock unusable. Files are only written once all else is done.
+        catch_unwind(AssertUnwindSafe(|| code.call(&doc, name, args)))
+            .unwrap_or_else(|_| Err(PonteError::Internal("the source code could not be worked out".into())))
     }
 
     /// Run `f` with exclusive access to the design and the agent's session.
@@ -205,13 +230,14 @@ impl McpState {
         allowed_diff_dirs: Vec<PathBuf>,
     ) -> Arc<Self> {
         let doc = Document::new(doc, Box::new(SkiaTextMeasurer));
-        Self::build(doc, None, None, archive, libs, ds, export_dir, allowed_diff_dirs)
+        Self::build(doc, None, None, None, archive, libs, ds, export_dir, allowed_diff_dirs)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(
         doc: Document,
         session: Option<Session>,
+        code: Option<CodeAccess>,
         fig: Option<Mutex<FigStamp>>,
         archive: Option<FigArchive>,
         libs: LibraryIndex,
@@ -240,6 +266,7 @@ impl McpState {
             doc: RwLock::new(doc),
             fig,
             session: session.map(Mutex::new),
+            code: code.map(Mutex::new),
             manifest: OnceLock::new(),
             archive: archive.map(Mutex::new),
             image_cache: Mutex::new(ImageCache::new()),
@@ -254,7 +281,7 @@ impl McpState {
 
 #[cfg(test)]
 #[path = "../../ponte-fig/tests/common/mod.rs"]
-mod fig;
+pub(crate) mod fig;
 
 #[cfg(test)]
 mod tests {
@@ -270,6 +297,7 @@ mod tests {
             fig: dir.join("design.fig"),
             edits: Some(dir.join("design.ponte")),
             accept_new_export: false,
+            code: None,
             libs: LibraryIndex::new(),
             ds: DesignSystemWorkspace::new(),
             export_dir: None,

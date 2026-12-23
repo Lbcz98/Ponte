@@ -27,6 +27,10 @@ ponte-cli  (binary: `ponte`)
   │     │     ├── ponte-code
   │     │     └── ponte-core
   │     ├── ponte-doc
+  │     ├── ponte-sync   (takes values of a design to source code: plan, write, undo)
+  │     │     ├── ponte-code
+  │     │     ├── ponte-git
+  │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
   ├── ponte-git     (checkpoints of files in a git repository of its own)
@@ -43,6 +47,7 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-fig
   │     ├── ponte-verify
   │     └── ponte-core
+  ├── ponte-sync
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
@@ -144,7 +149,7 @@ A checkpoint saves the current state of named files before something changes the
 - **The user's repository is never involved:** only low-level git commands run, on the store, without a work tree. `GIT_*` variables, user settings, hooks, filters and attributes are ignored. Files are read and written by Ponte itself, byte for byte.
 - **Only named files:** never a whole folder. Paths outside the project folder, links, git's own files and files over 32 MB are refused.
 - **Restoring** saves the current state first, replaces each file in one step, and removes files that did not exist at the checkpoint. A file that is saved during the restore is kept, and the restore stops there: each file is compared again right before it is replaced, under the folder lock that saving a `.ponte` file holds, too. If it stops halfway, the error names the checkpoint to go back to.
-- **Writing with an undo (`changes`, for `ponte code change --write` and `ponte code undo`):** `write` replaces the text of files if they are still as the caller read them, and keeps the old text. The checkpoint exists before the first file changes, so a write that is stopped halfway can be undone too. `undo` takes the latest write back that was not taken back yet, and `undo_write` one with a given id. What was undone is written down, because the files alone do not tell; other checkpoints cannot have a message that starts like these notes. Nothing is undone if someone changed the files since. Only one process at a time writes, undoes or restores in a folder (a lock file in the store); the others wait, and give up with an error after ten seconds.
+- **Writing with an undo (`changes`, for `ponte code change --write` and `ponte code undo`):** `write` replaces the text of files if they are still as the caller read them, and keeps the old text. The checkpoint exists before the first file changes, so a write that is stopped halfway can be undone too. A write can have a note of its caller, which `notes` returns. `undo` takes the latest write back that was not taken back yet, and `undo_write` one with a given id. What was undone is written down, because the files alone do not tell; other checkpoints cannot have a message that starts like these notes. Nothing is undone if someone changed the files since. Only one process at a time writes, undoes or restores in a folder (a lock file in the store); the others wait, and give up with an error after ten seconds.
 - **Command line:** `ponte checkpoint save <files> [-m <message>]`, `list`, `diff <id>`, `restore <id>`.
 - Checkpoints are kept until the user deletes the store.
 
@@ -274,7 +279,16 @@ What it still cannot see, so check the diff:
 - Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
 - HTML pages are not read. Rules for an `#id` or an attribute in a stylesheet that only an HTML page loads are not seen, and neither is a class such as `dark` that is only there.
 - A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.
-- There is no undo, and no check in a browser.
+
+### Sending Edits to Code (`ponte-sync`)
+
+`ponte-sync` holds what the command line, the tools for agents and the app share: which part of the design is compared, the plan, the write and the undo. It gets the layers through a function, so it does not know where they come from.
+
+- **What is sent:** the values of chosen layers, or everything that was edited in a `.ponte` document. An edit that cannot be written, such as an opacity, is listed with its reason. Changes of size, place, visibility and boolean operation are never sent. They are only counted, because auto-layout also moves layers that nobody edited.
+- **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
+- **After an edit:** a layer is searched in the code as the code has it, because with its new text or look it can be like another component. That is as it was before the edit, or as it was last written. The new state is only used where nothing in the code is like the old one, such as after someone else wrote its texts. A change is marked as `unsure` then, and also if the code already has the new text somewhere else.
+- **What was written (`memory`):** each write keeps the values that the code has after it, as a note in its checkpoint. So the app, the tools for agents and `ponte code change` know it, also after a restart. Other layers with the same place in the code are noted, too. A write that is not in its file any more does not count, whether Ponte took it back or someone else did. A value that was set back in the design after it was written is an edit again. Designs are told apart by the key that Figma gave them, or else by their path.
+- **Never:** a commit, a command of the project, or a file outside the folder.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 
@@ -297,6 +311,7 @@ What it still cannot see, so check the diff:
 | `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
 | `ponte_get_design_system` | Rules, tokens and components of the design system, to read once | < 25,000 chars |
 | `ponte_propose_edits`, `ponte_apply_edits`, `ponte_undo_edits` | Change the design; only with `--edits` | bounded lists with totals |
+| `ponte_propose_code_change`, `ponte_write_code_change`, `ponte_undo_code_change` | Take values of the design to source code; only with `--write-code` | 50 entries per list with totals, diff < 30,000 chars |
 | `ponte_render_image` | Render any node GUID to PNG via Skia (`out_path` file and/or base64 MCP image block) | on-demand |
 
 ## Roadmap
@@ -304,5 +319,5 @@ What it still cannot see, so check the diff:
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it.
-- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. Phase 13 reads, draws and edits the boolean shapes that a design has.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, for agents (`ponte mcp --write-code`).
+- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has.
