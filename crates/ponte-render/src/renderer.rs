@@ -11,13 +11,13 @@ use ponte_fig::{
 };
 use skia_safe::canvas::SaveLayerRec;
 use skia_safe::{
-    surfaces, BlendMode, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, ImageInfo, Paint,
-    PaintJoin, PaintStyle, PathBuilder, QuickReject, Rect as SkRect,
+    surfaces, BlendMode, Canvas, ClipOp, Color as SkColor, ColorType, EncodedImageFormat, Image, ImageInfo,
+    Paint, PaintJoin, PaintStyle, PathBuilder, QuickReject, Rect as SkRect,
 };
 
 use crate::extent::{masked_extent, node_extent, stroke_reach, Extent, Extents};
 use crate::image_cache::ImageCache;
-use crate::live::LivePictures;
+use crate::live::{LivePicture, LivePictures};
 use crate::paint::{
     backdrop_blur_filter, build_sk_paint, node_effects_filter, to_sk_blend_mode, to_sk_color,
     to_sk_matrix,
@@ -884,7 +884,7 @@ pub fn render_node_to_png(
 #[allow(clippy::too_many_arguments)]
 pub fn render_node_with_margin(
     doc: &FigDocument,
-    mut archive: Option<&mut FigArchive>,
+    archive: Option<&mut FigArchive>,
     image_cache: &mut ImageCache,
     glyph_cache: &mut GlyphPathCache,
     guid: Guid,
@@ -892,6 +892,49 @@ pub fn render_node_with_margin(
     margin: f32,
     background: Color,
 ) -> Result<(Vec<u8>, RenderStats)> {
+    let t0 = Instant::now();
+    let (image, mut stats) =
+        draw_node(doc, archive, image_cache, glyph_cache, guid, scale, margin, background)?;
+    let data = image
+        .encode(None, EncodedImageFormat::PNG, 100)
+        .ok_or_else(|| PonteError::Render("PNG encode failed".into()))?;
+    stats.draw_ms = t0.elapsed().as_millis() as u64;
+    Ok((data.as_bytes().to_vec(), stats))
+}
+
+/// A layer as [`LivePicture::of_layer`] has it, without the way through a PNG, which takes most of
+/// the time. It is shown `scale` times as large as in the design, on a screen with `dpr` pixels per
+/// point, with `margin` points on every side.
+#[allow(clippy::too_many_arguments)]
+pub fn render_node_picture(
+    doc: &FigDocument,
+    archive: Option<&mut FigArchive>,
+    image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
+    guid: Guid,
+    scale: f32,
+    dpr: f32,
+    margin: f32,
+) -> Result<LivePicture> {
+    let node = doc.get_node(&guid).ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+    let size = (node.width * scale, node.height * scale);
+    let clear = Color::new(0.0, 0.0, 0.0, 0.0);
+    let (image, _) =
+        draw_node(doc, archive, image_cache, glyph_cache, guid, scale * dpr, margin / scale, clear)?;
+    Ok(LivePicture::of_image(image, size, margin))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_node(
+    doc: &FigDocument,
+    mut archive: Option<&mut FigArchive>,
+    image_cache: &mut ImageCache,
+    glyph_cache: &mut GlyphPathCache,
+    guid: Guid,
+    scale: f32,
+    margin: f32,
+    background: Color,
+) -> Result<(Image, RenderStats)> {
     let t0 = Instant::now();
     let node = doc
         .get_node(&guid)
@@ -926,10 +969,6 @@ pub fn render_node_with_margin(
     draw_node_recursive(canvas, &mut ctx, node, &[], Scope::page(&overrides, &props), true);
     ctx.image_cache.end_pass();
 
-    let img = surface.image_snapshot();
-    let data = img
-        .encode(None, EncodedImageFormat::PNG, 100)
-        .ok_or_else(|| PonteError::Render("PNG encode failed".into()))?;
     let stats = RenderStats {
         width: w as u32,
         height: h as u32,
@@ -943,7 +982,7 @@ pub fn render_node_with_margin(
         dropped_vectors: ctx.dropped_vectors,
         video_stand_ins: ctx.image_cache.stand_ins(),
     };
-    Ok((data.as_bytes().to_vec(), stats))
+    Ok((surface.image_snapshot(), stats))
 }
 
 /// Render a page viewport into straight RGBA8888 bytes suitable for `egui::ColorImage`.

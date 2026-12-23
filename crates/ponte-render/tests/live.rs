@@ -9,7 +9,7 @@ use fig::design::{write_fig, Node};
 use ponte_core::{Color, Guid, Paint, Rect};
 use ponte_fig::FigDocument;
 use ponte_render::{
-    looks_different, render_live_viewport_rgba, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
+    looks_different, render_live_viewport_rgba, render_node_picture, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
     Sheet, SheetCell,
 };
 use skia_safe::{
@@ -202,6 +202,29 @@ fn ringed(name: &str, reach: f32, clips: bool) -> LivePicture {
         render_node_with_margin(&doc, None, images, glyphs, Guid::new(1, 3), 2.0, 32.0, CLEAR).unwrap();
     assert_eq!((stats.width, stats.height), (328, 328));
     LivePicture::of_layer(&png, (100.0, 100.0), 32.0).unwrap()
+}
+
+#[test]
+fn a_layer_looks_the_same_without_the_way_through_a_png() {
+    let mut doc = design("render-direct");
+    let (images, glyphs) = (&mut ImageCache::new(), &mut GlyphPathCache::default());
+    let (guid, scale, dpr, margin) = (Guid::new(1, 3), 1.5, 2.0, 32.0);
+    let (png, _) =
+        render_node_with_margin(&doc, None, images, glyphs, guid, scale * dpr, margin / scale, CLEAR).unwrap();
+    let through_png = LivePicture::of_layer(&png, (150.0, 150.0), margin).unwrap();
+    let mut direct = || render_node_picture(&doc, None, images, glyphs, guid, scale, dpr, margin).unwrap();
+    let picture = direct();
+    assert!(picture.is_same(&through_png) && picture.is_same(&direct()));
+    let sheet = |design: &LivePicture| {
+        let (title, missing) = (String::new(), String::new());
+        let cell = SheetCell { title, notes: Vec::new(), difference: None, design: Some(design), live: None, missing };
+        Sheet::draw(&[cell], 800.0, 2.0).unwrap().rgba().unwrap()
+    };
+    assert!(sheet(&picture) == sheet(&through_png), "in the same place");
+
+    doc.nodes.iter_mut().find(|n| n.guid == Guid::new(1, 4)).unwrap().opacity = 0.9;
+    let edited = render_node_picture(&doc, None, images, glyphs, guid, scale, dpr, margin).unwrap();
+    assert!(!edited.is_same(&picture));
 }
 
 /// The box around all pixels of the sheet that `is_it` accepts, in points.

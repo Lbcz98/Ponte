@@ -77,6 +77,14 @@ impl LivePicture {
         if self.size != other.size || self.image.dimensions() != other.image.dimensions() {
             return false;
         }
+        // Mostly nothing changed at all, which is quick to see.
+        if let (Some(a), Some(b)) = (self.image.peek_pixels(), other.image.peek_pixels())
+            && a.color_type() == b.color_type()
+            && a.row_bytes() == b.row_bytes()
+            && a.bytes().is_some_and(|a| Some(a) == b.bytes())
+        {
+            return true;
+        }
         let pixels = |picture: &Self| {
             let (width, height) = (picture.image.width(), picture.image.height());
             let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Premul, None);
