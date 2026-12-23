@@ -470,7 +470,9 @@ impl Themes {
     pub fn new(ws: &DesignSystemWorkspace) -> Self {
         let configs = ws.platform.tailwind.as_ref().map_or(&[][..], |t| t.configs.as_slice());
         if configs.is_empty() {
-            return Self { all: vec![Theme::new(ws)], folders: Vec::new(), packages: Vec::new(), other: 0 };
+            // A stylesheet names one that is not found, or gives the classes other names.
+            let is_off = ws.platform.tailwind.as_ref().is_some_and(|t| !t.css_configs.is_empty());
+            return Self { all: vec![if is_off { Theme { is_off, ..Theme::empty(ws) } } else { Theme::new(ws) }], folders: Vec::new(), packages: Vec::new(), other: 0 };
         }
         let setups: Vec<Setup> = (0..configs.len()).map(|i| Self::setup(ws, configs, i)).collect();
         let mut known: Vec<&Setup> = Vec::new();
@@ -490,19 +492,28 @@ impl Themes {
             all.push(Theme { is_off: true, ..Theme::empty(ws) });
         }
         let mut themes = Self { all, folders, packages: Vec::new(), other };
-        for package in ws.platform.tailwind.iter().flat_map(|t| &t.packages) {
-            let instead = themes.instead(ws, package);
+        let packages = ws.platform.tailwind.as_ref().map_or(&[][..], |t| t.packages.as_slice());
+        // What belongs to which package: whether it has a configuration, and those that its CSS names.
+        let owner = |path: &str| nearest(packages.iter().map(|p| (&*p.folder, &*p.folder)), path);
+        let with_config: HashSet<&str> = configs.iter().filter_map(|config| owner(&config.path)).collect();
+        let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (css, config) in ws.platform.tailwind.iter().flat_map(|t| &t.css_configs) {
+            if let Some(package) = owner(css) {
+                named.entry(package).or_default().push(config);
+            }
+        }
+        for package in packages {
+            let folder = &*package.folder;
+            let instead = themes.instead(ws, package, with_config.contains(folder), named.remove(folder).unwrap_or_default());
             themes.packages.push((package.folder.clone(), instead));
         }
         themes
     }
 
-    /// What a package has if the nearest configuration is not made for it. `None` if it can be.
-    fn instead(&mut self, ws: &DesignSystemWorkspace, package: &TailwindPackage) -> Option<usize> {
+    /// What a package has if the nearest configuration is not made for it. `None` if it can be. `named`
+    /// are the configurations that its stylesheets name.
+    fn instead(&mut self, ws: &DesignSystemWorkspace, package: &TailwindPackage, has_own: bool, mut named: Vec<&str>) -> Option<usize> {
         let rules = ws.platform.tailwind.as_ref()?;
-        let packages = || rules.packages.iter().map(|p| (&*p.folder, &*p.folder));
-        let is_own = |path: &str| nearest(packages(), path) == Some(&*package.folder);
-        let has_own = rules.configs.iter().any(|config| is_own(&config.path));
         let unknown = Theme { is_off: true, ..Theme::empty(ws) };
         let theme = match package.version {
             // Tailwind 4 has its theme in CSS, and only reads a configuration that is named there.
@@ -511,7 +522,6 @@ impl Themes {
                 Theme::of(ws, &rules.configs, &setup)
             }
             Some(4..) => {
-                let mut named: Vec<&str> = rules.css_configs.iter().filter(|(css, _)| is_own(css)).map(|(_, config)| &**config).collect();
                 named.sort_unstable();
                 named.dedup();
                 // With none of its own, it can still load a stylesheet of another package.
@@ -1918,7 +1928,12 @@ fn subjects(selector: &str, outer: Option<&Vec<Subject>>, has_outer: &mut bool, 
         let plain = around.split(['[', '(']).next().unwrap_or("");
         plain.split_once(['.', '#']).map_or(ANY.to_string(), |(_, name)| word(name))
     });
-    let outer = || outer.and_then(|outer| outer.first()).and_then(|s| s.around.clone().or_else(|| Some(s.name.trim_start_matches('#').to_string())));
+    let outer = || {
+        let mut names = outer?.iter().map(|s| s.around.as_deref().unwrap_or(s.name.trim_start_matches('#')));
+        let first = names.next()?;
+        // `.a, .b { p { } }`
+        Some(if names.all(|name| name == first) { first } else { ANY }.to_string())
+    };
     vec![Subject { is_dark: is_in_dark && *last == tag, name, is_always: false, is_weak, around: around.or_else(outer) }]
 }
 

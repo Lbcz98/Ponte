@@ -920,6 +920,15 @@ fn the_theme_of_tailwind_4_is_the_one_in_css() {
         let found = color(&format!("theme-color-{i}"), &[("package.json", &v4), ("src/page.css", css), ("src/Page.jsx", &plain)], "#000000");
         assert_eq!(found == "Page.jsx:4 text-white -> text-black", is_known, "{css}: {found}");
     }
+    // Without a configuration, or with one that is not found.
+    for (i, (css, expected)) in [
+        ("@import 'tailwindcss' prefix(tw);", UNCLEAR), ("@import \"tailwindcss/utilities.css\" layer(utilities)\n  prefix(tw);", UNCLEAR),
+        ("@import \"tailwindcss\"; @import \"./other.css\" prefix(tw);", own), ("/* @import \"tailwindcss\" prefix(tw); */", own),
+        ("@config \"./lost.js\";", UNCLEAR),
+    ].into_iter().enumerate() {
+        let found = pad(&format!("prefix-{i}"), &[("package.json", &v4), ("src/page.css", css), ("src/Page.jsx", &plain)], 16.0, 24.0);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css}: {found}");
+    }
     // The name of a corner can have none after it.
     let round = code("className=\"p-4 rounded\"", "");
     let source = read("theme-round", &[("package.json", &v4), ("src/page.css", "@theme { --radius: 1px }"), ("src/Page.jsx", &round)], Vec::new());
@@ -935,6 +944,8 @@ fn the_theme_of_tailwind_4_is_the_one_in_css() {
         ("", &plain, own), ("", &card, UNCLEAR), (named, &card, "Page.jsx:3 p-card -> p-roomy"), (named, &plain, "Page.jsx:3 p-4 -> p-roomy"),
         ("@config '../tailwind.config';", &card, "Page.jsx:3 p-card -> p-roomy"), ("@config \"../other.js\";", &plain, UNCLEAR),
         ("/* @config \"../tailwind.config.js\"; */", &plain, own),
+        // All classes have another name.
+        ("@import \"tailwindcss\" prefix(tw);", &plain, UNCLEAR),
     ].into_iter().enumerate() {
         let found = pad(&format!("config-{i}"), &[&with(css)[..], &[("src/Page.jsx", page)]].concat(), 16.0, 24.0);
         assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css} {page}: {found}");
@@ -978,6 +989,20 @@ fn the_theme_of_tailwind_4_is_the_one_in_css() {
         let found = planned(&source, &page_with([16.0; 4]), &[(1, Value::Padding)], |d| padding(d, 1, [24.0; 4])).0;
         assert_eq!(found == ["Page.jsx:3 p-card -> p-roomy"], is_known, "{web}: {found:?}");
     }
+}
+
+/// Not only `.jsx` files have elements.
+#[test]
+fn elements_in_js_files_are_read() {
+    let text = code("className=\"p-4\"", "className=\"text-white\"");
+    for name in ["Page.js", "Page.mjs", "Page.jsx", "Page.tsx"] {
+        assert_eq!(pad("js", &[(&format!("src/{name}"), &text)], 16.0, 24.0), format!("{name}:3 p-4 -> p-6"));
+    }
+    // A copy that a compiler has made of it.
+    let copy = [("src/Page.jsx", &*text), ("lib/Page.js", &*text), ("lib/Page.d.ts", "export declare const Page: () => unknown;\n")];
+    assert_eq!(pad("js-copy", &copy, 16.0, 24.0), "Page.jsx:3 p-4 -> p-6");
+    // `<Page>x` is a type there.
+    assert!(pad("ts", &[("src/Page.ts", &text)], 16.0, 24.0).starts_with("no: no component"));
 }
 
 /// What an element sets for those in it, and a stylesheet that perhaps only an HTML page loads.
@@ -1033,6 +1058,58 @@ fn styles_from_elements_around_count() {
     assert!(color("lost-in-modal", &[css, files[1], ("src/Page.jsx", &used)], "#000000").starts_with(UNCLEAR));
     let app = "import { Page } from \"./Page\";\nexport const App = () => <div className=\"modal\"><Page /></div>;\n";
     assert!(run("lost-app", page, white, &[css, ("src/App.jsx", app)]).starts_with(UNCLEAR));
+
+    // Something around the page has this class. Who puts the page there is in other files.
+    let css = ("public/app.css", ".shell p { color: red } .shell-wide p { color: red } .md\\:shell p { color: red }");
+    let shell = |class: &str| format!("import {{ NAME }} from \"./names\";\nexport const Shell = ({{ children, kind }}) => <div className={class}>{{children}}</div>;\n");
+    let app = |from: &str| format!("import {{ Shell }} from \"{from}\";\nimport {{ Page }} from \"./Page\";\nexport const App = () => <Shell><Page /></Shell>;\n");
+    let (names, index) = (("src/names.js", "export const NAME = \"shell\";\n"), ("src/parts/index.js", "export * from \"../Shell\";\n"));
+    for (i, (class, from, expected)) in [
+        ("\"shell\"", "./Shell", UNCLEAR), ("\"shell\"", "./parts", UNCLEAR), ("{NAME}", "./Shell", UNCLEAR), ("{NAME}", "./parts", UNCLEAR),
+        ("{clsx({ shell: true })}", "./Shell", UNCLEAR), ("{clsx({kind,shell:true})}", "./Shell", UNCLEAR), ("{clsx({kind,shell})}", "./Shell", UNCLEAR),
+        ("{`shell-${kind}`}", "./Shell", UNCLEAR), ("\"md:shell\"", "./Shell", UNCLEAR),
+        ("\"other\"", "./Shell", own), ("\"shells\"", "./Shell", own), ("{`s-${kind}`}", "./Shell", own),
+    ].into_iter().enumerate() {
+        let is_named = class == "{NAME}";
+        let (shell, app) = (shell(class), app(from));
+        let files = [css, ("src/Shell.jsx", &*shell), ("src/App.jsx", &app), index, if is_named { names } else { ("src/names.js", "export const NAME = 1;\n") }];
+        let found = run(&format!("lost-shell-{i}"), page, white, &files);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{class} {from}: {found}");
+    }
+    // One rule around several.
+    for (i, (css, expected)) in [
+        (".sidebar, .page { p { color: red } }", UNCLEAR), (".page, .sidebar { p { color: red } }", UNCLEAR), (".sidebar { p { color: red } }", own),
+    ].into_iter().enumerate() {
+        let found = run(&format!("lost-list-{i}"), page, white, &[("public/app.css", css)]);
+        assert!(found == expected || expected == UNCLEAR && found.starts_with(UNCLEAR), "{css}: {found}");
+    }
+
+    // Next.js puts a page into the layouts of the folders around it, and into `_app`, without an import.
+    let layout = "import \"./app.css\";\nexport default function Layout({ children }) { return <body className=\"shell\">{children}</body>; }\n";
+    let text = code(page, white).replace("\"./page.css\"", "\"react\"");
+    for (i, (layout_at, css_at, page_at, expected)) in [
+        ("app/layout.jsx", "app/app.css", "app/page.jsx", UNCLEAR), ("app/layout.tsx", "app/app.css", "app/(shop)/cart/page.tsx", UNCLEAR),
+        ("src/pages/_app.js", "src/pages/app.css", "src/pages/cart/index.js", UNCLEAR),
+        ("app/shop/layout.jsx", "app/shop/app.css", "app/page.jsx", own), ("app/Layout.jsx", "app/app.css", "app/page.jsx", own),
+        ("docs/pages/_app.js", "docs/pages/app.css", "web/pages/index.js", own),
+    ].into_iter().enumerate() {
+        for (j, css) in [".shell p { color: red }", "p { color: red !important }"].into_iter().enumerate() {
+            let files = [PACKAGE, (layout_at, layout), (css_at, css), (page_at, &*text)];
+            let source = read(&format!("next-{i}-{j}"), &files, Vec::new());
+            let found = planned(&source, &self::page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#000000")]).0.join("; ");
+            let is_own = found.ends_with(":4 text-white -> text-black");
+            assert_eq!(is_own, expected == own, "{layout_at} {page_at} {css}: {found}");
+            assert!(is_own || found.contains("the code also"), "{found}");
+        }
+    }
+    // A page in a folder below has all layouts on the way.
+    let files = [
+        PACKAGE, ("app/layout.jsx", layout), ("app/app.css", "p { color: red !important }"), ("app/shop/page.jsx", &*text),
+        ("app/shop/layout.jsx", "export default function Shop({ children }) { return <i>{children}</i>; }\n"),
+    ];
+    let source = read("next-two", &files, Vec::new());
+    assert!(planned(&source, &self::page(16.0), &[(2, Value::TextColor)], |d| d.0[1].fills = vec![solid("#000000")]).0[0].starts_with(UNCLEAR));
+
     // It belongs to another page.
     let other = [("public/app.css", ".page h1 { color: red }"), ("src/other.css", ".page p { color: red }"), ("src/Other.jsx", "import \"./other.css\";\nexport const Other = () => <i>Other</i>;\n")];
     assert_eq!(run("lost-other", page, white, &other), own);
@@ -1046,6 +1123,11 @@ fn styles_from_elements_around_count() {
         ("src/dark.js", "import { Page } from \"./Page\";\ndocument.body.className = \"dark\";\n"),
     ];
     assert!(run("lost-dark", page, white, &dark).starts_with("no: the code also"));
+
+    // One for dark mode that is loaded does not hide the next one.
+    let dark = [dark[0], ("src/page.css", ".dark p { color: green } .page p { color: red }")];
+    let found = run("loaded-dark", page, white, &dark);
+    assert!(found.starts_with("no: the code also"), "{found}");
 
     // Always in dark mode.
     let both = "className=\"text-white dark:text-red-500\"";
