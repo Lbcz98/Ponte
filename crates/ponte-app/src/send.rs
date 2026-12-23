@@ -14,6 +14,9 @@ use ponte_sync::{count, is_same, named, told, Design, Edited, Folder, Scope, CHE
 
 /// How long the design has to stay the same before it is compared with the code.
 const WAIT: f64 = 0.4;
+/// How long another diff than the one that was accepted is on the screen before it can be written. A
+/// double click would write it at once.
+const READ: f64 = 1.0;
 
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
@@ -90,6 +93,8 @@ pub struct SendToCode {
     looked: Option<Asked>,
     review: Option<Review>,
     job: Option<Job>,
+    /// When the diff can be written. Infinite: one second after it is shown.
+    ready_at: f64,
     /// How the last write went.
     message: Option<(Color32, String)>,
     /// Why the last comparison failed.
@@ -190,7 +195,15 @@ impl SendToCode {
             let (values, files) = review.map_or((0, 0), |r| (r.plan.changes.len(), r.plan.files.len()));
             let write = format!("Write {} to {}", count(values, "value"), count(files, "file"));
             let is_idle = self.job.is_none();
-            if ui.add_enabled(is_idle && files > 0, egui::Button::new(write)).clicked() {
+            let now = ui.input(|i| i.time);
+            if self.ready_at.is_infinite() {
+                self.ready_at = now + READ;
+            }
+            let is_ready = now >= self.ready_at;
+            if !is_ready {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(self.ready_at - now));
+            }
+            if ui.add_enabled(is_idle && is_ready && files > 0, egui::Button::new(write)).clicked() {
                 self.write(ui.ctx(), shown.doc, &edited);
             }
             let undo = ui.add_enabled(is_idle && !self.settings.written.is_empty(), egui::Button::new("Take back"));
@@ -216,7 +229,8 @@ impl SendToCode {
         }
         if edited.not_sent > 0 && !self.is_layer {
             let layers = count(edited.not_sent, "edited layer");
-            ui.small(format!("{layers} changed in size, place, visibility or how shapes are combined, which is not sent to code."));
+            let what = "size, place, visibility or how shapes are combined";
+            ui.small(format!("{layers} changed in {what}, which is not sent to code."));
         }
         // What was compared before is only shown until there is something newer.
         let Some(review) = self.review.as_ref().filter(|_| asked.is_some()) else {
@@ -335,7 +349,7 @@ impl SendToCode {
             Some(Ok(Done::Outdated(plan))) => {
                 review(plan);
                 let why = "Nothing was written: the code changed since it was compared. This is what would change now.";
-                self.message = Some((AMBER, why.into()));
+                (self.message, self.ready_at) = (Some((AMBER, why.into())), f64::INFINITY);
             }
             Some(Ok(Done::Written(id, files))) => {
                 if let Some(asked) = asked {
@@ -571,7 +585,11 @@ export const Welcome = () => (
         demo.click("Write 1 value to 1 file");
         assert_eq!(demo.code()[0], theirs);
         assert!(demo.hand.has("Nothing was written") && demo.hand.has("shadow"), "{:?}", demo.hand.texts);
+        // A double click does not write what was on the screen only for a moment.
+        demo.click("Write 1 value to 1 file");
+        assert_eq!(demo.code()[0], theirs);
         // Now it was shown.
+        (0..10).for_each(|_| demo.show(vec![]));
         demo.click("Write 1 value to 1 file");
         assert_eq!(demo.code()[0], theirs.replace("rounded-lg", "rounded-2xl"));
 
@@ -629,6 +647,39 @@ export const Welcome = () => (
         demo.send.settings.folder = Some(demo.dir.join("repo"));
         demo.settle();
         assert!(demo.send.problem.is_none() && demo.hand.has("1 to change"));
+    }
+
+    /// Work that takes a moment and then leaves a file behind.
+    fn slow(demo: &mut Demo, is_write: bool) -> PathBuf {
+        let asked = Asked { folder: demo.dir.join("repo"), links: None, what: What::Edits, edits: (0, 0) };
+        let file = demo.dir.join("is-done");
+        let (ctx, done) = (demo.hand.ctx.clone(), file.clone());
+        demo.send.start(&ctx, Some(asked), is_write, move |_| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            fs::write(done, "").unwrap();
+            Ok(Done::TakenBack(true))
+        });
+        file
+    }
+
+    #[test]
+    fn a_write_ends_before_the_window_is_gone() {
+        let mut demo = Demo::new("close");
+        let file = slow(&mut demo, true);
+        demo.send = SendToCode::default();
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn one_thing_is_done_at_a_time() {
+        let mut demo = Demo::new("busy");
+        demo.radius(16.0);
+        demo.settle();
+        slow(&mut demo, false);
+        for events in demo.hand.click("Write 1 value to 1 file") {
+            demo.show(events);
+        }
+        assert!(demo.send.job.as_ref().is_some_and(|job| !job.is_write), "a write was started");
     }
 
     #[test]
