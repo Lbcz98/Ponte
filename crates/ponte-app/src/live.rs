@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Color32, ColorImage, CornerRadius, Painter, Rect as EguiRect, Sense, Stroke, StrokeKind, Vec2};
 use ponte_code::{read_code_connect, CodeConnectConfig, DesignSystemWorkspace};
@@ -28,6 +28,10 @@ const GRAY: Color32 = Color32::from_rgb(140, 140, 150);
 const LABEL_WIDTH: f32 = 90.0;
 const LABEL_HEIGHT: f32 = 24.0;
 const LINKS_CHECK: Duration = Duration::from_secs(1);
+/// How long a frame may work on the window with all variants. The rest follows in the next ones.
+const VARIANTS_WORK: Duration = Duration::from_millis(8);
+/// The sheet is not drawn more often than this while pictures arrive.
+const SHEET_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -93,15 +97,40 @@ pub struct LiveView {
 /// All variants of the component that `copy` is a copy of.
 struct VariantsWindow {
     copy: Guid,
-    /// The variants as designed, and the edits that they show.
-    designs: HashMap<Guid, Option<LivePicture>>,
-    designs_from: u64,
+    /// The variants as designed, and what they were drawn from.
+    designs: HashMap<Guid, (DrawnFrom, Option<Rc<LivePicture>>)>,
     live: HashMap<Guid, Rc<LivePicture>>,
     /// How much each design differs from the live picture next to it.
-    compared: HashMap<Guid, (Rc<LivePicture>, f32)>,
-    /// The sheet with its size in points, and the width that it was drawn for.
-    sheet: Option<(egui::TextureHandle, [f32; 2])>,
-    drawn_for: f32,
+    compared: HashMap<Guid, (Same, Same, f32)>,
+    /// The sheet with its size in points, or why there is none.
+    sheet: Option<std::result::Result<(egui::TextureHandle, [f32; 2]), String>>,
+    /// What the sheet shows, and its width and scale.
+    drawn: (Vec<Cell>, f32, f32),
+    next_sheet: f64,
+}
+
+/// The changes of the components, the scale and the pixels per point.
+type DrawnFrom = (u64, f32, f32);
+
+/// Equal only if it is the very same picture.
+#[derive(Clone)]
+struct Same(Rc<LivePicture>);
+
+impl PartialEq for Same {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What the sheet shows of a variant.
+#[derive(PartialEq)]
+struct Cell {
+    title: String,
+    notes: Vec<String>,
+    difference: Option<f32>,
+    design: Option<Same>,
+    live: Option<Same>,
+    missing: String,
 }
 
 /// Decodes pictures beside the app, so that large ones do not hold up the canvas.
@@ -287,7 +316,6 @@ impl LiveView {
                     window.live.insert(copy.guid, picture);
                 }
             }
-            window.sheet = None;
         }
         decoder.forget_unused();
     }
@@ -489,15 +517,7 @@ impl LiveView {
         let mut reset = false;
         ui.horizontal(|ui| {
             if ui.button("All variants…").clicked() && self.variants.as_ref().is_none_or(|v| v.copy != guid) {
-                self.variants = Some(VariantsWindow {
-                    copy: guid,
-                    designs: HashMap::new(),
-                    designs_from: 0,
-                    live: HashMap::new(),
-                    compared: HashMap::new(),
-                    sheet: None,
-                    drawn_for: 0.0,
-                });
+                self.variants = Some(VariantsWindow::new(guid));
                 ui.ctx().request_repaint();
             }
             reset = is_changed && ui.button("Reset to the design").clicked();
@@ -513,14 +533,14 @@ impl LiveView {
         ui.separator();
     }
 
-    /// The window with all variants. `draw` gives a layer of the design at a scale and
-    /// with a margin.
+    /// The window with all variants. `changes` differs after every edit inside a component. `draw`
+    /// gives a layer of the design at a scale, for some pixels per point and with a margin.
     pub fn variants_window(
         &mut self,
         ctx: &egui::Context,
         doc: &FigDocument,
-        edits: u64,
-        mut draw: impl FnMut(Guid, f32, f32) -> Option<Vec<u8>>,
+        changes: u64,
+        mut draw: impl FnMut(Guid, f32, f32, f32) -> Option<LivePicture>,
     ) {
         let Some(page) = self.page.as_ref().filter(|_| self.view != View::Design) else {
             return;
@@ -528,11 +548,6 @@ impl LiveView {
         let Some(window) = &mut self.variants else {
             return;
         };
-        if window.designs_from != edits {
-            window.designs.clear();
-            window.compared.clear();
-            (window.designs_from, window.sheet) = (edits, None);
-        }
         let name = page.variants().map_or("Variants".into(), |v| format!("Variants of {}", v.set.name));
         let mut open = true;
         let frame = egui::Window::new(name)
@@ -545,6 +560,17 @@ impl LiveView {
             let Some(variants) = page.variants() else {
                 ui.label(if page.copy(window.copy).is_some() { "Loading…" } else { "This copy is gone." });
                 return;
+            };
+            let is_current = window.can_work(ctx) && {
+                let (scale, dpr) = (variants.set.scale, ctx.pixels_per_point());
+                let margin = PictureOptions::default().margin;
+                let guids: Vec<Guid> = variants.copies.iter().map(|c| c.guid).collect();
+                let is_done =
+                    window.catch_up(&guids, (changes, scale, dpr), |guid| draw(guid, scale, dpr, margin));
+                if !is_done {
+                    ctx.request_repaint();
+                }
+                is_done
             };
             let fits = |c: &&LiveCopy| pick(c).is_some_and(|p| p.unmatched.is_empty());
             let found = variants.copies.iter().filter(fits).count();
@@ -560,31 +586,14 @@ impl LiveView {
             }
             ui.separator();
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                let width = ui.available_width();
-                if window.sheet.is_none() || (width - window.drawn_for).abs() > 8.0 {
-                    window.drawn_for = width;
-                    let dpr = ctx.pixels_per_point();
-                    for copy in &variants.copies {
-                        window.designs.entry(copy.guid).or_insert_with(|| {
-                            let (node, scale) = (doc.get_node(&copy.guid)?, variants.set.scale);
-                            let margin = PictureOptions::default().margin;
-                            let png = draw(copy.guid, scale * dpr, margin / scale)?;
-                            LivePicture::of_layer(&png, (node.width * scale, node.height * scale), margin)
-                        });
-                    }
-                    window.compare();
-                    // For the count above the sheet.
-                    ctx.request_repaint();
-                    match window.draw(page, doc, variants, width, dpr) {
-                        Ok((image, size)) => {
-                            let texture = ctx.load_texture("ponte_variants", image, egui::TextureOptions::LINEAR);
-                            window.sheet = Some((texture, size));
-                        }
-                        Err(e) => _ = ui.colored_label(RED, e.to_string()),
-                    }
+                if is_current {
+                    let cells = window.cells(page, doc, variants);
+                    window.draw(ctx, cells, ui.available_width());
                 }
-                if let Some((texture, size)) = &window.sheet {
-                    ui.image((texture.id(), Vec2::from(*size)));
+                match &window.sheet {
+                    Some(Ok((texture, size))) => _ = ui.image((texture.id(), Vec2::from(*size))),
+                    Some(Err(why)) => _ = ui.colored_label(RED, why),
+                    None => _ = ui.label("Loading…"),
                 }
             });
         });
@@ -595,50 +604,117 @@ impl LiveView {
 }
 
 impl VariantsWindow {
-    fn compare(&mut self) {
-        self.compared.retain(|guid, (seen, _)| self.live.get(guid).is_some_and(|now| Rc::ptr_eq(seen, now)));
-        for (guid, live) in &self.live {
-            if let Some(Some(design)) = self.designs.get(guid) {
-                self.compared.entry(*guid).or_insert_with(|| (live.clone(), design.difference(live)));
-            }
+    fn new(copy: Guid) -> Self {
+        Self {
+            copy,
+            designs: HashMap::new(),
+            live: HashMap::new(),
+            compared: HashMap::new(),
+            sheet: None,
+            drawn: (Vec::new(), 0.0, 0.0),
+            next_sheet: 0.0,
         }
     }
 
-    fn difference(&self, copy: &LiveCopy) -> Option<f32> {
-        self.compared.get(&copy.guid).map(|(_, share)| *share)
+    /// While someone holds a slider, the sheet waits for what comes of it.
+    fn can_work(&self, ctx: &egui::Context) -> bool {
+        self.sheet.is_none() || !ctx.egui_is_using_pointer()
     }
 
-    fn draw(
-        &self,
-        page: &LivePage,
-        doc: &FigDocument,
-        variants: &LiveVariants,
-        width: f32,
-        dpr: f32,
-    ) -> Result<(ColorImage, [f32; 2])> {
-        let cells: Vec<SheetCell> = variants
-            .copies
-            .iter()
-            .zip(&variants.set.variants)
-            .map(|(copy, variant)| {
-                let size = page.sizes(doc, copy).filter(|s| s.differ()).map(|s| format!("Other size: {s}"));
-                SheetCell {
-                    title: variant_title(&variant.uses[0].variants),
-                    notes: pick(copy).and_then(|p| p.missing()).into_iter().chain(size).collect(),
-                    difference: self.difference(copy),
-                    design: self.designs.get(&copy.guid).and_then(Option::as_ref),
-                    live: self.live.get(&copy.guid).map(Rc::as_ref),
-                    missing: match page.state(copy) {
-                        CopyState::Live | CopyState::Loading => "Loading…".into(),
-                        CopyState::Unlinked(why) | CopyState::Failed(why) => why,
-                    },
-                }
-            })
-            .collect();
-        let sheet = Sheet::draw(&cells, width, dpr)?;
-        let (pixels, rgba) = sheet.rgba()?;
-        Ok((ColorImage::from_rgba_unmultiplied(pixels, &rgba), sheet.size))
+    /// Draws the designs that may have changed, and compares the pictures that did. Returns whether
+    /// it is done, or has to go on in the next frame.
+    fn catch_up(
+        &mut self,
+        variants: &[Guid],
+        from: DrawnFrom,
+        mut draw: impl FnMut(Guid) -> Option<LivePicture>,
+    ) -> bool {
+        let start = Instant::now();
+        for guid in variants {
+            if start.elapsed() > VARIANTS_WORK {
+                return false;
+            }
+            let last = self.designs.get(guid);
+            if last.is_none_or(|(seen, _)| *seen != from) {
+                let last = last.and_then(|(_, picture)| picture.clone());
+                let new = draw(*guid).map(Rc::new);
+                // Most look as before. Their comparison stays.
+                let same = last.filter(|last| new.as_ref().is_some_and(|new| last.is_same(new)));
+                self.designs.insert(*guid, (from, same.or(new)));
+            }
+            let design = self.designs.get(guid).and_then(|(_, picture)| picture.clone()).map(Same);
+            let (Some(design), Some(live)) = (design, self.live.get(guid).cloned().map(Same)) else {
+                self.compared.remove(guid);
+                continue;
+            };
+            if self.compared.get(guid).is_none_or(|(d, l, _)| *d != design || *l != live) {
+                let share = design.0.difference(&live.0);
+                self.compared.insert(*guid, (design, live, share));
+            }
+        }
+        true
     }
+
+    fn difference(&self, copy: &LiveCopy) -> Option<f32> {
+        self.compared.get(&copy.guid).map(|(_, _, share)| *share)
+    }
+
+    fn cells(&self, page: &LivePage, doc: &FigDocument, variants: &LiveVariants) -> Vec<Cell> {
+        let cells = variants.copies.iter().zip(&variants.set.variants).map(|(copy, variant)| {
+            let size = page.sizes(doc, copy).filter(|s| s.differ()).map(|s| format!("Other size: {s}"));
+            Cell {
+                title: variant_title(&variant.uses[0].variants),
+                notes: pick(copy).and_then(|p| p.missing()).into_iter().chain(size).collect(),
+                difference: self.difference(copy),
+                design: self.designs.get(&copy.guid).and_then(|(_, picture)| picture.clone()).map(Same),
+                live: self.live.get(&copy.guid).cloned().map(Same),
+                missing: match page.state(copy) {
+                    CopyState::Live | CopyState::Loading => "Loading…".into(),
+                    CopyState::Unlinked(why) | CopyState::Failed(why) => why,
+                },
+            }
+        });
+        cells.collect()
+    }
+
+    /// Draws the sheet if it shows something else now. Returns whether it did.
+    fn draw(&mut self, ctx: &egui::Context, cells: Vec<Cell>, width: f32) -> bool {
+        let dpr = ctx.pixels_per_point();
+        let (drawn, drawn_width, drawn_dpr) = &self.drawn;
+        let is_same = *drawn == cells && (width - drawn_width).abs() <= 8.0 && *drawn_dpr == dpr;
+        if self.sheet.is_some() && is_same {
+            return false;
+        }
+        let now = ctx.input(|i| i.time);
+        if self.sheet.is_some() && now < self.next_sheet {
+            ctx.request_repaint_after(Duration::from_secs_f64(self.next_sheet - now));
+            return false;
+        }
+        self.next_sheet = now + SHEET_PAUSE.as_secs_f64();
+        self.sheet = Some(match draw_sheet(&cells, width, dpr) {
+            Ok((image, size)) => Ok((ctx.load_texture("ponte_variants", image, egui::TextureOptions::LINEAR), size)),
+            Err(e) => Err(e.to_string()),
+        });
+        self.drawn = (cells, width, dpr);
+        true
+    }
+}
+
+fn draw_sheet(cells: &[Cell], width: f32, dpr: f32) -> Result<(ColorImage, [f32; 2])> {
+    let cells: Vec<SheetCell> = cells
+        .iter()
+        .map(|cell| SheetCell {
+            title: cell.title.clone(),
+            notes: cell.notes.clone(),
+            difference: cell.difference,
+            design: cell.design.as_ref().map(|p| &*p.0),
+            live: cell.live.as_ref().map(|p| &*p.0),
+            missing: cell.missing.clone(),
+        })
+        .collect();
+    let sheet = Sheet::draw(&cells, width, dpr)?;
+    let (pixels, rgba) = sheet.rgba()?;
+    Ok((ColorImage::from_rgba_unmultiplied(pixels, &rgba), sheet.size))
 }
 
 /// Fields for the story of a copy and its props. Returns what was chosen.
@@ -788,6 +864,9 @@ fn summary(page: &LivePage, doc: &FigDocument) -> String {
 mod tests {
     use super::*;
     use crate::common::{self, design::{write_fig, Node}};
+    use ponte_core::{CornerRadii, Edit};
+    use ponte_doc::Document;
+    use ponte_render::{render_node_picture, GlyphPathCache, ImageCache, SkiaTextMeasurer};
     use serde_json::json;
 
     #[test]
@@ -870,5 +949,134 @@ mod tests {
         live.found_for = Some((shown.page, shown.edits));
         assert_eq!(update(&mut live), (false, true), "and only once");
         fs::remove_file(&path).unwrap();
+    }
+    /// A set of three variants (11, 12 and 13), and a frame (30) beside it.
+    fn variants(name: &str) -> Document {
+        let fig = common::temp_fig_path(name);
+        let named = |id, parent, kind: &str, name: &str| {
+            Node::new(id, Some(parent), kind).raw("name", |o| common::cstr(name, o))
+        };
+        let variant = |id| {
+            named(id, 10, "SYMBOL", &format!("Kind={id}")).pair("size", 60.0, 20.0).grey(0.5)
+        };
+        let set = named(10, 1, "FRAME", "Tag").state_group();
+        let frame = named(30, 1, "FRAME", "Screen").pair("size", 60.0, 20.0).grey(0.5);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), set, variant(11), variant(12), variant(13), frame]);
+        let doc = FigDocument::open(&fig);
+        fs::remove_file(&fig).unwrap();
+        Document::new(doc.unwrap(), Box::new(SkiaTextMeasurer))
+    }
+
+    fn drawn(doc: &Document, guid: Guid) -> Option<LivePicture> {
+        let (images, glyphs) = (&mut ImageCache::new(), &mut GlyphPathCache::default());
+        render_node_picture(doc, None, images, glyphs, guid, 1.0, 1.0, 8.0).ok()
+    }
+
+    #[test]
+    fn only_variants_that_look_different_are_compared_again() {
+        let mut doc = variants("compared-again");
+        let [a, b, c] = [11, 12, 13].map(|id| Guid::new(1, id));
+        let mut window = VariantsWindow::new(a);
+        window.live = [a, b, c].map(|guid| (guid, Rc::new(drawn(&doc, a).unwrap()))).into();
+        // Returns how many variants were drawn, and which were compared.
+        let catch_up = |window: &mut VariantsWindow, doc: &Document| {
+            const BEFORE: f32 = -1.0;
+            window.compared.values_mut().for_each(|(_, _, share)| *share = BEFORE);
+            let (mut count, from) = (0, (doc.component_changes(), 1.0, 1.0));
+            let mut draw = |guid| {
+                count += 1;
+                drawn(doc, guid)
+            };
+            assert!((0..100).any(|_| window.catch_up(&[a, b, c], from, &mut draw)));
+            let is_new = |guid: &Guid| window.compared.get(guid).is_some_and(|(_, _, share)| *share != BEFORE);
+            (count, [a, b, c].into_iter().filter(is_new).collect::<Vec<_>>())
+        };
+        assert_eq!(catch_up(&mut window, &doc), (3, vec![a, b, c]));
+        assert_eq!(catch_up(&mut window, &doc), (0, vec![]));
+
+        let radii = |id, radius| Edit::CornerRadius { guid: Guid::new(1, id), radii: CornerRadii::uniform(radius) };
+        assert!(doc.edit(&radii(30, 9.0)).unwrap());
+        assert_eq!(catch_up(&mut window, &doc), (0, vec![]), "an edit of the page");
+        assert!(doc.edit(&radii(12, 9.0)).unwrap());
+        assert_eq!(catch_up(&mut window, &doc), (3, vec![b]), "an edit of one variant");
+        assert!(doc.undo().is_some());
+        assert_eq!(catch_up(&mut window, &doc), (3, vec![b]));
+
+        window.live.insert(c, Rc::new(drawn(&doc, a).unwrap()));
+        assert_eq!(catch_up(&mut window, &doc), (0, vec![c]), "another live picture");
+        window.live.remove(&c);
+        assert_eq!(catch_up(&mut window, &doc), (0, vec![]));
+        assert!(!window.compared.contains_key(&c));
+    }
+
+    #[test]
+    fn many_variants_are_spread_over_frames() {
+        let doc = variants("spread");
+        let guids = [11, 12, 13].map(|id| Guid::new(1, id));
+        let (mut window, mut count) = (VariantsWindow::new(guids[0]), 0);
+        let mut slow = |guid| {
+            count += 1;
+            std::thread::sleep(VARIANTS_WORK * 2);
+            drawn(&doc, guid)
+        };
+        assert!(!window.catch_up(&guids, (0, 1.0, 1.0), &mut slow));
+        assert_eq!(window.designs.len(), 1);
+        assert!((0..100).any(|_| window.catch_up(&guids, (0, 1.0, 1.0), &mut slow)));
+        assert_eq!((window.designs.len(), count), (3, 3), "each is drawn once");
+    }
+
+    #[test]
+    fn the_sheet_is_drawn_only_when_it_shows_something_else() {
+        let doc = variants("sheet");
+        let picture = Same(Rc::new(drawn(&doc, Guid::new(1, 11)).unwrap()));
+        let cells = |note: &str| {
+            let (design, live) = (Some(picture.clone()), Some(picture.clone()));
+            let (title, notes) = ("Kind=11".into(), vec![note.to_string()]);
+            vec![Cell { title, notes, difference: None, design, live, missing: String::new() }]
+        };
+        let ctx = egui::Context::default();
+        let mut window = VariantsWindow::new(Guid::new(1, 11));
+        let mut draw = |time: f64, note: &str, width: f32| {
+            let mut is_drawn = false;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| is_drawn |= window.draw(ui.ctx(), cells(note), width));
+            output.drop_without_applying_deltas();
+            assert!(matches!(window.sheet, Some(Ok(_))));
+            is_drawn
+        };
+        assert!(draw(0.0, "a", 400.0));
+        assert!(!draw(9.0, "a", 400.0) && !draw(9.0, "a", 405.0), "nothing new");
+        assert!(draw(9.0, "b", 400.0));
+        assert!(!draw(9.1, "c", 400.0), "a moment later");
+        assert!(draw(9.6, "c", 400.0) && draw(19.0, "c", 500.0));
+    }
+
+    #[test]
+    fn the_sheet_waits_while_a_slider_is_held() {
+        let ctx = egui::Context::default();
+        let mut window = VariantsWindow::new(Guid::new(1, 11));
+        let mut value = 0.0;
+        let mut frame = |window: &VariantsWindow, pressed: Option<bool>| {
+            let (pos, mut can_work) = (egui::pos2(30.0, 20.0), false);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let events = [egui::Event::PointerMoved(pos)].into_iter().chain(pressed.map(button)).collect();
+            let input = egui::RawInput { events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                can_work = window.can_work(ui.ctx());
+                ui.add_sized([200.0, 40.0], egui::Slider::new(&mut value, 0.0..=1.0));
+            });
+            output.drop_without_applying_deltas();
+            can_work
+        };
+        assert!(frame(&window, None) && frame(&window, None));
+        assert!(frame(&window, Some(true)), "the first one does not wait");
+        window.sheet = Some(Err(String::new()));
+        assert!(!frame(&window, None));
+        assert!(frame(&window, Some(false)));
     }
 }
