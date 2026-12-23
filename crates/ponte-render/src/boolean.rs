@@ -2,14 +2,13 @@
 
 use std::cell::RefCell;
 
-use ponte_core::{BooleanOperation, DesignNode, Guid, Result, MAX_OPERANDS};
+use ponte_core::{BooleanOperation, DesignNode, Guid, Result, MAX_NESTING, MAX_OPERANDS};
 use ponte_fig::{export_node_svg_with, FigDocument, SvgShape};
 use skia_safe::{op, Matrix, Path, PathBuilder, PathFillType, PathOp, Rect};
 
 use crate::paint::to_sk_matrix;
 use crate::path::{node_fill_paths, GeometryCache};
 
-const MAX_DEPTH: usize = 64;
 /// How often segments may cross in the operations of one render, judged by their bounds. Skia needs
 /// a few microseconds for each, and a small file can have millions of them.
 const MAX_CROSSINGS: usize = 100_000;
@@ -49,6 +48,9 @@ fn combine(
     operands: &mut usize,
     depth: usize,
 ) -> Option<Path> {
+    if node.children.is_empty() {
+        return None;
+    }
     let with = match node.boolean_operation? {
         BooleanOperation::Union => PathOp::Union,
         BooleanOperation::Subtract => PathOp::Difference,
@@ -66,13 +68,17 @@ fn fold(
     operands: &mut usize,
     depth: usize,
 ) -> Option<Path> {
-    if depth >= MAX_DEPTH || node.children.is_empty() {
+    if depth >= MAX_NESTING || cache.combined.is_spent() {
         return None;
     }
     let mut result: Option<Path> = None;
     for child in node.children.iter().filter_map(|c| doc.get_node(c)).filter(|c| c.visible) {
         *operands = operands.checked_sub(1)?;
         let own = operand(doc, child, cache, operands, depth + 1)?;
+        cache.combined.compared += own.count_verbs();
+        if cache.combined.is_spent() {
+            return None;
+        }
         let own = own.make_transform(&to_sk_matrix(child.transform));
         if !own.is_finite() {
             return None;
@@ -93,8 +99,13 @@ fn operand(
     operands: &mut usize,
     depth: usize,
 ) -> Option<Path> {
-    if node.is_boolean() && node.fill_geometry.is_empty() {
-        return combine(doc, node, cache, operands, depth);
+    if node.is_boolean() {
+        // Not through `node_fill_paths`, which would start again without the depth and the count.
+        let stored = cache.paths(doc, &node.fill_geometry).0;
+        if stored.is_empty() {
+            return combine(doc, node, cache, operands, depth);
+        }
+        return united(stored, cache);
     }
     if node.is_group() {
         return fold(doc, node, PathOp::Union, cache, operands, depth);
@@ -107,6 +118,10 @@ fn operand(
     } else {
         node_fill_paths(doc, node, node.width, node.height, &node.fill_geometry, cache)
     };
+    united(paths, cache)
+}
+
+fn united(paths: Vec<Path>, cache: &mut GeometryCache) -> Option<Path> {
     let mut paths = paths.into_iter();
     let mut whole = paths.next()?;
     for part in paths {
@@ -121,8 +136,20 @@ fn apply(a: &Path, b: &Path, with: PathOp, cache: &mut GeometryCache) -> Option<
 }
 
 impl Combined {
-    /// Count what combining `a` and `b` costs. `None` if it is too much.
+    fn is_spent(&self) -> bool {
+        self.compared > MAX_COMPARED
+    }
+
+    /// Count what combining `a` and `b` costs. `None` if it is too much, which must not take long
+    /// to find out: a file can ask for it many times.
     fn charge(&mut self, a: &Path, b: &Path) -> Option<()> {
+        let segments = a.count_verbs() + b.count_verbs();
+        let size = segments.saturating_add(segments.saturating_mul(segments) / 200);
+        // Smaller shapes can still have what is left.
+        if self.compared.saturating_add(size) > MAX_COMPARED {
+            return None;
+        }
+        self.compared += size;
         let mut bounds: Vec<Rect> = Vec::new();
         for path in [a, b] {
             for segment in path.iter() {
@@ -138,7 +165,7 @@ impl Combined {
                 bounds.push(around);
             }
         }
-        self.compared += bounds.len() + bounds.len() * bounds.len() / 200;
+        let crossings_before = self.crossings;
         let mut neighbours = bounds.len() * NEIGHBOURS;
         bounds.sort_by(|a, b| a.left.total_cmp(&b.left));
         for (i, one) in bounds.iter().enumerate() {
@@ -150,7 +177,9 @@ impl Combined {
                         None => self.crossings += 1,
                     }
                 }
-                if self.crossings > MAX_CROSSINGS || self.compared > MAX_COMPARED {
+                if self.crossings > MAX_CROSSINGS || self.is_spent() {
+                    // They are not combined, so only looking at them took time.
+                    self.crossings = crossings_before;
                     return None;
                 }
             }

@@ -195,7 +195,6 @@ fn timed(doc: &FigDocument) -> (usize, std::time::Duration) {
 fn many_operands_are_combined() {
     let layers = (0..300).map(|i| square(3 + i, 2, "ELLIPSE", i as f32 * 0.1, 10.0)).collect();
     let (red, took) = timed(&design("boolean-many", "UNION", layers));
-    println!("many {took:?}");
     assert!(red > 400, "{red}");
     assert!(took.as_secs() < 5, "{took:?}");
 }
@@ -224,7 +223,6 @@ fn outlines_that_cross_too_often_are_left_out() {
         doc.nodes[2 + i].fill_geometry = vec![GeometryRef { blob_index: i as u32, winding_nonzero: true }];
     }
     let (red, took) = timed(&doc);
-    println!("costly {took:?}");
     assert_eq!(red, 0);
     assert!(took.as_secs() < 5, "{took:?}");
     assert!(draw(&doc).1.dropped_vectors > 0);
@@ -239,8 +237,71 @@ fn the_largest_shapes_still_end_soon() {
         for i in 0..2 {
             doc.nodes[2 + i].fill_geometry = vec![GeometryRef { blob_index: i as u32, winding_nonzero: true }];
         }
-        let (red, took) = timed(&doc);
-        println!("{turns}: {red} {took:?}");
+        let (_, took) = timed(&doc);
         assert!(took.as_secs() < 10, "{turns}: {took:?}");
     }
+}
+
+const UNREADABLE: GeometryRef = GeometryRef { blob_index: 999_999, winding_nonzero: true };
+
+/// An unreadable outline must not start the count of nested shapes again: this many overflowed the
+/// stack.
+#[test]
+fn deeply_nested_shapes_with_unreadable_outlines_end() {
+    let last = 20_000;
+    let mut layers: Vec<_> = (3..last)
+        .map(|n| {
+            let (node, at) = square(n, n - 1, "BOOLEAN_OPERATION", 0.0, 40.0);
+            (node.name("booleanOperation", "UNION"), at)
+        })
+        .collect();
+    layers.push(square(last, last - 1, "RECTANGLE", 0.0, 40.0));
+    let mut doc = design("boolean-deep", "UNION", layers);
+    for node in doc.nodes.iter_mut().filter(|n| n.is_boolean()) {
+        node.fill_geometry = vec![UNREADABLE];
+    }
+    assert!(draw(&doc).1.dropped_vectors > 0);
+    export_svg(&doc, &id(2)).unwrap();
+}
+
+#[test]
+fn an_unreadable_outline_is_worked_out_in_pictures_and_svg() {
+    let mut doc = two_squares("boolean-unreadable", "INTERSECT");
+    doc.nodes[1].fill_geometry = vec![UNREADABLE];
+    assert_eq!(along_the_diagonal(&doc, &PLACES), "-r--");
+    let svg = export_svg(&doc, &id(2)).unwrap();
+    assert_eq!((svg.matches("<path").count(), svg.matches("<rect").count()), (1, 0), "{svg}");
+}
+
+#[test]
+fn an_empty_group_adds_nothing() {
+    let group = Node::new(4, Some(2), "FRAME").pair("size", 5.0, 5.0).raw("resizeToFit", |o| o.push(1));
+    let layers = vec![square(3, 2, "RECTANGLE", 0.0, 20.0), (group, 0.0)];
+    let doc = design("boolean-empty-group", "SUBTRACT", layers);
+    assert_eq!(along_the_diagonal(&doc, &PLACES), "rr--");
+}
+
+/// Many shapes that are refused must not each take as long as finding out about the first.
+#[test]
+fn many_costly_shapes_share_one_limit() {
+    let mut layers = Vec::new();
+    for i in 0..1_000 {
+        let n = 3 + i * 3;
+        let (shape, at) = square(n, 1, "BOOLEAN_OPERATION", 0.0, 40.0);
+        layers.push((shape.name("booleanOperation", "XOR"), at));
+        layers.push(square(n + 1, n, "RECTANGLE", 0.0, 40.0));
+        layers.push(square(n + 2, n, "RECTANGLE", 0.0, 40.0));
+    }
+    let mut doc = design("boolean-shared", "XOR", layers);
+    doc.blobs = vec![zigzag(200_000, false), zigzag(200_000, true)];
+    for node in doc.nodes.iter_mut().filter(|n| n.node_type == "RECTANGLE") {
+        let blob_index = node.guid.local_id % 3 % 2;
+        node.fill_geometry = vec![GeometryRef { blob_index, winding_nonzero: true }];
+        node.fills.clear();
+    }
+    let start = std::time::Instant::now();
+    export_svg(&doc, &id(1)).unwrap_err();
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let (_, took) = timed(&doc);
+    assert!(took.as_secs() < 10, "{took:?}");
 }

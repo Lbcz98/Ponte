@@ -31,7 +31,8 @@ impl BooleanOperation {
 
 /// The most layers inside a boolean shape that are combined.
 pub const MAX_OPERANDS: usize = 1_000;
-const MAX_NESTING: usize = 64;
+/// The deepest that layers inside a boolean shape are looked for.
+pub const MAX_NESTING: usize = 64;
 
 impl DesignNode {
     pub fn is_boolean(&self) -> bool {
@@ -64,9 +65,12 @@ pub fn why_not_combined<'a>(
     shape: &DesignNode,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
 ) -> Option<&'static str> {
+    if shape.children.is_empty() {
+        return Some("it has no layers");
+    }
     let mut left = MAX_OPERANDS;
-    let mut stack: Vec<Guid> = shape.children.clone();
-    while let Some(guid) = stack.pop() {
+    let mut stack: Vec<(Guid, usize)> = shape.children.iter().map(|c| (*c, 1)).collect();
+    while let Some((guid, depth)) = stack.pop() {
         if left == 0 {
             return Some("it has too many layers");
         }
@@ -76,7 +80,13 @@ pub fn why_not_combined<'a>(
             if node.is_boolean() && node.boolean_operation.is_none() {
                 return Some("it contains a boolean shape whose operation is not known");
             }
-            stack.extend(&node.children);
+            if node.is_boolean() && node.children.is_empty() {
+                return Some("it contains a boolean shape without layers");
+            }
+            if depth >= MAX_NESTING {
+                return Some("its layers are too deeply nested");
+            }
+            stack.extend(node.children.iter().map(|c| (*c, depth + 1)));
             continue;
         }
         match node.node_type.as_str() {
@@ -177,6 +187,15 @@ mod tests {
         let why = |edit| why_shape_is_fixed(&edit, |g| nodes.get(g));
         assert!(why(Edit::Visible { guid: id(3), visible: false }).is_some());
         assert_eq!(why(Edit::Boolean { guid: id(1), operation: BooleanOperation::Union }), None);
+    }
+
+    #[test]
+    fn a_shape_needs_layers_but_a_group_in_it_does_not() {
+        let mut nodes = shape_with("RECTANGLE");
+        nodes.get_mut(&id(2)).unwrap().children.clear();
+        assert_eq!(why_not_combined(&nodes[&id(1)], |g| nodes.get(g)), None);
+        nodes.get_mut(&id(1)).unwrap().children.clear();
+        assert!(why_not_combined(&nodes[&id(1)], |g| nodes.get(g)).is_some());
     }
 
     #[test]

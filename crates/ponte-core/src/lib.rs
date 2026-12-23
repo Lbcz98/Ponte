@@ -7,7 +7,7 @@ mod output;
 pub mod types;
 
 pub use boolean::{
-    boolean_shapes_around, why_not_combined, why_shape_is_fixed, BooleanOperation, MAX_OPERANDS,
+    boolean_shapes_around, why_not_combined, why_shape_is_fixed, BooleanOperation, MAX_NESTING, MAX_OPERANDS,
 };
 pub use data_dir::{data_dir, printable, printable_lines};
 pub use edit::{Edit, MAX_LENGTH};

@@ -128,8 +128,10 @@ impl SvgWriter<'_> {
         Ok(())
     }
 
-    fn geometry(&mut self, refs: &[GeometryRef], fill: &str, rule: bool) -> Result<()> {
+    /// Write the outlines behind `refs`. Returns whether there was one that can be read.
+    fn geometry(&mut self, refs: &[GeometryRef], fill: &str, rule: bool) -> Result<bool> {
         let doc = self.doc;
+        let mut is_read = false;
         for g in refs {
             if let Entry::Vacant(slot) = self.paths.entry(g.blob_index) {
                 let d = match doc.blobs.get(g.blob_index as usize) {
@@ -142,9 +144,12 @@ impl SvgWriter<'_> {
                 };
                 slot.insert(d);
             }
-            let Some(d) = self.paths[&g.blob_index].as_deref().filter(|d| !d.is_empty()) else {
+            let Some(d) = self.paths[&g.blob_index].as_deref() else { continue };
+            // An empty outline is one too: that of shapes that do not meet, for example.
+            is_read = true;
+            if d.is_empty() {
                 continue;
-            };
+            }
             if self.out.len().saturating_add(d.len()) > MAX_SVG_BYTES {
                 return Err(too_large());
             }
@@ -155,7 +160,19 @@ impl SvgWriter<'_> {
             };
             let _ = writeln!(self.out, "    <path d=\"{d}\" fill=\"{fill}\"{rule} />");
         }
-        Ok(())
+        Ok(is_read)
+    }
+
+    /// Draw a boolean shape without an outline in the file, if it can be worked out.
+    fn combined(&mut self, node: &DesignNode, group: &str, fill: &str, stroke: &str) -> Result<bool> {
+        let Some(SvgShape { d, even_odd }) = (self.combine)(node) else {
+            return Ok(false);
+        };
+        let rule = if even_odd { "evenodd" } else { "nonzero" };
+        self.push(format_args!(
+            "  <path transform=\"{group}\" d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{stroke} />\n"
+        ))?;
+        Ok(true)
     }
 
     /// Draw one layer, without its children. `m` maps the layer into the SVG. Returns whether the
@@ -185,22 +202,21 @@ impl SvgWriter<'_> {
         };
 
         if !node.fill_geometry.is_empty() || !node.stroke_geometry.is_empty() {
+            let start = self.out.len();
             self.push(format_args!("  <g transform=\"{group}\">\n"))?;
-            self.geometry(&node.fill_geometry, &fill, true)?;
+            let is_read = self.geometry(&node.fill_geometry, &fill, true)?;
+            if node.is_boolean() && !is_read {
+                self.out.truncate(start);
+                return self.combined(node, &group, &fill, &s_attr);
+            }
             if let Some(ref sc) = stroke {
                 self.geometry(&node.stroke_geometry, sc, false)?;
             }
             self.push(format_args!("  </g>\n"))?;
-            return Ok(node.is_boolean() && !node.fill_geometry.is_empty());
+            return Ok(node.is_boolean());
         }
 
-        if node.is_boolean()
-            && let Some(SvgShape { d, even_odd }) = (self.combine)(node)
-        {
-            let rule = if even_odd { "evenodd" } else { "nonzero" };
-            self.push(format_args!(
-                "  <path transform=\"{group}\" d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{s_attr} />\n"
-            ))?;
+        if node.is_boolean() && self.combined(node, &group, &fill, &s_attr)? {
             return Ok(true);
         }
 
