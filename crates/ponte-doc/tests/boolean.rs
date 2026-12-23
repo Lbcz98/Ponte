@@ -360,6 +360,18 @@ fn a_shape_whose_operands_would_be_skewed_scales_its_outline() {
         doc.edit_live(&resize(1, width, 40.0)).unwrap();
         assert!(has_outline(&doc), "{width}");
     }
+    // Several resizes are the same as one.
+    let sizes = [[30.0, 90.0], [120.0, 50.0], [45.0, 45.0], [80.0, 40.0]];
+    for [w, h] in sizes {
+        doc.edit(&resize(1, w, h)).unwrap();
+        assert!(has_outline(&doc) || w / h == 1.0, "{w}x{h}");
+    }
+    let mut once = bars(shape(), [45.0, -45.0]).open();
+    once.edit(&resize(1, 80.0, 40.0)).unwrap();
+    for n in [2, 4] {
+        let pairs = middle_and_size(&doc, n).into_iter().zip(middle_and_size(&once, n));
+        assert!(pairs.into_iter().all(|(a, b)| (a - b).abs() < 0.01), "{n}");
+    }
     // Once an operand itself is edited, only they can tell.
     doc.edit(&Edit::Visible { guid: id(2), visible: false }).unwrap();
     assert!(!has_outline(&doc));
