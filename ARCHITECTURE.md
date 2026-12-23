@@ -151,7 +151,7 @@ A checkpoint saves the current state of named files before something changes the
 `ponte fig verify` shows a page in a real browser and compares every box with the design.
 
 - **The page** is either built from Ponte's own CSS snippets (`preview_page` in `ponte-code`) or your own (`--url`), for example a Storybook story. Your own elements name their layers in `data-node-id`; `--attribute` changes that.
-- **The browser** is an installed Chrome, Chromium, Edge or Brave (`PONTE_CHROME` to choose), without a window and with an empty temporary profile. It is controlled over a loopback port that it picks itself, and closed afterwards.
+- **The browser** is an installed Chrome, Chromium, Edge or Brave (`PONTE_CHROME` to choose), without a window and with an empty temporary profile. It is controlled over a loopback port that it picks itself, and closed afterwards. On macOS and Linux it also ends when Ponte is killed. A profile that is left then is removed when the next browser starts.
 - **Only local pages** are opened: `localhost`, loopback addresses and `file:///`. A page may still load what it asks for itself.
 - **Compared with** the geometry in the file, or with Ponte's CSS-Native layout (`--css-native`). Each box is compared relative to the nearest layer around it, so a shift is reported once, where it happens.
 - **Limits:** contents of instances are not compared. Text needs its font on this machine; the report counts layers without it. Legacy wrapped rows that need an inner element are counted, not built.
