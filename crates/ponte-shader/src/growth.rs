@@ -104,6 +104,9 @@ impl<'a> Names<'a> {
         if after.first() != Some(&"<") {
             return Ok(0);
         }
+        let refused = || {
+            format!("the length of an array is at most {MAX_ITEMS}, made of numbers and constants with + and *")
+        };
         let mut open = 0;
         let mut start = None;
         for (i, word) in after.iter().enumerate() {
@@ -119,11 +122,10 @@ impl<'a> Names<'a> {
             }
             let Some(start) = start else { return Ok(0) };
             let length = after[start..i].strip_suffix(&[","]).unwrap_or(&after[start..i]);
-            return self.at_most(length).filter(|n| *n <= MAX_ITEMS).ok_or_else(|| {
-                format!("the length of an array is at most {MAX_ITEMS}, made of numbers and constants with + and *")
-            });
+            return self.at_most(length).filter(|n| *n <= MAX_ITEMS).ok_or_else(refused);
         }
-        Ok(0)
+        // It ends somewhere else than it seems to, as with `<<` in the length.
+        Err(refused())
     }
 
     /// A number that a sum or product is not above. For numbers from 2 on, the product is not below
@@ -131,6 +133,11 @@ impl<'a> Names<'a> {
     fn at_most(&mut self, value: &[&str]) -> Option<u32> {
         if let [word] = value {
             return self.word_at_most(word);
+        }
+        // What a function returns is not known, whatever its name also stands for.
+        let is_name = |word: &str| word.starts_with(is_word);
+        if value.windows(2).any(|pair| is_name(pair[0]) && pair[1] == "(") {
+            return None;
         }
         let mut most = None;
         for word in value.iter().filter(|w| !matches!(**w, "+" | "*" | "(" | ")")) {

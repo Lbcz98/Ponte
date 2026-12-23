@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -60,18 +61,20 @@ pub(crate) fn open() -> std::result::Result<Gpu, String> {
 }
 
 impl Gpu {
-    /// Fails with [`PonteError::Unsupported`] if this connection to the GPU cannot be used again.
+    /// Sets `has_begun` when the first square is there, and with it the compiled shader. Fails with
+    /// [`PonteError::Unsupported`] if this connection to the GPU cannot be used again.
     pub(crate) fn draw(
         &self,
         module: wgpu::naga::Module,
         size: (f32, f32),
         pixels: (u32, u32),
         until: Instant,
+        has_begun: &AtomicBool,
     ) -> Result<Vec<u8>> {
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let drawn = self.draw_unchecked(module, size, pixels, until);
+        let drawn = self.draw_unchecked(module, size, pixels, until, has_begun);
         let errors = [wait(validation.pop()), wait(internal.pop()), wait(memory.pop())];
         match errors.into_iter().flatten().next() {
             Some(e) => Err(PonteError::Render(format!("the GPU refused the shader: {e}"))),
@@ -85,6 +88,7 @@ impl Gpu {
         size: (f32, f32),
         (width, height): (u32, u32),
         until: Instant,
+        has_begun: &AtomicBool,
     ) -> Result<Vec<u8>> {
         let device = &self.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -168,6 +172,7 @@ impl Gpu {
                 pass.draw(0..3, 0..1);
                 drop(pass);
                 self.finish(encoder)?;
+                has_begun.store(true, Ordering::Relaxed);
             }
         }
 

@@ -90,10 +90,9 @@ fn endless_loops_end() {
     ];
     for source in shaders {
         let start = Instant::now();
-        let Some(drawn) = picture(source, (128.0, 128.0), (128, 128)) else { return };
-        // On a slow machine, the time is over before the work it may do.
-        let is_stopped = |why: &str| why.contains("too much work") || why.contains("takes too long");
-        assert!(matches!(&drawn, Err(PonteError::LimitExceeded(why)) if is_stopped(why)), "{drawn:?}");
+        // One pixel, so that its work ends it, and not the time, on slow machines too.
+        let Some(drawn) = picture(source, (1.0, 1.0), (1, 1)) else { return };
+        assert!(matches!(&drawn, Err(PonteError::LimitExceeded(why)) if why.contains("too much work")), "{drawn:?}");
         println!("{:?}", start.elapsed());
     }
     // The GPU still works.
@@ -265,6 +264,12 @@ fn code_that_grows_when_it_is_read_is_refused_before_that() {
         format!("{fill}const N = 300000000; const x = -array<f32, N>();"),
         format!("{fill}const N = 0 - (0 - 300000000); const x = -array<f32, N>();"),
         format!("{fill}const N = 1000 * M; const M = 1000 * 300; const x = -array<f32, N>();"),
+        format!("{fill}const x = -array<f32, 1 << 27>();"),
+        format!("{fill}const x = -array<f32, (1 << 29) - 1>();"),
+        format!("{fill}const x = -array<f32, (1 << 29)>();"),
+        format!("{fill}const N = 1 << 27; const x = -array<f32, N>();"),
+        format!("{fill}const reverseBits = 8u; fn f() {{ const x = -array<f32, reverseBits(8u)>(); }}"),
+        format!("{fill}const x = -array<array<f32, (3 > 2) + 300000000>, 2>();"),
         format!("{fill}const N = M; const M = 300000000; const x = -array<f32, N,>();"),
         format!("{fill}fn f() {{ const N = 4; }} fn g() {{ const N = 300000000; const x = -array<f32, N>(); }}"),
         format!("{fill}alias A = array/**/<f32, 300000000>; const x = -A();"),
