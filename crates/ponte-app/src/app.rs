@@ -1753,7 +1753,15 @@ impl PonteApp {
         };
         self.edit_note = None;
         let mut fills = node.fills.clone();
-        match top_color(&fills).map(|i| &mut fills[i]) {
+        let top = top_color(&fills).map(|i| &mut fills[i]);
+        // A design can have finer values than the text of a color.
+        if let Some(Paint::Solid { color: old, .. }) = &top
+            && old.to_hex_rgba() == color.to_hex_rgba()
+        {
+            self.edit_fill_from.clone_from(&self.edit_fill_buf);
+            return;
+        }
+        match top {
             Some(Paint::Solid { color: old, .. }) => *old = color,
             _ => fills.push(Paint::Solid {
                 color,
@@ -1993,6 +2001,8 @@ mod tests {
         let mut screen = Screen::new("enter-color", Node::new(2, Some(1), "FRAME").grey(0.5));
         let field = |screen: &Screen| screen.app.edit_fill_buf.clone();
         let old = field(&screen);
+        screen.enter(&old, &old);
+        assert!(!screen.app.doc.can_undo(), "the same color is not an edit");
         screen.enter(&old, "zzz");
         assert!(screen.hand.has("is not a color"));
         assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 0.5);
