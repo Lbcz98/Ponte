@@ -73,7 +73,7 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
   - Implements exact Kiwi primitives including 1-byte zero / 4-byte rotated `varfloat` and **9-byte `varuint64` / `varint64`** (the 9th byte at bit shift 56 carries 8 full bits without a continuation flag).
   - Forward-tolerant enum decoding maps unrecognized tags to `UNKNOWN_<id>` rather than aborting.
   - Decodes rendering metadata (`Paint::Image.transform`, `mask`, `overrideKey`, `vectorData`, `derivedTextData.glyphs`, `symbolData.symbolOverrides`, `derivedSymbolData`, and Component Properties `componentPropRefs`/`componentPropAssignments`/`componentPropDefs` including modern `varValue` `VariableData`) while consuming 100% of message bytes.
-  - Fills in the sizes and positions that Figma leaves out inside resized instances (`fitted.rs`), from each layer's constraints, its stored outline and `symbolData.uniformScaleFactor`. Stored values always win.
+  - Fills in the sizes and positions that Figma leaves out inside resized instances (`fitted.rs`), from each layer's constraints, its stored outline and `symbolData.uniformScaleFactor`. Stored values always win. What is known of a component is kept for all its copies, and a copy of the same size only visits the layers it names, so opening a design takes about as long as its layers and changes, not its copies times their layers. Only resized copies visit every layer, because each gets a new size.
   - Treats files as untrusted: caps on the schema and the decompressed sizes, one node per GUID, and no recursion that a file's nesting or cycles control.
 - **Offline Instance Expansion & Override Resolution:**
   - Resolves `INSTANCE -> SYMBOL` offline within the file (including cached `Internal Only Canvas` definitions).
