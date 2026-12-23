@@ -90,10 +90,11 @@ impl Folder {
 
     /// How the code changes to have the values of the design. Nothing is written.
     pub fn plan(&self, design: Design<'_, '_>, scope: &Scope) -> Result<Planned> {
-        let layers = self.as_written(&design, true)?;
+        let known = self.known(design.id)?;
+        let layers = as_written(&known, &design, true);
         let edited: Vec<_> = layers.iter().filter_map(|before| Some((before, (design.get)(&before.guid)?))).collect();
         let (id, pages, get) = (design.id, design.pages, |guid: &Guid| (design.get)(guid));
-        let (plan, written) = plan(&self.read()?, Design { id, pages, get: &get, edited: &edited }, scope)?;
+        let (plan, written) = plan(&self.read()?, Design { id, pages, get: &get, edited: &edited }, scope, &known)?;
         Ok(Planned { plan, design: id.clone(), written })
     }
 
@@ -101,26 +102,17 @@ impl Folder {
     /// others in the design now, such as one that was set back.
     pub fn edited(&self, design: Design<'_, '_>) -> Result<Vec<(Guid, Value)>> {
         let mut values: BTreeSet<_> = Edited::of(design.edited.iter().copied()).values.into_iter().collect();
-        for before in self.as_written(&design, false)? {
+        for before in as_written(&self.known(design.id)?, &design, false) {
             let now = (design.get)(&before.guid).into_iter().flat_map(|now| edited_values(&before, now));
             values.extend(now.map(|value| (before.guid, value)));
         }
         Ok(values.into_iter().collect())
     }
 
-    /// The layers that the code does not have as they are in the design, each as the code has it.
-    fn as_written(&self, design: &Design<'_, '_>, with_others: bool) -> Result<Vec<DesignNode>> {
+    fn known(&self, id: &DesignId) -> Result<Known> {
         // Without a place for checkpoints, nothing was written.
         let notes = self.checkpoints().map_or(Ok(Vec::new()), |checkpoints| checkpoints.notes())?;
-        let known = Known::read(&notes, design.id, &self.root)?;
-        let mut layers: Vec<DesignNode> =
-            design.edited.iter().map(|(before, now)| known.as_written(before, now, with_others)).collect();
-        let edited: HashSet<Guid> = layers.iter().map(|n| n.guid).collect();
-        let others = known.layers().filter(|guid| !edited.contains(guid)).filter_map(|guid| (design.get)(guid));
-        let others = others.map(|now| (known.as_written(now, now, with_others), now));
-        layers.extend(others.filter(|(before, now)| !edited_values(before, now).is_empty()).map(|(before, _)| before));
-        layers.sort_by_key(|n| n.guid);
-        Ok(layers)
+        Known::read(&notes, id, &self.root)
     }
 
     /// Writes a plan. Nothing is written if one of its files is no longer as it was read. `name` says
@@ -145,6 +137,29 @@ impl Folder {
     }
 }
 
+/// The layers that the code does not have as they are in the design, each as the code has it.
+fn as_written(known: &Known, design: &Design<'_, '_>, with_others: bool) -> Vec<DesignNode> {
+    let mut layers: Vec<DesignNode> =
+        design.edited.iter().map(|(before, now)| known.as_written(before, now, with_others)).collect();
+    let edited: HashSet<Guid> = layers.iter().map(|n| n.guid).collect();
+    let others = known.layers().filter(|guid| !edited.contains(guid)).filter_map(|guid| (design.get)(guid));
+    let others = others.map(|now| (known.as_written(now, now, with_others), now));
+    layers.extend(others.filter(|(before, now)| !edited_values(before, now).is_empty()).map(|(before, _)| before));
+    layers.sort_by_key(|n| n.guid);
+    layers
+}
+
+/// What to say if [`Folder::edited`] has `all` values and only `edited` of them were edited in the
+/// design. Another copy of the design may have written the others.
+pub fn written_earlier(all: usize, edited: usize) -> Option<String> {
+    let more = all.checked_sub(edited).filter(|more| *more > 0)?;
+    let were = if more == 1 { "was" } else { "were" };
+    Some(format!(
+        "{} {were} not edited in this design. The code has other values there from an earlier write, and would get those of the design back.",
+        count(more, "value")
+    ))
+}
+
 pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
@@ -160,7 +175,7 @@ pub fn read(root: &Path, code_connect: Option<&Path>) -> Result<Source> {
 }
 
 /// `design.edited` has the layers from before as the code has them.
-fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<(Plan, Vec<Written>)> {
+fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope, known: &Known) -> Result<(Plan, Vec<Written>)> {
     // The whole design is compared, to tell what else would no longer be like it.
     let (mut roots, components) = design.roots();
     roots.extend(components);
@@ -220,7 +235,38 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<(Plan,
             has_new_text.get(&key).map(|name| format!("{name} already has the new text, so this can be the wrong place"))
         };
     }
+    mark_moved(&mut plan, &places, known);
     Ok((plan, written))
+}
+
+/// Marks what would go to another file than an earlier write. What is known of the code can be
+/// outdated, such as after someone brought a file back and worked on it. Then a layer can be like
+/// another component.
+fn mark_moved(plan: &mut Plan, places: &Places, known: &Known) {
+    // Where each component was written before, or `None` once one of its values is still there.
+    let mut components: BTreeMap<&str, Option<&[String]>> = BTreeMap::new();
+    let mut component_of: BTreeMap<(Guid, Value), &str> = BTreeMap::new();
+    for placed in &places.values {
+        let Some(name) = placed.component.as_deref() else {
+            continue;
+        };
+        component_of.insert((placed.guid, placed.value), name);
+        if let (Answer::Found { spots, .. }, Some(files)) = (&placed.answer, known.written_to(placed.guid, placed.value)) {
+            let is_there = spots.iter().any(|spot| files.contains(&spot.file));
+            let before = components.entry(name).or_insert(Some(files));
+            *before = before.filter(|_| !is_there);
+        }
+    }
+    for change in plan.changes.iter_mut().filter(|change| change.unsure.is_none()) {
+        let files = known.written_to(change.guid, change.value).filter(|files| !files.contains(&change.file));
+        let component = || component_of.get(&(change.guid, change.value)).and_then(|name| *components.get(name)?);
+        change.unsure = if let Some(files) = files {
+            Some(format!("this value was written to {} before, so this can be the wrong place", files.join(" and ")))
+        } else {
+            let other = component().map(|files| files.join(" and "));
+            other.map(|files| format!("other values of this component were written to {files} before, so this can be the wrong place"))
+        };
+    }
 }
 
 /// What the code has of the design after a plan was written.

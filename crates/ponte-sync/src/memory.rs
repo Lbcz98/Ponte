@@ -5,7 +5,7 @@
 //! tools for agents and the command line share it, and a write that is taken back takes it along.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ponte_code::source::{NewFile, Value};
 use ponte_core::{CornerRadii, DesignNode, Guid, Paint, PonteError, Result};
@@ -61,6 +61,17 @@ impl Values {
             Value::Opacity | Value::Width | Value::Height | Value::Spacing => {}
         }
         one
+    }
+
+    fn has(&self, value: Value) -> bool {
+        match value {
+            Value::Text => self.text.is_some(),
+            // A layer has only one of the two.
+            Value::TextColor | Value::Fill => self.fills.is_some(),
+            Value::CornerRadius => self.corner_radii.is_some(),
+            Value::Padding => self.padding.is_some(),
+            Value::Opacity | Value::Width | Value::Height | Value::Spacing => false,
+        }
     }
 
     fn set(&self, node: &mut DesignNode) {
@@ -122,7 +133,12 @@ pub(crate) fn note(design: &DesignId, files: &[NewFile], written: &[Written]) ->
 
 /// What the code has of one design, as far as it was written there.
 #[derive(Debug, Default)]
-pub(crate) struct Known(HashMap<Guid, Vec<(bool, Values)>>);
+pub(crate) struct Known {
+    layers: HashMap<Guid, Vec<(bool, Values)>>,
+    /// What was ever written, also if it is gone, the oldest first.
+    written: Vec<Written>,
+    root: PathBuf,
+}
 
 impl Known {
     /// From the notes of all writes in the folder `root`, the oldest first.
@@ -133,28 +149,35 @@ impl Known {
         };
         let notes: Vec<(Note, bool)> = notes.iter().map(read).collect::<Result<_>>()?;
         let gone = gone(&notes, root);
-        let mut known: HashMap<Guid, Vec<(bool, Values)>> = HashMap::new();
+        let mut known = Self { root: root.into(), ..Self::default() };
         for (index, (note, _)) in notes.iter().enumerate().filter(|(_, (note, _))| note.design.is_same(design)) {
             let is_gone = |path: &String| gone.contains(&(path.as_str(), index));
             let is_all_gone = note.files.iter().all(|f| is_gone(&f.path));
             for one in &note.written {
                 if !is_all_gone && !one.files.iter().any(is_gone) {
-                    known.entry(one.guid).or_default().push((one.is_asked, one.values.clone()));
+                    known.layers.entry(one.guid).or_default().push((one.is_asked, one.values.clone()));
                 }
             }
+            known.written.extend(note.written.iter().filter(|one| !one.files.is_empty()).cloned());
         }
-        Ok(Self(known))
+        Ok(known)
+    }
+
+    /// The files that a value was last written to. `None` if all of them were removed or renamed.
+    pub fn written_to(&self, guid: Guid, value: Value) -> Option<&[String]> {
+        let last = self.written.iter().rev().find(|one| one.guid == guid && one.values.has(value))?;
+        last.files.iter().any(|file| self.root.join(file).exists()).then_some(&last.files)
     }
 
     pub fn layers(&self) -> impl Iterator<Item = &Guid> {
-        self.0.keys()
+        self.layers.keys()
     }
 
     /// A layer as the code has it. `before` is how it was before all edits. Without the values that
     /// only changed along with another layer, if they are not wanted.
     pub fn as_written(&self, before: &DesignNode, now: &DesignNode, with_others: bool) -> DesignNode {
         let mut node = before.clone();
-        for (is_asked, values) in self.0.get(&now.guid).into_iter().flatten() {
+        for (is_asked, values) in self.layers.get(&now.guid).into_iter().flatten() {
             if *is_asked || with_others {
                 values.set(&mut node);
             } else {

@@ -616,3 +616,66 @@ fn a_write_also_counts_for_other_layers_with_the_same_code() {
     let proposal = call(&state, PROPOSE, json!({ "node_ids": ["1:6"] })).unwrap();
     assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
 }
+
+/// Someone brought the file back and worked on it, so Ponte cannot know that its write is gone.
+#[test]
+fn a_change_in_another_file_than_the_last_write_is_marked() {
+    let project = look_alikes("elsewhere");
+    let old = project.code()[1].clone();
+    let other = project.0.join("repo/src/Other.jsx");
+    fs::write(&other, old.replace("Welcome =", "Other =").replace("p-4", "p-6").replace("-lg", "-xl")).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(changed(&proposal), (vec!["src/Welcome.jsx"], vec![]), "{proposal}");
+    fs::write(project.0.join("repo/src/Welcome.jsx"), format!("// Newer\n{old}")).unwrap();
+    edit(&state, look(16, 16));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal).0, ["src/Other.jsx"], "the case is not there any more: {proposal}");
+    let whys = |proposal: &Value| -> Vec<String> {
+        let all = proposal["changes"].as_array().unwrap().iter();
+        all.map(|change| change["unsure"].as_str().unwrap_or_default().split(" before").next().unwrap().into()).collect()
+    };
+    assert_eq!(whys(&proposal), ["this value was written to src/Welcome.jsx"; 2], "{proposal}");
+
+    // A text that was never written is in the same component.
+    edit(&state, texts("Welcome to the demo", "New words"));
+    let proposal = write_edits(&state);
+    assert_eq!(whys(&proposal)[2], "other values of this component were written to src/Welcome.jsx", "{proposal}");
+    // It was written there now, so that is where the component is.
+    edit(&state, texts("Hello", "New words"));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Other.jsx"], vec![]), "{proposal}");
+}
+
+#[test]
+fn a_component_can_move_to_another_file() {
+    let project = look_alikes("moved");
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    write_edits(&state);
+    let page = project.0.join("repo/src/Welcome.jsx");
+    fs::rename(&page, page.with_file_name("Hello.jsx")).unwrap();
+    edit(&state, look(16, 32));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert_eq!(changed(&proposal), (vec!["src/Hello.jsx"], vec![]), "{proposal}");
+}
+
+#[test]
+fn values_that_the_code_had_already_are_kept_with_a_write() {
+    let project = look_alikes("had");
+    let page = project.0.join("repo/src/Welcome.jsx");
+    let by_hand = project.code()[1].replace("rounded-lg", "rounded-xl");
+    fs::write(&page, &by_hand).unwrap();
+    let state = project.serve(true, true);
+    edit(&state, look(12, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(proposal["same_already"], 1, "{proposal}");
+    assert!(proposal.get("written_earlier").is_none(), "{proposal}");
+    // Now only the padding is edited, but the code still has the radius.
+    edit(&state, look(8, 32));
+    let proposal = write_edits(&state);
+    assert_eq!(project.code()[1], by_hand.replace("rounded-xl p-4", "rounded-lg p-8"), "{proposal}");
+    let told = proposal["written_earlier"].as_str().unwrap();
+    assert!(told.starts_with("1 value was not edited in this design"), "{told}");
+}

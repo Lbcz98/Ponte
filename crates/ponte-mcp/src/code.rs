@@ -125,7 +125,8 @@ impl CodeAccess {
 
     fn propose(&mut self, doc: &Document, args: &Value) -> Result<Value> {
         let scope = scope(args)?;
-        let not_sent = if scope.is_none() { Edited::of(doc.edited_layers()).not_sent } else { 0 };
+        let edited = scope.is_none().then(|| Edited::of(doc.edited_layers()));
+        let not_sent = edited.as_ref().map_or(0, |edited| edited.not_sent);
         let (Planned { plan, .. }, scope) = self.plan(doc, scope)?;
         let first = match &scope {
             Scope::Layers { nodes, .. } => nodes.first(),
@@ -142,6 +143,11 @@ impl CodeAccess {
         if not_sent > 0 {
             answer["not_sent"] =
                 json!(format!("{not_sent} edited layers changed in size, place, visibility or how shapes are combined, which is not sent to code"));
+        }
+        if let (Some(edited), Scope::Values(all)) = (edited, &scope)
+            && let Some(told) = ponte_sync::written_earlier(all.len(), edited.values.len())
+        {
+            answer["written_earlier"] = json!(told);
         }
         if plan.files.is_empty() {
             return Ok(answer);
