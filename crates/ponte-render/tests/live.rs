@@ -10,7 +10,7 @@ use ponte_core::{Color, Guid, Paint, Rect};
 use ponte_fig::FigDocument;
 use ponte_render::{
     looks_different, render_live_viewport_rgba, render_node_picture, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
-    Sheet, SheetCell,
+    Sheet, SheetCell, SheetPlan,
 };
 use skia_safe::{
     gradient, surfaces, Canvas, Color as SkColor, Color4f, EncodedImageFormat, Paint as SkPaint, PaintStyle,
@@ -262,6 +262,66 @@ fn a_ring_larger_than_its_component_is_whole_in_the_sheet() {
     let middle = pixels.as_chunks::<4>().0.chunks(w).nth((box_of(&sheet, is_blue)[1] * 2.0) as usize + 100).unwrap();
     let starts = middle.windows(2).filter(|p| !is_blue(&p[0]) && is_blue(&p[1])).count();
     assert_eq!(starts, 2);
+}
+
+#[test]
+fn many_variants_stay_as_sharp_as_a_few() {
+    let picture = green();
+    let cells = |count: usize| -> Vec<SheetCell> {
+        let cell = |i: usize| SheetCell {
+            title: format!("State={i}"),
+            notes: vec!["Not in the code".into(); if i == 90 { 5 } else { 0 }],
+            difference: None,
+            design: Some(&picture),
+            live: Some(&picture),
+            missing: String::new(),
+        };
+        (0..count).map(cell).collect()
+    };
+    let many = cells(200);
+    let plan = SheetPlan::new(&many, 700.0);
+    let (pages, rows) = (plan.pages(2.0), plan.rows().count());
+    assert!(pages.len() > 1 && pages[0].start == 0 && pages[pages.len() - 1].end == rows);
+    assert!(pages.windows(2).all(|p| p[0].end == p[1].start), "each row is on one page: {pages:?}");
+    assert_eq!(plan.rows().map(<[_]>::len).sum::<usize>(), 200);
+    for (i, page) in pages.iter().enumerate() {
+        let sheet = plan.draw(page.clone(), 2.0).unwrap();
+        let ([w, h], _) = sheet.rgba().unwrap();
+        assert_eq!([w as f32, h as f32], sheet.size.map(|side| (side * 2.0).ceil()), "page {i}");
+        assert!(h <= 8192);
+        let is_full = |next: usize| plan.size(page.start..next)[1] * 2.0 > 8192.0;
+        assert!(page.end == rows || is_full(page.end + 1), "page {i} has room for more");
+    }
+
+    // The pictures of single rows give the same sheet.
+    let ([w, h], page) = plan.draw(pages[1].clone(), 2.0).unwrap().rgba().unwrap();
+    let mut pasted = vec![0; w * h * 4];
+    for row in pages[1].clone() {
+        let ([_, rows_h], pixels) = plan.draw(row..row + 1, 2.0).unwrap().rgba().unwrap();
+        let start = ((plan.top(row) - plan.top(pages[1].start)) * 2.0) as usize * w * 4;
+        pasted[start..start + w * rows_h * 4].copy_from_slice(&pixels);
+    }
+    assert!(pasted == page);
+    assert_eq!(plan.top(0), 0.0);
+    let png = surfaces::raster_n32_premul((8, 8)).unwrap().image_snapshot();
+    let png = png.encode(None, EncodedImageFormat::PNG, None).unwrap();
+    let odd = LivePicture::of_layer(&png, (150.3, 90.7), 0.0).unwrap();
+    let odd = [(); 9].map(|_| SheetCell { design: Some(&odd), ..cells(1).remove(0) });
+    let plan = SheetPlan::new(&odd, 700.0);
+    let sides = [plan.top(1), plan.size(0..1)[0], plan.size(0..1)[1]];
+    assert_eq!(sides.map(f32::fract), [0.0; 3], "rows start on whole pixels: {sides:?}");
+
+    // What fits is one picture, as it was before.
+    let few = cells(20);
+    let plan = SheetPlan::new(&few, 700.0);
+    let pages = plan.pages(2.0);
+    assert_eq!((pages.len(), &pages[0]), (1, &(0..plan.rows().count())));
+    let page = plan.draw(pages[0].clone(), 2.0).unwrap();
+    assert!(page.rgba().unwrap() == Sheet::draw(&few, 700.0, 2.0).unwrap().rgba().unwrap());
+    let empty = SheetPlan::new(&[], 700.0).pages(2.0);
+    assert_eq!((empty.len(), &empty[0]), (1, &(0..0)));
+    // Even alone, a row can be too large.
+    assert_eq!(SheetPlan::new(&few[..2], 1.0).pages(200.0), [0..1, 1..2]);
 }
 
 /// A white disc of 104 in a component of 128, with a ring around it that leaves the component.

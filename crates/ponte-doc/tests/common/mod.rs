@@ -10,10 +10,15 @@ pub use layout::*;
 use ponte_core::{GeometryRef, GlyphRun, Guid};
 use ponte_doc::Document;
 use ponte_fig::{FigDocument, FigMeta, LoadTimings, MediaStats, VariableTable};
+use ponte_layout::TextMeasurer;
 
 impl Doc {
     /// Page 0 plus every layer added so far. Layers without a parent go on the page.
-    pub fn open(mut self) -> Document {
+    pub fn open(self) -> Document {
+        self.open_with(Box::new(Mono))
+    }
+
+    pub fn open_with(mut self, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Document {
         let mut tops: Vec<Guid> = self
             .nodes
             .values()
@@ -57,7 +62,7 @@ impl Doc {
         for top in &tops {
             fig.refresh_abs_bounds(top);
         }
-        Document::new(fig, Box::new(Mono))
+        Document::new(fig, measurer)
     }
 }
 

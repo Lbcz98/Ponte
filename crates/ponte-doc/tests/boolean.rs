@@ -7,6 +7,7 @@ mod fig;
 use common::*;
 use fig::design::{write_fig, Node};
 use ponte_core::BooleanOperation::{self, Exclude, Subtract, Union};
+use ponte_core::{GeometryRef, LayoutConstraint, SymbolOverride};
 use ponte_doc::{Document, Edit};
 
 /// Shape 1 of rectangle 2 and group 3 with ellipse 4, each with an outline from the file, in
@@ -152,4 +153,65 @@ fn the_operation_is_saved_and_opened() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(text.contains(r#""boolean_operation": "subtract""#), "{text}");
     assert_eq!(again.get_node(&id(1)).unwrap().boolean_operation, Some(Subtract));
+}
+
+/// Component 20 with the shape and copies of it: 30 has nothing of its own, 31 has its own outline
+/// of the shape, and 32 is twice as large, with an outline to match.
+fn component() -> Doc {
+    let mut d = shape();
+    d.at(1).parent = None;
+    d.add(20, None, "SYMBOL", [0.0, 100.0, 40.0, 40.0]).children = vec![id(1)];
+    d.at(1).parent = Some(id(20));
+    d.at(1).layout_child.horizontal = LayoutConstraint::Scale;
+    d.at(1).layout_child.vertical = LayoutConstraint::Scale;
+    for (n, size) in [(30, 40.0), (31, 40.0), (32, 80.0)] {
+        let copy = d.add(n, None, "INSTANCE", [0.0, 100.0 * n as f32, size, size]);
+        copy.symbol_id = Some(id(20));
+        if n > 30 {
+            copy.derived_symbol_data = vec![SymbolOverride {
+                guid_path: vec![id(1)],
+                width: Some(size),
+                height: Some(size),
+                fill_geometry: Some(vec![outline(0)]),
+                ..SymbolOverride::default()
+            }];
+        }
+    }
+    d
+}
+
+/// The outline from the file that copy `n` shows for the shape.
+fn outline_in(doc: &Document, n: u32) -> Vec<GeometryRef> {
+    let copy = doc.get_node(&id(n)).unwrap();
+    let own = copy.derived_symbol_data.iter().chain(&copy.symbol_overrides);
+    let own = own.filter(|o| o.guid_path == [id(1)]).filter_map(|o| o.fill_geometry.clone()).next_back();
+    own.unwrap_or_else(|| doc.get_node(&id(1)).unwrap().fill_geometry.clone())
+}
+
+#[test]
+fn copies_of_a_component_show_its_edited_shape() {
+    let edits = [operation(Subtract), shift(2, 5.0), Edit::Visible { guid: id(4), visible: false }];
+    // A shape without an outline in the component can still have one in its copies.
+    for (edit, has_outline) in edits.iter().flat_map(|e| [(e, true), (e, false)]) {
+        let mut d = component();
+        if !has_outline {
+            d.at(1).fill_geometry.clear();
+        }
+        let mut doc = d.open();
+        let before = state(&doc);
+        doc.edit(edit).unwrap();
+        for n in [30, 31, 32] {
+            assert_eq!(outline_in(&doc, n), [], "copy {n}, {edit:?}, {has_outline}");
+        }
+        doc.undo();
+        assert_same(&state(&doc), &before);
+    }
+}
+
+#[test]
+fn copies_keep_the_outline_of_a_shape_that_only_moves() {
+    let mut doc = component().open();
+    let before = [30, 31, 32].map(|n| outline_in(&doc, n));
+    doc.edit(&shift(1, 5.0)).unwrap();
+    assert_eq!([30, 31, 32].map(|n| outline_in(&doc, n)), before);
 }

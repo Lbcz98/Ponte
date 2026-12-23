@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,7 +16,7 @@ use ponte_fig::{FigDocument, LibraryIndex};
 use ponte_live::{
     variant_title, CopyState, LiveCopy, LivePage, LiveVariants, Picture, PictureOptions, Prop, StoryDetails,
 };
-use ponte_render::{looks_different, DecodedPicture, LivePicture, LivePictures, Sheet, SheetCell};
+use ponte_render::{looks_different, DecodedPicture, LivePicture, LivePictures, SheetCell, SheetPlan};
 use serde_json::{Map, Value};
 
 use crate::app::draw_pill;
@@ -102,8 +103,8 @@ struct VariantsWindow {
     live: HashMap<Guid, Rc<LivePicture>>,
     /// How much each design differs from the live picture next to it.
     compared: HashMap<Guid, (Same, Same, f32)>,
-    /// The sheet with its size in points, or why there is none.
-    sheet: Option<std::result::Result<(egui::TextureHandle, [f32; 2]), String>>,
+    /// The rows of the sheet from the top.
+    sheet: Option<Vec<SheetRow>>,
     /// What the sheet shows, and its width and scale.
     drawn: (Vec<Cell>, f32, f32),
     next_sheet: f64,
@@ -131,6 +132,17 @@ struct Cell {
     design: Option<Same>,
     live: Option<Same>,
     missing: String,
+}
+
+/// A row of the sheet. Only the rows that can be seen have a picture, because one of everything takes
+/// long to draw and is too small to read.
+struct SheetRow {
+    /// Which cells it shows.
+    cells: Range<usize>,
+    /// Its place on the sheet in points.
+    top: f32,
+    size: [f32; 2],
+    picture: Option<std::result::Result<egui::TextureHandle, String>>,
 }
 
 /// Decodes pictures beside the app, so that large ones do not hold up the canvas.
@@ -590,11 +602,7 @@ impl LiveView {
                     let cells = window.cells(page, doc, variants);
                     window.draw(ctx, cells, ui.available_width());
                 }
-                match &window.sheet {
-                    Some(Ok((texture, size))) => _ = ui.image((texture.id(), Vec2::from(*size))),
-                    Some(Err(why)) => _ = ui.colored_label(RED, why),
-                    None => _ = ui.label("Loading…"),
-                }
+                window.show_sheet(ui);
             });
         });
         if !open {
@@ -677,7 +685,7 @@ impl VariantsWindow {
         cells.collect()
     }
 
-    /// Draws the sheet if it shows something else now. Returns whether it did.
+    /// Takes over what the sheet shows if it is something else now. Returns whether it is.
     fn draw(&mut self, ctx: &egui::Context, cells: Vec<Cell>, width: f32) -> bool {
         let dpr = ctx.pixels_per_point();
         let (drawn, drawn_width, drawn_dpr) = &self.drawn;
@@ -691,30 +699,79 @@ impl VariantsWindow {
             return false;
         }
         self.next_sheet = now + SHEET_PAUSE.as_secs_f64();
-        self.sheet = Some(match draw_sheet(&cells, width, dpr) {
-            Ok((image, size)) => Ok((ctx.load_texture("ponte_variants", image, egui::TextureOptions::LINEAR), size)),
-            Err(e) => Err(e.to_string()),
-        });
+        let mut before = self.sheet.take().unwrap_or_default().into_iter();
+        let shown = sheet_cells(&cells);
+        let plan = SheetPlan::new(&shown, width);
+        let (mut rows, mut from) = (Vec::new(), 0);
+        for (i, row) in plan.rows().enumerate() {
+            let (cells_of_row, size) = (from..from + row.len(), plan.size(i..i + 1));
+            let is_same = |old: &SheetRow| {
+                old.size == size && *drawn_dpr == dpr && drawn.get(old.cells.clone()) == cells.get(cells_of_row.clone())
+            };
+            let picture = before.next().filter(is_same).and_then(|old| old.picture);
+            from = cells_of_row.end;
+            rows.push(SheetRow { cells: cells_of_row, top: plan.top(i), size, picture });
+        }
+        self.sheet = Some(rows);
         self.drawn = (cells, width, dpr);
         true
     }
+
+    /// Shows the sheet, and draws the rows that came into view. Returns how many those are.
+    fn show_sheet(&mut self, ui: &mut egui::Ui) -> usize {
+        let Some(rows) = &mut self.sheet else {
+            ui.label("Loading…");
+            return 0;
+        };
+        let (cells, width, dpr) = &self.drawn;
+        let size = rows.last().map_or(Vec2::ZERO, |last| Vec2::new(last.size[0], last.top + last.size[1]));
+        let (sheet, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let place = |row: &SheetRow| {
+            egui::Rect::from_min_size(sheet.min + Vec2::new(0.0, row.top), Vec2::from(row.size))
+        };
+        let mut new = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if !ui.is_rect_visible(place(row)) {
+                row.picture = None;
+            } else if row.picture.is_none() {
+                new.push(i);
+            }
+        }
+        if !new.is_empty() {
+            let shown = sheet_cells(cells);
+            let plan = SheetPlan::new(&shown, *width);
+            for i in &new {
+                let picture = draw_row(&plan, *i, *dpr).map_err(|e| e.to_string());
+                let load = |image| ui.ctx().load_texture("ponte_variants", image, egui::TextureOptions::LINEAR);
+                rows[*i].picture = Some(picture.map(load));
+            }
+        }
+        for row in rows.iter() {
+            match &row.picture {
+                Some(Ok(texture)) => egui::Image::new((texture.id(), Vec2::from(row.size))).paint_at(ui, place(row)),
+                Some(Err(why)) => _ = ui.put(place(row), egui::Label::new(egui::RichText::new(why).color(RED))),
+                None => {}
+            }
+        }
+        new.len()
+    }
 }
 
-fn draw_sheet(cells: &[Cell], width: f32, dpr: f32) -> Result<(ColorImage, [f32; 2])> {
-    let cells: Vec<SheetCell> = cells
-        .iter()
-        .map(|cell| SheetCell {
-            title: cell.title.clone(),
-            notes: cell.notes.clone(),
-            difference: cell.difference,
-            design: cell.design.as_ref().map(|p| &*p.0),
-            live: cell.live.as_ref().map(|p| &*p.0),
-            missing: cell.missing.clone(),
-        })
-        .collect();
-    let sheet = Sheet::draw(&cells, width, dpr)?;
-    let (pixels, rgba) = sheet.rgba()?;
-    Ok((ColorImage::from_rgba_unmultiplied(pixels, &rgba), sheet.size))
+fn sheet_cells(cells: &[Cell]) -> Vec<SheetCell<'_>> {
+    let cells = cells.iter().map(|cell| SheetCell {
+        title: cell.title.clone(),
+        notes: cell.notes.clone(),
+        difference: cell.difference,
+        design: cell.design.as_ref().map(|p| &*p.0),
+        live: cell.live.as_ref().map(|p| &*p.0),
+        missing: cell.missing.clone(),
+    });
+    cells.collect()
+}
+
+fn draw_row(plan: &SheetPlan, row: usize, dpr: f32) -> Result<ColorImage> {
+    let (pixels, rgba) = plan.draw(row..row + 1, dpr)?.rgba()?;
+    Ok(ColorImage::from_rgba_unmultiplied(pixels, &rgba))
 }
 
 /// Fields for the story of a copy and its props. Returns what was chosen.
@@ -1059,7 +1116,7 @@ mod tests {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let output = ctx.run_ui(input, |ui| is_drawn |= window.draw(ui.ctx(), cells(note), width));
             output.drop_without_applying_deltas();
-            assert!(matches!(window.sheet, Some(Ok(_))));
+            assert_eq!(window.sheet.as_ref().map(Vec::len), Some(1));
             is_drawn
         };
         assert!(draw(0.0, "a", 400.0));
@@ -1067,6 +1124,71 @@ mod tests {
         assert!(draw(9.0, "b", 400.0));
         assert!(!draw(9.1, "c", 400.0), "a moment later");
         assert!(draw(9.6, "c", 400.0) && draw(19.0, "c", 500.0));
+    }
+
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        let doc = variants("sheet-rows");
+        let [a, b] = [11, 12].map(|id| Same(Rc::new(drawn(&doc, Guid::new(1, id)).unwrap())));
+        let (images, glyphs) = (&mut ImageCache::new(), &mut GlyphPathCache::default());
+        let wide = render_node_picture(&doc, None, images, glyphs, Guid::new(1, 11), 4.0, 1.0, 8.0);
+        let wide = Same(Rc::new(wide.unwrap()));
+        let cells = |changed: usize, has_wide: bool| -> Vec<Cell> {
+            let live = |i| match i {
+                90 if has_wide => &wide,
+                _ if i == changed => &b,
+                _ => &a,
+            };
+            let cell = |i: usize| Cell {
+                title: format!("Kind={i}"),
+                notes: Vec::new(),
+                difference: None,
+                design: Some(a.clone()),
+                live: Some(live(i).clone()),
+                missing: String::new(),
+            };
+            (0..100).map(cell).collect()
+        };
+        let ctx = egui::Context::default();
+        let mut window = VariantsWindow::new(Guid::new(1, 11));
+        let mut time = 0.0;
+        // Returns how many rows were drawn, and which have a picture.
+        let (has_wide, dpr) = (std::cell::Cell::new(false), std::cell::Cell::new(1.0));
+        let mut frame = |changed: usize, scrolled: f32, width: f32| {
+            time += 1.0;
+            let mut new = 0;
+            let screen = EguiRect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 300.0));
+            let mut input = egui::RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() };
+            let screen = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            screen.native_pixels_per_point = Some(dpr.get());
+            let output = ctx.run_ui(input, |ui| {
+                window.draw(ui.ctx(), cells(changed, has_wide.get()), width);
+                let area = egui::ScrollArea::vertical().vertical_scroll_offset(scrolled);
+                new = area.show(ui, |ui| window.show_sheet(ui)).inner;
+            });
+            output.drop_without_applying_deltas();
+            let rows = window.sheet.as_ref().unwrap();
+            assert!(rows.iter().flat_map(|row| &row.picture).all(|p| p.is_ok()));
+            let with_picture = rows.iter().enumerate().filter(|(_, row)| row.picture.is_some());
+            (new, with_picture.map(|(i, _)| i).collect::<Vec<_>>())
+        };
+        let (new, seen) = frame(99, 0.0, 300.0);
+        assert!(new == seen.len() && (2..=4).contains(&new) && seen[0] == 0, "{seen:?}");
+        assert_eq!(frame(99, 0.0, 300.0), (0, seen.clone()));
+        assert_eq!(frame(50, 0.0, 300.0), (0, seen.clone()), "a change below");
+        assert_eq!(frame(1, 0.0, 300.0), (1, seen.clone()), "a change of one row");
+        let (new, below) = frame(1, 5000.0, 300.0);
+        assert!(new == below.len() && (2..=4).contains(&new) && below[0] > 20, "{below:?}");
+        assert_eq!(frame(1, 0.0, 300.0), (seen.len(), seen));
+        dpr.set(2.0);
+        let (new, seen) = frame(1, 0.0, 300.0);
+        assert_eq!((new, frame(1, 0.0, 300.0).0), (seen.len(), 0), "on a sharper screen");
+        has_wide.set(true);
+        let (new, seen) = frame(1, 0.0, 300.0);
+        assert_eq!(new, seen.len(), "a wide picture below makes all cards wider");
+        has_wide.set(false);
+        let (new, seen) = frame(1, 0.0, 700.0);
+        assert!(new == seen.len() && window.sheet.as_ref().unwrap().len() < 100, "with more columns");
     }
 
     #[test]
@@ -1093,7 +1215,7 @@ mod tests {
         };
         assert!(frame(&window, None) && frame(&window, None));
         assert!(frame(&window, Some(true)), "the first one does not wait");
-        window.sheet = Some(Err(String::new()));
+        window.sheet = Some(Vec::new());
         assert!(!frame(&window, None));
         assert!(frame(&window, Some(false)));
     }

@@ -468,7 +468,7 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        print_json(&out)?;
     }
     Ok(())
 }
@@ -476,6 +476,11 @@ fn run_checkpoint(root: &Path, action: CheckpointCommands, json: bool) -> Result
 /// Prints a file or a diff. It stays exactly as it is, unless a terminal would show it.
 fn show(text: &str) {
     print!("{}", shown(text, std::io::stdout().is_terminal()));
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", ponte_core::printable_json(&serde_json::to_string_pretty(value)?));
+    Ok(())
 }
 
 fn shown(text: &str, on_terminal: bool) -> String {
@@ -535,7 +540,7 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
             *n <= limit
         });
         let out = json!({ "counts": counts, "findings": findings });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        print_json(&out)?;
         return Ok(());
     }
     if counts.is_empty() {
@@ -582,7 +587,7 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
         let mut out = serde_json::to_value(&report)?;
         out["text"] = json!({ "font_installed": installed, "font_missing": stand_in });
         out["mismatches_total"] = json!(total_mismatches);
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        print_json(&out)?;
         return Ok(());
     }
     let percent = if report.containers > 0 {
@@ -624,7 +629,7 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
             m.guid,
             m.size_delta,
             m.child_delta,
-            serde_json::to_string(&layout)?
+            ponte_core::printable_json(&serde_json::to_string(&layout)?)
         );
     }
     Ok(())
@@ -677,7 +682,7 @@ async fn run() -> Result<()> {
                         "media": doc.media_stats,
                         "timings_ms": doc.load_timings,
                     });
-                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    print_json(&out)?;
                 } else {
                     let name = doc.meta.file_name.as_deref().unwrap_or(&doc.path);
                     say!("{name} (fig-kiwi v{})", doc.version);
@@ -783,7 +788,7 @@ async fn run() -> Result<()> {
                         "mode": mode,
                     }),
                 )?;
-                println!("{out}");
+                println!("{}", ponte_core::printable_json(&out));
             }
             FigCommands::Render {
                 file,
@@ -853,7 +858,7 @@ async fn run() -> Result<()> {
                 let doc = FigDocument::open(&file)?;
                 let a: Guid = guid_a.parse()?;
                 let b: Guid = guid_b.parse()?;
-                println!("{}", serde_json::to_string_pretty(&doc.measure(a, b)?)?);
+                print_json(&doc.measure(a, b)?)?;
             }
             FigCommands::ExportSvg { file, guid, out } => {
                 if let Some(path) = &out {
@@ -875,9 +880,8 @@ async fn run() -> Result<()> {
                 }
                 let doc = FigDocument::open(&file)?;
                 let ev = export_chroma_evidence(&doc, &id);
-                let text = serde_json::to_string_pretty(&ev)?;
                 if let Some(path) = out {
-                    fs::write(&path, &text)?;
+                    fs::write(&path, serde_json::to_string_pretty(&ev)?)?;
                     println!(
                         "Exported {} observations ({} text styles, {} fonts) to {}",
                         ev.stats.observations,
@@ -886,7 +890,7 @@ async fn run() -> Result<()> {
                         path.display()
                     );
                 } else {
-                    println!("{text}");
+                    print_json(&ev)?;
                 }
             }
             FigCommands::LayoutCheck {
@@ -942,7 +946,7 @@ async fn run() -> Result<()> {
                 let a = FigDocument::open(&old_file)?;
                 let b = FigDocument::open(&new_file)?;
                 let diff = diff_documents(&a, &b, 60);
-                println!("{}", serde_json::to_string_pretty(&diff)?);
+                print_json(&diff)?;
             }
         },
         Commands::Ds { action } => match action {
@@ -950,15 +954,12 @@ async fn run() -> Result<()> {
                 let ws = load_ds(&ds)?;
                 let stats = ws.stats();
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "sources": ws.sources,
-                            "platform": ws.platform,
-                            "stats": stats,
-                            "storybook_files_scanned": ws.storybook_files_scanned,
-                        }))?
-                    );
+                    print_json(&json!({
+                        "sources": ws.sources,
+                        "platform": ws.platform,
+                        "stats": stats,
+                        "storybook_files_scanned": ws.storybook_files_scanned,
+                    }))?;
                 } else {
                     println!("Design System Workspace");
                     say!("  Sources:     {}", ws.sources.join(", "));
@@ -1014,7 +1015,7 @@ async fn run() -> Result<()> {
                         return Err(PonteError::InvalidColor(v));
                     }
                 }
-                println!("{}", serde_json::to_string_pretty(&rows)?);
+                print_json(&rows)?;
             }
         },
         Commands::Checkpoint { root, json, action } => run_checkpoint(&root, action, json)?,

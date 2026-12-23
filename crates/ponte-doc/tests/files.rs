@@ -401,3 +401,45 @@ fn a_conflict_and_a_new_export_can_be_told_apart() {
     doc.save(&path).unwrap();
     assert!(!doc.has_unsaved_changes());
 }
+
+#[test]
+fn edits_reach_copies_of_another_size_and_are_saved_with_them() {
+    let dir = Folder::new("resized-copies");
+    let design = vec![
+        Node::new(1, None, "CANVAS"),
+        // Copies 10 and 11 are wider and scaled. The file does not say where their layer is.
+        Node::new(2, Some(1), "SYMBOL").pair("size", 100.0, 100.0),
+        Node::new(3, Some(2), "FRAME").pair("size", 40.0, 40.0).name("horizontalConstraint", "STRETCH"),
+        Node::new(10, Some(1), "INSTANCE").pair("size", 200.0, 100.0).copy_of(2, &[]),
+        Node::new(11, Some(1), "INSTANCE").pair("size", 50.0, 50.0).scaled_copy_of(2, 0.5),
+        // Copy 12 hugs a box and a text of its own.
+        Node::new(5, Some(1), "SYMBOL")
+            .pair("size", 90.0, 20.0)
+            .name("stackMode", "HORIZONTAL")
+            .name("stackPrimarySizing", "RESIZE_TO_FIT"),
+        Node::new(6, Some(5), "FRAME").pair("size", 40.0, 20.0),
+        Node::new(7, Some(5), "TEXT").pair("size", 50.0, 20.0).text("Hello").name("textAutoResize", "WIDTH_AND_HEIGHT"),
+        Node::new(12, Some(1), "INSTANCE").pair("size", 60.0, 20.0).copy_of(5, &[(7, "Hi")]),
+    ];
+    write_fig(&dir.path("design.fig"), design);
+    let mut doc = open(&dir.path("design.fig")).unwrap().document;
+    let before = state(&doc);
+    let resize = |n, width, height| Edit::Resize { guid: id(n), width, height };
+    doc.edit(&resize(3, 60.0, 30.0)).unwrap();
+    doc.edit(&resize(6, 55.0, 20.0)).unwrap();
+    let inside = |doc: &Document, n| {
+        let o = &doc.get_node(&id(n)).unwrap().derived_symbol_data[0];
+        (o.width, o.height)
+    };
+    // The height is the component's own in the wider copy.
+    assert_eq!(inside(&doc, 10), (Some(160.0), None));
+    assert_eq!(inside(&doc, 11), (Some(30.0), Some(15.0)));
+    assert_eq!(rect(&doc, 12)[2], 75.0);
+
+    let path = dir.path("edits/mine.ponte");
+    doc.save(&path).unwrap();
+    assert_same(&state(&open(&path).unwrap().document), &state(&doc));
+    doc.undo();
+    doc.undo();
+    assert_same(&state(&doc), &before);
+}
