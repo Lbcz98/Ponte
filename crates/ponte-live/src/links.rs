@@ -201,16 +201,21 @@ impl Catalog {
 
         // Props whose values are a list of another component, such as the names of its icons.
         let mut borrowed: Vec<(String, String, Vec<Value>)> = Vec::new();
-        for (id, details) in self.details.iter().filter(|(id, _)| ids.contains(id)).collect::<Vec<_>>() {
-            for (name, prop) in &details.props {
+        for own in found.iter().filter_map(|name| stories.get(name)) {
+            let known: Vec<&StoryDetails> = own.iter().filter_map(|s| self.details.get(&s.id)).collect();
+            for (details, (name, prop)) in known.iter().flat_map(|d| d.props.iter().map(move |p| (d, p))) {
                 let Some((component, theirs)) = prop.same_as(name) else {
                     continue;
                 };
+                // Another story of the component may show what the type does not say.
+                if known.iter().any(|d| d.props.get(name).is_some_and(|p| p.is_object)) {
+                    continue;
+                }
                 let owner = || stories.get(component).into_iter().flatten().map(|s| &s.id);
                 match owner().find_map(|id| self.details.get(id)?.props.get(theirs)) {
                     // A story with another value shows that the lists differ.
                     Some(found) if details.args.get(name).is_none_or(|own| found.options.contains(own)) => {
-                        borrowed.push((id.clone(), name.clone(), found.options.clone()));
+                        borrowed.push((details.id.clone(), name.clone(), found.options.clone()));
                     }
                     Some(_) => {}
                     None => ids.extend(owner()),

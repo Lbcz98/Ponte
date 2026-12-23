@@ -229,6 +229,38 @@ fn own_storybook(name: &str) -> PathBuf {
     folder
 }
 
+/// The types are written as Storybook 10 passes them on.
+#[test]
+fn the_types_of_props_are_read() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-types");
+    let types = r#"const types = {
+  alias: { type: { name: "union", raw: "Slot | null", value: [{ name: "other", value: "ReactNode" }, { name: "other", value: "null" }] } },
+  mixed: { type: { name: "union", value: [{ name: "string" }, { name: "other", value: "node" }] }, table: { type: { summary: "union" } } },
+  member: { type: { name: "string" }, table: { type: { summary: "union" } } },
+  element: { type: { name: "other", value: "Slot" } },
+  empty: { type: { name: "other", value: "Slot" } },
+};
+const component = { __docgenInfo: { props: { member: { tsType: { name: "union", raw: 'IconProps["name"]' } } } } };
+const stories = {
+  "components-button--dot": { initialArgs: { element: { type: "b" }, empty: null, member: "back" }, argTypes: types, component },"#;
+    replace(&folder.join("preview.js"), "const stories = {", types);
+    replace(&folder.join("preview.js"), "  \"components-button--dot\": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },\n", "");
+    let mut browser = Browser::launch(&launch).unwrap();
+    let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+    let (details, broken) = storybook.details(&mut browser, &["components-button--dot".into()]);
+    assert!(broken.is_empty(), "{broken:?}");
+    let props = &details[0].props;
+    let source = |name: &str| props[name].source.as_deref().unwrap();
+    assert_eq!(source("alias"), "ReactNode | null");
+    assert_eq!(source("mixed"), "string | node");
+    assert_eq!(source("member"), "IconProps[\"name\"]");
+    let objects: Vec<_> = props.iter().filter(|(_, p)| p.is_object).map(|(name, _)| name.as_str()).collect();
+    assert_eq!(objects, ["element"]);
+    drop(browser);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The page of the design as the app would show it.
 struct Shown {
     doc: FigDocument,
