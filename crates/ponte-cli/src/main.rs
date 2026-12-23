@@ -10,6 +10,7 @@ macro_rules! warn {
 
 mod code;
 mod live;
+mod plugin;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -64,6 +65,11 @@ enum Commands {
     Code {
         #[command(subcommand)]
         action: code::CodeCommands,
+    },
+    /// Run plugins, which propose edits to a design
+    Plugin {
+        #[command(subcommand)]
+        action: plugin::PluginCommands,
     },
     /// Save files before a change, and bring them back
     Checkpoint {
@@ -660,6 +666,7 @@ async fn run() -> Result<()> {
     match cli.command {
         Commands::Live { action } => live::run(action)?,
         Commands::Code { action } => code::run(action)?,
+        Commands::Plugin { action } => plugin::run(action)?,
         Commands::Fig { action } => match action {
             FigCommands::Summary { file, libs, json } => {
                 let doc = FigDocument::open(&file)?;

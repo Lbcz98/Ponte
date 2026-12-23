@@ -54,6 +54,9 @@ jobs:
         run: echo PONTE_TEST_GPU=1 >> "$GITHUB_ENV"
       - name: Install the Rust toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
+      # For the example of a plugin, which fails rather than being skipped.
+      - if: matrix.task == 'test'
+        run: rustup target add wasm32-unknown-unknown && echo PONTE_TEST_PLUGIN=1 >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.task }}
