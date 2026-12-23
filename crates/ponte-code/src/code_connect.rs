@@ -9,7 +9,7 @@ use crate::guard::is_inside;
 use crate::workspace::DesignSystemWorkspace;
 
 /// Explicit mapping rule from a Figma component/set name to a codebase component.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeConnectRule {
     pub figma_component: String,
@@ -21,7 +21,7 @@ pub struct CodeConnectRule {
 }
 
 /// Configurable Open Code Connect file (`.ponte/code-connect.json` or `--code-connect <path>`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeConnectConfig {
     #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +140,11 @@ impl CodeConnectConfig {
     pub fn is_empty(&self) -> bool {
         self.aliases.is_empty() && self.rules.is_empty()
     }
+}
+
+/// A full title such as `Atoms / Button`, with each part as [`normalize_component_key`] writes it.
+pub fn normalize_title(title: &str) -> String {
+    title.split('/').map(normalize_component_key).collect::<Vec<_>>().join("/")
 }
 
 /// Normalize a component name by stripping diacritics (common Latin accents) and non-alphanumerics.

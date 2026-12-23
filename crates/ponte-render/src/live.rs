@@ -46,10 +46,14 @@ impl LivePicture {
     /// is the margin's width at that size.
     pub fn of_layer(png: &[u8], size: (f32, f32), margin: f32) -> Option<Self> {
         let image = images::deferred_from_encoded_data(Data::new_copy(png), None)?;
-        let image = image.make_raster_image(None, None)?;
+        Some(Self::of_image(image.make_raster_image(None, None)?, size, margin))
+    }
+
+    /// The same for the pixels themselves.
+    pub(crate) fn of_image(image: Image, size: (f32, f32), margin: f32) -> Self {
         let image = image.with_default_mipmaps().unwrap_or(image);
         let place = SkRect::from_wh(size.0, size.1).with_outset((margin, margin));
-        Some(Self { image, place, size, painted: OnceCell::new() })
+        Self { image, place, size, painted: OnceCell::new() }
     }
 }
 

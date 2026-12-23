@@ -210,6 +210,29 @@ fn edits_start_in_a_file_that_does_not_exist_yet() {
 }
 
 #[test]
+fn reloading_tells_when_a_component_changed() {
+    let dir = Folder::new("reload-component");
+    let (fig, path) = (dir.path("component.fig"), dir.path("edits/component.ponte"));
+    write_fig(&fig, vec![
+        Node::new(1, None, "CANVAS"),
+        Node::new(2, Some(1), "SYMBOL").pair("size", 40.0, 40.0),
+    ]);
+    let open = || Document::open_with_edits(&fig, &path, false, Box::new(Mono)).unwrap().document;
+    let (mut ours, mut theirs) = (open(), open());
+    theirs.edit(&Edit::Opacity { guid: id(2), opacity: 0.5 }).unwrap();
+    theirs.save(&path).unwrap();
+    ours.reload().unwrap();
+    let edited = ours.component_changes();
+    assert_ne!(edited, 0);
+
+    // Taken back.
+    theirs.undo();
+    theirs.save(&path).unwrap();
+    ours.reload().unwrap();
+    assert_ne!(ours.component_changes(), edited);
+}
+
+#[test]
 fn reloading_follows_the_file() {
     let dir = Folder::new("reload");
     let (fig, path) = (dir.path("design.fig"), dir.path("edits/a.ponte"));
@@ -228,6 +251,8 @@ fn reloading_follows_the_file() {
     assert_eq!(ours.reload().unwrap(), []);
     assert_same(&state(&ours), &state(&theirs));
     assert!(!ours.changed_on_disk().unwrap() && !ours.has_unsaved_changes() && !ours.can_undo());
+
+    assert_eq!(ours.component_changes(), 0, "no component was edited");
 
     // A broken file changes nothing.
     let good = fs::read(&path).unwrap();

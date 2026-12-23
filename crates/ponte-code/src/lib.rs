@@ -14,7 +14,7 @@ pub use adapters::chroma::load_chroma;
 pub use adapters::generic::load_generic_repo;
 pub use adapters::storybook::load_storybook;
 pub use code_connect::{
-    load_code_connect, normalize_component_key, read_code_connect, try_load_default_code_connect,
+    load_code_connect, normalize_component_key, normalize_title, read_code_connect, try_load_default_code_connect,
     CodeConnectConfig, CodeConnectRule,
 };
 pub use box_model::NodeLookup;

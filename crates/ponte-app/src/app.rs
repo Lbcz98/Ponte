@@ -18,7 +18,7 @@ use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
-    render_node_with_margin, Camera2D,
+    render_node_picture, Camera2D,
     GlyphPathCache, ImageCache,
 };
 
@@ -1773,13 +1773,11 @@ impl eframe::App for PonteApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(20, 20, 22)))
             .show(ui, |ui| self.canvas_area(ui, &ctx));
-        self.live.variants_window(&ctx, &self.doc, self.history_gen, |guid, scale, margin| {
-            let clear = Color::new(0.0, 0.0, 0.0, 0.0);
+        let changes = self.doc.component_changes();
+        self.live.variants_window(&ctx, &self.doc, changes, |guid, scale, dpr, margin| {
             let (images, glyphs) = (&mut self.image_cache, &mut self.glyph_cache);
             let archive = Some(&mut self.archive);
-            let picture =
-                render_node_with_margin(&self.doc, archive, images, glyphs, guid, scale, margin, clear);
-            picture.ok().map(|(png, _)| png)
+            render_node_picture(&self.doc, archive, images, glyphs, guid, scale, dpr, margin).ok()
         });
 
         if self.dirty {
