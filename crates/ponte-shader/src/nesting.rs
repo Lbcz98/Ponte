@@ -29,7 +29,7 @@ impl Level {
 }
 
 /// Where the comment at `at` ends, if there is one.
-fn after_comment(code: &[char], at: usize) -> Option<usize> {
+pub(crate) fn after_comment(code: &[char], at: usize) -> Option<usize> {
     let is_newline = |c: &char| matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
     let mut open = 0;
     let mut i = at;

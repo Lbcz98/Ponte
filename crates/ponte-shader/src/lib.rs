@@ -4,6 +4,7 @@
 //! buffers or extensions, and [`limit`] puts a budget on their loops before a driver sees them.
 
 mod gpu;
+mod growth;
 mod limit;
 mod nesting;
 

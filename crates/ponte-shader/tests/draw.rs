@@ -196,6 +196,75 @@ fn hostile_code_is_refused_quickly() {
     }
 }
 
+#[test]
+fn code_that_grows_when_it_is_read_is_refused_before_that() {
+    let fill = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(1.0); }\n";
+    let doubled = |first: &str, next: fn(usize) -> String| -> Vec<String> {
+        std::iter::once(first.to_string()).chain((1..40).map(next)).collect()
+    };
+    let constants = doubled("const c0 = array(1.0, 1.0);", |i| format!("const c{i} = array(c{0}, c{0});", i - 1));
+    let structs = doubled("struct S0 { a: f32 }", |i| format!("struct S{i} {{ a: S{0}, b: S{0} }}", i - 1));
+    let shadows = "{ const a = array(a, a); ".repeat(40);
+    let shaders = [
+        format!("{fill}{}fn f() {{ let x = c39; }}", constants.concat()),
+        format!("{fill}{}fn f() {{ let x = c39; }}", constants.iter().rev().cloned().collect::<String>()),
+        format!("{fill}fn f() {{ {} let x = c39; }}", constants.concat()),
+        format!("{fill}{}const x = -S39();", structs.concat()),
+        format!("{fill}const a = array(1.0, 1.0); fn f() {{ {shadows} let x = a; {} }}", "}".repeat(40)),
+        // Used often, instead of growing.
+        format!("{fill}{}fn f() {{ {} }}", constants[..10].concat(), "_ = c9;".repeat(4000)),
+        // Empty values are written out as well.
+        format!("{fill}const x = array<f32, 300000000>() == array<f32, 300000000>();"),
+        format!("{fill}const x = -array<f32, 0xfffffff>();"),
+        format!("{fill}const x = -array<f32, 1024 * 1024 * 256>();"),
+        format!("{fill}const N = 300000000; const x = -array<f32, N>();"),
+        format!("{fill}const N = M; const M = 300000000; const x = -array<f32, N,>();"),
+        format!("{fill}fn f() {{ const N = 4; }} fn g() {{ const N = 300000000; const x = -array<f32, N>(); }}"),
+        format!("{fill}alias A = array/**/<f32, 300000000>; const x = -A();"),
+        format!("{fill}struct B {{ a: array<f32, 300000000> }} const x = -B();"),
+    ];
+    for source in shaders {
+        let start = Instant::now();
+        let why = error(&source);
+        assert!(["too large", "length of an array", "same name"].iter().any(|part| why.contains(part)), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    // What ordinary shaders do with constants.
+    let colors = "vec3f(0.1, 0.2, 0.3),".repeat(64);
+    check(&format!(
+        "const COUNT: u32 = 64u; const colors = array<vec3f, COUNT>({colors});
+         struct Ray {{ size: vec2f, at: array<f32, 4> }}
+         alias Weights = array<array<f32, 8>, 16,>;
+         const size = Ray(vec2f(1.0), array(1.0, 2.0, 3.0, 4.0));
+         fn far() -> f32 {{ const step = 0.5; return step * size.size.x; }}
+         fn fill(at: vec2f, whole: vec2f) -> vec4f {{
+            const step = 2.0; var weights: Weights; weights[1][2] = step;
+            var sum = colors[u32(at.x) % COUNT] * far();
+            {}
+            return vec4f(sum, weights[1][2]);
+         }}",
+        "sum += colors[u32(sum.x) % COUNT];".repeat(50)
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_shader_cannot_change_the_code_around_it() {
+    let returns = "{ return vec4f(1.0); }";
+    for own in [
+        "fn clamp(e: vec4f, a: vec4f, b: vec4f) -> vec4f { return e; }",
+        "fn min(a: f32, b: f32) -> f32 { return a; }",
+        "alias vec4 = vec4f;",
+        "struct f32 { x: i32 }",
+        "const u32 = 1;",
+        "var<private> min: i32;",
+    ] {
+        let why = error(&format!("{own} fn fill(at: vec2f, size: vec2f) -> vec4f {returns}"));
+        assert!(why.contains("WGSL itself"), "{own}: {why}");
+    }
+}
+
 /// The deepest code that is accepted, in every way there is to nest it.
 #[test]
 fn deep_code_within_the_limits_can_be_drawn() {

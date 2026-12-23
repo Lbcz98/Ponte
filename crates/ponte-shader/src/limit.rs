@@ -45,6 +45,9 @@ fn ponte_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
 }
 ";
 
+/// The names of WGSL that [`FRAME`] uses. A shader could give them another meaning.
+const FRAME_NAMES: [&str; 7] = ["f32", "u32", "vec2", "vec3", "vec4", "clamp", "min"];
+
 fn invalid(why: impl std::fmt::Display) -> PonteError {
     PonteError::InvalidArgument(format!("shader: {why}"))
 }
@@ -65,7 +68,7 @@ pub(crate) fn limited(source: &str) -> Result<Module> {
     if source.len() > MAX_SHADER_BYTES {
         return Err(PonteError::LimitExceeded(format!("a shader has at most {MAX_SHADER_BYTES} bytes")));
     }
-    if let Some(why) = crate::nesting::too_deep(source) {
+    if let Some(why) = crate::nesting::too_deep(source).or_else(|| crate::growth::too_large(source)) {
         return Err(PonteError::LimitExceeded(why));
     }
     // Alone first: what is wrong with it should not be reported in Ponte's own lines.
@@ -79,6 +82,9 @@ pub(crate) fn limited(source: &str) -> Result<Module> {
     }
     if own.global_variables.iter().any(|(_, v)| v.space != AddressSpace::Private) {
         return Err(invalid("only `var<private>` is available: there are no textures or buffers"));
+    }
+    if let Some(name) = crate::growth::declared(source).into_iter().find(|n| FRAME_NAMES.contains(&n.as_str())) {
+        return Err(invalid(format_args!("`{name}` is a name of WGSL itself: use another one")));
     }
 
     let whole = format!("{source}{}", FRAME.replace("PIXEL_BUDGET", &PIXEL_BUDGET.to_string()));
