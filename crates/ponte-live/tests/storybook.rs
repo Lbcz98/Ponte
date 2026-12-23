@@ -257,7 +257,7 @@ const stories = {
     replace(&folder.join("preview.js"), "  \"components-button--dot\": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },\n", "");
     let mut browser = Browser::launch(&launch).unwrap();
     let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
-    let (details, broken) = storybook.details(&mut browser, &["components-button--dot".into()]);
+    let (details, broken) = storybook.details(&mut browser, &["components-button--dot".into()]).unwrap();
     assert!(broken.is_empty(), "{broken:?}");
     let props = &details[0].props;
     let source = |name: &str| props[name].source.as_deref().unwrap();
@@ -316,6 +316,14 @@ fn replace(file: &Path, from: &str, to: &str) {
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains(from));
     fs::write(file, text.replace(from, to)).unwrap();
+}
+
+/// Adds a story for the component without one. `story` is what Storybook knows about it.
+fn add_avatar(folder: &Path, story: &str) {
+    replace(&folder.join("index.json"), "\"entries\": {", "\"entries\": {\n    \"components-avatar--default\": { \"type\": \"story\", \
+        \"id\": \"components-avatar--default\", \"name\": \"Default\", \"title\": \"Components/Avatar\", \"importPath\": \"./src/Avatar.stories.tsx\" },");
+    let stories = "const stories = {";
+    replace(&folder.join("preview.js"), stories, &format!("{stories}\n  \"components-avatar--default\": {story},"));
 }
 
 #[test]
@@ -476,10 +484,8 @@ fn a_bad_story_does_not_stop_the_others() {
         ("asks", showing, format!("{show} args.title = [alert(\"Hi\"), confirm(\"Sure?\"), prompt(\"Who?\")].join();"), Some(CopyState::Live)),
     ] {
         let folder = own_storybook(&format!("live-bad-{}", name.replace(' ', "-")));
-        replace(&folder.join("index.json"), "\"entries\": {", "\"entries\": {\n    \"components-avatar--default\": { \"type\": \"story\", \
-            \"id\": \"components-avatar--default\", \"name\": \"Default\", \"title\": \"Components/Avatar\", \"importPath\": \"./src/Avatar.stories.tsx\" },");
+        add_avatar(&folder, "{ initialArgs: own, argTypes: props, moduleExport: {} }");
         let preview = folder.join("preview.js");
-        replace(&preview, "const stories = {", "const stories = {\n  \"components-avatar--default\": { initialArgs: own, argTypes: props, moduleExport: {} },");
         replace(&preview, place, &format!("{place}  {code}\n"));
         let mut shown = Shown::new("live-bad", folder.to_str().unwrap(), launch.clone());
         let start = Instant::now();
@@ -507,6 +513,36 @@ fn a_bad_story_does_not_stop_the_others() {
         assert!(start.elapsed() < Duration::from_secs(5), "{name}: {:?}", start.elapsed());
         fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+#[test]
+fn only_a_story_itself_counts_as_broken() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-own-fault");
+    let preview = folder.join("preview.js");
+    add_avatar(&folder, "{ initialArgs: own, argTypes: { size: { type: { name: 5 } } }, moduleExport: {} }");
+    let ids = ["components-avatar--default", "components-button--default"].map(String::from);
+    let mut browser = Browser::launch(&launch).unwrap();
+    let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+
+    // Both are read by the same page.
+    let (good, broken) = storybook.details(&mut browser, &ids).unwrap();
+    assert_eq!(good.iter().map(|s| &s.id).collect::<Vec<_>>(), [&ids[1]]);
+    assert_eq!(broken.iter().map(|b| &b.id).collect::<Vec<_>>(), [&ids[0]]);
+    assert!(broken[0].reason.contains("its props cannot be read"), "{}", broken[0].reason);
+
+    // Without the browser, nothing is known about a story.
+    let load = "preview.loadStory = async ({ storyId }) => {\n";
+    replace(&preview, load, &format!("{load}  await new Promise(() => {{}});\n"));
+    let stopper = browser.stopper();
+    let end = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        stopper.stop();
+    });
+    let result = storybook.details(&mut browser, &ids);
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("the browser was closed")), "{result:?}");
+    end.join().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Serves a folder like a development server, which tells its pages about saved files.
@@ -568,9 +604,15 @@ fn a_page_follows_a_running_storybook() {
     let mistake = |file: &str| format!("Unable to index files:\n- ./src/{file}.stories.tsx:\n  SyntaxError: oops (2:7)\n    at Parser");
     fs::write(folder.join("index.json"), mistake("Icon")).unwrap();
     tell(r#"{"type":"update","updates":[]}"#);
+    shown.until("a mistake elsewhere", |s| s.page.paused().is_some());
+    assert_eq!(shown.page.paused(), Some("./src/Icon.stories.tsx: SyntaxError: oops (2:7)"));
+    // Nothing else can be shown meanwhile, so it is not asked for.
+    let args = Map::from_iter([("title".to_string(), json!("Later"))]);
+    shown.page.change(Guid::new(1, 33), Some(("components-button--default".into(), args)));
     let quiet = Instant::now() + Duration::from_millis(3000);
-    shown.until("a mistake elsewhere", |s| {
+    shown.until("quiet", |s| {
         assert_eq!((s.state(31), s.height(31)), (CopyState::Live, Some(120.0)));
+        assert_eq!(s.state(33), CopyState::Loading);
         Instant::now() > quiet
     });
     fs::write(folder.join("index.json"), mistake("Button")).unwrap();
@@ -585,8 +627,9 @@ fn a_page_follows_a_running_storybook() {
     fs::write(folder.join("index.json"), index).unwrap();
     shown.until("put right", |s| {
         assert!(s.height(31).is_some(), "{:?}", s.state(31));
-        s.state(31) == CopyState::Live && s.height(31) == Some(144.0)
+        s.state(31) == CopyState::Live && s.height(31) == Some(144.0) && s.state(33) == CopyState::Live
     });
+    assert_eq!(shown.page.paused(), None);
     drop(shown);
     fs::remove_dir_all(&folder).unwrap();
 }

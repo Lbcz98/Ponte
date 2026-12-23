@@ -11,7 +11,7 @@ use ponte_core::Result;
 use ponte_verify::{Browser, LaunchOptions, Stopper};
 
 use crate::storybook::{
-    failed, BrokenStory, Details, List, Loading, LoadingDetails, Location, Picture, Shot, Story, Storybook, Watch,
+    check_runs, BrokenStory, Details, List, Loading, LoadingDetails, Location, Picture, Shot, Story, Storybook, Watch,
 };
 
 /// Stories that load at the same time.
@@ -34,8 +34,9 @@ enum Request {
 pub(crate) enum Event {
     /// The stories, at first and whenever the code changed. What was known before is out of date.
     Stories(Vec<Story>),
-    /// Storybook shows nothing until these are put right. Then [`Event::Stories`] follows.
-    Mistake(Vec<BrokenStory>),
+    /// What is wrong with a file of stories, and which these are. Storybook shows nothing until it is
+    /// put right. Then [`Event::Stories`] follows.
+    Mistake(String, Vec<BrokenStory>),
     /// What is known of the stories that were asked for. More may follow, if some are slow.
     Details(Details),
     Picture(Shot, std::result::Result<Picture, String>),
@@ -178,9 +179,9 @@ fn work(
                 }
                 // Without an answer, the stories say themselves what is wrong.
                 match storybook.read_stories(&mut browser) {
-                    Ok(List::Mistake(stories)) => {
+                    Ok(List::Mistake(why, stories)) => {
                         ask_again = Some(Instant::now() + ASK_AGAIN);
-                        tell(Event::Mistake(stories));
+                        tell(Event::Mistake(why, stories));
                     }
                     Ok(List::New) | Err(_) => {
                         ask_again = None;
@@ -194,7 +195,7 @@ fn work(
             continue;
         }
         details.look(&storybook, &mut browser, &mut found);
-        check(&browser)?;
+        check_runs(&browser)?;
         if !(found.0.is_empty() && found.1.is_empty()) {
             give_at = give_at.or_else(|| Some(Instant::now() + LOOK));
         }
@@ -208,7 +209,7 @@ fn work(
             match storybook.start_picture(&mut browser, &shot) {
                 Ok(story) => loading.push((shot, story)),
                 Err(e) => {
-                    check(&browser)?;
+                    check_runs(&browser)?;
                     tell(Event::Picture(shot, Err(e.to_string())));
                 }
             }
@@ -218,7 +219,7 @@ fn work(
                 None => loading.push((shot, story)),
                 Some(picture) => {
                     let _ = story.close(&mut browser);
-                    check(&browser)?;
+                    check_runs(&browser)?;
                     tell(Event::Picture(shot, picture.map_err(|e| e.to_string())));
                 }
             }
@@ -232,10 +233,6 @@ fn can_start(loading: &[(Shot, Loading)]) -> bool {
 
 fn code_changed(storybook: &Storybook, browser: &mut Browser, watch: &mut Watch) -> Result<bool> {
     let changed = storybook.changed(browser, watch);
-    check(browser)?;
+    check_runs(browser)?;
     Ok(changed.unwrap_or(false))
-}
-
-fn check(browser: &Browser) -> Result<()> {
-    if browser.is_running() { Ok(()) } else { Err(failed("the browser was closed")) }
 }

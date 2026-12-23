@@ -33,6 +33,10 @@ pub(crate) fn failed(what: impl Into<String>) -> PonteError {
     PonteError::Browser(what.into())
 }
 
+pub(crate) fn check_runs(browser: &Browser) -> Result<()> {
+    if browser.is_running() { Ok(()) } else { Err(failed("the browser was closed")) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Story {
     pub id: String,
@@ -103,8 +107,8 @@ pub struct Shot {
 pub(crate) enum List {
     New,
     /// While one file of stories has a mistake, Storybook shows none at all, also not those of other
-    /// files. Has the stories of the file.
-    Mistake(Vec<BrokenStory>),
+    /// files. Has what is wrong, and the stories of the file.
+    Mistake(String, Vec<BrokenStory>),
 }
 
 /// Stories with their props, and those that do not load.
@@ -289,7 +293,10 @@ impl Storybook {
         let answer = ask_index(browser, &tab, &self.url);
         browser.close_tab(tab)?;
         match answer? {
-            (500, text) => Ok(List::Mistake(self.stories_named_in(&text))),
+            (500, text) => {
+                let first = text.lines().position(|line| line.starts_with("- ")).unwrap_or(0);
+                Ok(List::Mistake(mistake(text.lines().skip(first)), self.stories_named_in(&text)))
+            }
             (_, text) => {
                 self.stories = stories(&text)?;
                 Ok(List::New)
@@ -303,10 +310,9 @@ impl Storybook {
             line.find(file).is_some_and(|i| !line[i + file.len()..].starts_with(|c: char| c.is_alphanumeric()))
         };
         let broken = |story: &Story| {
-            let mut lines = error.lines().skip_while(|line| !names(line, &story.file));
-            let first = lines.next()?.trim_start_matches(['-', ' ']);
-            let reason = first_line(&format!("{first} {}", lines.next().unwrap_or("").trim()));
-            Some(BrokenStory { id: story.id.clone(), reason })
+            let mut lines = error.lines().skip_while(|line| !names(line, &story.file)).peekable();
+            lines.peek()?;
+            Some(BrokenStory { id: story.id.clone(), reason: mistake(lines) })
         };
         self.stories.iter().filter(|s| !s.file.is_empty()).filter_map(broken).collect()
     }
@@ -376,16 +382,17 @@ impl Storybook {
     }
 
     /// Props and values of the given stories. Stories that do not load are listed
-    /// separately.
-    pub fn details(&self, browser: &mut Browser, ids: &[String]) -> Details {
+    /// separately. Fails if the browser ends, because that says nothing about the stories.
+    pub fn details(&self, browser: &mut Browser, ids: &[String]) -> Result<Details> {
         let mut loading = LoadingDetails::default();
         loading.add(ids.to_vec());
         let mut found = Details::default();
         while !loading.is_done() {
             loading.look(self, browser, &mut found);
+            check_runs(browser)?;
             std::thread::sleep(LOOK_AGAIN);
         }
-        found
+        Ok(found)
     }
 
     /// A picture of a story with `args` instead of its own values. Animations are stopped: endless
@@ -575,11 +582,14 @@ impl Batch {
             self.ids.retain(|known| *known != id);
             match story["error"].as_str() {
                 Some(why) => found.1.push(BrokenStory { id, reason: first_line(why) }),
-                None => {
-                    let mut story: StoryDetails = serde_json::from_value(story)?;
-                    story.name = storybook.story(&id)?.name.clone();
-                    found.0.push(story);
-                }
+                // One that cannot be read must not take the others with it.
+                None => match serde_json::from_value::<StoryDetails>(story) {
+                    Ok(mut story) => {
+                        story.name = storybook.story(&id)?.name.clone();
+                        found.0.push(story);
+                    }
+                    Err(e) => found.1.push(BrokenStory { id, reason: format!("its props cannot be read: {e}") }),
+                },
             }
         }
         Ok(())
@@ -745,6 +755,12 @@ fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
     Ok((area, Rect::new(x - left, y - top, width, height)))
 }
 
+/// What Storybook says about a file, in one line instead of two.
+fn mistake<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
+    let [file, why] = [0; 2].map(|_| lines.next().unwrap_or("").trim());
+    first_line(&format!("{} {why}", file.trim_start_matches("- ")))
+}
+
 fn first_line(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
     line.chars().take(300).collect()
@@ -786,6 +802,22 @@ mod tests {
         assert!("/no/such/folder".parse::<Location>().is_err());
         assert!(same_file("packages/ui/src/A.stories.tsx", "./src/A.stories.tsx"));
         assert!(!same_file("src/DataA.stories.tsx", "./A.stories.tsx"));
+    }
+
+    #[test]
+    fn a_mistake_belongs_to_the_stories_of_its_file() {
+        let story = |id: &str, file: &str| Story {
+            id: id.into(),
+            name: String::new(),
+            title: String::new(),
+            file: file.into(),
+            component_file: None,
+        };
+        let stories = vec![story("a", "./src/A.stories.ts"), story("b", "./src/A.stories.tsx"), story("c", "")];
+        let storybook = Storybook { url: String::new(), stories, folder: None };
+        let broken = storybook.stories_named_in("Unable to index files:\n- ./src/A.stories.tsx:\n  Oops (2:7)\n  at x");
+        let broken: Vec<_> = broken.iter().map(|b| (b.id.as_str(), b.reason.as_str())).collect();
+        assert_eq!(broken, [("b", "./src/A.stories.tsx: Oops (2:7)")]);
     }
 
     #[test]

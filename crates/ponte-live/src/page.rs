@@ -121,6 +121,8 @@ pub struct LivePage {
     unanswered: BTreeSet<String>,
     /// Stories whose file has a mistake, and which. Until it is put right, Storybook shows none.
     mistakes: HashMap<String, String>,
+    /// The same mistake, which may be in a file whose stories are not on the page.
+    paused: Option<String>,
     now: u64,
 }
 
@@ -146,6 +148,7 @@ impl LivePage {
             waits_for_details: false,
             unanswered: BTreeSet::new(),
             mistakes: HashMap::new(),
+            paused: None,
             now: 0,
         }
     }
@@ -153,6 +156,12 @@ impl LivePage {
     /// Whether the Storybook has answered.
     pub fn is_connected(&self) -> bool {
         self.catalog.is_some()
+    }
+
+    /// Why no change of the code shows for now, although pictures from before may be there: a mistake
+    /// in any file of stories keeps Storybook from showing all of them.
+    pub fn paused(&self) -> Option<&str> {
+        self.paused.as_deref()
     }
 
     /// Takes in what the browser reported. Never waits.
@@ -168,9 +177,11 @@ impl LivePage {
                     self.waits_for_details = false;
                     self.unanswered.clear();
                     self.mistakes.clear();
+                    self.paused = None;
                     self.matched = false;
                 }
-                Event::Mistake(stories) => {
+                Event::Mistake(why, stories) => {
+                    self.paused = Some(why);
                     self.mistakes = stories.into_iter().map(|b| (b.id, b.reason)).collect();
                 }
                 Event::Details((good, bad)) => {
