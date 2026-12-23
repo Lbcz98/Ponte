@@ -10,18 +10,13 @@ use ponte_code::source::{
     Answer, How, Named, NewFile, Placed, Places, Plan, Refusal, Shared, Source, Spot, Value, Wish,
 };
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace};
-use ponte_core::{check_png_output, printable_lines, Color, DesignNode, Guid, PonteError, Rect, Result};
+use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_git::{Checkpoints, NewText};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
 use serde_json::json;
 
 use crate::live::{Check, Seen};
-
-/// `println!` for texts from designs and source code, which may hold commands for a terminal.
-macro_rules! say {
-    ($($text:tt)*) => { println!("{}", printable_lines(&format!($($text)*))) };
-}
 
 #[derive(Subcommand)]
 pub enum CodeCommands {
@@ -381,7 +376,7 @@ fn print_places(
     println!("\nShown by the code:");
     for found in &places.matches {
         let name = doc.get_node(&found.guid).map_or(found.layer.clone(), |n| full_name(&doc, n));
-        println!("  {} {name}: {} ({}), {} layers, score {:.1}", found.guid, found.component, found.file, found.layers, found.score);
+        say!("  {} {name}: {} ({}), {} layers, score {:.1}", found.guid, found.component, found.file, found.layers, found.score);
     }
     if !chosen.is_empty() {
         println!();
@@ -406,7 +401,7 @@ fn print_places(
     }
     for guid in &frames {
         if let (Some(node), Some(count)) = (doc.get_node(guid), by_root.get(guid)) {
-            println!("  {guid} {}: {}", node.name, count.line());
+            say!("  {guid} {}: {}", node.name, count.line());
         }
     }
     let is_component = |p: &&Placed| root_of(p).is_some_and(|root| components.contains(&root));
@@ -519,7 +514,7 @@ fn print_value(placed: &Placed) {
         Answer::NotSet { element } => format!("- not set at {}:{}", element.file, element.line),
         Answer::Refused { why } => format!("x {}", why.reason()),
     };
-    println!("{} {} | {:?} {design}\n    {answer}", placed.guid, placed.layer, placed.value);
+    say!("{} {} | {:?} {design}\n    {answer}", placed.guid, placed.layer, placed.value);
 }
 
 fn spot(spot: &Spot) -> String {

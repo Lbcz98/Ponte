@@ -4,15 +4,11 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-#[cfg(unix)]
-use std::fs::TryLockError;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
-use std::time::{Duration, Instant};
 
-use ponte_core::{AutoLayout, CornerRadii, DesignNode, Guid, LayoutChild, Paint, PonteError, Result};
+use ponte_core::{lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayoutChild, Paint, PonteError, Result};
 use ponte_fig::{sanitize_node, FigArchive, FigDocument};
 use ponte_layout::TextMeasurer;
 use serde::{Deserialize, Serialize};
@@ -25,8 +21,6 @@ const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
-#[cfg(unix)]
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `.fig` a document is based on.
 #[derive(Debug, Clone)]
@@ -555,34 +549,6 @@ fn relative_to(document: &Path, target: &Path) -> Result<PathBuf> {
     }
     let up = dir.components().skip(shared).map(|_| Component::ParentDir);
     Ok(up.chain(target.components().skip(shared)).collect())
-}
-
-/// Held while a file is compared and replaced, so that two programs cannot both replace what they
-/// read. The lock is on the folder, which leaves no lock file behind and also covers a file that
-/// does not exist yet.
-#[cfg(unix)]
-fn lock_folder(path: &Path) -> Result<Option<File>> {
-    let folder = File::open(folder_of(path))?;
-    let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
-        match folder.try_lock() {
-            Ok(()) => return Ok(Some(folder)),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(invalid(path, "another program is busy saving here; try again"));
-            }
-            // Some network drives cannot lock. Saving there works as it did without a lock.
-            Err(TryLockError::Error(_)) => return Ok(None),
-        }
-    }
-}
-
-/// Folders cannot be locked like this elsewhere.
-#[cfg(not(unix))]
-fn lock_folder(_path: &Path) -> Result<Option<File>> {
-    Ok(None)
 }
 
 fn folder_of(path: &Path) -> &Path {

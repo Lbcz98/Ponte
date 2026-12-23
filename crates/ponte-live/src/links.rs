@@ -113,6 +113,9 @@ pub struct Link {
     /// The stories of the component that load.
     #[serde(skip)]
     pub stories: Vec<String>,
+    /// Whether nothing is known of its stories yet, because they are still being loaded.
+    #[serde(skip)]
+    pub is_loading: bool,
     /// How large the first pick is in the design and in the browser.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sizes: Option<Sizes>,
@@ -224,6 +227,11 @@ impl Catalog {
         ids
     }
 
+    /// Whether the Storybook lists a story, also if it does not load at the moment.
+    pub fn has(&self, story: &str) -> bool {
+        self.stories.iter().any(|s| s.id == story)
+    }
+
     /// Everything that is known of a story.
     pub fn details(&self, story: &str) -> Option<&StoryDetails> {
         self.details.get(story)
@@ -270,7 +278,7 @@ impl Catalog {
         stories: &BTreeMap<String, Vec<&Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
-        let mut ids = Vec::new();
+        let (mut ids, mut is_loading) = (Vec::new(), false);
         let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
@@ -279,6 +287,7 @@ impl Catalog {
                     let loaded: Vec<&StoryDetails> =
                         list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
+                        is_loading = list.iter().any(|s| !self.broken.contains_key(&s.id));
                         let why = list.iter().find_map(|s| self.broken.get(&s.id)).cloned();
                         let reason = why.unwrap_or_else(|| "its stories did not load".into());
                         (LinkStatus::Broken { component: m.component_name, reason }, Vec::new())
@@ -300,6 +309,7 @@ impl Catalog {
             status,
             picks,
             stories: ids,
+            is_loading,
             sizes: None,
             suggestions,
         }
@@ -319,12 +329,13 @@ pub fn link_report(
     let mut links = catalog.links(doc, components, ws);
     for link in &mut links {
         let first = link.picks.first().and_then(|p| Some((doc.get_node(&p.node)?, &p.choice)));
+        let Some((node, choice)) = first else { continue };
+        let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
         // A story that cannot be shown says so when its picture is taken.
-        link.sizes = first.and_then(|(node, choice)| {
-            let options = PictureOptions { scale: 1.0, ..design_options(doc, node) };
-            let picture = storybook.picture(browser, &choice.story, &choice.args, &options).ok()?;
-            let code = [picture.component.width, picture.component.height];
-            Some(Sizes { design: [node.width, node.height], code })
+        let picture = storybook.picture_or_reason(browser, &choice.story, &choice.args, &options)?.ok();
+        link.sizes = picture.map(|p| Sizes {
+            design: [node.width, node.height],
+            code: [p.component.width, p.component.height],
         });
     }
     links.sort_by_key(|l| std::cmp::Reverse(l.count));

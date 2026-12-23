@@ -1,13 +1,14 @@
 //! Starting a browser and talking to it.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ponte_core::{PonteError, Result};
 use serde_json::{json, Value};
@@ -17,6 +18,10 @@ use tungstenite::{Message, WebSocket};
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MESSAGE: usize = 256 << 20;
+/// How the name of a profile starts. The id of the process and a number follow.
+const PROFILE: &str = "ponte-browser-";
+/// Locked in a profile for as long as the process that made it runs, however that ends.
+const LOCK_FILE: &str = "ponte-lock";
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
@@ -31,11 +36,22 @@ pub struct Browser {
     process: Process,
     socket: WebSocket<TcpStream>,
     next_id: u64,
+    /// What was asked without waiting, with the answer once it is there.
+    asked: HashMap<u64, Option<Value>>,
+}
+
+/// Something that a page was asked. Its answer comes with [`Browser::answer`].
+#[derive(Debug)]
+pub struct Question {
+    id: u64,
+    method: &'static str,
 }
 
 struct Process {
     child: Stopper,
     profile: PathBuf,
+    /// Tells other processes that the profile is in use.
+    _lock: File,
 }
 
 /// Ends a browser from another thread. Whatever that browser was asked then fails at once.
@@ -111,7 +127,8 @@ impl Browser {
                 failed("no Chrome, Chromium, Edge or Brave was found: name one in PONTE_CHROME")
             })?,
         };
-        let profile = new_profile()?;
+        remove_left_behind(&std::env::temp_dir());
+        let (profile, lock) = new_profile()?;
         let mut args: Vec<OsString> = [
             "--headless",
             // The browser picks a free port and only listens on this machine.
@@ -140,16 +157,15 @@ impl Browser {
         args.push("about:blank".into());
 
         let log = profile.join("ponte.log");
-        let child = fs::File::create(&log).and_then(|log| {
-            Command::new(&executable)
+        let child = File::create(&log).and_then(|log| {
+            command(&executable)
                 .args(&args)
-                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(log)
                 .spawn()
         });
         let mut process = match child {
-            Ok(child) => Process { child: Stopper(Arc::new(Mutex::new(child))), profile },
+            Ok(child) => Process { child: Stopper(Arc::new(Mutex::new(child))), profile, _lock: lock },
             Err(e) => {
                 let _ = fs::remove_dir_all(&profile);
                 return Err(failed(format!("{} did not start: {e}", executable.display())));
@@ -170,6 +186,7 @@ impl Browser {
             process,
             socket,
             next_id: 0,
+            asked: HashMap::new(),
         })
     }
 
@@ -177,37 +194,97 @@ impl Browser {
         self.process.child.clone()
     }
 
+    /// Whether it can still be asked something. When it ends, its connection may close a moment
+    /// before its process is gone.
     pub fn is_running(&self) -> bool {
-        !self.process.child.has_ended()
+        self.socket.can_read() && !self.process.child.has_ended()
     }
 
     /// Calls a DevTools method and waits for its result.
     pub(crate) fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(session, method, params)?;
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        while Instant::now() < deadline {
+            let message = self.socket.read().map_err(|e| failed(format!("{method}: {e}")))?;
+            if let Some((answered, reply)) = self.receive(message)?
+                && answered == id
+            {
+                return result(method, reply);
+            }
+        }
+        Err(failed(format!("{method}: no answer")))
+    }
+
+    /// Calls a DevTools method without waiting. A page that is busy, such as one with an endless
+    /// loop, may never answer, and must not keep the others waiting.
+    pub(crate) fn ask(&mut self, session: Option<&str>, method: &'static str, params: Value) -> Result<Question> {
+        let id = self.send(session, method, params)?;
+        self.asked.insert(id, None);
+        Ok(Question { id, method })
+    }
+
+    /// The answer to a question, or `None` if it is not there yet. Never waits.
+    pub(crate) fn answer_to(&mut self, question: &Question) -> Result<Option<Value>> {
+        let method = question.method;
+        self.socket.get_mut().set_nonblocking(true)?;
+        let received = self.receive_all(method);
+        self.socket.get_mut().set_nonblocking(false)?;
+        received?;
+        match self.asked.get(&question.id) {
+            Some(None) => Ok(None),
+            Some(Some(_)) => result(method, self.asked.remove(&question.id).flatten().unwrap_or_default()).map(Some),
+            None => Err(failed(format!("{method}: was answered before"))),
+        }
+    }
+
+    /// Its answer no longer matters.
+    pub fn forget(&mut self, question: &Question) {
+        self.asked.remove(&question.id);
+    }
+
+    fn receive_all(&mut self, method: &str) -> Result<()> {
+        loop {
+            match self.socket.read() {
+                Ok(message) => _ = self.receive(message)?,
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(failed(format!("{method}: {e}"))),
+            }
+        }
+    }
+
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
-        let id = self.next_id;
-        let mut request = json!({ "id": id, "method": method, "params": params });
+        let mut request = json!({ "id": self.next_id, "method": method, "params": params });
         if let Some(session) = session {
             request["sessionId"] = session.into();
         }
-        let broken = |e: tungstenite::Error| failed(format!("{method}: {e}"));
-        self.socket.send(Message::text(request.to_string())).map_err(broken)?;
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        while Instant::now() < deadline {
-            let message = self.socket.read().map_err(broken)?;
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let mut reply: Value = serde_json::from_str(&text)?;
-            // Anything else is an event.
-            if reply["id"].as_u64() != Some(id) {
-                continue;
+        self.socket.send(Message::text(request.to_string())).map_err(|e| failed(format!("{method}: {e}")))?;
+        Ok(self.next_id)
+    }
+
+    /// A reply with its id, unless it belongs to a question, which keeps it, or is an event.
+    fn receive(&mut self, message: Message) -> Result<Option<(u64, Value)>> {
+        let Message::Text(text) = message else {
+            return Ok(None);
+        };
+        let reply: Value = serde_json::from_str(&text)?;
+        let Some(id) = reply["id"].as_u64() else {
+            return Ok(None);
+        };
+        match self.asked.get_mut(&id) {
+            Some(answer) => {
+                *answer = Some(reply);
+                Ok(None)
             }
-            if let Some(error) = reply["error"]["message"].as_str() {
-                return Err(failed(format!("{method}: {error}")));
-            }
-            return Ok(reply["result"].take());
+            None => Ok(Some((id, reply))),
         }
-        Err(failed(format!("{method}: no answer")))
+    }
+}
+
+fn result(method: &str, mut reply: Value) -> Result<Value> {
+    match reply["error"]["message"].as_str() {
+        Some(error) => Err(failed(format!("{method}: {error}"))),
+        None => Ok(reply["result"].take()),
     }
 }
 
@@ -223,19 +300,67 @@ impl Drop for Browser {
     }
 }
 
-fn new_profile() -> Result<PathBuf> {
+/// Starts the browser so that it ends with this process, also if that is killed: it reads from a pipe,
+/// and closes when nobody holds the other end any more. It wants that pipe as file 3, which only a
+/// shell can give it. Ponte talks to it through the port all the same.
+#[cfg(unix)]
+fn command(executable: &Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", r#"exec "$0" "$@" 3<&0 4>/dev/null </dev/null"#]);
+    command.arg(executable).arg("--remote-debugging-pipe").stdin(Stdio::piped());
+    command
+}
+
+#[cfg(not(unix))]
+fn command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.stdin(Stdio::null());
+    command
+}
+
+fn new_profile() -> Result<(PathBuf, File)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ponte-browser-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{PROFILE}{}-{n}", std::process::id()));
         match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                let lock = File::create(dir.join(LOCK_FILE))?;
+                // Where files cannot be locked, nobody takes the profile for one that is left.
+                let _ = lock.try_lock();
+                return Ok((dir, lock));
+            }
             // Left over from an earlier process with the same id.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Removes the profiles of processes that were stopped before they could do it.
+fn remove_left_behind(folder: &Path) {
+    let is_ours = |name: &str| {
+        let ids = name.strip_prefix(PROFILE).and_then(|ids| ids.split_once('-'));
+        ids.is_some_and(|(process, n)| process.parse::<u32>().is_ok() && n.parse::<u32>().is_ok())
+    };
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if !entry.file_name().to_str().is_some_and(is_ours) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified());
+        let age = modified.ok().and_then(|t| SystemTime::now().duration_since(t).ok()).unwrap_or_default();
+        let lock = entry.path().join(LOCK_FILE);
+        let is_left = match fs::symlink_metadata(&lock) {
+            // A new one is not locked yet for a moment.
+            Ok(m) => age > Duration::from_secs(60) && m.is_file() && File::open(&lock).is_ok_and(|lock| lock.try_lock().is_ok()),
+            // From an earlier version, which may still be using it.
+            Err(_) => age > Duration::from_secs(24 * 3600),
+        };
+        if is_left {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }

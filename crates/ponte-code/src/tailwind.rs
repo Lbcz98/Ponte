@@ -46,7 +46,12 @@ pub(crate) fn tw_space(prefix: &str, px: f32, ws: &DesignSystemWorkspace) -> Str
     let inherits = inherits && !replaced(own);
     if inherits && !replaced("spacing") {
         let step = px.abs() / root * 4.0;
-        if let Some(step) = TAILWIND_SPACING.iter().find(|s| (**s - step).abs() < 0.01) {
+        // The project may have another value for it.
+        let is_default = |step: &f32| {
+            let paths = [own, "spacing"].map(|section| format!("tailwind.{section}.{step}"));
+            !ws.tokens.iter().any(|t| paths.contains(&t.path))
+        };
+        if let Some(step) = TAILWIND_SPACING.iter().find(|s| (**s - step).abs() < 0.01).filter(|step| is_default(step)) {
             return named(&step.to_string());
         }
     }

@@ -8,7 +8,7 @@ use oxc_ast::ast::{
     ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
 };
 use oxc_parser::Parser;
-use ponte_core::{CodeComponent, Guid, Result, StoryRef};
+use ponte_core::{printable, CodeComponent, Guid, Result, StoryRef};
 use walkdir::WalkDir;
 
 use crate::guard::{is_inside, parse_bounded};
@@ -255,7 +255,7 @@ pub fn load_storybook(root: impl AsRef<Path>, workspace: &mut DesignSystemWorksp
             parse_story_file(&src, &rel_file, path, workspace);
         });
         if parsed.is_none() {
-            eprintln!("ponte: skipped {}: too large or too deeply nested", path.display());
+            eprintln!("ponte: skipped {}: too large or too deeply nested", printable(&path.to_string_lossy()));
         }
     }
     workspace.storybook_files_scanned += scanned;

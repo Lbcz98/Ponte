@@ -1,13 +1,13 @@
 //! A Storybook on this machine: its list of stories, their props, and pictures of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
 
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{CodeComponent, PonteError, Rect, Result, StoryRef};
-use ponte_verify::{check_url, Browser, Tab};
+use ponte_verify::{check_url, Browser, Question, Tab};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
@@ -17,11 +17,24 @@ use crate::serve::FolderServer;
 
 /// A development server may first have to compile the story.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a page may take to answer. Until then, its scripts may be busy.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// When a page that loads several stories does not answer for so long, others load a part each.
+const SPLIT_AFTER: Duration = Duration::from_secs(5);
+/// Pages that load the details of stories at the same time.
+const MAX_BATCHES: usize = 8;
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+const NO_ANSWER: &str = "the story keeps its page busy, as with an endless loop";
+const NOT_LOADED: &str = "the story did not finish loading";
 /// Largest side of a picture in pixels.
 const MAX_PICTURE: f32 = 8192.0;
 
 pub(crate) fn failed(what: impl Into<String>) -> PonteError {
     PonteError::Browser(what.into())
+}
+
+pub(crate) fn check_runs(browser: &Browser) -> Result<()> {
+    if browser.is_running() { Ok(()) } else { Err(failed("the browser was closed")) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +103,59 @@ pub struct Shot {
     pub options: PictureOptions,
 }
 
-/// A picture whose story is still loading.
-pub(crate) struct Loading {
+/// What Storybook answers when it is asked for its stories.
+pub(crate) enum List {
+    New,
+    /// While one file of stories has a mistake, Storybook shows none at all, also not those of other
+    /// files. Has what is wrong, and the stories of the file.
+    Mistake(String, Vec<BrokenStory>),
+}
+
+/// Stories with their props, and those that do not load.
+pub type Details = (Vec<StoryDetails>, Vec<BrokenStory>);
+
+/// A page with a story, which is asked one thing after the other. It may be busy for ever.
+struct Page {
     tab: Tab,
     since: Instant,
+    /// What it was asked last, and when.
+    question: Option<(Question, Instant)>,
+}
+
+/// A picture that is being taken.
+pub(crate) struct Loading {
+    page: Page,
+    step: Step,
+}
+
+/// What the page of a picture is asked.
+enum Step {
+    /// Whether it shows the story yet.
+    Shows,
+    /// To show it with other props.
+    Props,
+    /// Whether its problem is an error in the story.
+    HasFailed(String),
+    /// To come to rest, and where the component is then.
+    Settles,
+    /// For the picture, with the component's box in it.
+    Paints(Rect),
+}
+
+/// The details of stories that are still being loaded.
+#[derive(Default)]
+pub(crate) struct LoadingDetails {
+    /// Stories that no page was opened for yet.
+    waiting: VecDeque<Vec<String>>,
+    batches: Vec<Batch>,
+}
+
+/// Stories that one page loads.
+struct Batch {
+    ids: Vec<String>,
+    page: Page,
+    /// Whether the page can be asked for stories.
+    is_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -225,13 +287,34 @@ impl Storybook {
         Ok(storybook)
     }
 
-    /// Reads the list of stories again. It stays as it was if that fails.
-    pub(crate) fn read_stories(&mut self, browser: &mut Browser) -> Result<()> {
+    /// Reads the list of stories again. It stays as it was if there is no new one.
+    pub(crate) fn read_stories(&mut self, browser: &mut Browser) -> Result<List> {
         let tab = browser.open_tab([800, 600], 1.0)?;
-        let index = read_index(browser, &tab, &self.url);
+        let answer = ask_index(browser, &tab, &self.url);
         browser.close_tab(tab)?;
-        self.stories = stories(&index?)?;
-        Ok(())
+        match answer? {
+            (500, text) => {
+                let first = text.lines().position(|line| line.starts_with("- ")).unwrap_or(0);
+                Ok(List::Mistake(mistake(text.lines().skip(first)), self.stories_named_in(&text)))
+            }
+            (_, text) => {
+                self.stories = stories(&text)?;
+                Ok(List::New)
+            }
+        }
+    }
+
+    /// The stories whose file an error names, with what it says about the file.
+    fn stories_named_in(&self, error: &str) -> Vec<BrokenStory> {
+        let names = |line: &str, file: &str| {
+            line.find(file).is_some_and(|i| !line[i + file.len()..].starts_with(|c: char| c.is_alphanumeric()))
+        };
+        let broken = |story: &Story| {
+            let mut lines = error.lines().skip_while(|line| !names(line, &story.file)).peekable();
+            lines.peek()?;
+            Some(BrokenStory { id: story.id.clone(), reason: mistake(lines) })
+        };
+        self.stories.iter().filter(|s| !s.file.is_empty()).filter_map(broken).collect()
     }
 
     pub(crate) fn watch(&self, browser: &mut Browser) -> Result<Watch> {
@@ -299,39 +382,17 @@ impl Storybook {
     }
 
     /// Props and values of the given stories. Stories that do not load are listed
-    /// separately.
-    pub fn details(
-        &self,
-        browser: &mut Browser,
-        ids: &[String],
-    ) -> Result<(Vec<StoryDetails>, Vec<BrokenStory>)> {
-        let Some(first) = ids.first() else {
-            return Ok(Default::default());
-        };
-        let tab = self.open_story(browser, first, [1280, 720], 1.0)?;
-        // Which story is shown does not matter here, nor whether it works.
-        let answer = wait_for_story(browser, &tab)
-            .and_then(|()| browser.evaluate(&tab, &format!("__ponte.details({})", json!(ids))));
-        browser.close_tab(tab)?;
-        let answer = answer?.unwrap_or_default();
-        let Value::Array(list) = answer else {
-            return Err(failed("this version of Storybook does not list the props of its stories"));
-        };
-        let (mut good, mut bad) = (Vec::new(), Vec::new());
-        for story in list {
-            match story["error"].as_str() {
-                Some(why) => bad.push(BrokenStory {
-                    id: story["id"].as_str().unwrap_or("").into(),
-                    reason: first_line(why),
-                }),
-                None => good.push(serde_json::from_value(story)?),
-            }
+    /// separately. Fails if the browser ends, because that says nothing about the stories.
+    pub fn details(&self, browser: &mut Browser, ids: &[String]) -> Result<Details> {
+        let mut loading = LoadingDetails::default();
+        loading.add(ids.to_vec());
+        let mut found = Details::default();
+        while !loading.is_done() {
+            loading.look(self, browser, &mut found);
+            check_runs(browser)?;
+            std::thread::sleep(LOOK_AGAIN);
         }
-        for story in &mut good {
-            let story: &mut StoryDetails = story;
-            story.name = self.story(&story.id)?.name.clone();
-        }
-        Ok((good, bad))
+        Ok(found)
     }
 
     /// A picture of a story with `args` instead of its own values. Animations are stopped: endless
@@ -344,12 +405,12 @@ impl Storybook {
         options: &PictureOptions,
     ) -> Result<Picture> {
         let shot = Shot { story: id.into(), args: args.clone(), options: options.clone() };
-        let loading = self.start_picture(browser, &shot)?;
+        let mut loading = self.start_picture(browser, &shot)?;
         let picture = loop {
-            if let Some(picture) = finish_picture(browser, &loading, &shot) {
+            if let Some(picture) = loading.look(browser, &shot).transpose() {
                 break picture;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(LOOK_AGAIN);
         };
         loading.close(browser)?;
         picture.map_err(|e| match e {
@@ -359,10 +420,26 @@ impl Storybook {
         })
     }
 
+    /// A picture, or why the story has none. Fails only when the browser has ended, because then
+    /// nothing is known about the story.
+    pub fn picture_or_reason(
+        &self,
+        browser: &mut Browser,
+        id: &str,
+        args: &Map<String, Value>,
+        options: &PictureOptions,
+    ) -> Result<std::result::Result<Picture, String>> {
+        let picture = self.picture(browser, id, args, options);
+        if picture.is_err() {
+            check_runs(browser)?;
+        }
+        Ok(picture.map_err(|e| e.to_string()))
+    }
+
     pub(crate) fn start_picture(&self, browser: &mut Browser, shot: &Shot) -> Result<Loading> {
         self.story(&shot.story)?;
-        let tab = self.open_story(browser, &shot.story, shot.options.window, shot.options.scale)?;
-        Ok(Loading { tab, since: Instant::now() })
+        let page = Page::new(self.open_story(browser, &shot.story, shot.options.window, shot.options.scale)?);
+        Ok(Loading { page, step: Step::Shows })
     }
 
     fn open_story(&self, browser: &mut Browser, id: &str, window: [u32; 2], scale: f32) -> Result<Tab> {
@@ -390,9 +467,216 @@ impl Storybook {
     }
 }
 
-impl Loading {
-    pub fn close(self, browser: &mut Browser) -> Result<()> {
+impl Page {
+    fn new(tab: Tab) -> Self {
+        Self { tab, since: Instant::now(), question: None }
+    }
+
+    /// The answer to `script`, which is asked again after every answer. `None` if there is none
+    /// yet; the inner one is [`Browser::evaluate`]'s.
+    fn ask(&mut self, browser: &mut Browser, script: &str) -> Result<Option<Option<Value>>> {
+        let Some((question, _)) = &self.question else {
+            self.question = Some((browser.start_evaluate(&self.tab, script)?, Instant::now()));
+            return Ok(None);
+        };
+        let answer = browser.evaluated(question);
+        if !matches!(answer, Ok(None)) {
+            self.question = None;
+        }
+        answer
+    }
+
+    /// How long the page has not answered.
+    fn silence(&self) -> Duration {
+        self.question.as_ref().map_or(Duration::ZERO, |(_, since)| since.elapsed())
+    }
+
+    fn close(self, browser: &mut Browser) -> Result<()> {
+        if let Some((question, _)) = &self.question {
+            browser.forget(question);
+        }
         browser.close_tab(self.tab)
+    }
+
+    /// Whether the story is shown yet, and then what went wrong with it, if anything.
+    fn shows(&mut self, browser: &mut Browser) -> Result<Option<Option<String>>> {
+        let state = self.ask(browser, "window.__ponte?.problem() ?? null")?.flatten();
+        if let Some(problem) = state.as_ref().and_then(Value::as_str) {
+            return Ok(Some((!problem.is_empty()).then(|| first_line(problem))));
+        }
+        if self.since.elapsed() > LOAD_TIMEOUT {
+            return Err(failed(NOT_LOADED));
+        }
+        Ok(None)
+    }
+}
+
+impl LoadingDetails {
+    /// Loads more stories.
+    pub fn add(&mut self, mut ids: Vec<String>) {
+        ids.retain(|id| self.waiting.iter().chain(self.batches.iter().map(|b| &b.ids)).all(|known| !known.contains(id)));
+        if !ids.is_empty() {
+            self.waiting.push_back(ids);
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.waiting.is_empty() && self.batches.is_empty()
+    }
+
+    /// Adds the stories that have loaded since the last call to `found`, and those that will not.
+    /// Never waits for a story.
+    pub fn look(&mut self, storybook: &Storybook, browser: &mut Browser, found: &mut Details) {
+        let broken = |ids: Vec<String>, reason: &str| {
+            ids.into_iter().map(|id| BrokenStory { id, reason: reason.into() }).collect::<Vec<_>>()
+        };
+        while self.batches.len() < MAX_BATCHES
+            && let Some(ids) = self.waiting.pop_front()
+        {
+            // Without a story of its own, because that one could keep the page busy.
+            match storybook.open_page(browser, "", [1280, 720], 1.0) {
+                Ok(tab) => self.batches.push(Batch { ids, page: Page::new(tab), is_ready: false }),
+                Err(e) => found.1.extend(broken(ids, &e.to_string())),
+            }
+        }
+        for mut batch in std::mem::take(&mut self.batches) {
+            let answer = batch.look(storybook, browser, found);
+            let silence = batch.page.silence();
+            let why = match answer {
+                Err(e) => e.to_string(),
+                Ok(()) if batch.is_ready && batch.ids.len() > 1 && silence > SPLIT_AFTER => {
+                    // One of them keeps the page busy. The others load without it.
+                    let half = batch.ids.split_off(batch.ids.len() / 2);
+                    self.waiting.extend([batch.ids, half]);
+                    let _ = batch.page.close(browser);
+                    continue;
+                }
+                Ok(()) if silence > ANSWER_TIMEOUT => NO_ANSWER.into(),
+                Ok(()) if batch.page.since.elapsed() > LOAD_TIMEOUT => NOT_LOADED.into(),
+                Ok(()) if !batch.ids.is_empty() => {
+                    self.batches.push(batch);
+                    continue;
+                }
+                Ok(()) => String::new(),
+            };
+            let _ = batch.page.close(browser);
+            found.1.extend(broken(batch.ids, &why));
+        }
+    }
+
+    /// The code changed, so nothing of it matters any more.
+    pub fn stop(&mut self, browser: &mut Browser) {
+        self.waiting.clear();
+        for batch in self.batches.drain(..) {
+            let _ = batch.page.close(browser);
+        }
+    }
+}
+
+impl Batch {
+    /// Moves the stories that have an answer to `found`.
+    fn look(&mut self, storybook: &Storybook, browser: &mut Browser, found: &mut Details) -> Result<()> {
+        if !self.is_ready {
+            // That it shows no story does not matter.
+            self.is_ready = self.page.shows(browser)?.is_some();
+            return Ok(());
+        }
+        let Some(answer) = self.page.ask(browser, &format!("window.__ponte?.details({}) ?? null", json!(self.ids)))? else {
+            return Ok(());
+        };
+        let list = match answer {
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err(failed("this version of Storybook does not list the props of its stories")),
+            // The page was loaded again.
+            None => {
+                self.is_ready = false;
+                return Ok(());
+            }
+        };
+        for story in list {
+            let id = story["id"].as_str().unwrap_or("").to_string();
+            self.ids.retain(|known| *known != id);
+            match story["error"].as_str() {
+                Some(why) => found.1.push(BrokenStory { id, reason: first_line(why) }),
+                // One that cannot be read must not take the others with it.
+                None => match serde_json::from_value::<StoryDetails>(story) {
+                    Ok(mut story) => {
+                        story.name = storybook.story(&id)?.name.clone();
+                        found.0.push(story);
+                    }
+                    Err(e) => found.1.push(BrokenStory { id, reason: format!("its props cannot be read: {e}") }),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Loading {
+    /// The picture, once it is there. Never waits for the page.
+    pub fn look(&mut self, browser: &mut Browser, Shot { story: id, args, options }: &Shot) -> Result<Option<Picture>> {
+        if self.page.silence() > ANSWER_TIMEOUT {
+            return Err(failed(NO_ANSWER));
+        }
+        let page = &mut self.page;
+        match &self.step {
+            Step::Shows => {
+                let Some(problem) = page.shows(browser)? else {
+                    return Ok(None);
+                };
+                // A story may only work with the props of the design.
+                self.step = match problem {
+                    _ if !args.is_empty() => Step::Props,
+                    Some(why) => Step::HasFailed(why),
+                    None => Step::Settles,
+                };
+            }
+            Step::Props => {
+                let Some(answer) = page.ask(browser, &format!("__ponte.setProps({}, {})", json!(id), json!(args)))? else {
+                    return Ok(None);
+                };
+                self.step = match answer.as_ref().and_then(Value::as_str) {
+                    Some("") => Step::Settles,
+                    Some(why) => Step::HasFailed(first_line(why)),
+                    None => Step::HasFailed("the page was reloaded".into()),
+                };
+            }
+            Step::HasFailed(why) => {
+                let Some(answer) = page.ask(browser, "window.__ponte?.hasFailed() ?? false")? else {
+                    return Ok(None);
+                };
+                let why = why.clone();
+                return Err(if answer == Some(Value::Bool(true)) { PonteError::Story(why) } else { failed(why) });
+            }
+            Step::Settles => {
+                let script = format!("__ponte.settle({}, {})", json!(options.width), json!(options.height));
+                let Some(shown) = page.ask(browser, &script)? else {
+                    return Ok(None);
+                };
+                let (area, component) = area(&shown.unwrap_or_default(), options)?;
+                page.question = Some((browser.start_picture(&page.tab, area)?, Instant::now()));
+                self.step = Step::Paints(component);
+            }
+            Step::Paints(component) => {
+                let Some((question, _)) = &page.question else {
+                    return Err(failed("the picture was taken already"));
+                };
+                let Some(png) = browser.taken(question)? else {
+                    return Ok(None);
+                };
+                page.question = None;
+                return Ok(Some(Picture { png, component: *component }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn age(&self) -> Duration {
+        self.page.since.elapsed()
+    }
+
+    pub fn close(self, browser: &mut Browser) -> Result<()> {
+        self.page.close(browser)
     }
 }
 
@@ -440,6 +724,14 @@ pub fn by_component<'a>(
 }
 
 fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
+    match ask_index(browser, tab, url)? {
+        (500, text) => Err(failed(format!("Storybook cannot list its stories: {}", first_line(&text)))),
+        (_, text) => Ok(text),
+    }
+}
+
+/// The list of stories with status 200, or with 500 what is wrong with it.
+fn ask_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<(u64, String)> {
     let address = format!("{url}/index.json");
     browser.go_to(tab, &address).map_err(|_| {
         failed(format!("no Storybook answers at {url}. Is it running on this machine?"))
@@ -447,76 +739,28 @@ fn read_index(browser: &mut Browser, tab: &Tab, url: &str) -> Result<String> {
     let script = "fetch(location.href).then(async r => [r.status, await r.text()])";
     let answer = browser.evaluate(tab, script)?.unwrap_or_default();
     match (answer[0].as_u64(), answer[1].as_str()) {
-        (Some(200), Some(text)) if text.trim_start().starts_with('{') => Ok(text.to_string()),
-        (Some(500), Some(text)) => Err(failed(format!(
-            "Storybook cannot list its stories: {}",
-            first_line(text)
-        ))),
+        (Some(200), Some(text)) if text.trim_start().starts_with('{') => Ok((200, text.to_string())),
+        (Some(500), Some(text)) => Ok((500, text.to_string())),
         _ => Err(failed(format!(
             "{address} is not a list of stories. Ponte needs Storybook 7 or later"
         ))),
     }
 }
 
-/// Whether the story is shown yet, and then what went wrong with it, if anything.
-fn story_state(browser: &mut Browser, tab: &Tab, since: Instant) -> Result<Option<Option<String>>> {
-    let state = browser.evaluate(tab, "window.__ponte?.problem() ?? null")?;
-    if let Some(problem) = state.as_ref().and_then(Value::as_str) {
-        return Ok(Some((!problem.is_empty()).then(|| first_line(problem))));
-    }
-    if since.elapsed() > LOAD_TIMEOUT {
-        return Err(failed("the story did not finish loading"));
-    }
-    Ok(None)
-}
-
-fn wait_for_story(browser: &mut Browser, tab: &Tab) -> Result<()> {
-    let since = Instant::now();
-    while story_state(browser, tab, since)?.is_none() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
-
-/// The picture, once the story is shown.
-pub(crate) fn finish_picture(browser: &mut Browser, loading: &Loading, shot: &Shot) -> Option<Result<Picture>> {
-    match story_state(browser, &loading.tab, loading.since) {
-        Ok(None) => None,
-        Ok(Some(problem)) => Some(take_picture(browser, &loading.tab, shot, problem)),
-        Err(e) => Some(Err(e)),
-    }
-}
-
-fn take_picture(
-    browser: &mut Browser,
-    tab: &Tab,
-    Shot { story: id, args, options }: &Shot,
-    mut problem: Option<String>,
-) -> Result<Picture> {
-    // A story may only work with the props of the design.
-    if !args.is_empty() {
-        let script = format!("__ponte.setProps({}, {})", json!(id), json!(args));
-        let answer = browser.evaluate(tab, &script)?;
-        problem = match answer.as_ref().and_then(Value::as_str) {
-            Some("") => None,
-            Some(why) => Some(first_line(why)),
-            None => Some("the page was reloaded".into()),
-        };
-    }
-    if let Some(why) = problem {
-        let has_failed = browser.evaluate(tab, "window.__ponte?.hasFailed() ?? false")? == Some(Value::Bool(true));
-        return Err(if has_failed { PonteError::Story(why) } else { failed(why) });
-    }
-    let shown = browser.evaluate(tab, &format!("__ponte.settle({}, {})", json!(options.width), json!(options.height)))?;
-    let shown = shown.unwrap_or_default();
+/// The part of the page to take a picture of, and the component's box in it.
+fn area(shown: &Value, options: &PictureOptions) -> Result<(Rect, Rect)> {
     let number = |i: usize| shown[i].as_f64().map(|n| n as f32);
     let (Some(x), Some(y), Some(width), Some(height)) = (number(0), number(1), number(2), number(3))
     else {
         return Err(failed("the story shows nothing in its own area of the page"));
     };
-    let [left, top] = [x, y].map(|v| (v - options.margin).floor());
+    // Browsers shift and shrink pictures that begin before the page does.
+    let [left, top] = [x, y].map(|v| (v - options.margin).floor().max(0.0));
     let right = (x + width + options.margin).ceil();
     let bottom = (y + height + options.margin).ceil();
+    if x + width <= 0.0 || y + height <= 0.0 {
+        return Err(failed("the story shows the component outside the page"));
+    }
     let area = Rect::new(left, top, right - left, bottom - top);
     if area.width.max(area.height) * options.scale > MAX_PICTURE {
         return Err(failed(format!(
@@ -524,10 +768,13 @@ fn take_picture(
             area.width, area.height, options.scale
         )));
     }
-    Ok(Picture {
-        png: browser.picture(tab, area)?,
-        component: Rect::new(x - left, y - top, width, height),
-    })
+    Ok((area, Rect::new(x - left, y - top, width, height)))
+}
+
+/// What Storybook says about a file, in one line instead of two.
+fn mistake<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
+    let [file, why] = [0; 2].map(|_| lines.next().unwrap_or("").trim());
+    first_line(&format!("{} {why}", file.trim_start_matches("- ")))
 }
 
 fn first_line(text: &str) -> String {
@@ -571,6 +818,22 @@ mod tests {
         assert!("/no/such/folder".parse::<Location>().is_err());
         assert!(same_file("packages/ui/src/A.stories.tsx", "./src/A.stories.tsx"));
         assert!(!same_file("src/DataA.stories.tsx", "./A.stories.tsx"));
+    }
+
+    #[test]
+    fn a_mistake_belongs_to_the_stories_of_its_file() {
+        let story = |id: &str, file: &str| Story {
+            id: id.into(),
+            name: String::new(),
+            title: String::new(),
+            file: file.into(),
+            component_file: None,
+        };
+        let stories = vec![story("a", "./src/A.stories.ts"), story("b", "./src/A.stories.tsx"), story("c", "")];
+        let storybook = Storybook { url: String::new(), stories, folder: None };
+        let broken = storybook.stories_named_in("Unable to index files:\n- ./src/A.stories.tsx:\n  Oops (2:7)\n  at x");
+        let broken: Vec<_> = broken.iter().map(|b| (b.id.as_str(), b.reason.as_str())).collect();
+        assert_eq!(broken, [("b", "./src/A.stories.tsx: Oops (2:7)")]);
     }
 
     #[test]
