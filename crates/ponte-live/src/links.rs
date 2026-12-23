@@ -1,6 +1,6 @@
 //! Which components of a design have a counterpart in the code, and which do not.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ponte_code::{
     normalize_component_key, resolve_component_for_file, CodeConnectConfig, CodeConnectRule,
@@ -173,6 +173,59 @@ pub struct Catalog {
     details: BTreeMap<String, StoryDetails>,
     /// Stories that do not load, and why.
     broken: BTreeMap<String, String>,
+    matches: Matches,
+}
+
+/// What was found before, so that an edit only costs the copies that it changes.
+#[derive(Debug, Clone, Default)]
+struct Matches {
+    /// The links between design and code that this belongs to.
+    config: Option<CodeConnectConfig>,
+    /// From [`by_component`].
+    stories: BTreeMap<String, Vec<Story>>,
+    /// The links of [`Catalog::links`] when it was last called.
+    links: HashMap<Asked, Link>,
+}
+
+impl Matches {
+    /// Starts again if the links between design and code are others.
+    fn follow(&mut self, stories: &[Story], ws: &mut DesignSystemWorkspace) {
+        if self.config.as_ref() != Some(&ws.code_connect) {
+            let found = by_component(stories, ws).into_iter();
+            let stories = found.map(|(name, list)| (name, list.into_iter().cloned().collect())).collect();
+            *self = Self { config: Some(ws.code_connect.clone()), stories, links: HashMap::new() };
+        }
+    }
+}
+
+/// Everything about a copy in the design that its [`Link`] depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Asked {
+    component: String,
+    copy: String,
+    variants: BTreeMap<String, String>,
+    /// The layers that a story names with a Figma link.
+    linked: Vec<Guid>,
+    texts: Vec<(String, String)>,
+    components: Vec<String>,
+}
+
+impl Asked {
+    /// `None` for several copies together.
+    fn of(doc: &FigDocument, component: &DesignComponent, ws: &DesignSystemWorkspace) -> Option<Self> {
+        let [u] = component.uses.as_slice() else {
+            return None;
+        };
+        let contents = doc.get_node(&u.guid).map(|n| instance_contents(doc, n)).unwrap_or_default();
+        Some(Self {
+            component: component.name.clone(),
+            copy: u.name.clone(),
+            variants: u.variants.clone(),
+            linked: linked_layers(doc, u, ws).collect(),
+            texts: contents.texts,
+            components: contents.components,
+        })
+    }
 }
 
 impl Catalog {
@@ -183,6 +236,7 @@ impl Catalog {
     pub fn add(&mut self, details: Vec<StoryDetails>, broken: Vec<BrokenStory>) {
         self.details.extend(details.into_iter().map(|d| (d.id.clone(), d)));
         self.broken.extend(broken.into_iter().map(|b| (b.id, b.reason)));
+        self.matches.links.clear();
     }
 
     /// The stories whose details [`Catalog::links`] needs and does not have yet. Their details may
@@ -193,9 +247,13 @@ impl Catalog {
         components: &[DesignComponent],
         ws: &mut DesignSystemWorkspace,
     ) -> Vec<String> {
-        let stories = by_component(&self.stories, ws);
+        self.matches.follow(&self.stories, ws);
+        let Matches { stories, links, .. } = &self.matches;
+        // Nothing was missing for a link that is known.
+        let is_known = |c: &&DesignComponent| Asked::of(doc, c, ws).is_some_and(|a| links.contains_key(&a));
+        let new = components.iter().filter(|c| links.is_empty() || !is_known(c));
         let found: BTreeSet<String> =
-            components.iter().filter_map(|c| find_code(doc, c, ws)).map(|m| m.component_name).collect();
+            new.filter_map(|c| find_code(doc, c, ws)).map(|m| m.component_name).collect();
         let mut ids: BTreeSet<&String> =
             found.iter().filter_map(|name| stories.get(name)).flatten().map(|s| &s.id).collect();
 
@@ -262,20 +320,35 @@ impl Catalog {
 
     /// The code for every component, in the same order.
     pub fn links(
-        &self,
+        &mut self,
         doc: &FigDocument,
         components: &[DesignComponent],
         ws: &mut DesignSystemWorkspace,
     ) -> Vec<Link> {
-        let stories = by_component(&self.stories, ws);
-        components.iter().map(|c| self.link(doc, c, &stories, ws)).collect()
+        self.matches.follow(&self.stories, ws);
+        let mut before = std::mem::take(&mut self.matches.links);
+        let mut known: HashMap<Asked, Link> = HashMap::with_capacity(before.len());
+        let find = |component: &DesignComponent| {
+            let new = || self.link(doc, component, &self.matches.stories, ws);
+            let Some(asked) = Asked::of(doc, component, ws) else {
+                return new();
+            };
+            let last = before.remove(&asked);
+            let mut link = known.entry(asked).or_insert_with(|| last.unwrap_or_else(new)).clone();
+            // Copies that are alike share the rest.
+            link.picks.iter_mut().for_each(|pick| pick.node = component.uses[0].guid);
+            link
+        };
+        let links = components.iter().map(find).collect();
+        self.matches.links = known;
+        links
     }
 
     fn link(
         &self,
         doc: &FigDocument,
         component: &DesignComponent,
-        stories: &BTreeMap<String, Vec<&Story>>,
+        stories: &BTreeMap<String, Vec<Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
         let (mut ids, mut is_loading) = (Vec::new(), false);
@@ -351,13 +424,16 @@ fn find_code(
         let names = [component.name.as_str(), u.name.as_str()];
         resolve_component_for_file(guid, doc.origin_file_key.as_deref(), &names, &u.variants, ws)
     };
-    let linked = component.uses.iter().find_map(|u| {
-        let symbol = doc.get_node(&u.guid).and_then(|n| n.overridden_symbol_id.or(n.symbol_id));
-        let set = symbol.and_then(|s| doc.get_node(&s)?.parent);
-        let guids = [Some(u.guid), symbol, set].into_iter().flatten();
-        guids.filter(|g| ws.figma_node_links.contains_key(g)).find_map(|g| find(u, g))
-    });
+    let linked = component.uses.iter().find_map(|u| linked_layers(doc, u, ws).find_map(|g| find(u, g)));
     linked.or_else(|| component.uses.first().and_then(|u| find(u, u.guid)))
+}
+
+/// Of a copy, its component and the set around it, those that a story names with a Figma link.
+fn linked_layers(doc: &FigDocument, u: &DesignUse, ws: &DesignSystemWorkspace) -> impl Iterator<Item = Guid> {
+    let symbol = doc.get_node(&u.guid).and_then(|n| n.overridden_symbol_id.or(n.symbol_id));
+    let set = symbol.and_then(|s| doc.get_node(&s)?.parent);
+    let guids = [Some(u.guid), symbol, set].into_iter().flatten();
+    guids.filter(|g| ws.figma_node_links.contains_key(g))
 }
 
 fn pick_stories(
