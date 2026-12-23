@@ -541,6 +541,11 @@ fn draw_node_recursive(
         );
         ctx.paint_failures += pf;
         ctx.glyph_failures += gf;
+        if node.stroke_weight > 0.0 && !eff.strokes.is_empty() {
+            let missing = draw_text_strokes(canvas, ctx, node, &eff);
+            // Those that the fills already missed are the same letters.
+            ctx.glyph_failures += missing.saturating_sub(gf);
+        }
         cached_fill_paths = Vec::new();
     } else {
         cached_fill_paths =
@@ -578,7 +583,7 @@ fn draw_node_recursive(
             draw_strokes(
                 canvas,
                 ctx,
-                node,
+                node.stroke_weight,
                 w,
                 h,
                 &cached_fill_paths,
@@ -625,7 +630,7 @@ fn draw_node_recursive(
         draw_strokes(
             canvas,
             ctx,
-            node,
+            node.stroke_weight,
             w,
             h,
             &cached_fill_paths,
@@ -641,11 +646,46 @@ fn draw_node_recursive(
     canvas.restore();
 }
 
+/// Draw the strokes of a TEXT layer around all letters at once, so that they do not add up where
+/// letters touch. A stored outline is not used: it can be of other words, because an edit or an
+/// override replaces the letters only. Returns the number of letters that cannot be stroked.
+fn draw_text_strokes(
+    canvas: &Canvas,
+    ctx: &mut DrawCtx<'_>,
+    node: &DesignNode,
+    eff: &EffectiveProps<'_>,
+) -> usize {
+    let (w, h) = (eff.width, eff.height);
+    let (letters, missing) =
+        text_outlines(ctx.doc, node, (w, h), eff.text, eff.derived_glyphs, ctx.glyph_cache);
+    let mut outline = PathBuilder::new();
+    for letter in &letters {
+        outline.add_path(letter, None);
+    }
+    let outline = outline.detach();
+    canvas.save();
+    // Skia only draws strokes along the middle, so half of a wider one is cut away.
+    let weight = match node.stroke_align.as_deref() {
+        Some("OUTSIDE") => {
+            canvas.clip_path(&outline, ClipOp::Difference, true);
+            node.stroke_weight * 2.0
+        }
+        Some("INSIDE") => {
+            canvas.clip_path(&outline, ClipOp::Intersect, true);
+            node.stroke_weight * 2.0
+        }
+        _ => node.stroke_weight,
+    };
+    draw_strokes(canvas, ctx, weight, w, h, &[outline], eff.strokes, &[]);
+    canvas.restore();
+    missing
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_strokes(
     canvas: &Canvas,
     ctx: &mut DrawCtx<'_>,
-    node: &DesignNode,
+    weight: f32,
     w: f32,
     h: f32,
     fill_paths: &[skia_safe::Path],
@@ -685,7 +725,7 @@ fn draw_strokes(
             ctx.image_cache,
             ctx.archive.as_deref_mut(),
             true,
-            node.stroke_weight,
+            weight,
         ) {
             for p in fill_paths {
                 if charge(ctx, p) {
@@ -732,6 +772,7 @@ fn draw_children_with_masks(
                         eff.derived_glyphs,
                         ctx.glyph_cache,
                     )
+                    .0
                 } else {
                     node_fill_paths(
                         ctx.doc,
@@ -2256,6 +2297,181 @@ mod tests {
         text.derived_glyphs = [0, 1, 2, 9].map(glyph).to_vec();
         let (_, stats) = view(vec![text], vec![square_blob(1.0), Vec::new(), vec![1, 0]]);
         assert_eq!(stats.glyph_failures, 2);
+    }
+
+    fn solid(r: f32, g: f32, b: f32, a: f32) -> PontePaint {
+        let color = Color::new(r, g, b, a);
+        PontePaint::Solid { color, opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }
+    }
+
+    /// Text whose only letter is a block from 10, 10 to 30, 30.
+    fn block_letter() -> DesignNode {
+        let mut text = shape(1, 0, "TEXT", 0.0, 40.0);
+        text.derived_glyphs = vec![ponte_core::GlyphRun {
+            blob_index: 0,
+            x: 10.0,
+            y: 30.0,
+            font_size: 20.0,
+            rotation: 0.0,
+        }];
+        text
+    }
+
+    fn rgb(pixels: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let at = (y * 40 + x) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    }
+
+    #[test]
+    fn text_shows_all_its_fills_like_a_shape() {
+        let stop = |position, a| ponte_core::ColorStop { position, color: Color::new(0.0, 0.0, 1.0, a) };
+        let fade = PontePaint::GradientLinear {
+            stops: vec![stop(0.0, 0.0), stop(1.0, 1.0)],
+            opacity: 1.0,
+            visible: true,
+            transform: None,
+        };
+        let mut hidden = WHITE;
+        if let PontePaint::Solid { visible, .. } = &mut hidden {
+            *visible = false;
+        }
+        let (red, green) = (solid(1.0, 0.0, 0.0, 1.0), solid(0.0, 1.0, 0.0, 1.0));
+        for fills in [
+            vec![red.clone(), green.clone()],
+            vec![red.clone(), solid(0.0, 1.0, 0.0, 0.5)],
+            vec![red.clone(), fade, hidden],
+        ] {
+            let mut text = block_letter();
+            text.fills = fills.clone();
+            let mut same = shape(1, 0, "RECTANGLE", 0.0, 40.0);
+            same.fills = fills.clone();
+            let (text, stats) = view(vec![text], vec![square_blob(1.0)]);
+            let (same, _) = view(vec![same], Vec::new());
+            assert_eq!(stats.paint_failures, 0);
+            assert_eq!(rgb(&text, 20, 20), rgb(&same, 20, 20), "{fills:?}");
+            assert_eq!(rgb(&text, 5, 5), [0; 3]);
+        }
+
+        // Letters from a font of this machine.
+        let mut edited = shape(1, 0, "TEXT", 0.0, 40.0);
+        edited.text = Some("HHH".into());
+        edited.fills = vec![red, green];
+        let (pixels, _) = view(vec![edited], Vec::new());
+        assert!(pixels.chunks(4).any(|p| p[..3] == [0, 255, 0]), "nothing is painted");
+        assert!(pixels.chunks(4).all(|p| p[0] < 100), "the lower fill shows");
+    }
+
+    #[test]
+    fn fills_of_text_that_cannot_be_drawn_are_counted_one_by_one() {
+        let missing = PontePaint::Image {
+            hash: None,
+            opacity: 1.0,
+            visible: true,
+            scale_mode: None,
+            transform: None,
+        };
+        let mut text = block_letter();
+        text.fills = vec![missing.clone(), WHITE, missing];
+        let (pixels, stats) = view(vec![text], vec![square_blob(1.0)]);
+        assert_eq!((red(&pixels, 20, 20), stats.paint_failures), (255, 2));
+    }
+
+    #[test]
+    fn text_strokes_are_drawn_on_the_side_they_belong() {
+        // The letter's edge is at 10. Two pixels on each side of it, from the outside in.
+        let across = |align: Option<&str>, fills: Vec<PontePaint>| {
+            let mut text = block_letter();
+            text.fills = fills;
+            text.strokes = vec![WHITE];
+            text.stroke_weight = 4.0;
+            text.stroke_align = align.map(Into::into);
+            let (pixels, stats) = view(vec![text], vec![square_blob(1.0)]);
+            assert_eq!((stats.paint_failures, stats.glyph_failures, stats.dropped_vectors), (0, 0, 0));
+            [5, 7, 9, 10, 12, 14].map(|x| red(&pixels, x, 20))
+        };
+        assert_eq!(across(Some("OUTSIDE"), Vec::new()), [0, 255, 255, 0, 0, 0]);
+        assert_eq!(across(Some("INSIDE"), Vec::new()), [0, 0, 0, 255, 255, 0]);
+        assert_eq!(across(Some("CENTER"), Vec::new()), [0, 0, 255, 255, 0, 0]);
+        assert_eq!(across(None, Vec::new()), [0, 0, 255, 255, 0, 0]);
+        // Strokes go on top of the fill.
+        let grey = solid(0.5, 0.5, 0.5, 1.0);
+        assert_eq!(across(Some("CENTER"), vec![grey]), [0, 0, 255, 255, 127, 127]);
+    }
+
+    #[test]
+    fn strokes_of_letters_that_touch_are_one_stroke() {
+        // Two letters that overlap from 20 to 30, with a see-through stroke around both.
+        let mut text = block_letter();
+        let mut second = text.derived_glyphs[0];
+        second.x = 20.0;
+        text.derived_glyphs.push(second);
+        text.strokes = vec![solid(1.0, 1.0, 1.0, 0.5)];
+        text.stroke_weight = 4.0;
+        text.stroke_align = Some("OUTSIDE".into());
+        let (pixels, _) = view(vec![text], vec![square_blob(1.0)]);
+        let row = [8, 15, 22, 28, 35].map(|x| red(&pixels, x, 8));
+        assert!(row.iter().all(|c| (127..=128).contains(c)), "{row:?}");
+        assert_eq!([18, 22, 28, 32].map(|x| red(&pixels, x, 20)), [0; 4], "inside the letters");
+    }
+
+    #[test]
+    fn letters_that_cannot_be_stroked_are_counted_once() {
+        for fills in [Vec::new(), vec![WHITE]] {
+            let mut text = block_letter();
+            text.derived_glyphs.push(ponte_core::GlyphRun { blob_index: 9, ..text.derived_glyphs[0] });
+            (text.fills, text.strokes, text.stroke_weight) = (fills, vec![WHITE], 2.0);
+            let (_, stats) = view(vec![text], vec![square_blob(1.0)]);
+            assert_eq!(stats.glyph_failures, 1);
+        }
+    }
+
+    #[test]
+    fn text_strokes_follow_the_letters_and_not_a_stored_outline() {
+        // Edited text still has the outline of the words before.
+        let mut text = block_letter();
+        text.strokes = vec![WHITE];
+        text.stroke_weight = 2.0;
+        text.stroke_align = Some("OUTSIDE".into());
+        text.stroke_geometry =
+            vec![ponte_core::GeometryRef { blob_index: 1, winding_nonzero: true }];
+        let (pixels, _) = view(vec![text], vec![square_blob(1.0), square_blob(6.0)]);
+        assert_eq!([(3, 3), (9, 20), (20, 20)].map(|(x, y)| red(&pixels, x, y)), [0, 255, 0]);
+    }
+
+    #[test]
+    fn strokes_of_see_through_text_are_not_cut() {
+        let mut text = block_letter();
+        text.transform.m02 = 5.0;
+        text.strokes = vec![WHITE];
+        text.stroke_weight = 8.0;
+        text.stroke_align = Some("OUTSIDE".into());
+        text.opacity = 0.5;
+        let (pixels, _) = view(vec![text], vec![square_blob(1.0)]);
+        let row = [6, 8, 14, 20, 36, 38].map(|x| red(&pixels, x, 20));
+        assert!(matches!(row, [0, 127..=128, 127..=128, 0, 127..=128, 127..=128]), "{row:?}");
+    }
+
+    #[test]
+    fn edited_text_is_stroked_too() {
+        let painted = |align: Option<&str>| {
+            let mut text = shape(1, 0, "TEXT", 0.0, 40.0);
+            text.text = Some("HH".into());
+            if let Some(align) = align {
+                text.strokes = vec![WHITE];
+                text.stroke_weight = 1.0;
+                text.stroke_align = Some(align.into());
+            } else {
+                text.fills = vec![WHITE];
+            }
+            let (pixels, _) = view(vec![text], Vec::new());
+            pixels.chunks(4).map(|p| p[0] > 200).collect::<Vec<_>>()
+        };
+        let (fill, outside, inside) = (painted(None), painted(Some("OUTSIDE")), painted(Some("INSIDE")));
+        let count = |found: &[bool]| found.iter().filter(|p| **p).count();
+        assert!(count(&outside) > 10 && count(&inside) > 5);
+        assert!(!fill.iter().zip(&outside).any(|(f, o)| *f && *o), "an outside stroke covers letters");
+        let is_within = |i: usize| [i, i + 1, i - 1, i + 40, i - 40].iter().any(|i| fill[*i]);
+        assert!((0..1600).filter(|i| inside[*i]).all(is_within), "an inside stroke leaves the letters");
     }
 
     #[test]

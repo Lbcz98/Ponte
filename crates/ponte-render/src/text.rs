@@ -350,7 +350,8 @@ fn is_blank(doc: &FigDocument, g: &GlyphRun) -> bool {
     doc.blobs.get(g.blob_index as usize).is_some_and(|blob| blob.iter().all(|op| *op == 0))
 }
 
-/// The letter shapes of a TEXT layer, for use as a mask.
+/// The letter shapes of a TEXT layer, for use as a mask or to stroke them, and the number of letters
+/// without a shape.
 pub(crate) fn text_outlines(
     doc: &FigDocument,
     node: &DesignNode,
@@ -358,31 +359,35 @@ pub(crate) fn text_outlines(
     text: Option<&str>,
     glyphs: &[GlyphRun],
     cache: &mut GlyphPathCache,
-) -> Vec<Path> {
+) -> (Vec<Path>, usize) {
     if !glyphs.is_empty() {
-        return glyphs
-            .iter()
-            .filter_map(|g| glyph_path(doc, g, cache))
-            .collect();
+        let mut missing = 0;
+        let mut shape = |g| {
+            let path = glyph_path(doc, g, cache);
+            missing += usize::from(path.is_none() && !is_blank(doc, g));
+            path
+        };
+        return (glyphs.iter().filter_map(&mut shape).collect(), missing);
     }
     let default_style = TextStyle::default();
     let style = node.text_style.as_ref().unwrap_or(&default_style);
     let (Some(text), Some(font)) = (text, resolve_font(style)) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    let mut paths = Vec::new();
+    let (mut paths, mut missing) = (Vec::new(), 0);
     let text_box = TextBox {
         text,
         font: &font,
         style,
         size,
     };
-    text_box.each_line(|shaped, range, origin| shaped.outlines(range, origin, &mut paths));
-    paths
+    text_box.each_line(|shaped, range, origin| missing += shaped.outlines(range, origin, &mut paths));
+    (paths, missing)
 }
 
-/// Draw a TEXT node using pre-shaped Figma glyph outlines when available (0 px font drift!),
-/// falling back to system font rendering if text was edited or glyphs are absent.
+/// Draw the fills of a TEXT node, the last one on top, using pre-shaped Figma glyph outlines when
+/// available (0 px font drift!), falling back to system font rendering if text was edited or glyphs
+/// are absent.
 /// Returns `(paint_failures, glyph_failures)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_node(
@@ -400,23 +405,24 @@ pub fn draw_text_node(
 ) -> (usize, usize) {
     let mut paint_failures = 0usize;
     let mut glyph_failures = 0usize;
-    let Some(mut paint) = fills
-        .iter()
-        .find_map(|p| build_sk_paint(p, w, h, image_cache, archive.as_deref_mut(), false, 0.0))
-    else {
-        if fills.iter().any(is_paint_visible) {
+    let mut paints = Vec::with_capacity(fills.len());
+    for fill in fills {
+        if let Some(paint) = build_sk_paint(fill, w, h, image_cache, archive.as_deref_mut(), false, 0.0) {
+            paints.push(paint);
+        } else if is_paint_visible(fill) {
             paint_failures += 1;
         }
+    }
+    if paints.is_empty() {
         return (paint_failures, glyph_failures);
-    };
-    paint.set_anti_alias(true);
+    }
 
     if !glyphs.is_empty() {
-        for g in glyphs {
-            if let Some(path) = glyph_path(doc, g, glyph_cache) {
-                canvas.draw_path(&path, &paint);
-            } else if !is_blank(doc, g) {
-                glyph_failures += 1;
+        let (letters, missing) = text_outlines(doc, node, (w, h), text, glyphs, glyph_cache);
+        glyph_failures += missing;
+        for paint in &paints {
+            for letter in &letters {
+                canvas.draw_path(letter, paint);
             }
         }
         return (paint_failures, glyph_failures);
@@ -439,7 +445,9 @@ pub fn draw_text_node(
         style,
         size: (w, h),
     };
-    text_box.draw(canvas, &paint);
+    for paint in &paints {
+        text_box.draw(canvas, paint);
+    }
     (paint_failures, glyph_failures)
 }
 
