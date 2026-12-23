@@ -113,6 +113,9 @@ pub struct Link {
     /// The stories of the component that load.
     #[serde(skip)]
     pub stories: Vec<String>,
+    /// Whether nothing is known of its stories yet, because they are still being loaded.
+    #[serde(skip)]
+    pub is_loading: bool,
     /// How large the first pick is in the design and in the browser.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sizes: Option<Sizes>,
@@ -224,6 +227,11 @@ impl Catalog {
         ids
     }
 
+    /// Whether the Storybook lists a story, also if it does not load at the moment.
+    pub fn has(&self, story: &str) -> bool {
+        self.stories.iter().any(|s| s.id == story)
+    }
+
     /// Everything that is known of a story.
     pub fn details(&self, story: &str) -> Option<&StoryDetails> {
         self.details.get(story)
@@ -270,7 +278,7 @@ impl Catalog {
         stories: &BTreeMap<String, Vec<&Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
-        let mut ids = Vec::new();
+        let (mut ids, mut is_loading) = (Vec::new(), false);
         let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
@@ -279,6 +287,7 @@ impl Catalog {
                     let loaded: Vec<&StoryDetails> =
                         list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
+                        is_loading = list.iter().any(|s| !self.broken.contains_key(&s.id));
                         let why = list.iter().find_map(|s| self.broken.get(&s.id)).cloned();
                         let reason = why.unwrap_or_else(|| "its stories did not load".into());
                         (LinkStatus::Broken { component: m.component_name, reason }, Vec::new())
@@ -300,6 +309,7 @@ impl Catalog {
             status,
             picks,
             stories: ids,
+            is_loading,
             sizes: None,
             suggestions,
         }

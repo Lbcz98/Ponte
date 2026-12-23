@@ -53,6 +53,10 @@ window.__STORYBOOK_ADDONS_CHANNEL__ = {
   },
 };
 setTimeout(() => {
+  if (!id) {
+    document.body.className = "sb-show-nopreview";
+    return;
+  }
   render(own);
   const moving = id.endsWith("--moving");
   // A demonstration that would make the button higher before the story is ready.
