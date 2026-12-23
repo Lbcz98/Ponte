@@ -7,7 +7,7 @@ mod fig;
 use common::*;
 use fig::design::{write_fig, Node};
 use ponte_core::BooleanOperation::{self, Exclude, Subtract, Union};
-use ponte_core::{GeometryRef, LayoutConstraint, SymbolOverride};
+use ponte_core::{GeometryRef, Matrix2D, LayoutConstraint, SymbolOverride};
 use ponte_doc::{Document, Edit};
 
 /// Shape 1 of rectangle 2 and group 3 with ellipse 4, each with an outline from the file, in
@@ -289,4 +289,88 @@ fn a_copy_in_a_copy_shows_the_edited_shape() {
     assert!(!has_outline(&doc));
     doc.undo();
     assert_same(&state(&doc), &before);
+}
+
+/// Turn layer `n` clockwise about its middle, which stays at `x`, `y`.
+fn turn(d: &mut Doc, n: u32, degrees: f32, [x, y]: [f32; 2]) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let node = d.at(n);
+    let (w, h) = (node.width * 0.5, node.height * 0.5);
+    node.transform = Matrix2D {
+        m00: cos,
+        m01: -sin,
+        m02: x - cos * w + sin * h,
+        m10: sin,
+        m11: cos,
+        m12: y - sin * w - cos * h,
+    };
+}
+
+/// The middle of layer `n` in its parent, and its size.
+fn middle_and_size(doc: &Document, n: u32) -> [f32; 4] {
+    let n = doc.get_node(&id(n)).unwrap();
+    let (t, w, h) = (n.transform, n.width * 0.5, n.height * 0.5);
+    [t.m02 + t.m00 * w + t.m01 * h, t.m12 + t.m10 * w + t.m11 * h, n.width, n.height]
+}
+
+/// The shape with only two bars, both 30 x 4 and turned about the middle of the shape.
+fn bars(mut d: Doc, degrees: [f32; 2]) -> Doc {
+    for (n, degrees) in [2, 4].into_iter().zip(degrees) {
+        (d.at(n).width, d.at(n).height) = (30.0, 4.0);
+        d.at(n).parent = Some(id(1));
+        turn(&mut d, n, degrees, [20.0, 20.0]);
+    }
+    d.at(1).children = vec![id(2), id(4)];
+    d.at(3).children.clear();
+    d
+}
+
+fn resize(n: u32, width: f32, height: f32) -> Edit {
+    Edit::Resize { guid: id(n), width, height }
+}
+
+#[test]
+fn turned_operands_grow_with_their_shape() {
+    for (degrees, [w, h], sizes) in [
+        ([45.0, -45.0], [80.0, 80.0], [[60.0, 8.0], [60.0, 8.0]]),
+        ([30.0, 180.0], [80.0, 80.0], [[60.0, 8.0], [60.0, 8.0]]),
+        // The own width of the second bar is up and down.
+        ([0.0, 90.0], [80.0, 20.0], [[60.0, 2.0], [15.0, 8.0]]),
+        ([180.0, -90.0], [40.0, 80.0], [[30.0, 8.0], [60.0, 4.0]]),
+    ] {
+        let mut doc = bars(shape(), degrees).open();
+        let before = state(&doc);
+        doc.edit(&resize(1, w, h)).unwrap();
+        for (n, [width, height]) in [2, 4].into_iter().zip(sizes) {
+            let is = middle_and_size(&doc, n);
+            let near = is.iter().zip([w / 2.0, h / 2.0, width, height]).all(|(a, b)| (a - b).abs() < 0.01);
+            assert!(near, "{degrees:?} {w}x{h}: {is:?}");
+        }
+        assert!(!has_outline(&doc));
+        doc.undo();
+        assert_same(&state(&doc), &before);
+    }
+}
+
+/// A turned rectangle would become a skewed one, which no layer can be.
+#[test]
+fn a_shape_whose_operands_would_be_skewed_scales_its_outline() {
+    let mut doc = bars(shape(), [45.0, -45.0]).open();
+    for width in [50.0, 65.0, 80.0] {
+        doc.edit_live(&resize(1, width, 40.0)).unwrap();
+        assert!(has_outline(&doc), "{width}");
+    }
+    // Once an operand itself is edited, only they can tell.
+    doc.edit(&Edit::Visible { guid: id(2), visible: false }).unwrap();
+    assert!(!has_outline(&doc));
+}
+
+#[test]
+fn copies_keep_the_outline_of_turned_operands() {
+    for (degrees, h) in [([45.0, -45.0], 48.0), ([0.0, 90.0], 60.0), ([45.0, -45.0], 60.0)] {
+        let mut doc = bars(component(), degrees).open();
+        let outline = outline_in(&doc, 32);
+        doc.edit(&resize(20, 48.0, h)).unwrap();
+        assert_eq!(outline_in(&doc, 32), outline, "{degrees:?} {h}");
+    }
 }

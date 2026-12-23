@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use ponte_core::{AutoLayout, LayoutConstraint, TextSizing};
+use ponte_core::{AutoLayout, LayoutConstraint, Matrix2D, TextSizing};
 
 use crate::measure::{auto_text_width, measure_node, TextMeasurer};
 use crate::tree::{linear_bounds, Item, Kind, LayoutTree};
@@ -120,6 +120,15 @@ fn aligned_offset(align: Option<&str>, free: f32) -> f32 {
 
 fn along(m: usize, main: Option<f32>, cross: Option<f32>) -> Forced {
     if m == 0 { [main, cross] } else { [cross, main] }
+}
+
+/// How much the own axes of a turned layer grow when the space around it grows `by`. Exact for
+/// quarter turns and for equal growth. Otherwise it would have to be skewed, and this is close.
+pub fn turned_growth(t: Matrix2D, by: [f32; 2]) -> [f32; 2] {
+    [(t.m00, t.m10), (t.m01, t.m11)].map(|(x, y)| {
+        let length = x.hypot(y);
+        if length > 1e-6 { (x * by[0]).hypot(y * by[1]) / length } else { 1.0 }
+    })
 }
 
 impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
@@ -694,6 +703,19 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         self.base[i] = self.size[i];
     }
 
+    /// Whether a layer is part of a boolean shape, directly or in groups.
+    fn is_operand(&self, i: usize) -> bool {
+        let mut parent = self.item(i).parent;
+        while let Some(p) = parent {
+            let item = self.item(p);
+            if item.node.is_boolean() {
+                return true;
+            }
+            parent = item.parent.filter(|_| item.kind == Kind::Group);
+        }
+        false
+    }
+
     fn move_to(&mut self, i: usize, pos: Pair) {
         for (current, &target) in self.pos[i].iter_mut().zip(&pos) {
             if !same(*current, target) {
@@ -716,6 +738,21 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             };
             let transform = kid.node.transform;
             let size = self.size[k];
+            if !kid.node.axis_aligned() && self.is_operand(k) {
+                let by = [0, 1].map(|a| if old[a] > 0.0 { new[a] / old[a] } else { 1.0 });
+                let grown = turned_growth(transform, by);
+                let grown = [size[0] * grown[0], size[1] * grown[1]];
+                // Its middle stays at the same place of the shape.
+                let middle = |size: Pair| {
+                    let (min_x, min_y, w, h) = linear_bounds(transform, size[0], size[1]);
+                    [min_x + w * 0.5, min_y + h * 0.5]
+                };
+                let (was, is) = (middle(size), middle(grown));
+                let pos = [0, 1].map(|a| (self.pos[k][a] + was[a]) * by[a] - is[a]);
+                self.move_to(k, pos);
+                self.layout(k, grown);
+                continue;
+            }
             let (min_x, min_y, w, h) = linear_bounds(transform, size[0], size[1]);
             let bounds = [w, h];
             let mut corner = [self.pos[k][0] + min_x, self.pos[k][1] + min_y];
