@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use skia_safe::shaper::run_handler::{Buffer, RunHandler, RunInfo};
-use skia_safe::{Canvas, Font, GlyphId, Matrix, Paint, Path, Point, Shaper};
+use skia_safe::{Canvas, Font, GlyphId, Matrix, Paint, Path, Point, Rect, Shaper};
 
 #[derive(Debug, Clone, Copy)]
 struct Glyph {
@@ -84,6 +84,17 @@ impl Shaped {
             let ids: Vec<GlyphId> = run.iter().map(|g| g.id).collect();
             run_at(&self.fonts[run[0].font], &ids, &points);
         }
+    }
+
+    /// The area that each glyph of part of the paragraph paints in.
+    pub fn glyph_bounds(&self, range: Range<usize>, origin: (f32, f32), mut found: impl FnMut(Rect)) {
+        self.placed(range, |font, ids, points| {
+            let mut bounds = vec![Rect::default(); ids.len()];
+            font.get_bounds(ids, &mut bounds, None);
+            for (glyph, point) in bounds.iter().zip(points) {
+                found(glyph.with_offset((origin.0 + point.x, origin.1 + point.y)));
+            }
+        });
     }
 
     /// Draws part of the paragraph with its first baseline point at `origin`.

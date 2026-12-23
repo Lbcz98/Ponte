@@ -6,7 +6,7 @@ use ponte_core::{DesignNode, GlyphRun, Paint as PontePaint, TextStyle};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_layout::{TextMeasurer, TextMetrics};
 use skia_safe::font_style::{Slant, Weight, Width};
-use skia_safe::{Canvas, Font, FontHinting, FontMgr, FontStyle, Path, Shaper, Typeface};
+use skia_safe::{Canvas, Font, FontHinting, FontMgr, FontStyle, Path, Rect, Shaper, Typeface};
 
 use crate::image_cache::ImageCache;
 use crate::paint::build_sk_paint;
@@ -327,9 +327,8 @@ fn is_paint_visible(p: &PontePaint) -> bool {
     }
 }
 
-/// A stored glyph's outline in node space.
-fn glyph_path(doc: &FigDocument, g: &GlyphRun, cache: &mut GlyphPathCache) -> Option<Path> {
-    let path = cache.get_or_decode(doc, g.blob_index)?;
+/// Where a stored glyph goes in node space.
+fn glyph_matrix(g: &GlyphRun) -> skia_safe::Matrix {
     let fs = g.font_size.max(0.5);
     let mut m = skia_safe::Matrix::translate((g.x, g.y));
     if g.rotation.abs() > 1e-4 {
@@ -337,7 +336,13 @@ fn glyph_path(doc: &FigDocument, g: &GlyphRun, cache: &mut GlyphPathCache) -> Op
     }
     // Figma glyph blobs are Y-up in em space; transform path so node-space shaders stay intact.
     m.pre_scale((fs, -fs), None);
-    Some(path.make_transform(&m))
+    m
+}
+
+/// A stored glyph's outline in node space.
+fn glyph_path(doc: &FigDocument, g: &GlyphRun, cache: &mut GlyphPathCache) -> Option<Path> {
+    let path = cache.get_or_decode(doc, g.blob_index)?;
+    Some(path.make_transform(&glyph_matrix(g)))
 }
 
 /// Whether the file has a glyph without a shape, such as a space.
@@ -436,6 +441,31 @@ pub fn draw_text_node(
     };
     text_box.draw(canvas, &paint);
     (paint_failures, glyph_failures)
+}
+
+/// Calls `found` with the area of every letter that [`draw_text_node`] draws.
+pub(crate) fn text_bounds(
+    doc: &FigDocument,
+    node: &DesignNode,
+    size: (f32, f32),
+    text: Option<&str>,
+    glyphs: &[GlyphRun],
+    cache: &mut GlyphPathCache,
+    mut found: impl FnMut(Rect),
+) {
+    for g in glyphs {
+        if let Some(path) = cache.get_or_decode(doc, g.blob_index) {
+            found(glyph_matrix(g).map_rect(path.bounds()).0);
+        }
+    }
+    let default_style = TextStyle::default();
+    let style = node.text_style.as_ref().unwrap_or(&default_style);
+    if let Some(text) = text.filter(|text| glyphs.is_empty() && !text.is_empty())
+        && let Some(font) = resolve_font(style)
+    {
+        let text_box = TextBox { text, font: &font, style, size };
+        text_box.each_line(|shaped, range, origin| shaped.glyph_bounds(range, origin, &mut found));
+    }
 }
 
 #[cfg(test)]
