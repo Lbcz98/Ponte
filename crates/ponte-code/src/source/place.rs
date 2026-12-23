@@ -120,7 +120,7 @@ impl Refusal {
             Refusal::Calculated => "it is calculated or loaded while the page runs",
             Refusal::Ambiguous => "more than one place could set it",
             Refusal::Follows => "the code lets it follow from its content or the space around it",
-            Refusal::NotPlain => "it is a gradient, a picture or several fills",
+            Refusal::NotPlain => "it is a gradient, a picture, a shader or several fills",
             Refusal::Unclear => "the code also sets it in a way that Ponte cannot read, such as only in some windows or in a stylesheet that no file loads",
         }
     }

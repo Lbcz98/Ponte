@@ -381,7 +381,7 @@ impl Source {
             return self.rewrite_text(placed, to);
         }
         if targets.is_empty() {
-            return Err("it is a gradient, a picture or several fills".into());
+            return Err("it is a gradient, a picture, a shader or several fills".into());
         }
         let mut rewrite = Rewrite::default();
         let mut done: Vec<Place> = Vec::new();
