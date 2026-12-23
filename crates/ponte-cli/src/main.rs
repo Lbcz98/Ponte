@@ -834,6 +834,9 @@ async fn run() -> Result<()> {
                 } else if stats.video_stand_ins > 0 {
                     eprintln!("warning: {} videos are stand-ins: they could not be read", stats.video_stand_ins);
                 }
+                if !stats.not_drawn.is_empty() {
+                    eprintln!("warning: Ponte cannot draw these yet, so they are missing: {}", stats.not_drawn_list());
+                }
                 if stats.nodes_skipped_depth > 0
                     || stats.missing_symbols > 0
                     || stats.paint_failures > 0

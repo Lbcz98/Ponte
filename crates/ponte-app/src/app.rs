@@ -1528,7 +1528,13 @@ impl PonteApp {
                                     + stats.glyph_failures
                                     + stats.dropped_vectors
                                     + stats.video_stand_ins;
-                                if warn_total > 0 {
+                                if !stats.not_drawn.is_empty() {
+                                    self.status_msg = Some(format!(
+                                        "Saved {}. Ponte cannot draw these yet, so they are missing: {} ({warn_total} other render issue(s))",
+                                        out.display(),
+                                        stats.not_drawn_list()
+                                    ));
+                                } else if warn_total > 0 {
                                     self.status_msg = Some(format!(
                                         "Saved {} ({warn_total} render issue(s): skip={} miss_sym={} paint={} glyph={} drop={} video={})",
                                         out.display(),

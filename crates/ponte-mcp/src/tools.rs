@@ -581,6 +581,7 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                 "glyph_failures": stats.glyph_failures,
                 "dropped_vectors": stats.dropped_vectors,
                 "video_stand_ins": stats.video_stand_ins,
+                "not_drawn": stats.not_drawn,
                 "video_hint": video_hint
             });
             return Ok(json!([
@@ -605,6 +606,7 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
             "glyph_failures": stats.glyph_failures,
             "dropped_vectors": stats.dropped_vectors,
             "video_stand_ins": stats.video_stand_ins,
+            "not_drawn": stats.not_drawn,
             "video_hint": video_hint
         });
         return Ok(json!([{ "type": "text", "text": meta.to_string() }]));
