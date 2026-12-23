@@ -10,7 +10,7 @@ use ponte_code::source::{Answer, How, NewFile, Placed, Places, Plan, Refusal, Sp
 use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
-use ponte_sync::{all_uses, count, named, told, Design, Folder, Scope, CHECK_IT};
+use ponte_sync::{all_uses, count, named, told, Design, DesignId, Folder, Planned, Scope, CHECK_IT};
 use serde_json::json;
 
 use crate::live::{Check, Seen};
@@ -142,6 +142,10 @@ fn parse_nodes(doc: &FigDocument, nodes: &[String]) -> Result<Vec<Guid>> {
     }
 }
 
+fn design_id(doc: &FigDocument) -> DesignId {
+    DesignId::new(doc.origin_file_key.as_deref(), &doc.path)
+}
+
 fn pages(doc: &FigDocument) -> Vec<Guid> {
     doc.visible_pages().iter().map(|page| page.guid).collect()
 }
@@ -154,15 +158,17 @@ fn change(args: ChangeArgs) -> Result<()> {
     let first = nodes[0];
     let values = if args.values.is_empty() { &Writable::ALL[..] } else { &args.values };
     let values = values.iter().map(|v| v.value()).collect();
-    let design = Design { pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &[] };
-    let plan = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
+    let id = design_id(&doc);
+    let design = Design { id: &id, pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &[] };
+    let planned = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
+    let plan = &planned.plan;
 
     if !args.json {
-        print_plan(&plan, args.write);
+        print_plan(plan, args.write);
     }
     let mut done = Done::default();
     let result = if !plan.files.is_empty() && args.write {
-        write(&args, &folder, &doc, &mut archive, first, &plan, &mut done)
+        write(&args, &folder, &doc, &mut archive, first, &planned, &mut done)
     } else {
         if !args.json {
             eprintln!("{}", if args.write { "There is nothing to write." } else { "Nothing was written." });
@@ -197,14 +203,15 @@ fn write(
     doc: &FigDocument,
     archive: &mut FigArchive,
     node: Guid,
-    plan: &Plan,
+    planned: &Planned,
     done: &mut Done,
 ) -> Result<()> {
     let first = doc.get_node(&node).ok_or_else(|| PonteError::NodeNotFound(node.to_string()))?;
     // Nothing is written if the story does not work before.
     let check = args.story.as_ref().map(|story| Check::start(&args.storybook, story, doc, first)).transpose()?;
-    let written = folder.write(plan, &first.name)?;
-    eprintln!("Written to {}. `ponte code undo --repo {}` takes it back.", count(plan.files.len(), "file"), args.repo.display());
+    let written = folder.write(planned, &first.name)?;
+    let files = count(planned.plan.files.len(), "file");
+    eprintln!("Written to {files}. `ponte code undo --repo {}` takes it back.", args.repo.display());
     done.written = Some(written.id.clone());
     let (Some(mut check), Some(story)) = (check, &args.story) else {
         return Ok(());
@@ -292,8 +299,9 @@ fn print_places(
     let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
     let chosen = parse_nodes(&doc, &nodes)?;
     let get = |guid: &Guid| doc.get_node(guid);
-    let (frames, components) =
-        if chosen.is_empty() { Design { pages: &pages(&doc), get: &get, edited: &[] }.roots() } else { (chosen.clone(), Vec::new()) };
+    let (id, pages) = (design_id(&doc), pages(&doc));
+    let design = Design { id: &id, pages: &pages, get: &get, edited: &[] };
+    let (frames, components) = if chosen.is_empty() { design.roots() } else { (chosen.clone(), Vec::new()) };
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
     let places = source.places(&roots, &get)?;
 

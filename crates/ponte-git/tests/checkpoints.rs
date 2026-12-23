@@ -432,3 +432,27 @@ fn a_restore_waits_for_a_save_and_keeps_it() {
     assert_eq!(temp.read("a.ponte"), "old\n");
     assert!(!temp.root().join("new.ponte").exists());
 }
+
+#[test]
+fn notes_of_writes_are_kept() {
+    let t = Temp::new("notes");
+    t.write("a.css", "0");
+    let checkpoints = t.open();
+    assert!(checkpoints.notes().unwrap().is_empty());
+    let write = |before: &str, after: &str, note: Option<&str>| {
+        checkpoints.write_with_note(&[NewText { path: "a.css", before, after }], "a", note).unwrap().id
+    };
+    write("0", "1", Some("first\nwith ü and a line\n"));
+    write("1", "2", None);
+    let third = write("2", "3", Some(""));
+    write("3", "4", Some("fourth"));
+    checkpoints.create(&["a.css"], "mine").unwrap();
+    // The files of a write are the same with and without a note.
+    assert_eq!(checkpoints.files(&third).unwrap().0, ["a.css"]);
+    let notes = || -> Vec<_> { t.open().notes().unwrap().into_iter().map(|n| (n.text, n.is_undone)).collect() };
+    let first = "first\nwith ü and a line\n".to_string();
+    assert_eq!(notes(), [(first.clone(), false), (String::new(), false), ("fourth".into(), false)]);
+    checkpoints.undo().unwrap();
+    checkpoints.undo().unwrap();
+    assert_eq!(notes(), [(first, false), (String::new(), true), ("fourth".into(), true)]);
+}

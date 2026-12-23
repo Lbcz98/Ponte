@@ -10,7 +10,8 @@ use egui::{Color32, RichText};
 use ponte_code::source::{NewFile, Plan};
 use ponte_core::{DesignNode, Guid, Result};
 use ponte_doc::Document;
-use ponte_sync::{count, is_same, named, told, Design, Edited, Folder, Scope, CHECK_IT, WRITABLE};
+use ponte_fig::FigDocument;
+use ponte_sync::{count, is_same, named, told, Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
 
 /// How long the design has to stay the same before it is compared with the code.
 const WAIT: f64 = 0.4;
@@ -62,14 +63,16 @@ struct Asked {
 struct Review {
     asked: Asked,
     plan: Plan,
+    /// How many values were edited, also those that only the code still has as they were written.
+    edits: Option<usize>,
     lines: Vec<(Color32, String)>,
 }
 
 enum Done {
-    Looked(Plan),
+    Looked(Plan, Option<usize>),
     Written(String, usize),
     /// Nothing was written, because it would not be what was shown.
-    Outdated(Plan),
+    Outdated(Plan, Option<usize>),
     TakenBack(bool),
 }
 
@@ -103,6 +106,7 @@ pub struct SendToCode {
 
 /// The layers of a design for another thread.
 struct Layers {
+    id: DesignId,
     nodes: Vec<DesignNode>,
     at: HashMap<Guid, usize>,
     pages: Vec<Guid>,
@@ -114,13 +118,28 @@ impl Layers {
     fn of(doc: &Document) -> Self {
         let pages = doc.visible_pages().iter().map(|page| page.guid).collect();
         let before = doc.edited_layers().into_iter().map(|(before, _)| before.clone()).collect();
-        Self { nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages, before }
+        let fig: &FigDocument = doc;
+        let id = DesignId::new(fig.origin_file_key.as_deref(), &fig.path);
+        Self { id, nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages, before }
     }
 
-    fn plan(&self, folder: &Folder, scope: &Scope) -> Result<Plan> {
+    /// Also returns how many values were edited, if it is about those.
+    fn plan(&self, folder: &Folder, what: What) -> Result<(Planned, Option<usize>)> {
         let get = |guid: &Guid| self.at.get(guid).map(|at| &self.nodes[*at]);
         let edited: Vec<_> = self.before.iter().filter_map(|before| Some((before, get(&before.guid)?))).collect();
-        folder.plan(Design { pages: &self.pages, get: &get, edited: &edited }, scope)
+        let design = Design { id: &self.id, pages: &self.pages, get: &get, edited: &edited };
+        let (scope, edits) = match what {
+            What::Layer { guid, only } => (Scope::Layers { nodes: vec![guid], only, values: WRITABLE.to_vec() }, None),
+            What::Edits => {
+                let values = folder.edited(design)?;
+                let count = values.len();
+                if values.is_empty() {
+                    return Ok((Planned::default(), Some(count)));
+                }
+                (Scope::Values(values), Some(count))
+            }
+        };
+        Ok((folder.plan(design, &scope)?, edits))
     }
 }
 
@@ -169,7 +188,9 @@ impl SendToCode {
         let edited = Edited::of(shown.doc.edited_layers());
         let layer = shown.selected.and_then(|guid| shown.doc.get_node(&guid));
         ui.horizontal(|ui| {
-            let edits = format!("My edits ({})", count(edited.values.len(), "value"));
+            let is_this = |r: &&Review| r.asked.edits == shown.edits && Some(&r.asked.folder) == self.settings.folder.as_ref();
+            let edits = self.review.as_ref().filter(is_this).and_then(|r| r.edits).unwrap_or(edited.values.len());
+            let edits = format!("My edits ({})", count(edits, "value"));
             ui.radio_value(&mut self.is_layer, false, edits);
             let name = layer.map_or("Selected layer".into(), |n| format!("Selected layer: {}", n.name));
             ui.radio_value(&mut self.is_layer, true, name);
@@ -178,7 +199,7 @@ impl SendToCode {
         ui.separator();
 
         let what = match (self.is_layer, layer) {
-            (false, _) if edited.values.is_empty() => Err("No value that code could have was edited yet."),
+            // Also without an edit: a value that was written can be set back.
             (false, _) => Ok(What::Edits),
             (true, Some(layer)) => Ok(What::Layer { guid: layer.guid, only: self.only }),
             (true, None) => Err("Select a layer in the design."),
@@ -187,7 +208,7 @@ impl SendToCode {
         let asked = folder.zip(what.ok()).map(|(folder, what)| {
             Asked { folder, links: shown.links.map(Path::to_path_buf), what, edits: shown.edits }
         });
-        self.look(ui.ctx(), shown.doc, asked.as_ref(), &edited);
+        self.look(ui.ctx(), shown.doc, asked.as_ref());
 
         let mut again = false;
         ui.horizontal(|ui| {
@@ -204,7 +225,7 @@ impl SendToCode {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(self.ready_at - now));
             }
             if ui.add_enabled(is_idle && is_ready && files > 0, egui::Button::new(write)).clicked() {
-                self.write(ui.ctx(), shown.doc, &edited);
+                self.write(ui.ctx(), shown.doc);
             }
             let undo = ui.add_enabled(is_idle && !self.settings.written.is_empty(), egui::Button::new("Take back"));
             if undo.on_hover_text("Takes back the latest write of this window").clicked() {
@@ -233,7 +254,13 @@ impl SendToCode {
             ui.small(format!("{layers} changed in {what}, which is not sent to code."));
         }
         // What was compared before is only shown until there is something newer.
-        let Some(review) = self.review.as_ref().filter(|_| asked.is_some()) else {
+        let review = self.review.as_ref().filter(|_| asked.is_some());
+        let is_unedited = review.map_or(edited.values.is_empty(), |r| r.edits == Some(0));
+        if !self.is_layer && is_unedited {
+            ui.label("No value that code could have was edited yet.");
+            return;
+        }
+        let Some(review) = review else {
             return;
         };
         let [changes, same, refused] = [&review.plan.changes.len(), &review.plan.same.len(), &review.plan.refused.len()];
@@ -251,7 +278,7 @@ impl SendToCode {
     }
 
     /// Compares the design with the code once `asked` has stayed the same for a moment.
-    fn look(&mut self, ctx: &egui::Context, doc: &Document, asked: Option<&Asked>, edited: &Edited) {
+    fn look(&mut self, ctx: &egui::Context, doc: &Document, asked: Option<&Asked>) {
         let now = ctx.input(|i| i.time);
         let Some(asked) = asked else {
             self.wanted = None;
@@ -271,29 +298,32 @@ impl SendToCode {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(WAIT));
             return;
         }
-        let (layers, scope) = (Layers::of(doc), scope(asked.what, edited));
+        let (layers, what) = (Layers::of(doc), asked.what);
         self.looked = Some(asked.clone());
-        self.start(ctx, Some(asked.clone()), false, move |folder| Ok(Done::Looked(layers.plan(folder, &scope)?)));
+        self.start(ctx, Some(asked.clone()), false, move |folder| {
+            let (planned, edits) = layers.plan(folder, what)?;
+            Ok(Done::Looked(planned.plan, edits))
+        });
     }
 
     /// Writes what is shown, or nothing if that is not what would change any more.
-    fn write(&mut self, ctx: &egui::Context, doc: &Document, edited: &Edited) {
+    fn write(&mut self, ctx: &egui::Context, doc: &Document) {
         let Some(review) = &self.review else {
             return;
         };
         let asked = review.asked.clone();
-        let (layers, scope, seen) = (Layers::of(doc), scope(asked.what, edited), review.plan.files.clone());
-        let first = match &scope {
-            Scope::Layers { nodes, .. } => nodes.first(),
-            Scope::Values(values) => values.first().map(|(guid, _)| guid),
+        let (layers, what, seen) = (Layers::of(doc), asked.what, review.plan.files.clone());
+        let first = match what {
+            What::Layer { guid, .. } => Some(guid),
+            What::Edits => review.plan.changes.first().map(|change| change.guid),
         };
-        let name = first.and_then(|guid| doc.get_node(guid)).map_or(String::new(), |n| n.name.clone());
+        let name = first.and_then(|guid| doc.get_node(&guid)).map_or(String::new(), |n| n.name.clone());
         self.start(ctx, Some(asked), true, move |folder| {
-            let plan = layers.plan(folder, &scope)?;
-            if !is_same(&plan.files, &seen) {
-                return Ok(Done::Outdated(plan));
+            let (planned, edits) = layers.plan(folder, what)?;
+            if !is_same(&planned.plan.files, &seen) {
+                return Ok(Done::Outdated(planned.plan, edits));
             }
-            Ok(Done::Written(folder.write(&plan, &name)?.id, plan.files.len()))
+            Ok(Done::Written(folder.write(&planned, &name)?.id, seen.len()))
         });
     }
 
@@ -338,16 +368,16 @@ impl SendToCode {
         };
         let is_write = job.is_write;
         let asked = self.job.take().and_then(|mut job| job.asked.take());
-        let mut review = |plan: Plan| {
-            self.review = asked.clone().map(|asked| Review { asked, lines: lines(&plan), plan });
+        let mut review = |plan: Plan, edits| {
+            self.review = asked.clone().map(|asked| Review { asked, lines: lines(&plan), plan, edits });
         };
         match result {
-            Some(Ok(Done::Looked(plan))) => {
-                review(plan);
+            Some(Ok(Done::Looked(plan, edits))) => {
+                review(plan, edits);
                 self.problem = None;
             }
-            Some(Ok(Done::Outdated(plan))) => {
-                review(plan);
+            Some(Ok(Done::Outdated(plan, edits))) => {
+                review(plan, edits);
                 let why = "Nothing was written: the code changed since it was compared. This is what would change now.";
                 (self.message, self.ready_at) = (Some((AMBER, why.into())), f64::INFINITY);
             }
@@ -383,13 +413,6 @@ impl Drop for Job {
         if let Some(thread) = self.writes.take() {
             let _ = thread.join();
         }
-    }
-}
-
-fn scope(what: What, edited: &Edited) -> Scope {
-    match what {
-        What::Edits => Scope::Values(edited.values.clone()),
-        What::Layer { guid, only } => Scope::Layers { nodes: vec![guid], only, values: WRITABLE.to_vec() },
     }
 }
 
@@ -542,7 +565,7 @@ export const Welcome = () => (
         let mut demo = Demo::new("edits");
         let old = [CARD.to_string(), PAGE.to_string()];
         demo.settle();
-        assert!(demo.hand.has("was edited yet") && demo.send.review.is_none());
+        assert!(demo.hand.has("was edited yet") && demo.hand.has("My edits (0 values)") && !demo.hand.has("to change"));
 
         demo.radius(16.0);
         demo.edit(&Edit::Text { guid: Guid::new(1, 5), text: "New sentence".into() });
@@ -616,6 +639,46 @@ export const Welcome = () => (
         let new = PAGE.replace("Welcome to the demo", "Sign in").replace("Old words here", "Your name");
         assert_eq!(demo.code()[1], new);
         assert_eq!(fs::read_to_string(demo.dir.join("repo/src/Login.jsx")).unwrap(), other);
+    }
+
+    /// Another component with the same words. The design is like it once its padding is 24.
+    #[test]
+    fn what_was_written_is_known_afterwards() {
+        let mut demo = Demo::new("again");
+        let one = |name: &str, look: &str| {
+            format!(
+                "export const {name} = () => (\n  <section className=\"{look} flex flex-col\">\n    <h1>Welcome to the \
+                 demo</h1>\n    <p>Old words here</p>\n  </section>\n);\n"
+            )
+        };
+        let (page, other) = (demo.dir.join("repo/src/Welcome.jsx"), demo.dir.join("repo/src/Other.jsx"));
+        fs::write(&page, one("Welcome", "rounded-lg p-4")).unwrap();
+        fs::write(&other, one("Other", "rounded-lg p-6")).unwrap();
+        let padding = |all: f32| Edit::Padding { guid: Guid::new(1, 3), padding: [all; 4] };
+        demo.radius(12.0);
+        demo.edit(&padding(32.0));
+        demo.settle();
+        demo.click("Write 2 values to 1 file");
+        assert_eq!(demo.code()[1], one("Welcome", "rounded-xl p-8"));
+        assert!(demo.hand.has("0 to change, 2 the same already"), "{:?}", demo.hand.texts);
+
+        // The app was started again.
+        demo.send = SendToCode::new(SendSettings { written: Vec::new(), ..demo.send.settings() });
+        demo.send.is_open = true;
+        demo.edit(&padding(24.0));
+        demo.settle();
+        demo.click("Write 1 value to 1 file");
+        assert_eq!(demo.code()[1], one("Welcome", "rounded-xl p-6"));
+
+        // Set back in the design, so that nothing is edited any more.
+        demo.radius(8.0);
+        demo.edit(&padding(16.0));
+        demo.settle();
+        assert!(demo.hand.has("My edits (2 values)"), "{:?}", demo.hand.texts);
+        demo.click("Write 2 values to 1 file");
+        assert_eq!(demo.code()[1], one("Welcome", "rounded-lg p-4"));
+        assert!(demo.hand.has("was edited yet"), "{:?}", demo.hand.texts);
+        assert_eq!(fs::read_to_string(&other).unwrap(), one("Other", "rounded-lg p-6"));
     }
 
     #[test]
