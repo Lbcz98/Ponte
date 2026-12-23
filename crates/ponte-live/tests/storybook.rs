@@ -43,6 +43,11 @@ fn launch() -> Option<(Browser, Storybook)> {
 }
 
 fn design(name: &str) -> FigDocument {
+    design_with(name, 11)
+}
+
+/// Layer 33 is a copy of `component`.
+fn design_with(name: &str, component: u32) -> FigDocument {
     let path = common::temp_fig_path(name);
     let named = |id, parent, kind: &str, name: &str| {
         Node::new(id, Some(parent), kind).raw("name", |o| common::cstr(name, o))
@@ -63,7 +68,7 @@ fn design(name: &str) -> FigDocument {
             named(30, 1, "FRAME", "Screen").pair("size", 1920.0, 1080.0),
             named(31, 30, "INSTANCE", "Button").copy_of(13, &[(14, "Olá, coração")]).pair("size", 300.0, 48.0),
             named(32, 30, "INSTANCE", "Button").copy_of(13, &[]),
-            named(33, 30, "INSTANCE", "Go").copy_of(11, &[]),
+            named(33, 30, "INSTANCE", "Go").copy_of(component, &[]),
             named(34, 30, "INSTANCE", "Lista de Cards").copy_of(20, &[]),
             named(35, 30, "INSTANCE", "Avatar").copy_of(21, &[]),
             named(36, 30, "FRAME", "Old").raw("visible", |o| o.push(0)),
@@ -230,6 +235,48 @@ fn own_storybook(name: &str) -> PathBuf {
     folder
 }
 
+/// The types are written as Storybook 10 passes them on.
+#[test]
+fn the_types_of_props_are_read() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-types");
+    let types = r#"const types = {
+  alias: { type: { name: "union", raw: "Slot | null", value: [{ name: "other", value: "ReactNode" }, { name: "other", value: "null" }] } },
+  mixed: { type: { name: "union", value: [{ name: "string" }, { name: "other", value: "node" }] }, table: { type: { summary: "union" } } },
+  member: { type: { name: "string" }, table: { type: { summary: "union" } } },
+  element: { type: { name: "other", value: "Slot" } },
+  named: { type: { name: "union", raw: "IconName | null", value: [{ name: "enum", raw: "keyof typeof paths", value: ["back", "home"] }, { name: "other", value: "null" }] } },
+  listed: { type: { name: "union", raw: "'a | b' | \"b\" | -1.5 | true | undefined", value: ["literal", "literal", "literal", "literal", "undefined"].map((value) => ({ name: "other", value })) } },
+  odd: { type: { name: "union", raw: "'it\\'s' | 1n | null", value: ["literal", "literal", "null"].map((value) => ({ name: "other", value })) } },
+  open: { type: { name: "union", raw: "IconName | string", value: [{ name: "enum", raw: "keyof typeof paths", value: ["back"] }, { name: "string" }] } },
+  empty: { type: { name: "other", value: "Slot" } },
+};
+const component = { __docgenInfo: { props: { member: { tsType: { name: "union", raw: 'IconProps["name"]' } } } } };
+const stories = {
+  "components-button--dot": { initialArgs: { element: { type: "b" }, empty: null, member: "back" }, argTypes: types, component },"#;
+    replace(&folder.join("preview.js"), "const stories = {", types);
+    replace(&folder.join("preview.js"), "  \"components-button--dot\": { initialArgs: own, argTypes: props, moduleExport: { render() {} } },\n", "");
+    let mut browser = Browser::launch(&launch).unwrap();
+    let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+    let (details, broken) = storybook.details(&mut browser, &["components-button--dot".into()]).unwrap();
+    assert!(broken.is_empty(), "{broken:?}");
+    let props = &details[0].props;
+    let source = |name: &str| props[name].source.as_deref().unwrap();
+    assert_eq!(source("alias"), "ReactNode | null");
+    assert_eq!(source("mixed"), "string | node");
+    assert_eq!(source("member"), "IconProps[\"name\"]");
+    let options = |name: &str| Value::Array(props[name].options.clone());
+    assert_eq!(options("named"), json!(["back", "home"]));
+    assert_eq!(options("listed"), json!(["a | b", "b", -1.5, true]));
+    for name in ["odd", "open", "mixed", "alias"] {
+        assert_eq!(options(name), json!([]), "{name}");
+    }
+    let objects: Vec<_> = props.iter().filter(|(_, p)| p.is_object).map(|(name, _)| name.as_str()).collect();
+    assert_eq!(objects, ["element"]);
+    drop(browser);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The page of the design as the app would show it.
 struct Shown {
     doc: FigDocument,
@@ -375,6 +422,85 @@ fn variants_and_props_are_shown_without_changing_the_design() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn a_choice_by_hand_belongs_to_the_component_of_the_copy() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-by-hand");
+    let mut shown = Shown::new("live-by-hand", folder.to_str().unwrap(), launch);
+    shown.ws.code_connect.rules.push(CodeConnectRule {
+        figma_component: "Basic / Check".into(),
+        code_component: "Icon".into(),
+        prop_map: BTreeMap::new(),
+        default_props: BTreeMap::new(),
+    });
+    let copy = |s: &Shown| -> Option<(String, Value, bool)> {
+        let copy = s.page.copy(Guid::new(1, 33)).filter(|c| s.page.state(c) == CopyState::Live)?;
+        let (story, args) = copy.choice()?;
+        Some((story.into(), Value::Object(args.clone()), s.page.is_changed(copy)))
+    };
+    let is = |story: &str, args: Value, by_hand: bool| Some((story.to_string(), args, by_hand));
+    let (button, dot) = ("components-button--default", "components-button--dot");
+    shown.until("first pictures", |s| copy(s) == is(button, json!({ "title": "Label" }), false));
+
+    let by_hand = json!({ "isFocused": true, "size": "lg" });
+    shown.page.change(Guid::new(1, 33), Some((dot.into(), serde_json::from_value(by_hand.clone()).unwrap())));
+    shown.until("the other story", |s| copy(s) == is(dot, by_hand.clone(), true));
+
+    // For a moment, no story of the component loads. The choice is still there afterwards.
+    let build = |from: &str, to: &str| {
+        replace(&folder.join("preview.js"), from, to);
+        let page = fs::read_to_string(folder.join("iframe.html")).unwrap();
+        fs::write(folder.join("iframe.html"), page + "\n").unwrap();
+    };
+    build("if (!stories[storyId]) throw", "throw");
+    shown.until("no story loads", |s| matches!(s.state(33), CopyState::Unlinked(why) if why.contains("do not load")));
+    build("throw new Error(`cannot load", "if (!stories[storyId]) throw new Error(`cannot load");
+    shown.until("the stories load again", |s| copy(s) == is(dot, by_hand.clone(), true));
+
+    // The component has no sizes any more.
+    build("  size: {", "  shape: {");
+    shown.until("without the lost prop", |s| copy(s) == is(dot, json!({ "isFocused": true }), true));
+
+    // The copy is exchanged for one of another component, and back.
+    shown.doc = design_with("live-by-hand", 22);
+    shown.page.design_changed();
+    shown.until("the other component", |s| copy(s) == is("components-icon--default", json!({}), false));
+    shown.doc = design("live-by-hand");
+    shown.page.design_changed();
+    shown.until("the first component", |s| copy(s) == is(button, json!({ "title": "Label" }), false));
+
+    // Without the prop that was changed, nothing is left of the choice.
+    let args = serde_json::from_value(json!({ "title": "Label", "shape": "lg" })).unwrap();
+    shown.page.change(Guid::new(1, 33), Some((button.into(), args)));
+    build("  shape: {", "  size: {");
+    shown.until("the design again", |s| copy(s) == is(button, json!({ "title": "Label" }), false));
+    drop(shown);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_renamed_component_is_not_shown_under_its_old_name() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-renamed");
+    let mut shown = Shown::new("live-renamed", folder.to_str().unwrap(), launch);
+    let build = |from: &str, to: &str| {
+        replace(&folder.join("index.json"), from, to);
+        let page = fs::read_to_string(folder.join("iframe.html")).unwrap();
+        fs::write(folder.join("iframe.html"), page + "\n").unwrap();
+    };
+    shown.until("first pictures", |s| s.state(31) == CopyState::Live);
+    // The design has an avatar too, and the file stays the same.
+    build("\"Components/Button\"", "\"Components/Avatar\"");
+    let nothing = |s: &Shown, id| matches!(s.state(id), CopyState::Unlinked(why) if why == "nothing similar in the code");
+    shown.until("the new name", |s| nothing(s, 31) && s.state(35) == CopyState::Live);
+    build("\"Components/Avatar\"", "\"Components/Other\"");
+    shown.until("neither of them", |s| nothing(s, 31) && nothing(s, 35));
+    build("\"Components/Other\"", "\"Components/Button\"");
+    shown.until("the first name again", |s| s.state(31) == CopyState::Live && nothing(s, 35));
+    drop(shown);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The design has a button and an avatar. Whatever the avatar's story does, the button is shown.
 #[test]
 fn a_bad_story_does_not_stop_the_others() {
@@ -448,6 +574,30 @@ fn only_a_story_itself_counts_as_broken() {
         stopper.stop();
     });
     let result = storybook.details(&mut browser, &ids);
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("the browser was closed")), "{result:?}");
+    end.join().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn components_are_not_reported_without_sizes_when_the_browser_ends() {
+    let Some(launch) = launch_options() else { return };
+    let folder = own_storybook("live-no-sizes");
+    // Its props load at once, but it never gets ready for a picture.
+    replace(&folder.join("preview.js"), "phase = \"finished\"", "phase = \"loading\"");
+    let mut browser = Browser::launch(&launch).unwrap();
+    let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+    let ids = ["components-button--default", "components-icon--default"].map(String::from);
+    assert_eq!(storybook.details(&mut browser, &ids).unwrap().0.len(), 2);
+
+    let stopper = browser.stopper();
+    let end = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        stopper.stop();
+    });
+    let doc = design("live-no-sizes");
+    let mut ws = DesignSystemWorkspace::new();
+    let result = link_report(&doc, &copies(&doc), &storybook, &mut browser, &mut ws);
     assert!(result.as_ref().is_err_and(|e| e.to_string().contains("the browser was closed")), "{result:?}");
     end.join().unwrap();
     fs::remove_dir_all(&folder).unwrap();

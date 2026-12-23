@@ -13,7 +13,7 @@ use skia_safe::{
 pub struct LivePicture {
     pub(crate) image: Image,
     /// Where the image goes, seen from the top left corner of the component.
-    place: SkRect,
+    pub(crate) place: SkRect,
     /// The component's size.
     pub(crate) size: (f32, f32),
     painted: OnceCell<SkRect>,
@@ -46,10 +46,14 @@ impl LivePicture {
     /// is the margin's width at that size.
     pub fn of_layer(png: &[u8], size: (f32, f32), margin: f32) -> Option<Self> {
         let image = images::deferred_from_encoded_data(Data::new_copy(png), None)?;
-        let image = image.make_raster_image(None, None)?;
+        Some(Self::of_image(image.make_raster_image(None, None)?, size, margin))
+    }
+
+    /// The same for the pixels themselves.
+    pub(crate) fn of_image(image: Image, size: (f32, f32), margin: f32) -> Self {
         let image = image.with_default_mipmaps().unwrap_or(image);
         let place = SkRect::from_wh(size.0, size.1).with_outset((margin, margin));
-        Some(Self { image, place, size, painted: OnceCell::new() })
+        Self { image, place, size, painted: OnceCell::new() }
     }
 }
 
@@ -112,13 +116,18 @@ impl LivePicture {
         self.draw(canvas, self.size, &Paint::default());
     }
 
-    /// Draws it in place of a copy that is `w` by `h`: from the same corner, or in the middle if it
-    /// is the same shape in another size.
-    pub(crate) fn draw(&self, canvas: &Canvas, (w, h): (f32, f32), paint: &Paint) {
+    /// Where the image goes in place of a copy that is `w` by `h`: from the same corner, or in the
+    /// middle if it is the same shape in another size.
+    pub(crate) fn place_for(&self, (w, h): (f32, f32)) -> SkRect {
         let (own_w, own_h) = self.size;
         let is_same_shape = (own_w * h - own_h * w).abs() <= 0.05 * own_h * w;
         let middle = ((w - own_w) * 0.5, (h - own_h) * 0.5);
-        let place = if is_same_shape { self.place.with_offset(middle) } else { self.place };
+        if is_same_shape { self.place.with_offset(middle) } else { self.place }
+    }
+
+    /// Draws it in place of a copy of the given size.
+    pub(crate) fn draw(&self, canvas: &Canvas, copy: (f32, f32), paint: &Paint) {
+        let place = self.place_for(copy);
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
         canvas.draw_image_rect_with_sampling_options(&self.image, None, place, sampling, paint);
     }

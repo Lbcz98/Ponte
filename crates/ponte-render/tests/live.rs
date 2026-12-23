@@ -9,7 +9,7 @@ use fig::design::{write_fig, Node};
 use ponte_core::{Color, Guid, Paint, Rect};
 use ponte_fig::FigDocument;
 use ponte_render::{
-    looks_different, render_live_viewport_rgba, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
+    looks_different, render_live_viewport_rgba, render_node_picture, render_node_with_margin, Camera2D, DecodedPicture, GlyphPathCache, ImageCache, LivePicture, LivePictures,
     Sheet, SheetCell,
 };
 use skia_safe::{
@@ -204,6 +204,29 @@ fn ringed(name: &str, reach: f32, clips: bool) -> LivePicture {
     LivePicture::of_layer(&png, (100.0, 100.0), 32.0).unwrap()
 }
 
+#[test]
+fn a_layer_looks_the_same_without_the_way_through_a_png() {
+    let mut doc = design("render-direct");
+    let (images, glyphs) = (&mut ImageCache::new(), &mut GlyphPathCache::default());
+    let (guid, scale, dpr, margin) = (Guid::new(1, 3), 1.5, 2.0, 32.0);
+    let (png, _) =
+        render_node_with_margin(&doc, None, images, glyphs, guid, scale * dpr, margin / scale, CLEAR).unwrap();
+    let through_png = LivePicture::of_layer(&png, (150.0, 150.0), margin).unwrap();
+    let mut direct = || render_node_picture(&doc, None, images, glyphs, guid, scale, dpr, margin).unwrap();
+    let picture = direct();
+    assert!(picture.is_same(&through_png) && picture.is_same(&direct()));
+    let sheet = |design: &LivePicture| {
+        let (title, missing) = (String::new(), String::new());
+        let cell = SheetCell { title, notes: Vec::new(), difference: None, design: Some(design), live: None, missing };
+        Sheet::draw(&[cell], 800.0, 2.0).unwrap().rgba().unwrap()
+    };
+    assert!(sheet(&picture) == sheet(&through_png), "in the same place");
+
+    doc.nodes.iter_mut().find(|n| n.guid == Guid::new(1, 4)).unwrap().opacity = 0.9;
+    let edited = render_node_picture(&doc, None, images, glyphs, guid, scale, dpr, margin).unwrap();
+    assert!(!edited.is_same(&picture));
+}
+
 /// The box around all pixels of the sheet that `is_it` accepts, in points.
 fn box_of(sheet: &Sheet, is_it: impl Fn(&[u8; 4]) -> bool) -> [f32; 4] {
     let ([w, _], pixels) = sheet.rgba().unwrap();
@@ -315,4 +338,112 @@ fn every_note_has_a_line_of_its_own() {
     assert_eq!(one, height(cell(&[], None)), "room for one note is always there");
     let all = height(cell(&["Not in the code: Style=Avatar", "Other size: 4 × 4"], Some(0.34)));
     assert_eq!(all - one, 2.0 * 17.0);
+}
+
+/// A line or an outline at two pixels per CSS pixel, `size` large in CSS pixels, with room around it.
+fn drawn_at(size: (f32, f32), down: f32, draw: impl Fn(&Canvas, SkRect)) -> LivePicture {
+    let margin = 32.0;
+    let pixels = |side: f32| ((side + 2.0 * margin) * 2.0) as i32;
+    let mut surface = surfaces::raster_n32_premul((pixels(size.0), pixels(size.1))).unwrap();
+    surface.canvas().scale((2.0, 2.0)).translate((margin, margin + down));
+    draw(surface.canvas(), SkRect::from_wh(size.0, size.1));
+    let png = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).unwrap();
+    LivePicture::of_layer(&png, size, margin).unwrap()
+}
+
+#[test]
+fn thin_lines_are_compared() {
+    let line = |size, down, color| {
+        drawn_at(size, down, |canvas, rect| {
+            let mut paint = SkPaint::default();
+            paint.set_anti_alias(true).set_color(color);
+            canvas.draw_rect(rect, &paint);
+        })
+    };
+    let (gray, blue) = (SkColor::from_rgb(200, 200, 200), SkColor::from_rgb(65, 79, 253));
+    for size in [(320.0, 1.0), (1920.0, 1.0), (1920.0, 2.0), (3000.0, 1.0), (1.0, 700.0), (300.0, 0.5), (600.0, 4.0)] {
+        let design = line(size, 0.0, SkColor::WHITE);
+        for (what, other) in [
+            ("red", line(size, 0.0, SkColor::RED)),
+            ("gray", line(size, 0.0, gray)),
+            ("blue", line(size, 0.0, blue)),
+            ("other way", line((size.1, size.0), 0.0, SkColor::WHITE)),
+            ("nothing", line(size, 0.0, SkColor::TRANSPARENT)),
+        ] {
+            let share = design.difference(&other);
+            assert!(share > 0.9, "{size:?} {what}: {share}");
+        }
+        let see_through = |color: SkColor| line(size, 0.0, color.with_a(120));
+        let share = see_through(SkColor::WHITE).difference(&see_through(SkColor::RED));
+        assert!(share > 0.9, "{size:?} see-through: {share}");
+        // Between two pixels, and a bit thicker.
+        let thicker = if size.0 > size.1 { (size.0, size.1 + 1.0) } else { (size.0 + 1.0, size.1) };
+        for (what, other) in [
+            ("same", line(size, 0.0, SkColor::WHITE)),
+            ("moved", line(size, 0.25, SkColor::WHITE)),
+            ("thicker", line(thicker, 0.0, SkColor::WHITE)),
+            ("nearly white", line(size, 0.0, SkColor::from_rgb(240, 240, 240))),
+        ] {
+            let shares = [design.difference(&other), other.difference(&design)];
+            assert!(shares.iter().all(|s| *s < 0.05), "{size:?} {what}: {shares:?}");
+        }
+    }
+}
+
+#[test]
+fn only_the_lines_themselves_are_compared() {
+    let line = |size, from: f32, thick: f32, glow: u8| {
+        drawn_at(size, 0.0, |canvas, rect| {
+            let mut paint = SkPaint::default();
+            paint.set_color(SkColor::WHITE);
+            let line = SkRect::from_xywh(0.0, from, rect.width(), thick);
+            canvas.draw_rect(line, &paint);
+            paint.set_color(SkColor::from_argb(glow, 255, 0, 0));
+            canvas.draw_rect(line.with_outset((0.0, 12.0)), &paint);
+        })
+    };
+    let design = line((320.0, 1.0), 0.0, 1.0, 0);
+    for (what, other) in [
+        ("four times as thick", line((320.0, 4.0), 0.0, 4.0, 0)),
+        ("at the bottom of a box", line((320.0, 600.0), 599.0, 1.0, 0)),
+        ("a glow that can hardly be seen", line((320.0, 1.0), 0.0, 1.0, 5)),
+    ] {
+        let shares = [design.difference(&other), other.difference(&design)];
+        assert!(shares.iter().all(|s| *s < 0.05), "{what}: {shares:?}");
+    }
+    // Next to something stronger, only some places between the pixels leave enough of an outline.
+    let with_letters = |by: f32| {
+        drawn_at((732.0, 37.0), by, |canvas, rect| {
+            let mut paint = SkPaint::default();
+            paint.set_anti_alias(true).set_color(SkColor::WHITE);
+            for i in 0..358 {
+                canvas.draw_rect(SkRect::from_xywh(8.0 + 2.0 * i as f32 + by, 10.0, 1.25, 8.0), &paint);
+            }
+            paint.set_style(PaintStyle::Stroke).set_stroke_width(0.5);
+            canvas.draw_rect(rect.with_offset((by, 0.0)), &paint);
+        })
+    };
+    let design = with_letters(0.0);
+    for by in [0.17, 0.34, 0.51, 0.68, 0.85] {
+        let share = design.difference(&with_letters(by));
+        assert!(share < 0.05, "moved by {by}: {share}");
+    }
+}
+
+#[test]
+fn thin_outlines_of_large_boxes_are_compared() {
+    let outline = |color, down| {
+        drawn_at((1920.0, 1000.0), down, |canvas, rect| {
+            let mut paint = SkPaint::default();
+            paint.set_anti_alias(true).set_color(color).set_style(PaintStyle::Stroke).set_stroke_width(1.0);
+            canvas.draw_rect(rect.with_inset((0.5, 0.5)), &paint);
+        })
+    };
+    let design = outline(SkColor::WHITE, 0.0);
+    let share = design.difference(&outline(SkColor::RED, 0.0));
+    assert!(share > 0.9, "{share}");
+    for down in [0.1, 0.3, 0.5, 0.8] {
+        let share = design.difference(&outline(SkColor::WHITE, down));
+        assert!(share < 0.05, "{down}: {share}");
+    }
 }

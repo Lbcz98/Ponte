@@ -460,6 +460,30 @@ impl Rng {
 }
 
 #[test]
+fn a_document_tells_when_a_component_changed() {
+    let mut doc = component().open();
+    let mut last = 0;
+    let mut has_changed = |doc: &Document| {
+        let now = doc.component_changes();
+        std::mem::replace(&mut last, now) != now
+    };
+    let opacity = |n, opacity| Edit::Opacity { guid: id(n), opacity };
+    doc.edit(&opacity(22, 0.5)).unwrap();
+    doc.edit(&resize(21, 90.0, 20.0)).unwrap();
+    assert!(!has_changed(&doc), "a copy of it is not the component");
+    doc.edit(&opacity(11, 0.5)).unwrap();
+    assert!(has_changed(&doc));
+    doc.edit_live(&opacity(10, 0.5)).unwrap();
+    assert!(has_changed(&doc));
+    doc.cancel_gesture();
+    assert!(has_changed(&doc));
+    doc.undo();
+    assert!(has_changed(&doc));
+    doc.redo();
+    assert!(has_changed(&doc));
+}
+
+#[test]
 fn any_sequence_of_edits_can_be_undone_and_redone() {
     const LAYERS: [u32; 11] = [1, 2, 3, 4, 5, 10, 11, 12, 20, 21, 22];
     for seed in 0..300 {

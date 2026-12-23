@@ -398,3 +398,37 @@ fn a_write_does_not_follow_links_and_does_not_write_a_file_twice() {
     assert_eq!(temp.read("real/a.css"), "old\n");
     assert!(checkpoints.undo().is_err());
 }
+
+/// `Document::save` holds a lock on the folder from its check to its rename.
+#[cfg(unix)]
+#[test]
+fn a_restore_waits_for_a_save_and_keeps_it() {
+    let temp = Temp::new("saving");
+    let checkpoints = temp.open();
+    temp.write("a.ponte", "old\n");
+    // One file is written by the restore, the other one removed.
+    for path in ["a.ponte", "new.ponte"] {
+        let id = checkpoints.create(&[path], "mine").unwrap().0.id;
+        temp.write(path, "newer\n");
+        let saving = fs::File::open(temp.root()).unwrap();
+        saving.lock().unwrap();
+        std::thread::scope(|threads| {
+            let restoring = threads.spawn(|| temp.open().restore(&id));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let is_waiting = !restoring.is_finished();
+            temp.write(path, "saved in the meantime\n");
+            drop(saving);
+            let result = restoring.join().unwrap();
+            assert!(is_waiting, "{path}: {result:?}");
+            assert!(result.unwrap_err().to_string().contains("changed in the meantime"));
+        });
+        assert_eq!(temp.read(path), "saved in the meantime\n");
+        let left = fs::read_dir(temp.root()).unwrap().filter(|e| e.as_ref().unwrap().path().extension().unwrap() == "tmp");
+        assert_eq!(left.count(), 0);
+        // Nobody saves now.
+        let done = checkpoints.restore(&id).unwrap();
+        assert_eq!(done.written.len() + done.removed.len(), 1);
+    }
+    assert_eq!(temp.read("a.ponte"), "old\n");
+    assert!(!temp.root().join("new.ponte").exists());
+}
