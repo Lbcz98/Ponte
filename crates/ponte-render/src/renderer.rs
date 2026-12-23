@@ -341,6 +341,7 @@ fn draw_node_recursive(
     );
 
     let cached_fill_paths: Vec<skia_safe::Path>;
+    let mut is_combined = false;
     if node.node_type == "TEXT" {
         let (pf, gf) = draw_text_node(
             canvas,
@@ -363,10 +364,12 @@ fn draw_node_recursive(
             node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry, &mut ctx.geometry);
         if cached_fill_paths.is_empty()
             && !is_container
-            && (!eff.fill_geometry.is_empty() || node.vector_network.is_some())
+            && (!eff.fill_geometry.is_empty() || node.vector_network.is_some() || node.is_boolean())
         {
             ctx.dropped_vectors += 1;
         }
+        // The operands of a boolean shape are not layers to see: their outlines are in its own.
+        is_combined = node.is_boolean() && !cached_fill_paths.is_empty();
         // Draw fills.
         for fill in eff.fills {
             if let Some(sk_paint) = build_sk_paint(
@@ -468,7 +471,7 @@ fn draw_node_recursive(
                 ctx.missing_symbols += 1;
             }
         }
-    } else if !culled_children && !node.children.is_empty() {
+    } else if !culled_children && !node.children.is_empty() && !is_combined {
         draw_children_with_masks(
             canvas,
             ctx,

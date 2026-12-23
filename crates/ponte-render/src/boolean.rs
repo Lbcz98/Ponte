@@ -1,0 +1,179 @@
+//! The outline of a boolean shape, worked out from its operands when the file has none that fits.
+
+use std::cell::RefCell;
+
+use ponte_core::{BooleanOperation, DesignNode, Guid, Result, MAX_OPERANDS};
+use ponte_fig::{export_node_svg_with, FigDocument, SvgShape};
+use skia_safe::{op, Matrix, Path, PathBuilder, PathFillType, PathOp, Rect};
+
+use crate::paint::to_sk_matrix;
+use crate::path::{node_fill_paths, GeometryCache};
+
+const MAX_DEPTH: usize = 64;
+/// How often segments may cross in the operations of one render, judged by their bounds. Skia needs
+/// a few microseconds for each, and a small file can have millions of them.
+const MAX_CROSSINGS: usize = 100_000;
+/// Pairs per segment that do not count, because every segment touches the ones next to it.
+const NEIGHBOURS: usize = 4;
+/// The most other work of one render: pairs of segments compared, and a share of the square of the
+/// number of segments, which is how Skia's time grows without crossings.
+const MAX_COMPARED: usize = 2_000_000;
+
+/// What the boolean shapes of one render have used up and found.
+#[derive(Default)]
+pub(crate) struct Combined {
+    shapes: std::collections::HashMap<Guid, Option<Path>>,
+    crossings: usize,
+    compared: usize,
+}
+
+/// The outline of the boolean shape `node` at its own size, or `None` if it cannot be worked out.
+pub(crate) fn boolean_path(
+    doc: &FigDocument,
+    node: &DesignNode,
+    cache: &mut GeometryCache,
+) -> Option<Path> {
+    if let Some(known) = cache.combined.shapes.get(&node.guid) {
+        return known.clone();
+    }
+    let mut operands = MAX_OPERANDS;
+    let path = combine(doc, node, cache, &mut operands, 0);
+    cache.combined.shapes.insert(node.guid, path.clone());
+    path
+}
+
+fn combine(
+    doc: &FigDocument,
+    node: &DesignNode,
+    cache: &mut GeometryCache,
+    operands: &mut usize,
+    depth: usize,
+) -> Option<Path> {
+    let with = match node.boolean_operation? {
+        BooleanOperation::Union => PathOp::Union,
+        BooleanOperation::Subtract => PathOp::Difference,
+        BooleanOperation::Intersect => PathOp::Intersect,
+        BooleanOperation::Exclude => PathOp::XOR,
+    };
+    fold(doc, node, with, cache, operands, depth)
+}
+
+fn fold(
+    doc: &FigDocument,
+    node: &DesignNode,
+    with: PathOp,
+    cache: &mut GeometryCache,
+    operands: &mut usize,
+    depth: usize,
+) -> Option<Path> {
+    if depth >= MAX_DEPTH || node.children.is_empty() {
+        return None;
+    }
+    let mut result: Option<Path> = None;
+    for child in node.children.iter().filter_map(|c| doc.get_node(c)).filter(|c| c.visible) {
+        *operands = operands.checked_sub(1)?;
+        let own = operand(doc, child, cache, operands, depth + 1)?;
+        let own = own.make_transform(&to_sk_matrix(child.transform));
+        if !own.is_finite() {
+            return None;
+        }
+        result = Some(match result {
+            None => own,
+            Some(so_far) => apply(&so_far, &own, with, cache)?,
+        });
+    }
+    // Without a visible operand there is nothing to see, which is an outline too.
+    Some(result.unwrap_or_else(|| PathBuilder::new().detach()))
+}
+
+fn operand(
+    doc: &FigDocument,
+    node: &DesignNode,
+    cache: &mut GeometryCache,
+    operands: &mut usize,
+    depth: usize,
+) -> Option<Path> {
+    if node.is_boolean() && node.fill_geometry.is_empty() {
+        return combine(doc, node, cache, operands, depth);
+    }
+    if node.is_group() {
+        return fold(doc, node, PathOp::Union, cache, operands, depth);
+    }
+    // An open line has no inside. What counts is the area that its stroke covers.
+    let paths = if node.fill_geometry.is_empty() && !node.stroke_geometry.is_empty() {
+        cache.paths(doc, &node.stroke_geometry).0
+    } else if node.node_type == "TEXT" || node.node_type == "INSTANCE" {
+        return None;
+    } else {
+        node_fill_paths(doc, node, node.width, node.height, &node.fill_geometry, cache)
+    };
+    let mut paths = paths.into_iter();
+    let mut whole = paths.next()?;
+    for part in paths {
+        whole = apply(&whole, &part, PathOp::Union, cache)?;
+    }
+    Some(whole)
+}
+
+fn apply(a: &Path, b: &Path, with: PathOp, cache: &mut GeometryCache) -> Option<Path> {
+    cache.combined.charge(a, b)?;
+    op(a, b, with)
+}
+
+impl Combined {
+    /// Count what combining `a` and `b` costs. `None` if it is too much.
+    fn charge(&mut self, a: &Path, b: &Path) -> Option<()> {
+        let mut bounds: Vec<Rect> = Vec::new();
+        for path in [a, b] {
+            for segment in path.iter() {
+                let mut points = segment.points().iter();
+                let Some(first) = points.next() else { continue };
+                let mut around = Rect::new(first.x, first.y, first.x, first.y);
+                for p in points {
+                    around.left = around.left.min(p.x);
+                    around.top = around.top.min(p.y);
+                    around.right = around.right.max(p.x);
+                    around.bottom = around.bottom.max(p.y);
+                }
+                bounds.push(around);
+            }
+        }
+        self.compared += bounds.len() + bounds.len() * bounds.len() / 200;
+        let mut neighbours = bounds.len() * NEIGHBOURS;
+        bounds.sort_by(|a, b| a.left.total_cmp(&b.left));
+        for (i, one) in bounds.iter().enumerate() {
+            for other in bounds[i + 1..].iter().take_while(|o| o.left <= one.right) {
+                self.compared += 1;
+                if one.top <= other.bottom && other.top <= one.bottom {
+                    match neighbours.checked_sub(1) {
+                        Some(left) => neighbours = left,
+                        None => self.crossings += 1,
+                    }
+                }
+                if self.crossings > MAX_CROSSINGS || self.compared > MAX_COMPARED {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// `path`, made for a shape of the size `from`, for the size `to`.
+pub(crate) fn fitted(path: Path, from: (f32, f32), to: (f32, f32)) -> Path {
+    let ratio = |new: f32, old: f32| if old > 1e-3 { new / old } else { 1.0 };
+    let (x, y) = (ratio(to.0, from.0), ratio(to.1, from.1));
+    if (x - 1.0).abs() < 1e-4 && (y - 1.0).abs() < 1e-4 {
+        return path;
+    }
+    path.make_transform(&Matrix::scale((x, y)))
+}
+
+/// Export a layer as SVG, with the boolean shapes that the file has no outline for.
+pub fn export_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
+    let cache = RefCell::new(GeometryCache::default());
+    export_node_svg_with(doc, guid, &|node| {
+        let path = boolean_path(doc, node, &mut cache.borrow_mut())?;
+        Some(SvgShape { d: path.to_svg(), even_odd: path.fill_type() == PathFillType::EvenOdd })
+    })
+}

@@ -27,8 +27,8 @@ const SYMBOL_DATA: i32 = PAINT + 4;
 const COLOR: i32 = PAINT + 5;
 const NODE_CHANGE: i32 = PAINT + 6;
 
-const ENUMS: [(&str, &[&str]); 12] = [
-    ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE"]),
+const ENUMS: [(&str, &[&str]); 13] = [
+    ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE", "BOOLEAN_OPERATION", "RECTANGLE", "ELLIPSE"]),
     ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
     ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"]),
     ("StackCounterAlign", &["MIN", "CENTER", "MAX", "STRETCH", "AUTO", "BASELINE"]),
@@ -40,12 +40,13 @@ const ENUMS: [(&str, &[&str]); 12] = [
     ("PaintType", &["SOLID", "VIDEO"]),
     ("ImageScaleMode", &SCALE_MODES),
     ("MaskType", &["ALPHA", "OUTLINE", "LUMINANCE"]),
+    ("BooleanOperation", &["UNION", "INTERSECT", "SUBTRACT", "XOR", "LATER"]),
 ];
 
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 33] = [
+const FIELDS: [(&str, i32); 34] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -79,6 +80,7 @@ const FIELDS: [(&str, i32); 33] = [
     ("cornerRadius", FLOAT),
     ("stackHorizontalPadding", FLOAT),
     ("stackVerticalPadding", FLOAT),
+    ("booleanOperation", FIRST_ENUM + 12),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {

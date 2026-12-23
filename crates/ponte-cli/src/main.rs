@@ -16,13 +16,13 @@ use ponte_core::{
     check_evidence_output, check_png_output, check_svg_output, Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
 };
 use ponte_fig::{
-    diff_documents, export_chroma_evidence, export_node_svg, FigDocument, LibraryIndex,
+    diff_documents, export_chroma_evidence, FigDocument, LibraryIndex,
 };
 use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, McpOptions, McpState};
-use ponte_render::{font_installed, render_node_to_png, text_fit, GlyphPathCache, ImageCache, SkiaTextMeasurer};
+use ponte_render::{export_svg, font_installed, render_node_to_png, text_fit, GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -841,7 +841,7 @@ async fn run() -> Result<()> {
                 }
                 let doc = FigDocument::open(&file)?;
                 let g: Guid = guid.parse()?;
-                let svg = export_node_svg(&doc, &g)?;
+                let svg = export_svg(&doc, &g)?;
                 if let Some(path) = out {
                     fs::write(&path, &svg)?;
                     println!("Saved SVG ({} bytes) to {}", svg.len(), path.display());

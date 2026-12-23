@@ -103,7 +103,15 @@ fn first_visible_solid(paints: &[Paint]) -> Option<String> {
     })
 }
 
+/// An outline as the `d` of an SVG path.
+pub struct SvgShape {
+    pub d: String,
+    pub even_odd: bool,
+}
+
 struct SvgWriter<'a> {
+    /// Works out boolean shapes that the file has no outline for.
+    combine: &'a dyn Fn(&DesignNode) -> Option<SvgShape>,
     doc: &'a FigDocument,
     out: String,
     /// Decoded blobs, `None` for unreadable ones, so shared blobs are read once.
@@ -150,8 +158,9 @@ impl SvgWriter<'_> {
         Ok(())
     }
 
-    /// Draw one layer, without its children. `m` maps the layer into the SVG.
-    fn node(&mut self, node: &DesignNode, m: Matrix2D) -> Result<()> {
+    /// Draw one layer, without its children. `m` maps the layer into the SVG. Returns whether the
+    /// layer already shows what its children are for, like a boolean shape.
+    fn node(&mut self, node: &DesignNode, m: Matrix2D) -> Result<bool> {
         let fill = first_visible_solid(&node.fills).unwrap_or_else(|| "none".to_string());
         let stroke = first_visible_solid(&node.strokes);
         let s_attr = stroke
@@ -181,7 +190,18 @@ impl SvgWriter<'_> {
             if let Some(ref sc) = stroke {
                 self.geometry(&node.stroke_geometry, sc, false)?;
             }
-            return self.push(format_args!("  </g>\n"));
+            self.push(format_args!("  </g>\n"))?;
+            return Ok(node.is_boolean() && !node.fill_geometry.is_empty());
+        }
+
+        if node.is_boolean()
+            && let Some(SvgShape { d, even_odd }) = (self.combine)(node)
+        {
+            let rule = if even_odd { "evenodd" } else { "nonzero" };
+            self.push(format_args!(
+                "  <path transform=\"{group}\" d=\"{d}\" fill=\"{fill}\" fill-rule=\"{rule}\"{s_attr} />\n"
+            ))?;
+            return Ok(true);
         }
 
         if let Some(vn) = node.vector_network {
@@ -209,12 +229,12 @@ impl SvgWriter<'_> {
                     }
                     self.push(format_args!("  </g>\n"))?;
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
 
         if fill == "none" && stroke.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let (w, h) = (node.width, node.height);
         match node.node_type.as_str() {
@@ -244,7 +264,8 @@ impl SvgWriter<'_> {
                 }
             },
             _ => Ok(()),
-        }
+        }?;
+        Ok(false)
     }
 }
 
@@ -286,7 +307,18 @@ enum Step {
     Close,
 }
 
+/// Export a layer as SVG. A boolean shape without an outline in the file shows its operands: this
+/// crate cannot combine them.
 pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
+    export_node_svg_with(doc, guid, &|_| None)
+}
+
+/// [`export_node_svg`], with `combine` for boolean shapes without an outline in the file.
+pub fn export_node_svg_with(
+    doc: &FigDocument,
+    guid: &Guid,
+    combine: &dyn Fn(&DesignNode) -> Option<SvgShape>,
+) -> Result<String> {
     let node = doc
         .get_node(guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
@@ -300,6 +332,7 @@ pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
     let h = bounds.height.max(1.0);
     let mut writer = SvgWriter {
         doc,
+        combine,
         out: format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.2} {h:.2}\">\n"
         ),
@@ -331,8 +364,9 @@ pub fn export_node_svg(doc: &FigDocument, guid: &Guid) -> Result<String> {
             writer.push(format_args!("  <g opacity=\"{:.3}\">\n", node.opacity))?;
             stack.push(Step::Close);
         }
-        writer.node(node, to_svg.multiply(world))?;
-        stack.extend(node.children.iter().rev().map(|c| Step::Draw(*c, world)));
+        if !writer.node(node, to_svg.multiply(world))? {
+            stack.extend(node.children.iter().rev().map(|c| Step::Draw(*c, world)));
+        }
     }
     writer.push(format_args!("</svg>\n"))?;
     Ok(writer.out)

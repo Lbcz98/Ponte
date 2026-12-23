@@ -258,6 +258,10 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         let item = self.item(i);
         let lc = &item.node.layout_child;
         match self.item(item.parent?).kind {
+            // Operands grow with their boolean shape.
+            Kind::Frame if self.item(item.parent?).node.is_boolean() => {
+                Some([LayoutConstraint::Scale; 2])
+            }
             Kind::Frame => Some([lc.horizontal, lc.vertical]),
             Kind::Flex if lc.absolute => Some([lc.horizontal, lc.vertical]),
             Kind::Group => Some([LayoutConstraint::Scale; 2]),

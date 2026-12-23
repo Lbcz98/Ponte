@@ -1,6 +1,6 @@
 use ponte_core::{
-    AutoLayout, CornerRadii, DesignNode, Edit, Guid, LayoutChild, Paint,
-    PonteError, Result, MAX_LENGTH,
+    why_shape_is_fixed, AutoLayout, BooleanOperation, CornerRadii, DesignNode, Edit, Guid,
+    LayoutChild, Paint, PonteError, Result, MAX_LENGTH,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::{LayoutEdit, EPSILON};
@@ -20,6 +20,7 @@ pub(crate) enum Prop {
     Fills(Vec<Paint>),
     AutoLayout(Option<AutoLayout>),
     LayoutChild(LayoutChild),
+    Boolean(Option<BooleanOperation>),
 }
 
 impl Prop {
@@ -45,6 +46,7 @@ impl Prop {
             Prop::Fills(v) => swap(v, &mut node.fills),
             Prop::AutoLayout(v) => swap(v, &mut node.auto_layout),
             Prop::LayoutChild(v) => swap(v, &mut node.layout_child),
+            Prop::Boolean(v) => swap(v, &mut node.boolean_operation),
         }
     }
 }
@@ -67,6 +69,9 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
     let node = fig
         .get_node(&guid)
         .ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+    if let Some(why) = why_shape_is_fixed(edit, |g| fig.get_node(g)) {
+        return Err(PonteError::InvalidArgument(why));
+    }
     let mut plan = Plan::default();
     let mut set = |prop: Prop| plan.changes.push(Change { guid, prop });
     match edit {
@@ -190,6 +195,14 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
                 al.padding = padding;
                 set(Prop::AutoLayout(Some(al)));
                 plan.layout.push(LayoutEdit::Container(guid));
+            }
+        }
+        Edit::Boolean { operation, .. } => {
+            if !node.is_boolean() {
+                return Err(PonteError::InvalidArgument(format!("{guid} is not a boolean shape")));
+            }
+            if node.boolean_operation != Some(*operation) {
+                set(Prop::Boolean(Some(*operation)));
             }
         }
     }

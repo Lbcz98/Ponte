@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::boolean::BooleanOperation;
 use crate::types::{guid_as_text, CornerRadii, Guid, Paint};
 
 /// One change to a document, described by its outcome so that it can be written as JSON.
@@ -64,6 +65,12 @@ pub enum Edit {
         guid: Guid,
         padding: [f32; 4],
     },
+    /// How a boolean shape combines its operands.
+    Boolean {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        operation: BooleanOperation,
+    },
 }
 
 /// The largest position, size or spacing an edit may set, in pixels. Sums of such numbers stay
@@ -82,7 +89,8 @@ impl Edit {
             | Edit::CornerRadius { guid, .. }
             | Edit::Fills { guid, .. }
             | Edit::Spacing { guid, .. }
-            | Edit::Padding { guid, .. } => *guid,
+            | Edit::Padding { guid, .. }
+            | Edit::Boolean { guid, .. } => *guid,
         }
     }
 }

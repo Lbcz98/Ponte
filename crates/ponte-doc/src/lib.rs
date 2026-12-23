@@ -4,6 +4,7 @@
 //! and saves the differences from the original design as a small `.ponte` text file. The `.fig`
 //! itself is never written.
 
+mod boolean;
 mod derive;
 mod document;
 mod edit;

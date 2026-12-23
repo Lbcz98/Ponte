@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PonteError, Result};
+use crate::{BooleanOperation, PonteError, Result};
 
 /// Figma node identifier (`sessionID:localID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -766,6 +766,9 @@ pub struct DesignNode {
     pub stroke_geometry: Vec<GeometryRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_network: Option<VectorNetworkRef>,
+    /// Only on a `BOOLEAN_OPERATION`, and only if it is a known one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boolean_operation: Option<BooleanOperation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_glyphs: Vec<GlyphRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -828,6 +831,7 @@ impl DesignNode {
             fill_geometry: Vec::new(),
             stroke_geometry: Vec::new(),
             vector_network: None,
+            boolean_operation: None,
             derived_glyphs: Vec::new(),
             symbol_overrides: Vec::new(),
             derived_symbol_data: Vec::new(),

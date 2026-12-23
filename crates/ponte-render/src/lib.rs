@@ -1,3 +1,4 @@
+mod boolean;
 mod compare;
 pub mod image_cache;
 mod live;
@@ -10,6 +11,7 @@ mod sheet;
 pub mod text;
 mod video;
 
+pub use boolean::export_svg;
 pub use compare::looks_different;
 pub use image_cache::ImageCache;
 pub use live::{DecodedPicture, LivePicture, LivePictures};
