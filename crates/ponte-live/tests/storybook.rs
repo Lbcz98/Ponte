@@ -144,6 +144,23 @@ fn every_copy_gets_a_story_or_a_reason() {
     assert!(links[0].picks[0].choice.unmatched.is_empty());
 }
 
+/// The size of a picture and the colours at some points of it.
+fn pixels(browser: &mut Browser, png: &[u8], points: &[[u32; 2]]) -> Value {
+    let script = format!(
+        "(async () => {{
+            const bitmap = await createImageBitmap(new Blob([new Uint8Array({png:?})]));
+            const canvas = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+            canvas.drawImage(bitmap, 0, 0);
+            const pixel = ([x, y]) => [...canvas.getImageData(x, y, 1, 1).data];
+            return [[bitmap.width, bitmap.height], ...{points:?}.map(pixel)];
+        }})()"
+    );
+    let tab = browser.open_tab([100, 100], 1.0).unwrap();
+    let found = browser.evaluate(&tab, &script).unwrap().unwrap();
+    browser.close_tab(tab).unwrap();
+    found
+}
+
 #[test]
 fn pictures_show_the_component_alone_and_at_rest() {
     let Some((mut browser, storybook)) = launch() else { return };
@@ -165,20 +182,22 @@ fn pictures_show_the_component_alone_and_at_rest() {
     }
 
     // The corner, the focus ring and the button.
-    let script = format!(
-        "(async () => {{
-            const bitmap = await createImageBitmap(new Blob([new Uint8Array({:?})]));
-            const canvas = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
-            canvas.drawImage(bitmap, 0, 0);
-            const pixel = (x, y) => [...canvas.getImageData(x, y, 1, 1).data];
-            return [bitmap.width, bitmap.height, pixel(1, 1), pixel(16, 60), pixel(24, 60)];
-        }})()",
-        picture.png
-    );
-    let tab = browser.open_tab([100, 100], 1.0).unwrap();
-    let found = browser.evaluate(&tab, &script).unwrap().unwrap();
-    browser.close_tab(tab).unwrap();
-    assert_eq!(found, json!([640, 136, [0, 0, 0, 0], [255, 0, 0, 255], [0, 0, 255, 255]]));
+    let found = pixels(&mut browser, &picture.png, &[[1, 1], [16, 60], [24, 60]]);
+    let (red, blue) = (json!([255, 0, 0, 255]), json!([0, 0, 255, 255]));
+    assert_eq!(found, json!([[640, 136], [0, 0, 0, 0], red, blue]));
+
+    // The page ends 32 px left of the button and above it, before the margin does.
+    for scale in [1.0, 2.0] {
+        let options = PictureOptions { margin: 50.0, scale, ..options.clone() };
+        let picture =
+            storybook.picture(&mut browser, "components-button--default", &focused, &options).unwrap();
+        assert_eq!(picture.component, Rect::new(32.0, 32.0, 300.0, 48.0));
+        let at = |x: u32, y: u32| [x, y].map(|v| v * scale as u32);
+        let points = [(26, 50), (30, 50), (33, 33), (330, 78), (334, 50), (338, 50)].map(|(x, y)| at(x, y));
+        let found = pixels(&mut browser, &picture.png, &points);
+        let nothing = json!([0, 0, 0, 0]);
+        assert_eq!(found, json!([at(382, 130), nothing, red, blue, blue, red, nothing]), "{scale}");
+    }
 
     // Endless animations are shown at their start, and slow intervals never run.
     let options = PictureOptions { window: [800, 600], width: None, ..options };

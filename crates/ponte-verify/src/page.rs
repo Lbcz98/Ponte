@@ -101,6 +101,10 @@ impl Browser {
     /// Asks for a PNG of `area`, in page coordinates. It is transparent where the page has no
     /// background. The answer comes with [`Browser::taken`].
     pub fn start_picture(&mut self, tab: &Tab, area: Rect) -> Result<Question> {
+        // The browser would take one of another area, without an error.
+        if area.x < 0.0 || area.y < 0.0 {
+            return Err(PonteError::InvalidArgument(format!("the page has nothing at {}, {}", area.x, area.y)));
+        }
         let background = self.ask(Some(&tab.session), "Emulation.setDefaultBackgroundColorOverride", no_background())?;
         self.forget(&background);
         self.ask(Some(&tab.session), "Page.captureScreenshot", screenshot(area))
