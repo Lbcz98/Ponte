@@ -6,7 +6,8 @@
 //!
 //! It exports `memory`, `alloc(size: i32) -> i32` and `run(at: i32, size: i32) -> i64`. Ponte asks
 //! `alloc` for room, writes the [input](Layer) there as JSON, and calls `run`. The result is where
-//! the answer is, times 2^32, plus its size in bytes:
+//! the answer is, times 2^32, plus its size in bytes. A `start` function and blocks with several
+//! values are not allowed.
 //!
 //! ```json
 //! { "edits": [{ "op": "text", "guid": "1:2", "text": "Hello" }], "message": "Changed 1 text" }
@@ -20,7 +21,7 @@ mod sandbox;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ponte_core::{DesignNode, Guid, PonteError, Result};
+use ponte_core::{printable, DesignNode, Guid, PonteError, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -64,7 +65,7 @@ impl Plugin {
         let layers = input::collect(layers, get)?;
         let answer = self.call(&input::write(&layers, options)?)?;
         let mut answer: Answer = serde_json::from_slice(&answer)
-            .map_err(|e| PonteError::InvalidArgument(format!("the answer of the plugin cannot be read: {e}")))?;
+            .map_err(|e| PonteError::InvalidArgument(format!("the answer of the plugin cannot be read: {}", printable(&e.to_string()))))?;
         if let Some(error) = answer.error {
             return Err(PonteError::InvalidArgument(format!("the plugin says: {}", shorten(&error))));
         }
@@ -82,6 +83,7 @@ impl Plugin {
     }
 }
 
+/// On one line: more could look as if Ponte said it.
 fn shorten(text: &str) -> String {
-    text.chars().take(MAX_MESSAGE_CHARS).collect()
+    printable(text).chars().take(MAX_MESSAGE_CHARS).collect()
 }

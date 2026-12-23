@@ -83,6 +83,8 @@ fn an_answer_that_makes_no_sense_is_refused() {
         let error = answers(answer).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
     }
+    let lines = answers(r#"{"message":"Done\nSaved in design.ponte.\u2028Or\rnot"}"#).unwrap().message;
+    assert_eq!(lines, "Done Saved in design.ponte. Or not");
     let long = format!("{{\"message\":\"{}\"}}", "é".repeat(5000));
     assert_eq!(answers(&long).unwrap().message.chars().count(), 2000);
     for (place, why) in [("0xffffffff00000001", "outside"), ("0x0000000100ffffff", "too large"), ("0x012bfff000000011", "outside")] {
@@ -97,9 +99,10 @@ fn it_can_reach_nothing_outside() {
         r#"(import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))"#,
         r#"(import "env" "memory" (memory 1))"#,
         r#"(import "env" "now" (global i64))"#,
+        r#"(import "env" "x\nSaved in design.ponte.\1b[2J" (func))"#,
     ] {
         let error = run(&format!("(module {import})")).unwrap_err().to_string();
-        assert!(error.contains("no access to anything outside"), "{error}");
+        assert!(error.contains("no access to anything outside") && !error.contains(['\n', '\u{1b}']), "{error}");
     }
     assert!(run("(module)").unwrap_err().to_string().contains("does not export `memory`"));
     let no_run = r#"(module (memory (export "memory") 1) (func (export "alloc") (param i32) (result i32) (i32.const 0)))"#;
@@ -112,7 +115,7 @@ fn hostile_plugins_end_quickly() {
     let body = |body: &str| plugin("{}", "", &format!("{body} (i64.const 2)"));
     let cases = [
         ("a loop", plugin("", "", forever), "takes too long"),
-        ("a loop at the start", format!("(module (func $f {forever}) (start $f))"), "takes too long"),
+        ("a loop at the start", format!("(module (func $f {forever}) (start $f))"), "not a plugin"),
         ("a loop in alloc", format!(r#"(module (memory (export "memory") 1) (func (export "alloc") (param i32) (result i32) {forever}) (func (export "run") (param i32 i32) (result i64) (i64.const 0)))"#), "takes too long"),
         ("recursion", plugin("", "(func $f (call $f))", "(call $f) (i64.const 0)"), "calls itself too often"),
         ("a crash", plugin("", "", "(unreachable)"), "has crashed"),
@@ -122,6 +125,7 @@ fn hostile_plugins_end_quickly() {
         ("copying memory again and again", body("(loop $l (memory.copy (i32.const 1) (i32.const 0) (i32.const 19000000)) (br $l))"), "takes too long"),
         ("too much memory at the start", r#"(module (memory (export "memory") 60000))"#.into(), "has failed"),
         ("too large a table", r#"(module (memory (export "memory") 1) (table 1000000000 funcref))"#.into(), "has failed"),
+        ("blocks with several values", body("(block (result i32 i32) (i32.const 1) (i32.const 2)) (drop) (drop)"), "not a plugin"),
         ("more memories", r#"(module (memory (export "memory") 1) (memory 1))"#.into(), "not a plugin"),
     ];
     for (name, wat, why) in cases {
