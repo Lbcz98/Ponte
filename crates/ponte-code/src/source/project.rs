@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use oxc_span::SourceType;
 use ponte_core::{PonteError, Result};
@@ -11,7 +12,7 @@ use walkdir::WalkDir;
 
 use super::classes::{ANY, CssRule, Themes, css_imports, css_rules};
 use super::syntax::{Expr, Kind, Module, Step, Taken, Span};
-use crate::guard::is_inside;
+use crate::guard::{is_inside, source_type};
 
 /// More files than this are not read.
 const MAX_FILES: usize = 20_000;
@@ -37,8 +38,14 @@ pub struct Project {
     css: HashMap<String, Vec<(usize, CssRule)>>,
     /// Classes that a stylesheet has a rule for, whatever it sets.
     css_classes: HashMap<String, Vec<usize>>,
-    /// The classes that a stylesheet which nothing loads asks for around an element.
-    asked: HashMap<String, Asked>,
+    /// The classes that a stylesheet which nothing loads asks for around an element, by the place in
+    /// `asked_by` of the files that write them.
+    asked: HashMap<String, usize>,
+    asked_by: Vec<Asked>,
+    /// What [`Project::css_without_class`] has found for a file and a name, whatever is around.
+    known: Mutex<HashMap<(usize, String), Rules>>,
+    /// The rules of stylesheets that nothing loads, by the name and by the class that they ask for.
+    lost: HashMap<String, HashMap<String, Vec<usize>>>,
     /// For every file, those that import it.
     loaded_by: Vec<Vec<usize>>,
     loads: Vec<Vec<usize>>,
@@ -52,11 +59,14 @@ pub struct Project {
 
 #[derive(Clone, Default)]
 struct Asked {
-    /// JavaScript files that write the class.
+    /// JavaScript files that write the same classes.
     files: Vec<usize>,
-    /// These files with all that they load: a bit for each file.
+    /// The files whose elements can be in one with such a class: a bit for each file.
     below: OnceLock<Vec<u64>>,
 }
+
+/// Rules by their place in the list for a name, and whether their stylesheet is loaded.
+type Rules = Arc<[(usize, bool)]>;
 
 /// A value at the top of a file.
 type Named = (usize, String);
@@ -113,7 +123,10 @@ impl Project {
             if project.files.len() == MAX_FILES {
                 break;
             }
-            project.add(path, src, themes);
+            // A compiler has made it, so its elements are a second copy of those in another file.
+            let is_copy = name.ends_with(".js") && entry.path().with_extension("d.ts").exists();
+            let read_as = if is_copy { SourceType::mjs() } else { source_type(entry.path()) };
+            project.add(path, src, read_as, themes);
         }
         project.link();
         project.count_uses();
@@ -123,10 +136,11 @@ impl Project {
 
     /// The same project with other text in some files.
     pub fn with(&self, changed: &BTreeMap<usize, String>, themes: &Themes) -> Self {
-        let mut project = Self { packages: self.packages.clone(), asked: self.asked.clone(), ..Self::default() };
+        let (packages, asked, asked_by) = (self.packages.clone(), self.asked.clone(), self.asked_by.clone());
+        let mut project = Self { packages, asked, asked_by, ..Self::default() };
         for (index, file) in self.files.iter().enumerate() {
             match changed.get(&index) {
-                Some(src) => project.add(file.path.clone(), src.clone(), themes),
+                Some(src) => project.add(file.path.clone(), src.clone(), source_type(Path::new(&file.path)), themes),
                 None => project.add_file(file.clone(), themes),
             }
         }
@@ -173,10 +187,47 @@ impl Project {
                     self.loads[index].push(loaded);
                 }
             }
+            if let Some(around) = self.framework_layout(index) {
+                self.loaded_by[index].push(around);
+                self.loads[around].push(index);
+            }
         }
         let with_rules = self.css.values().flatten().map(|(file, _)| *file);
         let with_rules: HashSet<usize> = with_rules.chain(self.css_classes.values().flatten().copied()).collect();
+        for (name, rules) in &self.css {
+            let mut seen = HashSet::new();
+            for (at, (_, rule)) in rules.iter().enumerate().filter(|(_, (css, _))| self.loaded_by[*css].is_empty()) {
+                // Of several that only say that a property is unknown, one is enough.
+                if let Some(class) = rule.around.as_deref().filter(|class| *class != ANY)
+                    && seen.insert((class, rule.property, rule.is_important))
+                {
+                    self.lost.entry(name.clone()).or_default().entry(class.to_string()).or_default().push(at);
+                }
+            }
+        }
         self.together = with_rules.into_iter().map(|file| (file, OnceLock::new())).collect();
+    }
+
+    /// The file that Next.js puts around this one without an import: the nearest `layout`, or `_app`.
+    fn framework_layout(&self, file: usize) -> Option<usize> {
+        let path = &self.files[file].path;
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let find = |folder: &str, name: &str| {
+            let start = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+            [".tsx", ".jsx", ".js", ".ts"].iter().find_map(|end| self.by_path.get(&format!("{start}{name}{end}")).copied())
+        };
+        let above = std::iter::successors(Some(folder), |folder| {
+            (!folder.is_empty()).then(|| folder.rsplit_once('/').map_or("", |(above, _)| above))
+        });
+        let layout = match name.split('.').next()? {
+            _ if !is_source(name) => return None,
+            "_app" => return None,
+            "layout" => above.clone().skip(1).find_map(|folder| find(folder, "layout")),
+            "page" | "template" | "loading" | "error" | "not-found" | "default" => above.clone().find_map(|folder| find(folder, "layout")),
+            _ => None,
+        };
+        let mut pages = above.filter(|folder| folder.rsplit('/').next() == Some("pages"));
+        layout.or_else(|| pages.find_map(|folder| find(folder, "_app")))
     }
 
     /// Whether a page that shows something of `file` also loads the stylesheet `css`.
@@ -231,44 +282,130 @@ impl Project {
     pub fn css_without_class<'a>(
         &'a self, file: usize, names: &'a [String], around: &'a HashMap<Box<str>, usize>,
     ) -> impl Iterator<Item = (usize, &'a CssRule, bool)> {
-        let rules = names.iter().filter_map(|name| self.css.get(name)).flatten();
-        rules.filter_map(move |(css, rule)| {
-            let is_loaded = self.is_with(file, *css);
-            let may_count = || self.loaded_by[*css].is_empty() && self.may_be_in(file, rule, around);
-            (is_loaded || may_count()).then_some((*css, rule, is_loaded))
+        names.iter().filter_map(|name| Some((name, self.css.get(name)?))).flat_map(move |(name, rules)| {
+            let known = self.rules_for(file, name, rules);
+            let mut all = known.to_vec();
+            if let Some(lost) = self.lost.get(name) {
+                // One of them can have very many classes.
+                let inside: Vec<_> = if around.len() < lost.len() {
+                    around.keys().filter_map(|class| lost.get(&**class)).collect()
+                } else {
+                    lost.iter().filter(|(class, _)| around.contains_key(&***class)).map(|(_, rules)| rules).collect()
+                };
+                all.extend(inside.into_iter().flatten().map(|at| (*at, false)));
+            }
+            all.sort_unstable();
+            all.dedup_by_key(|(at, _)| *at);
+            all.into_iter().map(|(at, is_loaded)| (rules[at].0, &rules[at].1, is_loaded))
         })
     }
 
-    fn may_be_in(&self, file: usize, rule: &CssRule, around: &HashMap<Box<str>, usize>) -> bool {
-        let Some(class) = rule.around.as_deref() else {
-            return false;
-        };
-        let is_below = |asked: &Asked| has_bit(asked.below.get_or_init(|| self.all_loaded(asked.files.clone())), file);
-        class == ANY || around.contains_key(class) || self.asked.get(class).is_some_and(is_below)
+    /// Those of the rules for a name that count in a file, whatever is around the element. Of several
+    /// that only say that a property is unknown, it is the first one.
+    fn rules_for(&self, file: usize, name: &str, rules: &[(usize, CssRule)]) -> Rules {
+        let key = (file, name.to_string());
+        if let Some(known) = self.known.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return known.clone();
+        }
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for (at, (css, rule)) in rules.iter().enumerate() {
+            let what = (rule.property, rule.is_important);
+            if !rule.is_dark && seen.contains(&what) {
+                continue;
+            }
+            let is_loaded = self.is_with(file, *css);
+            if is_loaded || self.loaded_by[*css].is_empty() && self.may_be_in(file, rule) {
+                found.push((at, is_loaded));
+                if !(rule.is_dark && is_loaded) {
+                    seen.insert(what);
+                }
+            }
+        }
+        let found: Rules = found.into();
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, found.clone());
+        found
+    }
+
+    /// Whether code that uses the file can put it into an element that the rule asks for.
+    fn may_be_in(&self, file: usize, rule: &CssRule) -> bool {
+        let asked = || self.asked.get(rule.around.as_deref()?).map(|group| &self.asked_by[*group]);
+        rule.around.as_deref() == Some(ANY)
+            || asked().is_some_and(|asked| has_bit(asked.below.get_or_init(|| self.below(&asked.files)), file))
+    }
+
+    /// The files whose elements can be in one with a class that `files` write: all that these load, and
+    /// all that is loaded by one that uses them, as in `<Shell><Page /></Shell>`.
+    fn below(&self, files: &[usize]) -> Vec<u64> {
+        let own = self.shown_by(files.iter().copied());
+        let users = self.shown_by(own.iter().flat_map(|file| self.loaded_by[*file].iter().copied()));
+        let inside = users.into_iter().flat_map(|user| self.loads[user].iter().copied());
+        self.all_loaded(files.iter().copied().chain(own).chain(inside).collect())
+    }
+
+    /// Those of the files that have elements. One without only passes names on, such as `index.js`, and
+    /// stands for those that import it.
+    fn shown_by(&self, files: impl Iterator<Item = usize>) -> Vec<usize> {
+        let mut all: HashSet<usize> = files.collect();
+        let mut open: Vec<usize> = all.iter().copied().collect();
+        let mut found = Vec::new();
+        while let Some(file) = open.pop() {
+            let src = &self.files[file].src;
+            if ["</", "/>", "createElement"].iter().any(|mark| src.contains(mark)) {
+                found.push(file);
+            } else {
+                open.extend(self.loaded_by[file].iter().copied().filter(|by| all.insert(*by)));
+            }
+        }
+        found
     }
 
     fn find_asked(&mut self) {
         let lost = self.css.values().flatten().filter(|(css, _)| self.loaded_by[*css].is_empty());
-        let names = lost.filter_map(|(_, rule)| rule.around.clone()).filter(|name| name != ANY);
-        let mut asked: HashMap<String, Asked> = names.map(|name| (name, Asked::default())).collect();
+        let names = lost.filter_map(|(_, rule)| rule.around.as_deref()).filter(|name| *name != ANY);
+        let mut asked: BTreeMap<&str, Vec<usize>> = names.map(|name| (name, Vec::new())).collect();
         if asked.is_empty() {
             return;
         }
-        let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '{' | '}' | '<' | '>');
+        let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '{' | '}' | '<' | '>' | ',' | '(' | ')' | '[' | ']');
         for (index, file) in self.files.iter().enumerate().filter(|(_, file)| file.module.is_some()) {
-            for word in file.src.split(is_end) {
-                if let Some(asked) = asked.get_mut(word).filter(|asked| asked.files.last() != Some(&index)) {
-                    asked.files.push(index);
+            let add = |files: &mut Vec<usize>| {
+                if files.last() != Some(&index) {
+                    files.push(index);
+                }
+            };
+            let mut starts = HashSet::new();
+            for word in file.src.split(is_end).filter(|word| !word.is_empty()) {
+                // `{ shell: true }`, and the start of `md:shell`.
+                let key = word.split_once(':').map(|(key, _)| key);
+                for word in std::iter::once(word).chain(key) {
+                    if let Some(files) = asked.get_mut(word) {
+                        add(files);
+                    }
+                }
+                // `shell-${kind}`
+                if let Some(start) = word.strip_suffix('$').filter(|start| !start.is_empty() && starts.insert(*start)) {
+                    let same = asked.range_mut::<str, _>((Bound::Included(start), Bound::Unbounded));
+                    same.take_while(|(name, _)| name.starts_with(start)).for_each(|(_, files)| add(files));
                 }
             }
         }
-        asked.retain(|_, asked| !asked.files.is_empty());
-        self.asked = asked;
+        // Many classes of a stylesheet are in the same files.
+        let mut groups: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut found = HashMap::new();
+        for (name, files) in asked.into_iter().filter(|(_, files)| !files.is_empty()) {
+            let next = groups.len();
+            found.insert(name.to_string(), *groups.entry(files).or_insert(next));
+        }
+        self.asked = found;
+        self.asked_by = vec![Asked::default(); groups.len()];
+        for (files, group) in groups {
+            self.asked_by[group].files = files;
+        }
     }
 
-    fn add(&mut self, path: String, src: String, themes: &Themes) {
-        let source_type = SourceType::from_path(Path::new(&path)).unwrap_or_default();
-        let module = if path.ends_with(".css") { None } else { Module::parse(&src, source_type).map(Arc::new) };
+    fn add(&mut self, path: String, src: String, read_as: SourceType, themes: &Themes) {
+        let module = if path.ends_with(".css") { None } else { Module::parse(&src, read_as).map(Arc::new) };
         self.add_file(SourceFile { path, src: src.into(), module }, themes);
     }
 

@@ -8,7 +8,6 @@ use oxc_ast::ast::{
     ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
 };
 use oxc_parser::Parser;
-use oxc_span::SourceType;
 use ponte_core::{CodeComponent, Guid, Result, StoryRef};
 use walkdir::WalkDir;
 
@@ -271,7 +270,7 @@ fn parse_story_file(
     workspace: &mut DesignSystemWorkspace,
 ) {
     let alloc = Allocator::default();
-    let st = SourceType::from_path(abs_path).unwrap_or_default();
+    let st = crate::guard::source_type(abs_path);
     let parsed = Parser::new(&alloc, src, st).parse();
 
     let mut imports: HashMap<String, (Option<String>, String)> = HashMap::new();
@@ -512,6 +511,14 @@ export const Default: Story = {
         assert_eq!(comp.stories[0].name, "Default");
         assert!(ws.figma_node_links.contains_key(&Guid::new(56, 72860)));
         assert!(ws.figma_node_links.contains_key(&Guid::new(56, 72867)));
+    }
+
+    #[test]
+    fn a_story_with_elements_can_be_in_a_js_file() {
+        let src = "export default { title: \"Card\", component: Card };\nexport const Plain = () => <Card />;\n";
+        let mut ws = DesignSystemWorkspace::new();
+        parse_story_file(src, "src/Card.stories.js", Path::new("Card.stories.js"), &mut ws);
+        assert_eq!(ws.components.get("Card").expect("Card parsed").stories.len(), 1);
     }
 
     #[test]

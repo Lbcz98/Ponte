@@ -911,7 +911,8 @@ pub struct TailwindRules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<TailwindPackage>,
     /// Stylesheets with `@config`, without which Tailwind 4 reads no configuration, and the path that
-    /// they name, without its ending. It is empty if it cannot be read.
+    /// they name, without its ending. It is empty if it cannot be read, or if the stylesheet gives the
+    /// classes another prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub css_configs: Vec<(String, String)>,
     /// The variables in `@theme`, such as `--color-ink` or `--color-*`.
