@@ -33,6 +33,10 @@ pub(crate) fn failed(what: impl Into<String>) -> PonteError {
     PonteError::Browser(what.into())
 }
 
+pub(crate) fn check_runs(browser: &Browser) -> Result<()> {
+    if browser.is_running() { Ok(()) } else { Err(failed("the browser was closed")) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Story {
     pub id: String,
@@ -376,16 +380,17 @@ impl Storybook {
     }
 
     /// Props and values of the given stories. Stories that do not load are listed
-    /// separately.
-    pub fn details(&self, browser: &mut Browser, ids: &[String]) -> Details {
+    /// separately. Fails if the browser ends, because that says nothing about the stories.
+    pub fn details(&self, browser: &mut Browser, ids: &[String]) -> Result<Details> {
         let mut loading = LoadingDetails::default();
         loading.add(ids.to_vec());
         let mut found = Details::default();
         while !loading.is_done() {
             loading.look(self, browser, &mut found);
+            check_runs(browser)?;
             std::thread::sleep(LOOK_AGAIN);
         }
-        found
+        Ok(found)
     }
 
     /// A picture of a story with `args` instead of its own values. Animations are stopped: endless
@@ -575,11 +580,14 @@ impl Batch {
             self.ids.retain(|known| *known != id);
             match story["error"].as_str() {
                 Some(why) => found.1.push(BrokenStory { id, reason: first_line(why) }),
-                None => {
-                    let mut story: StoryDetails = serde_json::from_value(story)?;
-                    story.name = storybook.story(&id)?.name.clone();
-                    found.0.push(story);
-                }
+                // One that cannot be read must not take the others with it.
+                None => match serde_json::from_value::<StoryDetails>(story) {
+                    Ok(mut story) => {
+                        story.name = storybook.story(&id)?.name.clone();
+                        found.0.push(story);
+                    }
+                    Err(e) => found.1.push(BrokenStory { id, reason: format!("its props cannot be read: {e}") }),
+                },
             }
         }
         Ok(())

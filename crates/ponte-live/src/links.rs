@@ -251,7 +251,7 @@ impl Catalog {
             if unknown.is_empty() {
                 return Ok(());
             }
-            let (details, broken) = storybook.details(browser, &unknown);
+            let (details, broken) = storybook.details(browser, &unknown)?;
             self.add(details, broken);
             // Every story counts as asked, or this would never end.
             for id in unknown.into_iter().filter(|id| !self.details.contains_key(id)) {
