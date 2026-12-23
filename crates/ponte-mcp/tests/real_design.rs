@@ -6,7 +6,7 @@
 //!
 //! The design is only read. It prints GUIDs and counts, never names or text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use ponte_core::{Color, Guid};
 use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
-use ponte_fig::FigArchive;
+use ponte_fig::{FigArchive, FigDocument};
 use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
 
 const SEQUENCES: u64 = 12;
@@ -177,7 +177,13 @@ fn sequences_of_edits_can_be_undone_and_saved() {
 #[test]
 #[ignore = "needs a real design in PONTE_TEST_DESIGN"]
 fn duplicates_and_copies_of_deleted_components_look_the_same() {
-    let Opened { document: mut doc, mut archive, .. } = open(&design());
+    let (mut fig, mut archive) = FigDocument::open_with_archive(design()).unwrap();
+    // Many designs only use components of libraries, which cannot be deleted. Under another name,
+    // the page that Figma keeps them on is one like any other.
+    if let Some(page) = fig.internal_canvas {
+        fig.nodes[page].name = "Library".into();
+    }
+    let mut doc = Document::new(fig, Box::new(SkiaTextMeasurer));
     let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
     let mut picture = |doc: &Document, archive: &mut FigArchive, guid: Guid| {
         let clear = Color::new(0.0, 0.0, 0.0, 0.0);
@@ -203,26 +209,28 @@ fn duplicates_and_copies_of_deleted_components_look_the_same() {
         duplicated += 1;
     }
 
-    let mut deleted = 0;
+    let mut deleted = BTreeSet::new();
     for copy in &pickable {
-        if deleted == PICTURES || !small(&doc, copy) {
+        if deleted.len() == PICTURES || !small(&doc, copy) {
             continue;
         }
         let shown = doc.get_node(copy).and_then(|n| n.overridden_symbol_id.or(n.symbol_id));
         let Some(component) = shown.and_then(|s| doc.get_node(&s)) else { continue };
         let set = component.parent.filter(|p| doc.get_node(p).is_some_and(|p| p.is_state_group));
         let guid = set.unwrap_or(component.guid);
+        if deleted.contains(&guid) {
+            continue;
+        }
         let before = picture(&doc, &mut archive, *copy);
-        // Those of libraries are on a page of their own and cannot be deleted.
         if !doc.edit(&Edit::Delete { guid }).unwrap_or(false) {
             continue;
         }
         if doc.get_node(copy).is_some() {
             assert!(doc.is_deleted(&guid));
             assert_eq!(picture(&doc, &mut archive, *copy), before, "{copy}, a copy of the deleted {guid}");
-            deleted += 1;
+            deleted.insert(guid);
         }
         doc.undo().unwrap();
     }
-    println!("{duplicated} duplicates and copies of {deleted} deleted components look as before");
+    println!("{duplicated} duplicates and copies of {} deleted components look as before", deleted.len());
 }
