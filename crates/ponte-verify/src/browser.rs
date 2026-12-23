@@ -144,6 +144,9 @@ impl Browser {
             "--password-store=basic",
             "--hide-scrollbars",
             "--mute-audio",
+            // On macOS, a page whose window is behind another one would no longer be drawn, and its
+            // picture never come.
+            "--disable-backgrounding-occluded-windows",
             "--force-device-scale-factor=1",
         ]
         .map(OsString::from)
