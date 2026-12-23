@@ -4,10 +4,10 @@
 //! [`Folder::plan`] only reads. [`Folder::write`] writes nothing outside the folder, and
 //! [`Folder::undo_write`] takes it back.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use ponte_code::source::{Named, NewFile, NotChanged, Placed, Plan, Source, Value, Wish};
+use ponte_code::source::{Named, NewFile, NotChanged, Placed, Plan, Shared, Source, Value, Wish};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace, NodeLookup};
 use ponte_core::{DesignNode, Guid, PonteError, Result};
 use ponte_git::{Checkpoint, Checkpoints, NewText, Undone};
@@ -154,6 +154,44 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope) -> Result<Plan> 
     let mut plan = source.plan(&places, &wishes)?;
     plan.refused.append(&mut hidden);
     Ok(plan)
+}
+
+/// Changes in the same place, in words.
+pub struct Told {
+    pub what: String,
+    /// What to look out for.
+    pub warnings: Vec<String>,
+    pub layers: String,
+}
+
+/// The changes of a plan. Rows of a list are the same change.
+pub fn told(plan: &Plan) -> Vec<Told> {
+    let mut all: BTreeMap<(String, Vec<String>), Vec<String>> = BTreeMap::new();
+    for change in &plan.changes {
+        let what = format!("{}:{} `{}` -> `{}`", change.file, change.line, change.before, change.after);
+        let mut warnings = Vec::new();
+        warnings.extend(change.shared.as_ref().map(|shared| format!("changes {}", all_uses(shared))));
+        if change.is_conditional {
+            warnings.push("only counts in some states of the component".into());
+        }
+        let dark = change.dark.as_ref();
+        warnings.extend(dark.map(|dark| format!("only the light colour changes: `{dark}` stays for dark mode")));
+        if !change.same_value.is_empty() {
+            warnings.push(format!("the same value: {}", change.same_value.join(", ")));
+        }
+        let layer = format!("{} {} ({:?})", change.guid, change.layer, change.value);
+        all.entry((what, warnings)).or_default().push(layer);
+    }
+    all.into_iter().map(|((what, warnings), layers)| Told { what, warnings, layers: layers.join(", ") }).collect()
+}
+
+pub fn named(value: &Named) -> String {
+    format!("{} {} ({:?})", value.guid, value.layer, value.value)
+}
+
+pub fn all_uses(shared: &Shared) -> String {
+    let places = if shared.places > shared.uses { format!(", {} places in all", shared.places) } else { String::new() };
+    format!("all {} uses of {}{places}", shared.uses, shared.component)
 }
 
 /// Whether two plans write the same.

@@ -112,6 +112,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-fig",
                 "ponte-live",
                 "ponte-render",
+                "ponte-sync",
             ][..],
         ),
     ]);

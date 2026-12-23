@@ -25,6 +25,7 @@ use ponte_render::{
 
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
+use crate::send::{self, SendSettings, SendToCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -116,6 +117,7 @@ pub struct PonteApp {
     /// Another program saved while there are edits that are not saved.
     conflict: bool,
     live: LiveView,
+    send: SendToCode,
 }
 
 /// The shortcut to open a design.
@@ -129,6 +131,7 @@ impl PonteApp {
         lib_idx: LibraryIndex,
         ws: DesignSystemWorkspace,
         live: LiveSettings,
+        send: SendSettings,
         status_msg: Option<String>,
     ) -> Self {
         let live = LiveView::new(live, &ws);
@@ -186,6 +189,7 @@ impl PonteApp {
             open_requested: false,
             conflict: false,
             live,
+            send: SendToCode::new(send),
         }
     }
 
@@ -218,6 +222,11 @@ impl PonteApp {
     /// What another design in this window is to keep.
     pub fn live_settings(&self) -> LiveSettings {
         self.live.settings()
+    }
+
+    /// The same for the source code.
+    pub fn send_settings(&mut self) -> SendSettings {
+        self.send.settings()
     }
 
     /// Follow the code behind the live components.
@@ -821,6 +830,9 @@ impl PonteApp {
                 .clicked()
             {
                 self.save();
+            }
+            if ui.button("Send to code…").on_hover_text("Bring source code in line with the design").clicked() {
+                self.send.is_open = true;
             }
 
             ui.separator();
@@ -1806,6 +1818,14 @@ impl eframe::App for PonteApp {
             render_node_picture(&self.doc, archive, images, glyphs, guid, scale, dpr, margin).ok()
         });
 
+        let shown = send::Shown {
+            doc: &self.doc,
+            selected: self.selected,
+            edits: (self.history_gen, self.doc.times_replaced()),
+            links: self.live.links(),
+        };
+        self.send.window(&ctx, &shown);
+
         if self.dirty {
             ctx.request_repaint();
         }
@@ -1898,7 +1918,8 @@ mod tests {
     use super::*;
     use crate::common::{self, design::{write_fig, Node}};
     use ponte_fig::FigDocument;
-    use egui::{vec2, Event, Rect as EguiRect};
+    use crate::testing::Hand;
+    use egui::Event;
     use ponte_render::SkiaTextMeasurer;
 
     const FRAME: Guid = Guid { session_id: 1, local_id: 2 };
@@ -1906,10 +1927,7 @@ mod tests {
     /// The app without its window, showing a frame.
     struct Screen {
         app: PonteApp,
-        ctx: egui::Context,
-        size: egui::Vec2,
-        /// What the last frame wrote on the screen.
-        texts: Vec<(String, EguiRect)>,
+        hand: Hand,
         panel_width: f32,
     }
 
@@ -1921,65 +1939,32 @@ mod tests {
             std::fs::remove_file(&fig).unwrap();
             let doc = Document::new(doc, Box::new(SkiaTextMeasurer));
             let live = LiveSettings { from: String::new(), links: None, start: false };
-            let app = PonteApp::new(doc, archive, LibraryIndex::new(), DesignSystemWorkspace::new(), live, None);
-            let mut screen =
-                Self { app, ctx: egui::Context::default(), size: vec2(1440.0, 900.0), texts: Vec::new(), panel_width: 300.0 };
+            let app = PonteApp::new(doc, archive, LibraryIndex::new(), DesignSystemWorkspace::new(), live, Default::default(), None);
+            let mut screen = Self { app, hand: Hand::new(1440.0, 900.0), panel_width: 300.0 };
             screen.show(vec![]);
             screen
         }
 
         fn show(&mut self, events: Vec<Event>) {
-            let screen_rect = Some(EguiRect::from_min_size(egui::Pos2::ZERO, self.size));
-            let input = egui::RawInput { events, screen_rect, ..Default::default() };
             let app = &mut self.app;
-            let output = self.ctx.run_ui(input, |ui| {
+            self.hand.frame(events, |ui| {
                 app.bars(ui);
                 let node = app.doc.get_node(&FRAME).unwrap().clone();
                 let panel = egui::Panel::right("panel").resizable(true).default_size(self.panel_width).size_range(240.0..=460.0);
                 self.panel_width = panel.show(ui, |ui| app.edit_panel(ui, &node)).response.rect.width();
             });
-            self.texts.clear();
-            for clipped in &output.shapes {
-                add_texts(&clipped.shape, &mut self.texts);
-            }
-            output.drop_without_applying_deltas();
-        }
-
-        fn find(&self, text: &str) -> EguiRect {
-            let found = self.texts.iter().find(|(t, _)| t.contains(text));
-            found.unwrap_or_else(|| panic!("{text} is not in {:?}", self.texts)).1
-        }
-
-        fn has(&self, text: &str) -> bool {
-            self.texts.iter().any(|(t, _)| t.contains(text))
         }
 
         /// Replaces the text of a field and presses Enter.
         fn enter(&mut self, field: &str, text: &str) {
-            let pos = self.find(field).center();
-            let button = |pressed| Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
+            let click = self.hand.click(field);
             let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-            self.show(vec![Event::PointerMoved(pos)]);
-            self.show(vec![button(true)]);
-            self.show(vec![button(false)]);
+            click.into_iter().for_each(|events| self.show(events));
             self.show(vec![key(Key::A, egui::Modifiers::COMMAND)]);
             self.show(vec![Event::Text(text.into())]);
             self.show(vec![key(Key::Enter, egui::Modifiers::NONE)]);
             self.show(vec![]);
             self.show(vec![]);
-        }
-    }
-
-    fn add_texts(shape: &egui::Shape, texts: &mut Vec<(String, EguiRect)>) {
-        match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_texts(s, texts)),
-            egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            _ => {}
         }
     }
 
@@ -1994,12 +1979,12 @@ mod tests {
     fn the_edit_panel_keeps_its_width() {
         let mut screen = Screen::new("panel-width", Node::new(2, Some(1), "FRAME").grey(0.5));
         for width in [300.0, 240.0] {
-            (screen.panel_width, screen.ctx) = (width, egui::Context::default());
+            (screen.panel_width, screen.hand.ctx) = (width, egui::Context::default());
             for _ in 0..3 {
                 screen.show(vec![]);
                 assert_eq!(screen.panel_width, width);
             }
-            assert!(screen.find("Apply Fill").right() <= screen.size.x);
+            assert!(screen.hand.find("Apply Fill").right() <= screen.hand.size.x);
         }
     }
 
@@ -2009,11 +1994,11 @@ mod tests {
         let field = |screen: &Screen| screen.app.edit_fill_buf.clone();
         let old = field(&screen);
         screen.enter(&old, "zzz");
-        assert!(screen.has("is not a color"));
+        assert!(screen.hand.has("is not a color"));
         assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 0.5);
         screen.enter("zzz", "#ff0000");
         assert_eq!(red(screen.app.doc.get_node(&FRAME).unwrap()), 1.0);
-        assert!(!screen.has("is not a color"));
+        assert!(!screen.hand.has("is not a color"));
     }
 
     #[test]
@@ -2034,11 +2019,11 @@ mod tests {
     fn a_text_that_is_not_a_number_is_told_in_the_panel() {
         let mut screen = Screen::new("wrong-number", Node::new(2, Some(1), "FRAME").grey(0.5));
         screen.enter("208", "abc");
-        assert!(screen.has("“abc” is not a number"));
+        assert!(screen.hand.has("“abc” is not a number"));
         assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 208.0);
         screen.enter("208", "300");
         assert_eq!(screen.app.doc.get_node(&FRAME).unwrap().width, 300.0);
-        assert!(!screen.has("is not a number"));
+        assert!(!screen.hand.has("is not a number"));
     }
 
     #[test]
@@ -2046,13 +2031,13 @@ mod tests {
         let mut screen = Screen::new("messages", Node::new(2, Some(1), "FRAME").grey(0.5));
         let long = format!("Save failed: {}", "a long reason ".repeat(30));
         for (width, message) in [(1440.0, "Saved the design"), (1440.0, &long), (960.0, &long)] {
-            screen.size.x = width;
+            screen.hand.size.x = width;
             screen.app.status_msg = Some(message.into());
             screen.show(vec![]);
             screen.show(vec![]);
-            let shown = screen.find(message);
+            let shown = screen.hand.find(message);
             assert!(shown.width() > 80.0 && shown.max.x <= width, "{shown:?}");
-            let others = screen.texts.iter().filter(|(text, _)| text != message);
+            let others = screen.hand.texts.iter().filter(|(text, _)| text != message);
             for (text, rect) in others {
                 assert!(!rect.intersects(shown), "{text} at {rect:?} and the message at {shown:?}");
             }
