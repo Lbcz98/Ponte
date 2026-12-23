@@ -1,13 +1,12 @@
 //! Writing files that can be taken back in one step.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use ponte_core::{PonteError, Result};
 use serde::Serialize;
 
 use crate::files::{self, Content};
-use crate::{Checkpoint, Checkpoints, Restored, State};
+use crate::{Checkpoint, Checkpoints, File, Restored, State};
 
 /// The first word of the checkpoint of a write, and of the line that names the one before.
 const WROTE: &str = "Wrote: ";
@@ -15,6 +14,8 @@ const BEFORE: &str = "Before: ";
 /// The first word of the notes that a write is taken back now, and that it was.
 const UNDOING: &str = "Undoing: ";
 const UNDID: &str = "Undid: ";
+/// Only Ponte starts the message of a checkpoint with these.
+pub(crate) const NOTES: [&str; 3] = [WROTE, UNDOING, UNDID];
 /// How far back an undo looks for writes.
 const MAX_UNDO: usize = 500;
 
@@ -39,6 +40,7 @@ impl Checkpoints {
     /// Writes files and keeps their old text, for [`Checkpoints::undo`]. Nothing is written if one
     /// of them is no longer as the caller read it.
     pub fn write(&self, texts: &[NewText<'_>], message: &str) -> Result<Checkpoint> {
+        let _lock = self.lock()?;
         let (mut old, mut new) = (Vec::new(), Vec::new());
         for text in texts {
             let content = self.as_read(text)?;
@@ -59,15 +61,7 @@ impl Checkpoints {
         let Err(why) = result else {
             return Ok(checkpoint);
         };
-        let mut left = Vec::new();
-        for ((path, old), (_, new)) in old.iter().zip(&new).take(written) {
-            let full = self.root.join(path);
-            // Someone else's work in the meantime stays.
-            let is_ours = files::read(&full).is_ok_and(|now| now == *new);
-            if !is_ours || old.iter().any(|old| files::write(&full, old).is_err()) {
-                left.push(path.as_str());
-            }
-        }
+        let left = self.put_back(&old[..written], &new);
         if left.is_empty() {
             self.note(UNDID, &checkpoint.id)?;
             return Err(why);
@@ -77,6 +71,20 @@ impl Checkpoints {
             left.join(", "),
             &before.id[..10]
         )))
+    }
+
+    /// Gives files their old text again. Returns those where that did not work.
+    fn put_back<'a>(&self, old: &'a [File], new: &State) -> Vec<&'a str> {
+        let mut left = Vec::new();
+        for ((path, old), (_, new)) in old.iter().zip(new) {
+            let full = self.root.join(path);
+            // Someone else's work in the meantime stays.
+            let is_ours = files::read(&full).is_ok_and(|now| now == *new);
+            if !is_ours || old.iter().any(|old| files::write(&full, old).is_err()) {
+                left.push(path.as_str());
+            }
+        }
+        left
     }
 
     fn as_read(&self, text: &NewText<'_>) -> Result<Content> {
@@ -92,40 +100,47 @@ impl Checkpoints {
     /// Takes the latest write back that is still in the files. Fails if they were changed since, so
     /// that no other work is lost.
     pub fn undo(&self) -> Result<Undone> {
-        let (mut undone, mut started) = (HashSet::new(), HashSet::new());
-        for checkpoint in self.list(MAX_UNDO)? {
-            if let Some(id) = checkpoint.message.strip_prefix(UNDID) {
-                undone.insert(id.trim().to_string());
-            } else if let Some(id) = checkpoint.message.strip_prefix(UNDOING) {
-                started.insert(id.trim().to_string());
-            } else if let Some(write) = Write::of(&checkpoint).filter(|_| !undone.contains(&checkpoint.id))
-                && let Some(done) = self.take_back(&checkpoint.id, &write, started.contains(&checkpoint.id))?
+        let nothing = || PonteError::InvalidArgument("there is nothing to undo".into());
+        if self.head()?.is_none() {
+            return Err(nothing());
+        }
+        let _lock = self.lock()?;
+        let latest = self.list(MAX_UNDO)?;
+        for checkpoint in &latest {
+            if let Some(write) = Write::of(checkpoint)
+                && let Some(done) = self.take_back(&checkpoint.id, &write, &latest)?
             {
                 return Ok(done);
             }
         }
-        Err(PonteError::InvalidArgument("there is nothing to undo".into()))
+        Err(nothing())
     }
 
-    /// Takes one write back, whatever was written after it. `None` if none of it is in the files.
+    /// Takes one write back, whatever was written after it. `None` if none of it is in the files, or if
+    /// it was taken back before.
     pub fn undo_write(&self, id: &str) -> Result<Option<Undone>> {
         let checkpoint = self.describe(&self.resolve(id)?)?;
         let write = Write::of(&checkpoint)
             .ok_or_else(|| PonteError::InvalidArgument(format!("checkpoint {id} is not a write")))?;
-        self.take_back(&checkpoint.id, &write, false)
+        let _lock = self.lock()?;
+        self.take_back(&checkpoint.id, &write, &self.list(MAX_UNDO)?)
     }
 
-    /// `is_started` if an undo of it was stopped before it was done.
-    fn take_back(&self, id: &str, write: &Write<'_>, is_started: bool) -> Result<Option<Undone>> {
+    /// `latest` are the checkpoints with the notes about it.
+    fn take_back(&self, id: &str, write: &Write<'_>, latest: &[Checkpoint]) -> Result<Option<Undone>> {
+        let has = |note: &str| latest.iter().any(|c| c.message.strip_prefix(note).is_some_and(|of| of.trim() == id));
+        if has(UNDID) {
+            return Ok(None);
+        }
         let (before, after) = (self.state(write.before)?, self.state(id)?);
         let now = self.read_files(&after.iter().map(|(path, _)| path.clone()).collect())?;
         // Some files are still as before if the write was stopped halfway.
-        let is = |state: &State, (path, content): &(String, Option<Content>)| {
+        let is = |state: &State, (path, content): &File| {
             state.iter().any(|(p, c)| p == path && c.as_ref().map(|c| &c.bytes) == content.as_ref().map(|c| &c.bytes))
         };
         if now.iter().all(|file| is(&before, file)) {
-            // All files were back already, and only the note is missing.
-            return is_started.then(|| self.done(id, write, now)).transpose();
+            // If an undo was stopped, all files were back already, and only the note is missing.
+            return has(UNDOING).then(|| self.done(id, write, before, now)).transpose();
         }
         let changed: Vec<&str> =
             now.iter().filter(|file| !is(&before, file) && !is(&after, file)).map(|(path, _)| path.as_str()).collect();
@@ -138,11 +153,18 @@ impl Checkpoints {
             )));
         }
         self.note(UNDOING, id)?;
-        self.done(id, write, now).map(Some)
+        self.done(id, write, before, now).map(Some)
     }
 
-    fn done(&self, id: &str, write: &Write<'_>, now: State) -> Result<Undone> {
-        let restored = self.restore_from(write.before, now)?;
+    fn done(&self, id: &str, write: &Write<'_>, mut before: State, now: State) -> Result<Undone> {
+        // Only the text was written, so the right to execute stays as it is now.
+        for (path, content) in &mut before {
+            let now = now.iter().find(|(p, _)| p == path).and_then(|(_, now)| now.as_ref());
+            if let (Some(content), Some(now)) = (content, now) {
+                content.executable = now.executable;
+            }
+        }
+        let restored = self.restore_from(write.before, before, now)?;
         self.note(UNDID, id)?;
         Ok(Undone { message: write.message.into(), restored })
     }
@@ -173,6 +195,61 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    /// A folder with a file `a.css`.
+    fn folder(tag: &str) -> (std::path::PathBuf, Checkpoints) {
+        let dir = std::env::temp_dir().join(format!("ponte-git-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        fs::write(dir.join("project/a.css"), "old").unwrap();
+        let checkpoints = Checkpoints::open(&dir.join("project"), &dir.join("store")).unwrap();
+        (dir, checkpoints)
+    }
+
+    /// Another process may be halfway with a write.
+    #[test]
+    fn only_one_at_a_time_writes_files() {
+        let (dir, checkpoints) = folder("lock");
+        let new = [NewText { path: "a.css", before: "old", after: "new" }];
+        let id = checkpoints.write(&new, "first").unwrap().id;
+        let open = || Checkpoints::open(&dir.join("project"), &dir.join("store")).unwrap();
+        let again = [NewText { path: "a.css", before: "new", after: "newer" }];
+        let all: [(&str, &(dyn Fn() -> bool + Sync)); 4] = [
+            ("write", &|| open().write(&again, "second").is_ok()),
+            ("undo", &|| open().undo().is_ok()),
+            ("undo_write", &|| open().undo_write(&id).is_ok()),
+            ("restore", &|| open().restore(&id).is_ok()),
+        ];
+        for (name, run) in all {
+            let lock = checkpoints.lock().unwrap();
+            std::thread::scope(|threads| {
+                let running = threads.spawn(run);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let is_waiting = !running.is_finished();
+                drop(lock);
+                assert!(running.join().unwrap(), "{name} failed");
+                assert!(is_waiting, "{name} did not wait");
+            });
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_someone_else_wrote_in_the_meantime_stays() {
+        let (dir, checkpoints) = folder("meantime");
+        let read = || fs::read_to_string(dir.join("project/a.css")).unwrap();
+        let state = |text: &str| vec![("a.css".to_string(), Some(Content { bytes: text.into(), executable: false }))];
+        let id = checkpoints.create(&["a.css"], "mine").unwrap().0.id;
+        fs::write(dir.join("project/a.css"), "someone").unwrap();
+        // After a write that failed, and after the files of an undo were read.
+        assert_eq!(checkpoints.put_back(&state("old"), &state("new")), ["a.css"]);
+        assert_eq!(read(), "someone");
+        assert!(checkpoints.restore_from(&id, state("old"), state("new")).is_err());
+        assert_eq!(read(), "someone");
+        assert!(checkpoints.put_back(&state("old"), &state("someone")).is_empty());
+        assert_eq!(read(), "old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The state that is left when Ponte is killed in an undo: before the last file, or after it.
     #[test]

@@ -337,3 +337,64 @@ fn a_write_that_fails_leaves_nothing_behind() {
     temp.write("a.css", "new\n");
     assert!(checkpoints.undo().unwrap_err().to_string().contains("nothing to undo"));
 }
+
+/// Only Ponte writes down what was written and undone.
+#[test]
+fn the_name_of_a_checkpoint_is_not_taken_for_a_note() {
+    let temp = Temp::new("names");
+    let checkpoints = temp.open();
+    temp.write("a.css", "old\n");
+    let old = checkpoints.create(&["a.css"], "mine").unwrap().0.id;
+    let id = checkpoints.write(&[NewText { path: "a.css", before: "old\n", after: "new\n" }], "write").unwrap().id;
+    temp.write("other.css", "text\n");
+    for name in [format!("Undid: {id}"), format!("\n Undoing: {id}"), format!("Wrote: x\n\nBefore: {old}")] {
+        let why = checkpoints.create(&["other.css"], &name).unwrap_err().to_string();
+        assert!(why.contains("choose another"), "{why}");
+    }
+    checkpoints.create(&["other.css"], "What I Undid: a lot").unwrap();
+    assert_eq!(checkpoints.undo().unwrap().message, "write");
+    assert_eq!(temp.read("a.css"), "old\n");
+}
+
+/// The same text was written again after the undo.
+#[test]
+fn a_write_that_was_undone_is_not_undone_again() {
+    let temp = Temp::new("undone-again");
+    let checkpoints = temp.open();
+    temp.write("a.css", "old\n");
+    let new = [NewText { path: "a.css", before: "old\n", after: "new\n" }];
+    let first = checkpoints.write(&new, "first").unwrap().id;
+    assert!(checkpoints.undo_write(&first).unwrap().is_some());
+    checkpoints.write(&new, "second").unwrap();
+    assert!(checkpoints.undo_write(&first).unwrap().is_none());
+    assert_eq!(temp.read("a.css"), "new\n");
+    assert_eq!(checkpoints.undo().unwrap().message, "second");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_undo_keeps_the_right_to_execute() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new("execute");
+    let checkpoints = temp.open();
+    temp.write("run.sh", "old\n");
+    checkpoints.write(&[NewText { path: "run.sh", before: "old\n", after: "new\n" }], "write").unwrap();
+    fs::set_permissions(temp.root().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    checkpoints.undo().unwrap();
+    assert_eq!(temp.read("run.sh"), "old\n");
+    assert_eq!(fs::metadata(temp.root().join("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_does_not_follow_links_and_does_not_write_a_file_twice() {
+    let temp = Temp::new("refused");
+    let checkpoints = temp.open();
+    temp.write("real/a.css", "old\n");
+    std::os::unix::fs::symlink(temp.root().join("real"), temp.root().join("link")).unwrap();
+    let new = |path, after| NewText { path, before: "old\n", after };
+    assert!(checkpoints.write(&[new("link/a.css", "new\n")], "link").is_err());
+    assert!(checkpoints.write(&[new("real/a.css", "one\n"), new("real/a.css", "two\n")], "twice").is_err());
+    assert_eq!(temp.read("real/a.css"), "old\n");
+    assert!(checkpoints.undo().is_err());
+}
