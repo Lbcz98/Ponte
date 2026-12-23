@@ -1,6 +1,7 @@
 //! A component as boxes, texts and pictures, with everything that sets how they look.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ponte_core::Color;
@@ -113,6 +114,10 @@ pub struct Parts {
     pub lists: Vec<Vec<Item>>,
     /// How many classes and values there are in all of them.
     sets_seen: usize,
+    /// How often an element was compared with what those around it set for it.
+    compared: usize,
+    /// While it is built: the classes of the elements around, and how many of these have each.
+    classes_around: HashMap<Box<str>, usize>,
 }
 
 /// The pieces of a text, or `None` if there is something else in it, or more than are `left`.
@@ -162,7 +167,12 @@ struct Looks {
     dark: Vec<Set>,
     tokens: Vec<Token>,
     is_open: bool,
+    /// What it sets for elements in it, by their tag: `[&>p]:p-4`. The last one says if it is important.
+    inside: Vec<(String, Property, bool)>,
 }
+
+/// Comparisons of elements with what those around them set, for one component.
+const MAX_COMPARED: usize = 5_000_000;
 
 /// Colours for dark mode that are remembered for one property of an element.
 const MAX_DARK: usize = 8;
@@ -220,7 +230,7 @@ impl Builder<'_> {
                         continue;
                     }
                     let is_picture = matches!(&**tag, "svg" | "img" | "video" | "canvas" | "iframe" | "picture");
-                    let Looks { sets, dark, tokens, is_open } = self.looks(tag, *place, props);
+                    let Looks { sets, dark, tokens, is_open, inside } = self.looks(tag, *place, props, &parts.classes_around);
                     parts.sets_seen += sets.len() + dark.len() + tokens.len();
                     // `<span style={{ width, height }}>{svg}</span>` is an icon, not a text.
                     let has = |property| sets.iter().any(|s| s.property == property);
@@ -236,8 +246,22 @@ impl Builder<'_> {
                     let inner: &[Node] = if shape == Shape::Box { children } else { &[] };
                     let (texts, others) = (texts.unwrap_or_default(), hash_props(props));
                     let part = Part::new(shape, tag, *place, parent, is_certain);
+                    let classes = tokens.iter().filter(|token| token.kind == Kind::Class && !inner.is_empty());
+                    let classes: Vec<Box<str>> = classes.map(|token| token.text.clone()).collect();
+                    for class in &classes {
+                        *parts.classes_around.entry(class.clone()).or_default() += 1;
+                    }
                     parts.parts.push(Part { sets, dark, tokens, others, is_open, texts, ..part });
                     parts.parts[index].children = self.list(inner, Some(index), true, parts)?;
+                    for class in classes {
+                        if let Entry::Occupied(mut count) = parts.classes_around.entry(class) {
+                            *count.get_mut() -= 1;
+                            if *count.get() == 0 {
+                                count.remove();
+                            }
+                        }
+                    }
+                    parts.set_inside(index, &inside)?;
                     items.push(Item::Part(index));
                 }
                 Node::Component { name, place, inner } => {
@@ -267,7 +291,7 @@ impl Builder<'_> {
         Some(items)
     }
 
-    fn looks(&self, tag: &str, element: Place, props: &Object) -> Looks {
+    fn looks(&self, tag: &str, element: Place, props: &Object, around: &HashMap<Box<str>, usize>) -> Looks {
         let mut looks = Looks { is_open: props.is_open, ..Looks::default() };
         let theme = self.themes.of(&self.project.files[element.file].path);
         for name in ["className", "class"] {
@@ -278,7 +302,13 @@ impl Builder<'_> {
                 if known.is_guess && self.project.is_own_class(element.file, &text.text) {
                     known.sets.clear();
                 }
-                for (property, setting) in &known.sets {
+                for (tag, (property, _)) in known.inside.iter().flat_map(|tag| known.sets.iter().map(move |set| (tag, set))) {
+                    let set = (tag.clone(), *property, known.is_important);
+                    if !looks.inside.contains(&set) {
+                        looks.inside.push(set);
+                    }
+                }
+                for (property, setting) in known.sets.iter().filter(|_| known.is_for_itself) {
                     let is_dark = known.is_dark && property.is_color();
                     let to = looks.sets_for(*property, is_dark);
                     to.push(Set {
@@ -316,17 +346,18 @@ impl Builder<'_> {
         };
         let names = names_without_class(tag, id.as_deref(), props.fields.iter().map(|(name, _)| name.as_str()));
         let mut seen = HashSet::new();
-        for (file, rule) in self.project.css_without_class(element.file, &names) {
+        for (file, rule, is_loaded) in self.project.css_without_class(element.file, &names, around) {
+            let is_dark = rule.is_dark && is_loaded;
             // Many stylesheets can say the same: that it is not known.
-            if !rule.is_dark && !seen.insert((rule.property, rule.is_important)) {
+            if !is_dark && !seen.insert((rule.property, rule.is_important)) {
                 continue;
             }
             let place = Some(Place { file, at: Span { start: rule.value.start as u32, end: rule.value.end as u32 } });
-            let value = self.project.files[file].src.get(rule.value.clone()).filter(|_| rule.is_dark).unwrap_or("").into();
-            let to = looks.sets_for(rule.property, rule.is_dark);
+            let value = self.project.files[file].src.get(rule.value.clone()).filter(|_| is_dark).unwrap_or("").into();
+            let to = looks.sets_for(rule.property, is_dark);
             to.push(Set {
                 property: rule.property,
-                setting: if rule.is_dark { rule.setting.clone() } else { Setting::Unknown },
+                setting: if is_dark { rule.setting.clone() } else { Setting::Unknown },
                 kind: Kind::Css,
                 text: Text { text: value, is_number: false, place, chosen: None, default_of: None },
                 is_sure: false,
@@ -586,6 +617,43 @@ impl Parts {
     pub fn dark(&self, part: usize, color: Property) -> Vec<&Set> {
         let is_it = |set: &&Set| set.property == color || Some(set.property) == opacity_of(color);
         self.giver(part, color).into_iter().flat_map(|p| &self.parts[p].dark).filter(is_it).collect()
+    }
+
+    /// Whether it is in an element that turns on dark mode for all in it.
+    pub fn is_always_dark(&self, part: usize) -> bool {
+        self.around(part).any(|p| self.parts[p].tokens.iter().any(|token| token.kind == Kind::Class && &*token.text == "dark"))
+    }
+
+    /// Notes for all elements in a part that it sets something for them. `None` if they are too many.
+    fn set_inside(&mut self, part: usize, inside: &[(String, Property, bool)]) -> Option<()> {
+        if inside.is_empty() {
+            return Some(());
+        }
+        self.compared += (self.parts.len() - part) * inside.len();
+        if self.compared > MAX_COMPARED {
+            return None;
+        }
+        for inner in &mut self.parts[part + 1..] {
+            for (_, property, is_important) in inside.iter().filter(|(tag, ..)| tag == "*" || *tag == inner.name) {
+                let is_there = |s: &Set| {
+                    (s.property, s.is_important, s.breadth) == (*property, *is_important, 0) && s.setting == Setting::Unknown
+                };
+                if inner.sets.iter().any(is_there) {
+                    continue;
+                }
+                inner.sets.push(Set {
+                    property: *property,
+                    setting: Setting::Unknown,
+                    kind: Kind::Class,
+                    text: Text { text: "".into(), is_number: false, place: None, chosen: None, default_of: None },
+                    is_sure: false,
+                    is_important: *is_important,
+                    breadth: 0,
+                });
+                self.sets_seen += 1;
+            }
+        }
+        Some(())
     }
 
     /// Whether a part has this colour in dark mode.
