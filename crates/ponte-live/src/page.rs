@@ -236,7 +236,7 @@ impl LivePage {
             return false;
         }
         self.matched = true;
-        // What was chosen by hand stays while the code still has it.
+        // What was chosen by hand stays while the code still has it, also for other pages.
         self.changes.retain(|_, (story, _)| catalog.has(story));
         let links = catalog.links(doc, &components, ws);
         let variants_before = self.variants.take().map(|v| v.copies).unwrap_or_default();
@@ -251,6 +251,13 @@ impl LivePage {
                 None => doc.get_node(&guid).map(|node| design_options(doc, node)),
             };
             let designed = link.picks.first().map(|p| (p.choice.story.clone(), p.choice.args.clone()));
+            if let Some(by_hand) = self.changes.get_mut(&guid) {
+                catalog.drop_unknown(&by_hand.0, &mut by_hand.1);
+                // The copy may have become one of another component.
+                if !link.listed.contains(&by_hand.0) || designed.as_ref() == Some(by_hand) {
+                    self.changes.remove(&guid);
+                }
+            }
             let choice = designed.map(|designed| self.changes.get(&guid).cloned().unwrap_or(designed));
             let shot = choice.zip(options).map(|((story, args), options)| {
                 Shot { story, args, options: PictureOptions { scale: 1.0, ..options } }

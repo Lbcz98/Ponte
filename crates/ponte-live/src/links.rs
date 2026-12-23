@@ -10,7 +10,7 @@ use ponte_core::{ComponentMatch, DesignNode, Guid, Result};
 use ponte_fig::{instance_contents, FigDocument, LibraryIndex};
 use ponte_verify::Browser;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
 use crate::storybook::{by_component, BrokenStory, PictureOptions, Story, Storybook};
@@ -113,6 +113,9 @@ pub struct Link {
     /// The stories of the component that load.
     #[serde(skip)]
     pub stories: Vec<String>,
+    /// All stories of the component, also those that do not load at the moment.
+    #[serde(skip)]
+    pub(crate) listed: Vec<String>,
     /// Whether nothing is known of its stories yet, because they are still being loaded.
     #[serde(skip)]
     pub is_loading: bool,
@@ -232,6 +235,14 @@ impl Catalog {
         ids
     }
 
+    /// Forgets the values in `args` that a story has no props for any more. While the story does not
+    /// load, nothing is known of its props.
+    pub(crate) fn drop_unknown(&self, story: &str, args: &mut Map<String, Value>) {
+        if let Some(story) = self.details.get(story) {
+            args.retain(|name, _| story.props.contains_key(name) || story.args.contains_key(name));
+        }
+    }
+
     /// Whether the Storybook lists a story, also if it does not load at the moment.
     pub fn has(&self, story: &str) -> bool {
         self.stories.iter().any(|s| s.id == story)
@@ -283,12 +294,13 @@ impl Catalog {
         stories: &BTreeMap<String, Vec<&Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
-        let (mut ids, mut is_loading) = (Vec::new(), false);
+        let (mut ids, mut listed, mut is_loading) = (Vec::new(), Vec::new(), false);
         let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
                 None => (LinkStatus::NoStory { component: m.component_name }, Vec::new()),
                 Some(list) => {
+                    listed = list.iter().map(|s| s.id.clone()).collect();
                     let loaded: Vec<&StoryDetails> =
                         list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
@@ -314,6 +326,7 @@ impl Catalog {
             status,
             picks,
             stories: ids,
+            listed,
             is_loading,
             sizes: None,
             suggestions,
