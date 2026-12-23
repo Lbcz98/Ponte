@@ -20,6 +20,11 @@ const MITER_LIMIT: f32 = 4.0;
 /// Coordinates beyond this are too coarse to rely on.
 const MAX_COORDINATE: f32 = 1e6;
 
+/// How far a stroke of this width along an outline can get away from it.
+pub(crate) fn stroke_reach(width: f32) -> f32 {
+    width * 0.5 * MITER_LIMIT
+}
+
 /// An area that contains everything that something paints. Too large only costs time, but too small
 /// cuts the picture, so whatever cannot be measured is `Anywhere`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,7 +39,7 @@ impl Extent {
         Self::Within(SkRect::new_empty())
     }
 
-    fn of(rect: SkRect) -> Self {
+    pub fn of(rect: SkRect) -> Self {
         let sides = [rect.left, rect.top, rect.right, rect.bottom];
         let is_usable = sides.iter().all(|side| side.abs() <= MAX_COORDINATE);
         if is_usable { Self::Within(rect) } else { Self::Anywhere }
@@ -207,12 +212,12 @@ fn own_extent(ctx: &mut DrawCtx<'_>, node: &DesignNode, eff: &EffectiveProps<'_>
     let weight = if has_strokes { node.stroke_weight.max(0.5) } else { 0.0 };
     if node.node_type == "TEXT" {
         // All of a stroke can be outside the letters.
-        let reach = weight * MITER_LIMIT;
+        let reach = stroke_reach(weight * 2.0);
         text_bounds(ctx.doc, node, (w, h), eff.text, eff.derived_glyphs, ctx.glyph_cache, |letter| {
             painted.add(Extent::of(letter.with_outset((reach, reach))));
         });
     } else {
-        let reach = if eff.stroke_geometry.is_empty() { weight * 0.5 * MITER_LIMIT } else { 0.0 };
+        let reach = if eff.stroke_geometry.is_empty() { stroke_reach(weight) } else { 0.0 };
         for path in node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry, &mut ctx.geometry) {
             painted.add(Extent::of(path.bounds().with_outset((reach, reach))));
         }
