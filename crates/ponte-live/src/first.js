@@ -128,11 +128,23 @@
   // How far a box is from the shape of another one. 0 is the same shape.
   const bend = (box, width, height) => Math.abs(Math.log((box[2] * height) / (box[3] * width)));
 
-  // Pictures that the styles of the page show. The page tells nothing about those itself.
-  const backgrounds = () => {
+  // Whether an element may be in the picture. One without a size may get it when its image is there.
+  const maybeShown = (margin) => {
+    const shown = around();
+    return (element) => {
+      if (!shown) return true;
+      const { left, top, width, height } = element.getBoundingClientRect();
+      if (!width || !height) return true;
+      const [x, y] = [left + scrollX - shown[0], top + scrollY - shown[1]];
+      return x < shown[2] + margin && x + width > -margin && y < shown[3] + margin && y + height > -margin;
+    };
+  };
+
+  // Pictures that the styles of some elements show. The page tells nothing about those itself.
+  const backgrounds = (elements) => {
     const names = ["background-image", "border-image-source", "list-style-image", "mask-image"];
     const urls = new Set();
-    for (const element of document.body.querySelectorAll("*")) {
+    for (const element of elements) {
       for (const part of [null, "::before", "::after"]) {
         const style = getComputedStyle(element, part);
         for (const name of names) {
@@ -148,9 +160,24 @@
     });
   };
 
+  // Until nothing more is ready for a while. A server that never answers is not worth more, but
+  // many images that come one after the other are.
+  const ready = async (parts) => {
+    const start = performance.now();
+    let [left, last] = [parts.length, start];
+    for (const part of parts) {
+      part.catch(() => {}).then(() => {
+        left -= 1;
+        last = performance.now();
+      });
+    }
+    const all = Promise.allSettled(parts);
+    while (left && performance.now() < Math.min(last + 3000, start + 10000)) await Promise.race([all, wait(50)]);
+  };
+
   // `width` is the one that the component gets. With a `height` too, a component that has the
   // shape of the two by itself keeps its own size: a round button would turn into an oval.
-  const settle = async (width, height) => {
+  const settle = async (width, height, margin) => {
     const style = document.createElement("style");
     style.textContent =
       "html, html body, html body.sb-show-main, html body #storybook-root, html body #root" +
@@ -163,11 +190,12 @@
     };
     if (width) resize(`${width}px`);
     await frame();
+    const isWanted = maybeShown(margin);
+    const images = [...document.images].filter((i) => i.getClientRects().length && isWanted(i));
     // One that waits until it is scrolled to would never load.
-    for (const image of document.images) image.loading = "eager";
-    const images = [...document.images, ...backgrounds()];
-    const loaded = [document.fonts.ready, ...images.map((i) => i.decode().catch(() => {}))];
-    await Promise.race([Promise.all(loaded), wait(10000)]);
+    for (const image of images) image.loading = "eager";
+    images.push(...backgrounds([...document.body.querySelectorAll("*")].filter(isWanted)));
+    await ready([document.fonts.ready, ...images.map((i) => i.decode())]);
     await frame();
     frozen = true;
     for (const animation of document.getAnimations()) {

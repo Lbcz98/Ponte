@@ -635,7 +635,8 @@ impl Loading {
                 return Err(if answer == Some(Value::Bool(true)) { PonteError::Story(why) } else { failed(why) });
             }
             Step::Settles => {
-                let script = format!("__ponte.settle({}, {})", json!(options.width), json!(options.height));
+                let PictureOptions { width, height, margin, .. } = options;
+                let script = format!("__ponte.settle({}, {}, {margin})", json!(width), json!(height));
                 let Some(shown) = page.ask(browser, &script)? else {
                     return Ok(None);
                 };

@@ -593,3 +593,99 @@ fn zooming_in_never_turns_a_picture_into_an_error() {
     drop(shown);
     fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Serves red pictures: `after-1500` after that many milliseconds, and those named `never` not at all.
+fn image_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let request = lines.next().unwrap_or_default();
+                lines.by_ref().take_while(|l| !l.is_empty()).for_each(drop);
+                if request.contains("never") {
+                    // Until the browser gives up.
+                    lines.for_each(drop);
+                    return;
+                }
+                let after = request.split("after-").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next());
+                std::thread::sleep(Duration::from_millis(after.and_then(|ms| ms.parse().ok()).unwrap_or(0)));
+                let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><path fill='red' d='M0 0h40v40H0z'/></svg>";
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close";
+                let _ = write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{svg}", svg.len());
+            });
+        }
+    });
+    address
+}
+
+/// Pictures of a story that shows some HTML.
+struct Html(PathBuf, Browser, Storybook);
+
+impl Html {
+    fn new(name: &str) -> Option<Self> {
+        let launch = launch_options()?;
+        let folder = own_storybook(name);
+        replace(&folder.join("preview.js"), "  root.replaceChildren(button);\n", "  root.innerHTML = args.title;\n");
+        let mut browser = Browser::launch(&launch).unwrap();
+        let storybook = Storybook::open(&mut browser, &folder.to_str().unwrap().parse().unwrap()).unwrap();
+        Some(Self(folder, browser, storybook))
+    }
+
+    /// The colours at some points of the component, and how long the picture took.
+    fn show(&mut self, html: &str, points: &[[u32; 2]]) -> (Vec<Value>, Duration) {
+        let args = Map::from_iter([("title".to_string(), json!(html))]);
+        let options = PictureOptions { scale: 1.0, margin: 0.0, ..PictureOptions::default() };
+        let start = Instant::now();
+        let picture = self.2.picture(&mut self.1, "components-button--default", &args, &options).unwrap();
+        let time = start.elapsed();
+        (pixels(&mut self.1, &picture.png, points).as_array().unwrap()[1..].to_vec(), time)
+    }
+}
+
+impl Drop for Html {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_image_that_never_loads_costs_little() {
+    let Some(mut html) = Html::new("live-silent-images") else { return };
+    let server = image_server();
+    let of = |inside: &str| {
+        let style = "position: relative; width: 40px; height: 40px; background: lime";
+        format!("<div style='{style}'>{}</div>", inside.replace("URL", &server))
+    };
+    let (red, lime) = (json!([255, 0, 0, 255]), json!([0, 255, 0, 255]));
+    let mut total = Duration::ZERO;
+    for i in 0..4 {
+        let (found, time) = html.show(&of(&format!("<img src='URL/never-{i}'>")), &[[39, 39]]);
+        println!("never: {time:.1?}");
+        assert_eq!(found, std::slice::from_ref(&lime));
+        total += time;
+    }
+    // Waiting ten seconds for each would take 40.
+    assert!(total < Duration::from_secs(25), "{total:?}");
+
+    // What the picture does not show is not waited for at all.
+    for (what, inside) in [
+        ("far away", "<img loading=lazy width=40 height=40 style='position: absolute; left: 20000px' src='URL/never'>"),
+        ("hidden", "<img style='display: none' src='URL/never'>"),
+        ("a background far away", "<p style='position: absolute; left: 20000px; width: 9px; height: 9px; background: url(URL/never)'></p>"),
+    ] {
+        let times = (0..5).map(|_| html.show(&of(inside), &[[39, 39]]).1);
+        let fastest = times.min().unwrap();
+        println!("{what}: {fastest:.1?}");
+        assert!(fastest < Duration::from_millis(2500), "{what}: {fastest:?}");
+    }
+
+    // Images that come one after the other get more time than one that does not come. Only the
+    // last one is at the right.
+    let one = |ms: u32| format!("<img style='position: absolute; left: -20px; top: 0' src='URL/after-{ms}'>");
+    let last = one(4500).replace("left: -20px", "left: 20px");
+    let (found, time) = html.show(&of(&(one(1500) + &one(3000) + &last)), &[[10, 10], [39, 10]]);
+    println!("one after the other: {time:.1?}");
+    assert_eq!(found, [red.clone(), red]);
+}
