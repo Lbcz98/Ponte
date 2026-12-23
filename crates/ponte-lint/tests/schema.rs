@@ -150,3 +150,20 @@ fn values_that_are_not_tokens() {
     let d = doc();
     assert!(lint_edit(&edit, |g| d.nodes.get(g), &DesignSystemWorkspace::new()).is_empty());
 }
+
+#[test]
+fn boolean_shapes_that_cannot_be_drawn_again() {
+    use ponte_core::BooleanOperation::{Subtract, Union};
+    let boolean = |n, operation| Edit::Boolean { guid: id(n), operation };
+    let mut d = doc();
+    d.add(7, Some(1), "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation = Some(Union);
+    d.add(8, Some(7), "RECTANGLE", [0.0, 0.0, 40.0, 40.0]);
+    let rules = |d: &Doc, edit| check(d, edit).iter().map(|f| (f.severity, f.rule)).collect::<Vec<_>>();
+    assert_eq!(rules(&d, boolean(7, Subtract)), []);
+    assert_eq!(rules(&d, boolean(7, Union)), [(W, Rule::NoEffect)]);
+    assert_eq!(rules(&d, boolean(6, Union)), [(E, Rule::NotApplicable)]);
+    d.text(9, 7, "a", "NONE", [0.0, 0.0, 10.0, 10.0]);
+    let refused = [(E, Rule::NotApplicable)];
+    assert_eq!(rules(&d, boolean(7, Subtract)), refused);
+    assert_eq!(rules(&d, Edit::Move { guid: id(8), x: 1.0, y: 1.0 }), refused);
+}

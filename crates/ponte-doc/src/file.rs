@@ -84,6 +84,8 @@ pub(crate) struct NodePatch {
     layout_child: Option<LayoutChild>,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boolean_operation: Option<ponte_core::BooleanOperation>,
 }
 
 fn auto_resize(node: &DesignNode) -> Option<&String> {
@@ -113,6 +115,7 @@ impl NodePatch {
             layout_child: changed(&base.layout_child, &node.layout_child),
             children: changed(&base.children, &node.children)
                 .map(|c| c.iter().map(Guid::to_string).collect()),
+            boolean_operation: changed(&base.boolean_operation, &node.boolean_operation).flatten(),
         }
     }
 
@@ -139,6 +142,9 @@ impl NodePatch {
         set(&mut node.corner_radii, &self.corner_radii);
         set(&mut node.fills, &self.fills);
         set(&mut node.layout_child, &self.layout_child);
+        if node.is_boolean() && self.boolean_operation.is_some() {
+            node.boolean_operation = self.boolean_operation;
+        }
         if self.text.is_some() {
             node.text = self.text.clone();
         }

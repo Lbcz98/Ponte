@@ -6,7 +6,7 @@ use std::fs;
 
 use common::design::{write_fig, Node};
 use common::temp_fig_path;
-use ponte_core::{Guid, LayoutConstraint, MaskType};
+use ponte_core::{BooleanOperation, Guid, LayoutConstraint, MaskType};
 use ponte_fig::FigDocument;
 
 fn open(tag: &str, nodes: Vec<Node>) -> FigDocument {
@@ -94,6 +94,26 @@ fn mask_kinds_decode() {
     });
     use MaskType::{Alpha, Luminance, Outline};
     assert_eq!(kinds, [Alpha, Luminance, Outline, Outline]);
+}
+
+#[test]
+fn boolean_operations_are_read() {
+    let shape = |id| Node::new(id, Some(1), "BOOLEAN_OPERATION").pair("size", 10.0, 10.0);
+    let doc = open(
+        "booleans",
+        vec![
+            Node::new(1, None, "CANVAS"),
+            shape(2).name("booleanOperation", "UNION"),
+            shape(3).name("booleanOperation", "SUBTRACT"),
+            shape(4).name("booleanOperation", "INTERSECT"),
+            shape(5).name("booleanOperation", "XOR"),
+            shape(6).name("booleanOperation", "LATER"),
+            shape(7),
+        ],
+    );
+    let read = [2, 3, 4, 5, 6, 7].map(|id| doc.get_node(&Guid::new(1, id)).unwrap().boolean_operation);
+    use BooleanOperation::{Exclude, Intersect, Subtract, Union};
+    assert_eq!(read, [Some(Union), Some(Subtract), Some(Intersect), Some(Exclude), None, None]);
 }
 
 #[test]

@@ -358,6 +358,16 @@ fn diff_pair(
             after: format!("{:.2}", new.opacity),
         });
     }
+    if old.boolean_operation != new.boolean_operation {
+        let label = |n: &DesignNode| n.boolean_operation.map_or("", |o| o.label()).to_lowercase();
+        out.push(NodeFieldDiff {
+            guid: new.guid,
+            name: new.name.clone(),
+            field: "boolean_operation".into(),
+            before: label(old),
+            after: label(new),
+        });
+    }
     if old.symbol_id != new.symbol_id {
         out.push(NodeFieldDiff {
             guid: new.guid,
