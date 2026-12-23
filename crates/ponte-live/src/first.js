@@ -1,5 +1,10 @@
 // Runs before the scripts of a story, so that a picture always shows the same moment.
 (() => {
+  // Nobody could answer these, and the page would wait for an answer.
+  window.alert = window.print = () => {};
+  window.confirm = () => false;
+  window.prompt = () => null;
+
   let frozen = false;
   const { setTimeout, setInterval, requestAnimationFrame } = window;
   const hold = (f) =>
@@ -50,12 +55,16 @@
   // Whether the problem is an error in the story.
   const hasFailed = () => document.body.classList.contains("sb-show-errordisplay");
 
-  const details = async (ids) => {
+  // Loads the stories that were not asked for before, and gives those that have loaded since the
+  // last call. One that never loads does not hold up the others.
+  const asked = new Set();
+  const loaded = [];
+  const details = (ids) => {
     const preview = window.__STORYBOOK_PREVIEW__;
     const store = [preview, preview?.storyStoreValue, preview?.storyStore].find((s) => s?.loadStory);
     if (!store) return null;
     const plain = (v) => ["string", "number", "boolean"].includes(typeof v);
-    return Promise.all(ids.map(async (id) => {
+    const load = async (id) => {
       try {
         const story = await store.loadStory({ storyId: id });
         const props = {};
@@ -79,7 +88,12 @@
       } catch (error) {
         return { id, error: String(error?.message ?? error) };
       }
-    }));
+    };
+    for (const id of ids.filter((id) => !asked.has(id))) {
+      asked.add(id);
+      load(id).then((story) => loaded.push(story));
+    }
+    return loaded.splice(0);
   };
 
   const setProps = async (id, args) => {

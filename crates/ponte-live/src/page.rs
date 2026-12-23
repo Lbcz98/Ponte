@@ -1,6 +1,6 @@
 //! The real components for one page of a design, kept up to date while the code changes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ponte_code::DesignSystemWorkspace;
@@ -39,7 +39,7 @@ pub enum CopyState {
 /// A copy of a component on the page, or a variant of one.
 pub struct LiveCopy {
     pub guid: Guid,
-    /// `None` until the stories are known.
+    /// `None` until its stories are known.
     pub link: Option<Link>,
     shot: Option<(String, Shot)>,
     /// The picture that was shown last, until the one for `shot` is there.
@@ -115,7 +115,10 @@ pub struct LivePage {
     taken: HashMap<String, Taken>,
     /// The pictures that were asked for, with their scale.
     asked: Vec<(String, f32)>,
+    /// Whether the stories that were asked for last have an answer, or are slow.
     waits_for_details: bool,
+    /// Stories that were asked for and are not known yet.
+    unanswered: BTreeSet<String>,
     now: u64,
 }
 
@@ -139,6 +142,7 @@ impl LivePage {
             taken: HashMap::new(),
             asked: Vec::new(),
             waits_for_details: false,
+            unanswered: BTreeSet::new(),
             now: 0,
         }
     }
@@ -159,10 +163,14 @@ impl LivePage {
                     self.taken.values_mut().for_each(|t| t.fresh = false);
                     self.asked.clear();
                     self.waits_for_details = false;
+                    self.unanswered.clear();
                     self.matched = false;
                 }
-                Event::Details(good, bad) => {
+                Event::Details((good, bad)) => {
                     self.waits_for_details = false;
+                    self.matched = false;
+                    let ids = good.iter().map(|d| &d.id).chain(bad.iter().map(|b| &b.id));
+                    ids.for_each(|id| _ = self.unanswered.remove(id));
                     if let Some(catalog) = &mut self.catalog {
                         catalog.add(good, bad);
                     }
@@ -211,15 +219,18 @@ impl LivePage {
             copies_on(doc, page).into_iter().filter_map(|g| DesignComponent::of(doc, libs, g)).collect();
         let on_page = components.len();
         components.extend(set.iter().flat_map(|s| s.variants.clone()));
-        let unknown = catalog.unknown(doc, &components, ws);
+        let mut unknown = catalog.unknown(doc, &components, ws);
+        // The others do not wait for one that is slow.
+        unknown.retain(|id| !self.unanswered.contains(id));
         if !unknown.is_empty() {
+            self.unanswered.extend(unknown.iter().cloned());
             self.worker.load_details(unknown);
             self.waits_for_details = true;
             return false;
         }
         self.matched = true;
         // What was chosen by hand stays while the code still has it.
-        self.changes.retain(|_, (story, _)| catalog.details(story).is_some());
+        self.changes.retain(|_, (story, _)| catalog.has(story));
         let links = catalog.links(doc, &components, ws);
         let variants_before = self.variants.take().map(|v| v.copies).unwrap_or_default();
         let before = std::mem::take(&mut self.copies).into_iter().chain(variants_before);
@@ -241,7 +252,8 @@ impl LivePage {
                 .remove(&guid)
                 .unwrap_or(LiveCopy { guid, link: None, shot: None, shown: None, scale: 1.0 });
             copy.aim(shot, &self.taken);
-            (copy.link, copy.scale) = (Some(link), set.map_or(1.0, |s| s.scale));
+            let is_known = !link.is_loading;
+            (copy.link, copy.scale) = (is_known.then_some(link), set.map_or(1.0, |s| s.scale));
             copies.push(copy);
         }
         self.variants = set.map(|set| {

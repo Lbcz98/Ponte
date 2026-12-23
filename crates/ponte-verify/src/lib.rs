@@ -10,6 +10,6 @@ mod browser;
 mod compare;
 mod page;
 
-pub use browser::{find_browser, Browser, LaunchOptions, Stopper};
+pub use browser::{find_browser, Browser, LaunchOptions, Question, Stopper};
 pub use compare::{compare, expected_boxes, BoxDifference, ExpectedBox, VerifyReport};
 pub use page::{check_url, MeasuredBox, Page, Tab, DEFAULT_ATTRIBUTE};
