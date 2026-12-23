@@ -76,6 +76,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
             "ponte-render",
             &["ponte-core", "ponte-fig", "ponte-layout", "ponte-shader"][..],
         ),
+        ("ponte-plugin", &["ponte-core"][..]),
         ("ponte-shader", &["ponte-core"][..]),
         (
             "ponte-mcp",
@@ -100,6 +101,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-lint",
                 "ponte-live",
                 "ponte-mcp",
+                "ponte-plugin",
                 "ponte-render",
                 "ponte-sync",
                 "ponte-verify",
@@ -179,6 +181,12 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 assert_eq!(
                     name, "ponte-shader",
                     "{dep_name} is only allowed in ponte-shader, found in {name}"
+                );
+            }
+            if dep_name == "wasmi" {
+                assert_eq!(
+                    name, "ponte-plugin",
+                    "wasmi is only allowed in ponte-plugin, found in {name}"
                 );
             }
             if dep_name == "axum" {

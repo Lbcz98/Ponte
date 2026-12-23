@@ -16,6 +16,7 @@ ponte-layout.workspace = true
 ponte-lint.workspace = true
 ponte-live.workspace = true
 ponte-code.workspace = true
+ponte-plugin.workspace = true
 ponte-render.workspace = true
 ponte-sync.workspace = true
 ponte-mcp.workspace = true
@@ -24,6 +25,9 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
 
 [lints]
 workspace = true

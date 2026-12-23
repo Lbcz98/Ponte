@@ -1,4 +1,5 @@
 /target
+/examples/plugins/*/target
 *.fig
 ?*.ponte
 .DS_Store

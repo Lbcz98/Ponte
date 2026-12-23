@@ -51,6 +51,8 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-verify
   │     └── ponte-core
   ├── ponte-sync
+  ├── ponte-plugin  (runs plugins in WebAssembly, which see layers and answer with edits)
+  │     └── ponte-core
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
@@ -187,6 +189,13 @@ A checkpoint saves the current state of named files before something changes the
 - In the app, a file saved by another program while there are unsaved edits shows a bar that offers to save a copy or to reload. A `.ponte` whose design was exported again offers to use the new export or to choose the `.fig`.
 - The `.fig` is never written. Edits only change existing layers: they cannot add or delete any.
 
+## Plugins (`ponte-plugin`)
+
+`ponte plugin run tidy_text.wasm --fig design.fig --edits design.ponte --node 1:2` shows layers to a program by anyone, and lists what it would change. With `--apply` the changes are saved, after a checkpoint. `examples/plugins/tidy-text` is a plugin in Rust, and the top of `crates/ponte-plugin/src/lib.rs` says how to write one in another language.
+
+- **Input and answer:** JSON. The plugin gets the chosen layers with the layers in them (`Layer` in `input.rs`), at most 5,000, and a text from the user. A copy of a component comes without the layers that it shows. The plugin answers with edits as agents make them, at most 100. They go through the same proposal: rules, layout checks, checkpoint. An edit for a layer that it was not given is refused.
+- **Sandbox (`sandbox.rs`):** a plugin is WebAssembly and runs in `wasmi`, an interpreter. It can import nothing, so it has no files, network, clock or randomness, and a plugin that asks for any is refused before it runs. It has 128 MB of memory of its own, a budget of a billion instructions, and 10 seconds. Ponte itself needs memory for preparing the program (up to 4 MB) and reading the answer (up to 1 MB): a few hundred MB if someone is out to waste it. Each run starts anew. The interpreter uses `unsafe` code of its own, so its extra checks are on.
+
 ## Native Desktop Application (`ponte-app`)
 
 `ponte-app` wraps `ponte-doc`, `ponte-fig`, `ponte-code`, `ponte-live`, `ponte-sync`, and `ponte-render` in an `eframe`/`egui` desktop shell with dark Figma-familiar chrome:
@@ -296,7 +305,7 @@ What it still cannot see, so check the diff:
 - **What is sent:** the values of chosen layers, or everything that was edited in a `.ponte` document. An edit that cannot be written, such as an opacity, is listed with its reason. Changes of size, place, visibility and boolean operation are never sent. They are only counted, because auto-layout also moves layers that nobody edited.
 - **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
 - **After an edit:** a layer is searched in the code as the code has it, because with its new text or look it can be like another component. That is as it was before the edit, or as it was last written. The new state is only used where nothing in the code is like the old one, such as after someone else wrote its texts. A change is marked as `unsure` then, and also if the code already has the new text somewhere else.
-- **What was written (`memory`):** each write keeps the values that the code has after it, as a note in its checkpoint. So the app, the tools for agents and `ponte code change` know it, also after a restart. Other layers with the same place in the code are noted, too. A write that is not in its file any more does not count, whether Ponte took it back or someone else did. A value that was set back in the design after it was written is an edit again. Designs are told apart by the key that Figma gave them, or else by their path.
+- **What was written (`memory`):** each write keeps the values that the code has after it, as a note in its checkpoint. So the app, the tools for agents and `ponte code change` know it, also after a restart. Other layers with the same place in the code are noted, too. A write that is not in its file any more does not count, whether Ponte took it back or someone else did. A value that was set back in the design after it was written is an edit again, and it is told apart from the edits of this document. If a value would go to another file than the last time, the change is `unsure`. A write that was taken back does not clear that, because it can have been the mistake. Designs are told apart by the key that Figma gave them, or else by their path.
 - **In the app:** **Send to code…** compares the edits, or the selected layer, with the code in a folder that the user chose (`--repo` is only suggested), and shows what to look out for, the diff and what is not possible. It writes only on a click. The code is read again first: if the result is not what was shown, nothing is written, and the new diff is there to check. **Take back** undoes the latest write of this window. All of it runs in the background, and the app does not close in the middle of a write. The window does not look at a story in a browser. `ponte code change --story` does.
 - **Never:** a commit, a command of the project, or a file outside the folder.
 
@@ -330,5 +339,5 @@ What it still cannot see, so check the diff:
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
 - **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, from the app and for agents (`ponte mcp --write-code`).
-- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has. It also draws fills written in WGSL; they do not move yet.
+- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has. It also draws fills written in WGSL; they do not move yet. Plugins (`ponte plugin run`) propose edits from the command line, not yet in the app.
 - **Milestone 5 (In progress):** Creating layers and whole screens, by hand and by agents. So far documents can create, duplicate, delete and move layers, without a way to do it in the app or for agents. The plan is in [`docs/milestone-5.md`](docs/milestone-5.md).

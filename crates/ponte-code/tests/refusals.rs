@@ -527,7 +527,7 @@ fn each_refusal_says_why() {
     let nothing = "no: nothing sets this in the code, see src/Page.jsx:3";
     assert_eq!(run("why-none", &closed, Value::Padding, &|d| padding(d, 1, [24.0; 4])), nothing);
     let gradient = |d: &mut Design| d.0[1].fills = vec![solid("#FFFFFF"), solid("#112233")];
-    assert_eq!(run("why-fills", &plain, Value::TextColor, &gradient), "no: it is a gradient, a picture or several fills");
+    assert_eq!(run("why-fills", &plain, Value::TextColor, &gradient), "no: it is a gradient, a picture, a shader or several fills");
     let sizes = code("className=\"p-4 space-y-2\"", "className=\"text-white\"");
     let source = read("why-gap", &[PACKAGE, ("src/page.css", ""), ("src/Page.jsx", &sizes)], Vec::new());
     let mut design = page(16.0);
