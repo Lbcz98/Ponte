@@ -234,6 +234,13 @@ impl Document {
         steps.flat_map(|s| &s.changes).map(|c| c.guid).collect()
     }
 
+    /// The layers that differ from the `.fig`, each as it is there and as it is now.
+    pub fn edited_layers(&self) -> Vec<(&DesignNode, &DesignNode)> {
+        let mut layers: Vec<_> = self.base.values().filter_map(|old| Some((old, self.fig.get_node(&old.guid)?))).collect();
+        layers.sort_by_key(|(old, _)| old.guid);
+        layers
+    }
+
     /// Back to the original design, without any undo history. Returns the layers that had edits:
     /// the caller must pass them to [`Document::refresh_layers`].
     pub(crate) fn reset(&mut self) -> BTreeSet<Guid> {

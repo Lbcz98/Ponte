@@ -27,6 +27,10 @@ ponte-cli  (binary: `ponte`)
   │     │     ├── ponte-code
   │     │     └── ponte-core
   │     ├── ponte-doc
+  │     ├── ponte-sync   (takes values of a design to source code: plan, write, undo)
+  │     │     ├── ponte-code
+  │     │     ├── ponte-git
+  │     │     └── ponte-core
   │     └── ponte-code   (DS adapters, Open Code Connect, OXC parser, CIEDE2000 matcher, baseline-safe codegen)
   │           └── ponte-core
   ├── ponte-git     (checkpoints of files in a git repository of its own)
@@ -43,6 +47,7 @@ ponte-cli  (binary: `ponte`)
   │     ├── ponte-fig
   │     ├── ponte-verify
   │     └── ponte-core
+  ├── ponte-sync
   ├── ponte-render
   ├── ponte-layout
   ├── ponte-fig
@@ -272,7 +277,14 @@ What it still cannot see, so check the diff:
 - Classes from CSS modules (`styles.card`), Sass, Less and CSS in JavaScript are not read. Values from them are not found, and they can overrule another value without a note.
 - HTML pages are not read. Rules for an `#id` or an attribute in a stylesheet that only an HTML page loads are not seen, and neither is a class such as `dark` that is only there.
 - A text with other words is only matched if it stands alone between the same texts and can be seen, but it can still be an unrelated one.
-- There is no undo, and no check in a browser.
+
+### Sending Edits to Code (`ponte-sync`)
+
+`ponte-sync` holds what the command line, the tools for agents and the app share: which part of the design is compared, the plan, the write and the undo. It gets the layers through a function, so it does not know where they come from.
+
+- **What is sent:** the values of chosen layers, or everything that was edited in a `.ponte` document. An edit that cannot be written, such as an opacity, is listed with its reason. Changes of size, place and visibility are never sent. They are only counted, because auto-layout also moves layers that nobody edited.
+- **For agents:** `ponte mcp --write-code FOLDER` adds three tools. Without it they do not exist, `--edits` alone does not turn them on, and over HTTP they need the key. `ponte_propose_code_change` only reads, and returns the diff. `ponte_write_code_change` takes the id of a proposal, works it out again, and refuses if the result is not exactly the diff that was shown. A diff over 30,000 characters cannot be written, because nobody has seen all of it. `ponte_undo_code_change` takes back only what the same server wrote.
+- **Never:** a commit, a command of the project, or a file outside the folder.
 
 ## Local MCP Server Contract (`ponte-mcp`)
 
@@ -295,6 +307,7 @@ What it still cannot see, so check the diff:
 | `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
 | `ponte_get_design_system` | Rules, tokens and components of the design system, to read once | < 25,000 chars |
 | `ponte_propose_edits`, `ponte_apply_edits`, `ponte_undo_edits` | Change the design; only with `--edits` | bounded lists with totals |
+| `ponte_propose_code_change`, `ponte_write_code_change`, `ponte_undo_code_change` | Take values of the design to source code; only with `--write-code` | 50 entries per list with totals, diff < 30,000 chars |
 | `ponte_render_image` | Render any node GUID to PNG via Skia (`out_path` file and/or base64 MCP image block) | on-demand |
 
 ## Roadmap
@@ -302,5 +315,5 @@ What it still cannot see, so check the diff:
 - **Phase 0 (Complete):** Architecture spec, `ponte-core`, streaming `ponte-fig`, pluggable `ponte-code`, headless `ponte-mcp` + `ponte` CLI, architecture boundary gates.
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
-- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it.
+- **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, for agents (`ponte mcp --write-code`).
 - **Milestone 4:** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins.

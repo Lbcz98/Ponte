@@ -1,0 +1,13 @@
+[package]
+name = "ponte-sync"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ponte-code.workspace = true
+ponte-core.workspace = true
+ponte-git.workspace = true
+
+[lints]
+workspace = true

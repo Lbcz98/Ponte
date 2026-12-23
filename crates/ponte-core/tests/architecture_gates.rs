@@ -51,6 +51,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
         ("ponte-fig", &["ponte-core"][..]),
         ("ponte-code", &["ponte-core"][..]),
         ("ponte-git", &["ponte-core"][..]),
+        ("ponte-sync", &["ponte-code", "ponte-core", "ponte-git"][..]),
         ("ponte-layout", &["ponte-core"][..]),
         ("ponte-verify", &["ponte-core", "ponte-layout"][..]),
         (
@@ -83,6 +84,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-doc",
                 "ponte-fig",
                 "ponte-render",
+                "ponte-sync",
             ][..],
         ),
         (
@@ -97,6 +99,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-live",
                 "ponte-mcp",
                 "ponte-render",
+                "ponte-sync",
                 "ponte-verify",
             ][..],
         ),

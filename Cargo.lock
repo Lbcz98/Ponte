@@ -2729,6 +2729,7 @@ dependencies = [
  "ponte-live",
  "ponte-mcp",
  "ponte-render",
+ "ponte-sync",
  "ponte-verify",
  "serde",
  "serde_json",
@@ -2836,6 +2837,7 @@ dependencies = [
  "ponte-doc",
  "ponte-fig",
  "ponte-render",
+ "ponte-sync",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2853,6 +2855,15 @@ dependencies = [
  "serde_json",
  "skia-safe",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ponte-sync"
+version = "0.1.0"
+dependencies = [
+ "ponte-code",
+ "ponte-core",
+ "ponte-git",
 ]
 
 [[package]]
