@@ -17,7 +17,7 @@ use ponte_core::{
 use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
-    font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
+    check_shader, font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
     render_node_picture, Camera2D,
     GlyphPathCache, ImageCache,
 };
@@ -103,9 +103,13 @@ pub struct PonteApp {
     edit_node_guid: Option<Guid>,
     edit_text_buf: String,
     edit_fill_buf: String,
-    /// What the two fields were filled with. A field that differs holds typing that was not applied.
+    edit_shader_buf: String,
+    /// Why the typed shader was not applied. Too long for the toolbar.
+    shader_error: Option<String>,
+    /// What the three fields were filled with. A field that differs holds typing that was not applied.
     edit_text_from: String,
     edit_fill_from: String,
+    edit_shader_from: String,
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
@@ -174,8 +178,11 @@ impl PonteApp {
             edit_node_guid: None,
             edit_text_buf: String::new(),
             edit_fill_buf: String::new(),
+            edit_shader_buf: String::new(),
+            shader_error: None,
             edit_text_from: String::new(),
             edit_fill_from: String::new(),
+            edit_shader_from: String::new(),
             status_msg,
             confirm_close: false,
             close_anyway: false,
@@ -208,7 +215,9 @@ impl PonteApp {
 
     /// Whether something was typed in a field and not applied.
     fn has_typing(&self) -> bool {
-        self.edit_text_buf != self.edit_text_from || self.edit_fill_buf != self.edit_fill_from
+        self.edit_text_buf != self.edit_text_from
+            || self.edit_fill_buf != self.edit_fill_from
+            || self.edit_shader_buf != self.edit_shader_from
     }
 
     /// What another design in this window is to keep.
@@ -255,13 +264,18 @@ impl PonteApp {
         self.status_msg = Some(message);
     }
 
-    /// Draw again when the first frames of videos have been read.
-    fn follow_videos(&mut self, ctx: &egui::Context) {
+    /// Draw again when shaders have been drawn, or the first frames of videos read.
+    fn follow_pictures(&mut self, ctx: &egui::Context) {
         if self.image_cache.new_frames() {
             self.dirty = true;
         }
-        if self.image_cache.is_reading_videos() {
+        if self.image_cache.is_reading_videos() || self.image_cache.is_drawing_shaders() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.status_msg.is_none()
+            && self.image_cache.shader_problem().is_some()
+        {
+            self.status_msg = Some("A shader fill is not shown: select its layer in Edit to see why".into());
         }
         if self.image_cache.needs_ffmpeg() && self.status_msg.is_none() {
             self.status_msg = Some("Install ffmpeg to see videos (brew install ffmpeg)".into());
@@ -615,14 +629,16 @@ impl PonteApp {
             return;
         }
         self.edit_node_guid = guid;
-        let (text, fill) = self.field_values(guid);
+        let (text, fill, shader) = self.field_values(guid);
         self.edit_text_buf.clone_from(&text);
         self.edit_fill_buf.clone_from(&fill);
-        (self.edit_text_from, self.edit_fill_from) = (text, fill);
+        self.edit_shader_buf.clone_from(&shader);
+        self.shader_error = None;
+        (self.edit_text_from, self.edit_fill_from, self.edit_shader_from) = (text, fill, shader);
     }
 
-    /// The text and fill color of a layer, as the edit fields show them.
-    fn field_values(&self, guid: Option<Guid>) -> (String, String) {
+    /// The text, fill color and shader of a layer, as the edit fields show them.
+    fn field_values(&self, guid: Option<Guid>) -> (String, String, String) {
         let Some(node) = guid.and_then(|g| self.doc.get_node(&g)) else {
             return Default::default();
         };
@@ -630,16 +646,21 @@ impl PonteApp {
             Some(Paint::Solid { color, .. }) => color.to_hex_rgba(),
             _ => String::new(),
         };
-        (node.text.clone().unwrap_or_default(), fill)
+        let shader = node.fills.iter().rev().find_map(|p| match p {
+            Paint::Shader { source, visible: true, .. } => Some(source.clone()),
+            _ => None,
+        });
+        (node.text.clone().unwrap_or_default(), fill, shader.unwrap_or_default())
     }
 
     /// Follow a reloaded document without losing what was typed. Returns whether typing had to
     /// make way, because the same property changed.
     fn reload_edit_buffers(&mut self) -> bool {
-        let (text, fill) = self.field_values(self.edit_node_guid);
+        let (text, fill, shader) = self.field_values(self.edit_node_guid);
         let text_lost = follow_field(&mut self.edit_text_buf, &mut self.edit_text_from, text);
         let fill_lost = follow_field(&mut self.edit_fill_buf, &mut self.edit_fill_from, fill);
-        text_lost || fill_lost
+        let shader_lost = follow_field(&mut self.edit_shader_buf, &mut self.edit_shader_from, shader);
+        text_lost || fill_lost || shader_lost
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1528,7 +1549,10 @@ impl PonteApp {
                                     + stats.glyph_failures
                                     + stats.dropped_vectors
                                     + stats.video_stand_ins;
-                                if !stats.not_drawn.is_empty() {
+                                if let Some(why) = &stats.shader_problem {
+                                    self.status_msg =
+                                        Some(format!("Saved {} without a shader fill: {why}", out.display()));
+                                } else if !stats.not_drawn.is_empty() {
                                     self.status_msg = Some(format!(
                                         "Saved {}. Ponte cannot draw these yet, so they are missing: {} ({warn_total} other render issue(s))",
                                         out.display(),
@@ -1742,8 +1766,75 @@ impl PonteApp {
                 }
             }
         });
+        self.shader_field(ui, guid, node);
+    }
+
+    fn shader_field(&mut self, ui: &mut egui::Ui, guid: Guid, node: &DesignNode) {
+        let has_shader = !self.edit_shader_from.is_empty();
+        egui::CollapsingHeader::new("Shader Fill (WGSL)")
+            .id_salt(("shader", guid))
+            .default_open(has_shader)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.edit_shader_buf)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if self.edit_shader_buf.is_empty() && ui.button("Insert Example").clicked() {
+                        self.edit_shader_buf = EXAMPLE_SHADER.into();
+                    }
+                    if ui.button("Apply Shader").clicked() {
+                        self.apply_shader(guid, node);
+                    }
+                });
+                let problem = self.shader_error.as_deref();
+                let problem = problem.or(self.image_cache.shader_problem().filter(|_| has_shader));
+                if let Some(why) = problem {
+                    ui.colored_label(Color32::from_rgb(251, 191, 36), why);
+                }
+                ui.weak("Leave it empty to remove the shader.");
+            });
+    }
+
+    fn apply_shader(&mut self, guid: Guid, node: &DesignNode) {
+        let source = self.edit_shader_buf.clone();
+        let is_empty = source.trim().is_empty();
+        if !is_empty && let Err(e) = check_shader(&source) {
+            self.shader_error = Some(e.to_string());
+            return;
+        }
+        self.shader_error = None;
+        let mut fills = node.fills.clone();
+        let current = fills.iter().rposition(|p| matches!(p, Paint::Shader { visible: true, .. }));
+        match current {
+            Some(i) if is_empty => drop(fills.remove(i)),
+            None if is_empty => {}
+            Some(i) => {
+                if let Paint::Shader { source: old, .. } = &mut fills[i] {
+                    *old = source;
+                }
+            }
+            None => fills.push(Paint::Shader { source, opacity: 1.0, visible: true }),
+        }
+        let result = self.doc.edit(&Edit::Fills { guid, fills });
+        if result.is_ok() {
+            self.edit_shader_from.clone_from(&self.edit_shader_buf);
+        }
+        self.edited(result, Some("Updated shader"));
     }
 }
+
+const EXAMPLE_SHADER: &str = "\
+// at: this point of the layer. size: of the layer.
+fn fill(at: vec2f, size: vec2f) -> vec4f {
+  let p = at / size;
+  let wave = 0.5 + 0.5 * sin(p.x * 12.0 + p.y * 8.0);
+  return vec4f(mix(vec3f(0.1, 0.2, 0.9), vec3f(0.9, 0.3, 0.6), wave), 1.0);
+}
+";
 
 impl eframe::App for PonteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1753,7 +1844,7 @@ impl eframe::App for PonteApp {
         }
         self.guard_close(&ctx);
         self.follow_file(&ctx);
-        self.follow_videos(&ctx);
+        self.follow_pictures(&ctx);
         self.follow_code(&ctx);
 
         egui::Panel::top("ponte_top_bar")

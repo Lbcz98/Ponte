@@ -15,6 +15,7 @@ ponte-doc = { path = "crates/ponte-doc" }
 ponte-code = { path = "crates/ponte-code" }
 ponte-git = { path = "crates/ponte-git" }
 ponte-lint = { path = "crates/ponte-lint" }
+ponte-shader = { path = "crates/ponte-shader" }
 ponte-render = { path = "crates/ponte-render" }
 ponte-verify = { path = "crates/ponte-verify" }
 ponte-live = { path = "crates/ponte-live" }
@@ -42,6 +43,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 skia-safe = { version = "0.159", features = ["textlayout"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = "0.38"
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "naga-ir", "metal", "vulkan", "dx12"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [workspace.lints.rust]

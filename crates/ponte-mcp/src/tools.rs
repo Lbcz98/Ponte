@@ -260,7 +260,7 @@ fn edit_tools() -> [Value; 3] {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_EDITS,
-                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e'; replaces all fills). spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others).",
+                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e') or shader (WGSL source with `fn fill(at: vec2f, size: vec2f) -> vec4f`, which returns the color of a point with straight alpha; both arguments are in points; no textures, no entry points); replaces all fills. spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others).",
                         "items": {
                             "type": "object",
                             "required": ["op", "guid"],
@@ -277,6 +277,7 @@ fn edit_tools() -> [Value; 3] {
                                 "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
                                 "radius": { "type": "number", "minimum": 0 },
                                 "color": { "type": "string" },
+                                "shader": { "type": "string" },
                                 "operation": { "type": "string", "enum": ["union", "subtract", "intersect", "exclude"] },
                                 "spacing": { "type": "number" },
                                 "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
@@ -582,6 +583,7 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                 "dropped_vectors": stats.dropped_vectors,
                 "video_stand_ins": stats.video_stand_ins,
                 "not_drawn": stats.not_drawn,
+                "shader_problem": stats.shader_problem,
                 "video_hint": video_hint
             });
             return Ok(json!([
@@ -607,6 +609,7 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
             "dropped_vectors": stats.dropped_vectors,
             "video_stand_ins": stats.video_stand_ins,
             "not_drawn": stats.not_drawn,
+            "shader_problem": stats.shader_problem,
             "video_hint": video_hint
         });
         return Ok(json!([{ "type": "text", "text": meta.to_string() }]));

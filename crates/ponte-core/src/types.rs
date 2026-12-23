@@ -333,11 +333,21 @@ pub enum Paint {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transform: Option<Matrix2D>,
     },
+    /// Drawn by a function in WGSL: `fn fill(at: vec2f, size: vec2f) -> vec4f`. Both are in
+    /// points, and the color has straight alpha. Figma has no such paint: only edits add it.
+    Shader {
+        source: String,
+        opacity: f32,
+        visible: bool,
+    },
     Other {
         paint_type: String,
         visible: bool,
     },
 }
+
+/// The longest source of a [`Paint::Shader`].
+pub const MAX_SHADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

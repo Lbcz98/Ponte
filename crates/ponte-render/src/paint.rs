@@ -2,7 +2,7 @@ use ponte_core::{Color, ColorStop, Effect, Matrix2D, Paint as PontePaint};
 use ponte_fig::FigArchive;
 use skia_safe::gradient::{self, Colors, Gradient, Interpolation};
 use skia_safe::{
-    image_filters, BlendMode, Color as SkColor, Color4f, FilterMode, Image, ImageFilter, Matrix,
+    image_filters, BlendMode, Canvas, Color as SkColor, Color4f, FilterMode, Image, ImageFilter, Matrix,
     MipmapMode, Paint, PaintStyle, Point, Rect, SamplingOptions, TileMode,
 };
 
@@ -147,6 +147,14 @@ fn gradient_colors_and_pos(stops: &[ColorStop], opacity: f32) -> (Vec<Color4f>, 
 }
 
 /// Construct a Skia `Paint` for a single visible Ponte `Paint` fill/stroke.
+/// How much larger the canvas shows what is drawn on it now.
+fn pixels_per_point(canvas: &Canvas) -> f32 {
+    let m = canvas.local_to_device_as_3x3();
+    let across = m.scale_x().hypot(m.skew_y());
+    across.max(m.skew_x().hypot(m.scale_y()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_sk_paint(
     p: &PontePaint,
     w: f32,
@@ -155,6 +163,7 @@ pub fn build_sk_paint(
     archive: Option<&mut FigArchive>,
     is_stroke: bool,
     stroke_weight: f32,
+    canvas: &Canvas,
 ) -> Option<Paint> {
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
@@ -247,6 +256,10 @@ pub fn build_sk_paint(
         } => {
             let img = image_cache.get_or_load(hash, archive)?;
             image_paint(paint, &img, scale_mode.as_deref(), *transform, *opacity, w, h)
+        }
+        PontePaint::Shader { source, opacity, visible: true } => {
+            let picture = image_cache.shader(source, (w, h), pixels_per_point(canvas))?;
+            image_paint(paint, &picture, Some("STRETCH"), None, *opacity, w, h)
         }
         PontePaint::Video {
             hash,

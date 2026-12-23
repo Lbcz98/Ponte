@@ -221,7 +221,15 @@ fn edits_can_be_written_short() {
     let Edit::CornerRadius { radii, .. } = &edits[1] else { panic!() };
     assert_eq!((radii.top_left, radii.bottom_left), (4.0, 4.0));
 
+    let source = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(at / size, 0, 1); }";
+    let edits = parse_edits(&json!([{ "op": "fills", "guid": "1:2", "shader": source }])).unwrap();
+    let Edit::Fills { fills, .. } = &edits[0] else { panic!() };
+    assert_eq!(fills[..], [Paint::Shader { source: source.into(), opacity: 1.0, visible: true }]);
+
+    let broken = json!({ "kind": "shader", "source": "fn fill() {}", "opacity": 1, "visible": true });
     for (bad, why) in [
+        (json!([{ "op": "fills", "guid": "1:2", "shader": "\nfn fill( {" }]), "edit 0: Invalid argument: shader: line 2"),
+        (json!([{ "op": "fills", "guid": "1:2", "fills": [broken] }]), "fn fill(at: vec2f, size: vec2f)"),
         (json!({}), "must be a list"),
         (json!([]), "empty"),
         (json!([{ "op": "fills", "guid": "1:2", "color": "blurple" }]), "edit 0"),

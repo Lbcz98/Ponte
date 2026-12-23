@@ -14,6 +14,8 @@ Ponte is a native desktop design-to-code application built in Rust (macOS first,
 ponte-cli  (binary: `ponte`)
   ├── ponte-mcp     (MCP JSON-RPC 2.0 server: stdio + loopback HTTP)
   │     ├── ponte-render (skia-safe raster renderer, glyph outlines, vector networks, instance overrides)
+  │     │     ├── ponte-shader (checks WGSL fills, limits their work, draws them on the GPU)
+  │     │     │     └── ponte-core
   │     │     ├── ponte-fig
   │     │     ├── ponte-layout (Figma-Exact and CSS-Native auto-layout solvers, text measuring trait)
   │     │     │     └── ponte-core
@@ -24,6 +26,7 @@ ponte-cli  (binary: `ponte`)
   │     │     ├── ponte-doc
   │     │     ├── ponte-git
   │     │     ├── ponte-lint
+  │     │     ├── ponte-shader
   │     │     ├── ponte-code
   │     │     └── ponte-core
   │     ├── ponte-doc
@@ -99,7 +102,10 @@ Real-world `.fig` archives can reach multiple gigabytes because they bundle embe
 - **Vector Networks & Mask Clipping:** Converts `vectorNetworkBlob` loops with Winding/EvenOdd fill rules and scales from `normalizedSize` to node dimensions; handles sibling `is_mask` layers (solid and outline masks clip, other alpha and luminance masks are drawn over a picture of the masked layers) and container `clips_content` rounded-rect clips.
 - **Fills, Gradients, Effects & Lazy Media:** Renders solid fills, linear/radial/angular (conic sweep) gradients using inverted `Paint.transform` matrices, lazy ZIP-extracted raster images via `ImageCache`, the first frame of embedded videos, drop/inner shadows, layer blur, and backdrop blur. Shadows, opacity and blend modes go through a picture of their own that is only as large as what the layer and everything inside it paint (`extent.rs`); what cannot be measured gets one as large as the view.
 - **Videos:** the first frame is read by an installed `ffmpeg` (`PONTE_FFMPEG` to choose one); without it, a plain gradient stands in. Only MP4, MOV and WebM reach it, by their content, and it may open nothing but that one temporary file, with the decoders for those formats and at most 8192x8192 pixels. It has 20 seconds per video, and a render that waits for videos has 10 seconds for all of them; the rest are stand-ins, which the render reports. The app reads frames in the background and draws them as they arrive; `ponte fig render` and MCP wait for them. Frames are kept in memory only, within a budget of their own, so images cannot push them out. In the app, a frame that does not fit beside those on screen stays a stand-in and is not read again until there is room.
-- **What is not drawn yet:** visible fills, strokes and effects of other kinds, such as shaders, noise, patterns, diamond and mesh gradients, grain and glass, are left out of the picture. `RenderStats::not_drawn` counts them by kind, and `ponte fig render`, MCP (`not_drawn`) and the PNG export of the app say so.
+- **Shader fills (`shader.rs`, `ponte-shader`):** a layer can be painted by `fn fill(at: vec2f, size: vec2f) -> vec4f` in WGSL, which gives the color of a point with straight alpha. Both arguments are in points. Only edits add such a fill, in the app or by an agent (`shader` in `ponte_propose_edits`, which checks it first). `ponte-shader` draws it on the GPU (Metal, Vulkan or Direct3D 12) and Skia paints with the picture, at most 2048 px a side and drawn anew at each doubling of the zoom.
+  - *Limits:* designs can come from anyone, so a shader gets no textures, buffers or entry points. Its nesting is checked before it is parsed, because parsers and drivers are recursive, and both run on a thread with a large stack. Each loop is changed to stop when a pixel has used up a budget of 250 000 operations, and the picture is drawn in squares of 128 px, so that no job holds the GPU for long. A picture has 3 seconds, and a render that waits for shaders has 10 for all of them.
+  - *When it cannot be drawn,* such as without a GPU, the fill is left out and `RenderStats::shader_problem` says why. The app draws shaders in the background. SVG and code exports do not contain them.
+- **What is not drawn yet:** visible fills, strokes and effects of other kinds, such as Figma's own shaders (TypeScript programs that would have to be run), noise, patterns, diamond and mesh gradients, grain and glass, are left out of the picture. `RenderStats::not_drawn` counts them by kind, and `ponte fig render`, MCP (`not_drawn`) and the PNG export of the app say so.
 - **Boolean shapes (`boolean.rs`):** a union, subtraction, intersection or exclusion is drawn as one outline, and its operands are not drawn. The outline of the file wins. Without one, such as after an edit, Skia combines the operands. How often their segments may be near each other is limited, because each crossing takes time. Shapes that go over the limit, or that contain text or components, show their operands instead and are counted as dropped. `export_svg` does the same for SVG.
 - **Viewport Rendering & Hit Testing:** `render_viewport_rgba` culls offscreen page children against `Camera2D` and outputs straight RGBA8888 buffers for `egui::TextureHandle`; `hit_test` supports both top-level frame selection and deep `Cmd/Ctrl+Click` selection.
 
@@ -183,7 +189,7 @@ A checkpoint saves the current state of named files before something changes the
 - **Interactive Canvas:** Cached Skia viewport texture (re-rendered only when dirty or resized), pan/zoom, drag to move or reorder in Edit mode, blue `#0D99FF` selection box + `W×H` pill, hover outline, and **`Alt/Option` redline gap lines (`px` / `rem`)**.
 - **Right Inspector / Editor Panel:**
   - *Inspect mode:* GUID + Copy, library/code component matches & Storybook stories, geometry + `rem` + `rootScale` viewport notes, DS token matches & CIEDE2000 drift warnings, tabbed `CSS | Tailwind | JSX` snippets with Legacy Baseline badge, and one-click `Export SVG` / `Export PNG 2×`.
-  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), primary `Solid` fill hex, and the operation of a boolean shape.
+  - *Edit mode:* Reversible zero-token edits through `ponte-doc`: `X/Y`, `W/H`, spacing and padding, `Opacity`, uniform `CornerRadius`, visibility, `Text` (with a warning when its font is not installed), primary `Solid` fill hex, a WGSL shader fill, and the operation of a boolean shape.
 - **Opening designs:** without a file, the window shows a start screen with **Open** (`Cmd/Ctrl+O`), recent designs (`recent.json` in the app data folder), and room to drop a `.fig` or `.ponte` file. Another design can be opened any time there are no unsaved edits; the design system from the command line stays.
 
 ### macOS App
@@ -306,4 +312,4 @@ What it still cannot see, so check the diff:
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
 - **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it.
-- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. Phase 13 reads, draws and edits the boolean shapes that a design has.
+- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. Phase 13 reads, draws and edits the boolean shapes that a design has. Phase 14 adds fills written in WGSL; they do not move yet.

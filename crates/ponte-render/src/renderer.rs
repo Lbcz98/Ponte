@@ -49,7 +49,7 @@ fn is_matrix_finite(m: Matrix2D) -> bool {
 fn unsupported_paint(paint: &PontePaint) -> Option<&'static str> {
     let PontePaint::Other { paint_type, visible: true } = paint else { return None };
     Some(match paint_type.as_str() {
-        "CUSTOM" => "shader fill",
+        "CUSTOM" => "Figma shader fill",
         "NOISE" => "noise fill",
         "PATTERN" => "pattern fill",
         "GRADIENT_DIAMOND" => "diamond gradient",
@@ -62,7 +62,7 @@ fn unsupported_paint(paint: &PontePaint) -> Option<&'static str> {
 fn unsupported_effect(effect: &Effect) -> Option<&'static str> {
     let Effect::Other { effect_type, visible: true } = effect else { return None };
     Some(match effect_type.as_str() {
-        "CUSTOM" => "shader effect",
+        "CUSTOM" => "Figma shader effect",
         "NOISE" => "noise effect",
         "GRAIN" => "grain effect",
         "GLASS" => "glass effect",
@@ -80,7 +80,8 @@ fn is_paint_visible(p: &PontePaint) -> bool {
         | PontePaint::GradientRadial { visible, .. }
         | PontePaint::GradientAngular { visible, .. }
         | PontePaint::Image { visible, .. }
-        | PontePaint::Video { visible, .. } => *visible,
+        | PontePaint::Video { visible, .. }
+        | PontePaint::Shader { visible, .. } => *visible,
         PontePaint::Other { .. } => false,
     }
 }
@@ -140,10 +141,12 @@ pub struct RenderStats {
     pub video_stand_ins: usize,
     /// Fills, strokes and effects of kinds that Ponte does not draw yet, by kind.
     pub not_drawn: BTreeMap<&'static str, usize>,
+    /// Why a shader fill is missing, for the first one. It also counts as a paint failure.
+    pub shader_problem: Option<String>,
 }
 
 impl RenderStats {
-    /// [`Self::not_drawn`] as text, such as "2 x shader fill, 1 x glass effect".
+    /// [`Self::not_drawn`] as text, such as "2 x noise fill, 1 x glass effect".
     pub fn not_drawn_list(&self) -> String {
         let kinds: Vec<String> = self.not_drawn.iter().map(|(kind, n)| format!("{n} x {kind}")).collect();
         kinds.join(", ")
@@ -607,6 +610,7 @@ fn draw_node_recursive(
                 ctx.archive.as_deref_mut(),
                 false,
                 0.0,
+                canvas,
             ) {
                 for p in &cached_fill_paths {
                     if charge(ctx, p) {
@@ -745,6 +749,7 @@ fn draw_strokes(
                 ctx.archive.as_deref_mut(),
                 false,
                 0.0,
+                canvas,
             ) {
                 for p in &decoded_paths {
                     if charge(ctx, p) {
@@ -767,6 +772,7 @@ fn draw_strokes(
             ctx.archive.as_deref_mut(),
             true,
             weight,
+            canvas,
         ) {
             for p in fill_paths {
                 if charge(ctx, p) {
@@ -1036,6 +1042,7 @@ fn draw_node(
         dropped_vectors: ctx.dropped_vectors,
         video_stand_ins: ctx.image_cache.stand_ins(),
         not_drawn: std::mem::take(&mut ctx.not_drawn),
+        shader_problem: ctx.image_cache.shader_problem().map(Into::into),
     };
     Ok((surface.image_snapshot(), stats))
 }
@@ -1141,6 +1148,7 @@ pub fn render_live_viewport_rgba(
             dropped_vectors: ctx.dropped_vectors,
             video_stand_ins: ctx.image_cache.stand_ins(),
             not_drawn: std::mem::take(&mut ctx.not_drawn),
+            shader_problem: ctx.image_cache.shader_problem().map(Into::into),
         },
     ))
 }
@@ -2455,7 +2463,7 @@ mod tests {
 
         let (pixels, stats) = view(vec![one, two, hidden], Vec::new());
         assert_eq!(rgb(&pixels, 20, 20), [255, 0, 0]);
-        assert_eq!(stats.not_drawn_list(), "1 x glass effect, 2 x shader fill, 1 x unknown effect");
+        assert_eq!(stats.not_drawn_list(), "2 x Figma shader fill, 1 x glass effect, 1 x unknown effect");
         assert_eq!(stats.paint_failures, 0);
     }
 

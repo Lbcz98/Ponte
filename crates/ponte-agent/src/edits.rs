@@ -8,7 +8,7 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_FILLS: usize = 64;
 
 /// Read a list of edits. Besides the fields of [`Edit`], `fills` accepts a `color` such as
-/// `#1e1e1e` in place of a list of paints, and `corner_radius` one `radius` for all corners.
+/// `#1e1e1e` or a `shader` in WGSL in place of a list of paints, and `corner_radius` one `radius` for all corners.
 pub fn parse_edits(value: &Value) -> Result<Vec<Edit>> {
     let items = value.as_array().ok_or_else(|| {
         PonteError::InvalidArgument("'edits' must be a list of edits".into())
@@ -41,6 +41,9 @@ fn parse_edit(item: &Value) -> Result<Edit> {
             Some("fills") if !fields.contains_key("fills") => {
                 if let Some(color) = fields.remove("color") {
                     fields.insert("fills".into(), serde_json::to_value([solid(&color)?])?);
+                } else if let Some(source) = fields.remove("shader") {
+                    let shader = json!({ "kind": "shader", "source": source, "opacity": 1.0, "visible": true });
+                    fields.insert("fills".into(), json!([shader]));
                 }
             }
             Some("corner_radius") if !fields.contains_key("radii") => {
@@ -60,6 +63,14 @@ fn parse_edit(item: &Value) -> Result<Edit> {
         Edit::Fills { fills, .. } if fills.len() > MAX_FILLS => Err(PonteError::LimitExceeded(format!(
             "a layer has at most {MAX_FILLS} fills"
         ))),
+        Edit::Fills { fills, .. } => {
+            for fill in fills {
+                if let Paint::Shader { source, .. } = fill {
+                    ponte_shader::check(source)?;
+                }
+            }
+            Ok(edit)
+        }
         _ => Ok(edit),
     }
 }
