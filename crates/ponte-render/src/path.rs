@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::boolean::{boolean_path, fitted, Combined};
 use ponte_core::{DesignNode, GeometryRef};
 use ponte_fig::{decode_vector_network_blob, FigDocument, VectorNetwork, VnSegment};
 use skia_safe::{Path, PathBuilder, PathFillType, RRect, Rect, Vector};
@@ -84,6 +85,7 @@ pub fn commands_blob_to_path(blob: &[u8]) -> Option<Path> {
 pub struct GeometryCache {
     paths: HashMap<u32, Option<Path>>,
     networks: HashMap<u32, Option<Rc<VectorNetwork>>>,
+    pub(crate) combined: Combined,
 }
 
 impl GeometryCache {
@@ -290,6 +292,12 @@ pub fn node_fill_paths(
         if !paths.is_empty() {
             return paths;
         }
+    }
+
+    if node.is_boolean()
+        && let Some(path) = boolean_path(doc, node, cache)
+    {
+        return vec![fitted(path, (node.width, node.height), (w, h))];
     }
 
     if let Some(vn) = node.vector_network

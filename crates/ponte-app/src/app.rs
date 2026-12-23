@@ -11,11 +11,11 @@ use ponte_code::{
     NodeCodeSnippets,
 };
 use ponte_core::{
-    AutoLayoutDirection, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
+    AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
     Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
 };
 use ponte_doc::{Document, Edit, FlowSiblings};
-use ponte_fig::{export_node_svg, FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
+use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
     render_node_picture, Camera2D,
@@ -1491,7 +1491,7 @@ impl PonteApp {
         // Exports
         ui.horizontal(|ui| {
             if ui.button("Export SVG").clicked() {
-                match export_node_svg(&self.doc, &node.guid) {
+                match ponte_render::export_svg(&self.doc, &node.guid) {
                     Ok(svg) => {
                         let out = export_path(node.guid, "svg");
                         match safe_write_export(&out, svg.as_bytes()) {
@@ -1654,6 +1654,19 @@ impl PonteApp {
         if !is_page && ui.checkbox(&mut visible, "Visible").changed() {
             let result = self.doc.edit(&Edit::Visible { guid, visible });
             self.edited(result, Some("Updated visibility"));
+        }
+
+        if node.is_boolean() {
+            ui.horizontal(|ui| {
+                ui.label("Shape");
+                for operation in BooleanOperation::ALL {
+                    let is_set = node.boolean_operation == Some(operation);
+                    if ui.selectable_label(is_set, operation.label()).clicked() && !is_set {
+                        let result = self.doc.edit(&Edit::Boolean { guid, operation });
+                        self.edited(result, Some("Updated shape"));
+                    }
+                }
+            });
         }
 
         if node.node_type == "TEXT" {
@@ -1836,6 +1849,7 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "SYMBOL" => "[C]",
         "TEXT" => "[T]",
         "VECTOR" => "[V]",
+        "BOOLEAN_OPERATION" => "[B]",
         "ELLIPSE" => "[O]",
         "RECTANGLE" => "[R]",
         "SECTION" => "[S]",

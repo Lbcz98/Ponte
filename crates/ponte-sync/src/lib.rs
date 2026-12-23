@@ -243,7 +243,7 @@ impl Edited {
         let mut all = Self::default();
         for (before, now) in layers {
             all.values.extend(edited_values(before, now).into_iter().map(|value| (now.guid, value)));
-            let rest = |n: &DesignNode| (n.width, n.height, n.transform.m02, n.transform.m12, n.visible);
+            let rest = |n: &DesignNode| (n.width, n.height, n.transform.m02, n.transform.m12, n.visible, n.boolean_operation);
             all.not_sent += usize::from(rest(before) != rest(now));
         }
         all

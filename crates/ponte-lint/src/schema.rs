@@ -1,5 +1,5 @@
 use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{MAX_LENGTH, 
+use ponte_core::{why_shape_is_fixed, MAX_LENGTH,
     Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
     TokenMatchVerdict,
 };
@@ -40,6 +40,9 @@ pub fn lint_edit<'a>(
         check.error(Rule::InvalidValue, "Numbers must be finite and at most a million.");
         return check.findings;
     }
+    if let Some(why) = why_shape_is_fixed(edit, &get).filter(|_| node.is_boolean() || !matches!(edit, Edit::Boolean { .. })) {
+        check.error(Rule::NotApplicable, why);
+    }
     let changes = check.edit(edit, &get);
     if !changes && check.findings.is_empty() {
         check.warn(Rule::NoEffect, "The layer already has this value.");
@@ -69,7 +72,7 @@ fn valid_numbers(edit: &Edit) -> bool {
         Edit::CornerRadius { radii, .. } => finite(&corners(radii)),
         Edit::Spacing { spacing, .. } => finite(&[*spacing]),
         Edit::Padding { padding, .. } => finite(padding),
-        Edit::Fills { .. } | Edit::Reorder { .. } | Edit::Text { .. } | Edit::Visible { .. } => true,
+        Edit::Fills { .. } | Edit::Reorder { .. } | Edit::Text { .. } | Edit::Visible { .. } | Edit::Boolean { .. } => true,
     }
 }
 
@@ -123,6 +126,12 @@ impl<'a> Check<'a, '_> {
                 node.text.as_ref() != Some(text)
             }
             Edit::Visible { visible, .. } => node.visible != *visible,
+            Edit::Boolean { operation, .. } => {
+                if !node.is_boolean() {
+                    self.error(Rule::NotApplicable, "This is not a boolean shape.");
+                }
+                node.boolean_operation != Some(*operation)
+            }
             Edit::Opacity { opacity, .. } => {
                 if !(0.0..=1.0).contains(opacity) {
                     self.error(Rule::InvalidValue, "Opacity must be between 0 and 1.");
