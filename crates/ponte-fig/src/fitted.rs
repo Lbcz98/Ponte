@@ -5,7 +5,10 @@
 //! constraints or from the scale tool. They are worked out here once, when a design is opened,
 //! and added to what the file has.
 
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use ponte_core::{
     ComponentPropVal, DesignNode, GeometryRef, Guid, LayoutConstraint, Matrix2D, SymbolOverride,
@@ -36,7 +39,7 @@ struct Fitted {
 pub(crate) fn fit_instances(doc: &mut FigDocument) {
     let instances: Vec<Guid> =
         doc.nodes.iter().filter(|n| n.node_type == "INSTANCE").map(|n| n.guid).collect();
-    let mut pass = Pass { doc, done: HashMap::new(), total: 0 };
+    let mut pass = pass(doc);
     for guid in instances {
         pass.fit(guid, 0);
     }
@@ -48,19 +51,94 @@ pub(crate) fn fit_instances(doc: &mut FigDocument) {
     }
 }
 
+fn pass(doc: &FigDocument) -> Pass<'_> {
+    Pass {
+        doc,
+        done: HashMap::new(),
+        searched: HashMap::new(),
+        components: RefCell::default(),
+        room: Cell::new(2 * doc.nodes.len()),
+        overrides: RefCell::default(),
+        total: 0,
+    }
+}
+
 struct Pass<'d> {
     doc: &'d FigDocument,
     /// Instances that were looked at, with their new version if anything was missing.
     done: HashMap<Guid, Option<DesignNode>>,
+    /// Layers whose instances inside are all in `done`, with how many layers they have.
+    searched: HashMap<Guid, usize>,
+    /// Kept for all copies of a component.
+    components: RefCell<HashMap<Guid, Rc<Component>>>,
+    /// How many more layers `components` can hold. A layer is in one component, unless a file
+    /// has components inside each other, which would take far more memory than the file.
+    room: Cell<usize>,
+    /// What the instances inside components store, kept for all copies of those.
+    overrides: RefCell<HashMap<Guid, Rc<InstanceOverrideMap>>>,
     total: usize,
+}
+
+/// Where the layers of a component are, without those of the instances inside.
+#[derive(Default)]
+struct Component {
+    /// Layers by the id that paths have for them.
+    named: HashMap<Guid, Vec<Guid>>,
+    places: HashMap<Guid, Place>,
+}
+
+#[derive(Default)]
+struct Place {
+    /// The parent and the position in there, except for the component itself.
+    parent: Option<(Guid, usize)>,
+    /// How many layers with children there are, from this one down.
+    groups: usize,
+    /// The same for the layers before it in its parent.
+    before: usize,
+}
+
+/// The ways to the layers of a component that an instance names. Only these can be different in
+/// a copy that was not resized, so a copy with few changes takes little time.
+struct Ways {
+    component: Rc<Component>,
+    /// Positions of the children to look at, by parent.
+    children: HashMap<Guid, Vec<usize>>,
+}
+
+impl Ways {
+    fn new(component: Rc<Component>, names: &[Guid]) -> Self {
+        let mut children: HashMap<Guid, Vec<usize>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for layer in names.iter().filter_map(|n| component.named.get(n)).flatten() {
+            let mut layer = *layer;
+            while seen.insert(layer) && let Some((parent, position)) = component.places[&layer].parent {
+                children.entry(parent).or_default().push(position);
+                layer = parent;
+            }
+        }
+        children.values_mut().for_each(|c| c.sort_unstable());
+        Self { component, children }
+    }
+
+    fn children(&self, parent: &DesignNode) -> &[usize] {
+        self.children.get(&parent.guid).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many layers with children there are before `layer` in its parent, and up to its end.
+    fn groups(&self, layer: &DesignNode) -> (usize, usize) {
+        let place = &self.component.places[&layer.guid];
+        (place.before, place.before + place.groups)
+    }
 }
 
 /// One instance and the way to the layers inside it.
 struct Visit<'a> {
     /// What only this instance stores.
     derived: HashMap<&'a [Guid], &'a SymbolOverride>,
-    /// Every path in its overrides, and the ways to them.
-    named: HashSet<&'a [Guid]>,
+    /// Every path in its overrides and the ways to them, with the ids that follow on each.
+    named: HashMap<&'a [Guid], Vec<Guid>>,
+    /// How many were looked at. Those left out because nothing changes them count as well, so
+    /// that the limits do not depend on them.
     layers: usize,
     found: Vec<Fitted>,
 }
@@ -74,6 +152,9 @@ struct Parent<'a> {
     after: Size,
     /// How much the scale tool changed everything inside, after the resize.
     scale: f32,
+    /// The component around it, with the ways in there once they are needed. None in a component
+    /// that was swapped, where every layer can be different.
+    component: Option<(&'a DesignNode, &'a OnceCell<Option<Ways>>)>,
 }
 
 impl Parent<'_> {
@@ -112,46 +193,131 @@ impl Pass<'_> {
             _ => None,
         }));
         let mut seen: HashSet<Guid> = HashSet::new();
+        let mut layers = 0;
         while let Some(g) = next.pop() {
-            if seen.len() > MAX_LAYERS || !seen.insert(g) {
-                continue;
-            }
-            if let Some(n) = doc.get_node(&g) {
-                if n.node_type == "INSTANCE" {
-                    self.fit(g, depth + 1);
-                }
-                next.extend(&n.children);
+            if seen.insert(g) {
+                layers = self.fit_inside(g, depth, layers);
             }
         }
 
         let found = self.missing(inst);
         if !found.is_empty() {
             let mut inst = inst.clone();
-            for f in found {
-                store(&mut inst, f);
-            }
+            store(&mut inst, &found);
+            self.overrides.get_mut().remove(&guid);
             self.done.insert(guid, Some(inst));
         }
+    }
+
+    /// Fits the instances from the layer `root` down, unless that was done for another copy.
+    /// Takes and returns how many layers one instance has looked at.
+    fn fit_inside(&mut self, root: Guid, depth: usize, before: usize) -> usize {
+        if let Some(layers) = self.searched.get(&root) {
+            return before + layers;
+        }
+        let mut layers = before;
+        let mut next = vec![root];
+        while layers <= MAX_LAYERS && let Some(g) = next.pop() {
+            layers += 1;
+            if let Some(n) = self.doc.get_node(&g) {
+                if n.node_type == "INSTANCE" {
+                    self.fit(g, depth + 1);
+                }
+                next.extend(&n.children);
+            }
+        }
+        // Instances that are nested too deep are not done yet, nor what is past the limit. Starting
+        // from none, no other instance gets further than this one.
+        if depth < MAX_INSTANCE_DEPTH && (before == 0 || layers <= MAX_LAYERS) {
+            self.searched.insert(root, layers - before);
+        }
+        layers
+    }
+
+    /// Where the layers of a component are, if there is room for them.
+    fn component(&self, sym: &DesignNode) -> Option<Rc<Component>> {
+        if let Some(known) = self.components.borrow().get(&sym.guid) {
+            return Some(known.clone());
+        }
+        let mut component = Component::default();
+        component.places.insert(sym.guid, Place { groups: 1, ..Place::default() });
+        let mut groups = vec![sym];
+        let mut i = 0;
+        while let Some(&group) = groups.get(i) {
+            i += 1;
+            for (position, child) in group.children.iter().enumerate() {
+                let Some(child) = self.doc.get_node(child) else {
+                    continue;
+                };
+                self.room.set(self.room.get().checked_sub(1)?);
+                let is_group = child.node_type != "INSTANCE" && !child.children.is_empty();
+                let parent = Some((group.guid, position));
+                let place = Place { parent, groups: usize::from(is_group), before: 0 };
+                component.places.insert(child.guid, place);
+                component.named.entry(child_override_id(child)).or_default().push(child.guid);
+                if is_group {
+                    groups.push(child);
+                }
+            }
+        }
+        // Every group comes after its parent.
+        for group in groups.iter().rev() {
+            let place = &component.places[&group.guid];
+            let inside = place.groups;
+            if let Some(parent) = place.parent.and_then(|(p, _)| component.places.get_mut(&p)) {
+                parent.groups += inside;
+            }
+        }
+        for group in &groups {
+            let mut before = 0;
+            for child in &group.children {
+                if let Some(place) = component.places.get_mut(child) {
+                    place.before = before;
+                    before += place.groups;
+                }
+            }
+        }
+        let component = Rc::new(component);
+        self.components.borrow_mut().insert(sym.guid, component.clone());
+        Some(component)
+    }
+
+    fn overrides(&self, inst: &DesignNode) -> Rc<InstanceOverrideMap> {
+        let mut known = self.overrides.borrow_mut();
+        known.entry(inst.guid).or_insert_with(|| Rc::new(InstanceOverrideMap::from_instance(inst))).clone()
     }
 
     fn missing(&mut self, inst: &DesignNode) -> Vec<Fitted> {
         let Some(sym) = inst.overridden_symbol_id.or(inst.symbol_id).and_then(|s| self.doc.get_node(&s)) else {
             return Vec::new();
         };
+        if self.total > MAX_TOTAL_LAYERS {
+            return Vec::new();
+        }
         let mut derived = HashMap::new();
         for o in &inst.derived_symbol_data {
             derived.insert(o.guid_path.as_slice(), o);
         }
         let all = inst.derived_symbol_data.iter().chain(&inst.symbol_overrides);
-        let named = all.flat_map(|o| (1..=o.guid_path.len()).map(|n| &o.guid_path[..n])).collect();
+        let mut named: HashMap<&[Guid], Vec<Guid>> = HashMap::new();
+        for path in all.map(|o| o.guid_path.as_slice()) {
+            for n in 1..=path.len() {
+                if let Entry::Vacant(new) = named.entry(&path[..n]) {
+                    new.insert(Vec::new());
+                    named.entry(&path[..n - 1]).or_default().push(path[n - 1]);
+                }
+            }
+        }
         let mut visit = Visit { derived, named, layers: 0, found: Vec::new() };
         let before = OverrideChain::root(InstanceOverrideMap::default());
         let after = OverrideChain::root(InstanceOverrideMap::from_instance(inst));
         let set = sym.parent.and_then(|p| self.doc.get_node(&p)).filter(|p| p.is_state_group);
         let props = layer_component_props(&ComponentPropMap::new(), inst, Some(sym), set, &[]);
-        let parent = Parent { node: sym, before: size(sym), after: size(inst), scale: scale(inst) };
+        let ways = OnceCell::new();
+        let component = Some((sym, &ways));
+        let parent = Parent { node: sym, before: size(sym), after: size(inst), scale: scale(inst), component };
         self.layers(&mut visit, parent, &[], [&before, &after], &props, 0);
-        self.total += visit.layers;
+        self.total += visit.layers.min(MAX_LAYERS + 1);
         visit.found
     }
 
@@ -167,12 +333,24 @@ impl Pass<'_> {
     ) {
         let doc = self.doc;
         let none = ComponentPropMap::new();
-        for child in parent.node.children.iter().filter_map(|c| self.node(c)) {
+        let all = &parent.node.children;
+        let ways = parent.component.filter(|_| parent.unchanged()).and_then(|(component, ways)| {
+            let names = visit.named.get(parent_path).map_or(&[][..], Vec::as_slice);
+            ways.get_or_init(|| Some(Ways::new(self.component(component)?, names))).as_ref()
+        });
+        let some = ways.map(|w| w.children(parent.node));
+        let children = (0..some.map_or(all.len(), <[usize]>::len)).map(|i| all[some.map_or(i, |s| s[i])]);
+        let mut counted = 0;
+        for child in children.filter_map(|c| self.node(&c)) {
+            if let Some((before, end)) = ways.map(|w| w.groups(child)) {
+                visit.layers += before - counted;
+                counted = end;
+            }
             let mut path = parent_path.to_vec();
             path.push(child_override_id(child));
             let is_instance = child.node_type == "INSTANCE";
             let is_leaf = is_instance || child.children.is_empty();
-            if is_leaf && parent.unchanged() && !visit.named.contains(path.as_slice()) {
+            if is_leaf && parent.unchanged() && !visit.named.contains_key(path.as_slice()) {
                 continue;
             }
             visit.layers += 1;
@@ -203,17 +381,23 @@ impl Pass<'_> {
             let nested = layer_component_props(props, child, Some(sym), set, assigned);
             // What is known of a component that was swapped says nothing about the new one.
             let is_same = old.overridden_symbol_id.or(child.symbol_id) == Some(sym.guid);
+            let own = self.overrides(child);
+            let ways = OnceCell::new();
             let (parent, old_chain) = if is_same {
-                let parent = Parent { node: sym, before, after: size, ..parent };
-                (parent, chains[0].push_nested(child, path.len()))
+                let component = parent.component.map(|_| (sym, &ways));
+                let parent = Parent { node: sym, before, after: size, component, ..parent };
+                (parent, chains[0].push_known(&own, path.len()))
             } else {
                 let scale = parent.scale * scale(child);
                 let before = [sym.width, sym.height];
-                (Parent { node: sym, before, after: size, scale }, OverrideChain::default())
+                (Parent { node: sym, before, after: size, scale, component: None }, OverrideChain::default())
             };
-            let inner = [old_chain, chains[1].push_nested(child, path.len())];
+            let inner = [old_chain, chains[1].push_known(&own, path.len())];
             self.layers(visit, parent, &path, [&inner[0], &inner[1]], &nested, depth + 1);
         }
+        // An empty layer that the instance names has none, not even itself.
+        let inside = ways.map_or(0, |w| w.component.places[&parent.node.guid].groups);
+        visit.layers += inside.saturating_sub(1 + counted);
     }
 
     /// Where a layer is after its parent was resized. What the file stores comes first.
@@ -372,22 +556,30 @@ fn outline_end(blob: &[u8]) -> Option<Size> {
 }
 
 /// Explicit overrides win over derived ones, so both get the values.
-fn store(inst: &mut DesignNode, fitted: Fitted) {
-    let set = |o: &mut SymbolOverride| {
+fn store(inst: &mut DesignNode, found: &[Fitted]) {
+    let set = |o: &mut SymbolOverride, fitted: &Fitted| {
         (o.width, o.height) = (Some(fitted.size[0]), Some(fitted.size[1]));
         o.transform = Some(fitted.transform);
     };
-    match inst.derived_symbol_data.iter_mut().rev().find(|o| o.guid_path == fitted.path) {
-        Some(o) => set(o),
-        None => {
-            let mut o = SymbolOverride { guid_path: fitted.path.clone(), ..SymbolOverride::default() };
-            set(&mut o);
-            inst.derived_symbol_data.push(o);
+    let by_path: HashMap<&[Guid], &Fitted> = found.iter().map(|f| (f.path.as_slice(), f)).collect();
+    // The last of several entries for a layer counts.
+    let mut stored: HashSet<&[Guid]> = HashSet::new();
+    for o in inst.derived_symbol_data.iter_mut().rev() {
+        if let Some(fitted) = by_path.get(o.guid_path.as_slice()).filter(|f| stored.insert(&f.path)) {
+            set(o, fitted);
         }
     }
-    let explicit = inst.symbol_overrides.iter_mut().filter(|o| o.guid_path == fitted.path);
-    for o in explicit.filter(|o| o.width.is_some() || o.height.is_some() || o.transform.is_some()) {
-        set(o);
+    for path in found.iter().map(|f| f.path.as_slice()).filter(|p| stored.insert(p)) {
+        let mut o = SymbolOverride { guid_path: path.to_vec(), ..SymbolOverride::default() };
+        set(&mut o, by_path[path]);
+        inst.derived_symbol_data.push(o);
+    }
+    for o in &mut inst.symbol_overrides {
+        if (o.width.is_some() || o.height.is_some() || o.transform.is_some())
+            && let Some(fitted) = by_path.get(o.guid_path.as_slice())
+        {
+            set(o, fitted);
+        }
     }
 }
 
@@ -580,6 +772,102 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(at(&doc, 10, &[2, 8]), Some((2.0, 16.0)));
+    }
+
+    #[test]
+    fn the_last_of_several_entries_for_a_layer_counts() {
+        let sized = |path: &[u32], size| SymbolOverride { width: Some(size), ..outline(path, 0) };
+        let mut button = instance(10, 1, 0.0, 50.0, Center);
+        let text = |path: &[u32]| SymbolOverride { text: Some("a".into()), fill_geometry: None, ..outline(path, 0) };
+        button.derived_symbol_data =
+            vec![outline(&[2, 6], 0), outline(&[2, 6], 1), text(&[2, 7]), text(&[2, 7]), outline(&[2, 6], 0)];
+        button.symbol_overrides = vec![sized(&[2, 6], 200.0), text(&[2, 6]), sized(&[2, 6], 300.0)];
+        let doc = fitted(
+            vec![
+                component(1, 100.0, &[2]),
+                instance(2, 5, 0.0, 100.0, Scale),
+                component(5, 100.0, &[6, 7]),
+                layer(6, "RECTANGLE", 0.0, 80.0, Scale),
+                layer(7, "ELLIPSE", 0.0, 20.0, Scale),
+                button,
+            ],
+            vec![square(70.0), square(30.0)],
+        );
+        let button = doc.get_node(&id(10)).unwrap();
+        let entries = |list: &[SymbolOverride]| -> Vec<(u32, Option<f32>)> {
+            list.iter().map(|o| (o.guid_path.last().unwrap().local_id, o.width)).collect()
+        };
+        let derived =
+            [(6, None), (6, None), (7, None), (7, Some(10.0)), (6, Some(70.0)), (2, Some(50.0))];
+        assert_eq!(entries(&button.derived_symbol_data), derived);
+        assert_eq!(entries(&button.symbol_overrides), [(6, Some(70.0)), (6, None), (6, Some(70.0))]);
+    }
+
+    #[test]
+    fn a_swapped_component_gets_what_the_instance_inside_changes() {
+        // Both components have a layer with the same key, and the one inside has another size.
+        let mut inside = instance(2, 5, 0.0, 100.0, Center);
+        let key = |n: u32| SymbolOverride { guid_path: vec![id(n)], ..SymbolOverride::default() };
+        inside.symbol_overrides = vec![SymbolOverride { width: Some(50.0), height: Some(50.0), ..key(6) }];
+        let mut frame = layer(8, "FRAME", 0.0, 100.0, Center);
+        (frame.override_key, frame.children) = (Some(id(6)), vec![id(9)]);
+        let mut swapped = instance(10, 1, 0.0, 100.0, Center);
+        swapped.symbol_overrides = vec![SymbolOverride { overridden_symbol_id: Some(id(7)), ..key(2) }];
+        let doc = fitted(
+            vec![
+                component(1, 100.0, &[2]),
+                inside,
+                component(5, 100.0, &[6]),
+                layer(6, "ELLIPSE", 0.0, 100.0, Center),
+                component(7, 100.0, &[8]),
+                frame,
+                layer(9, "ELLIPSE", 20.0, 40.0, Scale),
+                swapped,
+            ],
+            Vec::new(),
+        );
+        assert_eq!(at(&doc, 10, &[2, 9]), Some((10.0, 20.0)));
+    }
+
+    #[test]
+    fn deep_nesting_does_not_stop_the_copies_inside() {
+        // Each component holds a smaller copy of the next, down to one layer.
+        // The first instance gets to component 25, but no further. The second one starts there.
+        let mut nodes =
+            vec![instance(10, 100, 0.0, 50.0, Center), instance(11, 2500, 0.0, 50.0, Center)];
+        for n in 1..=40 {
+            nodes.push(component(100 * n, 100.0, &[100 * n + 1]));
+            nodes.push(instance(100 * n + 1, 100 * (n + 1), 0.0, 50.0, Scale));
+        }
+        nodes.extend([component(4100, 100.0, &[4101]), layer(4101, "ELLIPSE", 0.0, 100.0, Scale)]);
+        let doc = fitted(nodes, Vec::new());
+        let entries = |n: u32| doc.get_node(&id(n)).unwrap().derived_symbol_data.len();
+        assert_eq!([10, 11, 1201, 1301, 2401, 2501, 4001].map(entries), [12, 12, 12, 28, 17, 12, 1]);
+    }
+
+    #[test]
+    fn components_inside_each_other_take_no_more_memory_than_the_design() {
+        // A chain of 500 components, with a copy of each. The last layer changes its size.
+        let mut nodes: Vec<DesignNode> = (1..=500).map(|n| component(n, 100.0, &[n + 1])).collect();
+        nodes.push(component(501, 100.0, &[502]));
+        nodes.push(layer(502, "ELLIPSE", 0.0, 100.0, Scale));
+        nodes.extend((1..=500).map(|n| {
+            let mut copy = instance(1000 + n, n, 0.0, 100.0, Center);
+            let mut change = SymbolOverride { guid_path: vec![id(501)], ..SymbolOverride::default() };
+            (change.width, change.height) = (Some(50.0), Some(50.0));
+            copy.symbol_overrides = vec![change];
+            copy
+        }));
+        let doc = fitted(nodes, Vec::new());
+        // A layer more than 64 levels down is not reached.
+        let has_size = |n: u32| at(&doc, 1000 + n, &[502]) == Some((0.0, 50.0));
+        assert_eq!((1..=500).filter(|n| has_size(*n)).collect::<Vec<_>>(), (437..=500).collect::<Vec<_>>());
+        let pass = pass(&doc);
+        for node in &doc.nodes {
+            pass.component(node);
+        }
+        let held: usize = pass.components.borrow().values().map(|c| c.places.len()).sum();
+        assert!(held <= 3 * doc.nodes.len(), "{held} layers");
     }
 
     #[test]

@@ -171,7 +171,7 @@ pub fn layer_component_props(
 pub struct OverrideChain<'a> {
     parent: Option<&'a OverrideChain<'a>>,
     prefix_len: usize,
-    local: InstanceOverrideMap,
+    local: Cow<'a, InstanceOverrideMap>,
 }
 
 impl<'a> OverrideChain<'a> {
@@ -179,7 +179,7 @@ impl<'a> OverrideChain<'a> {
         Self {
             parent: None,
             prefix_len: 0,
-            local,
+            local: Cow::Owned(local),
         }
     }
 
@@ -187,8 +187,13 @@ impl<'a> OverrideChain<'a> {
         OverrideChain {
             parent: Some(self),
             prefix_len,
-            local: InstanceOverrideMap::from_instance(inst),
+            local: Cow::Owned(InstanceOverrideMap::from_instance(inst)),
         }
+    }
+
+    /// Like `push_nested`, for overrides that were read from the instance before.
+    pub(crate) fn push_known<'b>(&'b self, local: &'b InstanceOverrideMap, prefix_len: usize) -> OverrideChain<'b> {
+        OverrideChain { parent: Some(self), prefix_len, local: Cow::Borrowed(local) }
     }
 }
 
