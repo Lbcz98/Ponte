@@ -10,7 +10,7 @@ use ponte_core::{ComponentMatch, DesignNode, Guid, Result};
 use ponte_fig::{instance_contents, FigDocument, LibraryIndex};
 use ponte_verify::Browser;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::matching::{choose, Choice, StoryDetails, Wanted};
 use crate::storybook::{by_component, BrokenStory, PictureOptions, Story, Storybook};
@@ -113,6 +113,9 @@ pub struct Link {
     /// The stories of the component that load.
     #[serde(skip)]
     pub stories: Vec<String>,
+    /// All stories of the component, also those that do not load at the moment.
+    #[serde(skip)]
+    pub(crate) listed: Vec<String>,
     /// Whether nothing is known of its stories yet, because they are still being loaded.
     #[serde(skip)]
     pub is_loading: bool,
@@ -259,16 +262,21 @@ impl Catalog {
 
         // Props whose values are a list of another component, such as the names of its icons.
         let mut borrowed: Vec<(String, String, Vec<Value>)> = Vec::new();
-        for (id, details) in self.details.iter().filter(|(id, _)| ids.contains(id)).collect::<Vec<_>>() {
-            for (name, prop) in &details.props {
+        for own in found.iter().filter_map(|name| stories.get(name)) {
+            let known: Vec<&StoryDetails> = own.iter().filter_map(|s| self.details.get(&s.id)).collect();
+            for (details, (name, prop)) in known.iter().flat_map(|d| d.props.iter().map(move |p| (d, p))) {
                 let Some((component, theirs)) = prop.same_as(name) else {
                     continue;
                 };
+                // Another story of the component may show what the type does not say.
+                if known.iter().any(|d| d.props.get(name).is_some_and(|p| p.is_object)) {
+                    continue;
+                }
                 let owner = || stories.get(component).into_iter().flatten().map(|s| &s.id);
                 match owner().find_map(|id| self.details.get(id)?.props.get(theirs)) {
                     // A story with another value shows that the lists differ.
                     Some(found) if details.args.get(name).is_none_or(|own| found.options.contains(own)) => {
-                        borrowed.push((id.clone(), name.clone(), found.options.clone()));
+                        borrowed.push((details.id.clone(), name.clone(), found.options.clone()));
                     }
                     Some(_) => {}
                     None => ids.extend(owner()),
@@ -283,6 +291,14 @@ impl Catalog {
             }
         }
         ids
+    }
+
+    /// Forgets the values in `args` that a story has no props for any more. While the story does not
+    /// load, nothing is known of its props.
+    pub(crate) fn drop_unknown(&self, story: &str, args: &mut Map<String, Value>) {
+        if let Some(story) = self.details.get(story) {
+            args.retain(|name, _| story.props.contains_key(name) || story.args.contains_key(name));
+        }
     }
 
     /// Whether the Storybook lists a story, also if it does not load at the moment.
@@ -351,12 +367,13 @@ impl Catalog {
         stories: &BTreeMap<String, Vec<Story>>,
         ws: &DesignSystemWorkspace,
     ) -> Link {
-        let (mut ids, mut is_loading) = (Vec::new(), false);
+        let (mut ids, mut listed, mut is_loading) = (Vec::new(), Vec::new(), false);
         let (status, picks) = match find_code(doc, component, ws) {
             None => (LinkStatus::NoCode, Vec::new()),
             Some(m) => match stories.get(&m.component_name) {
                 None => (LinkStatus::NoStory { component: m.component_name }, Vec::new()),
                 Some(list) => {
+                    listed = list.iter().map(|s| s.id.clone()).collect();
                     let loaded: Vec<&StoryDetails> =
                         list.iter().filter_map(|s| self.details.get(&s.id)).collect();
                     if loaded.is_empty() {
@@ -382,6 +399,7 @@ impl Catalog {
             status,
             picks,
             stories: ids,
+            listed,
             is_loading,
             sizes: None,
             suggestions,
