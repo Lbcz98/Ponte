@@ -9,7 +9,8 @@ pub const MAX_LAYERS: usize = 5000;
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// A layer as a plugin sees it. The names are those of the edits, and other programs depend on
-/// them: add fields, but do not rename or remove any.
+/// them: add fields, but do not rename or remove any. A copy of a component comes without the layers
+/// that it shows, because those are in the component.
 #[derive(Debug, Clone, Serialize)]
 pub struct Layer<'a> {
     #[serde(serialize_with = "guid_as_text")]

@@ -3,8 +3,8 @@
 //! ```sh
 //! rustup target add wasm32-unknown-unknown
 //! cargo build --release --target wasm32-unknown-unknown
-//! ponte plugin run target/wasm32-unknown-unknown/release/tidy_text.wasm design.fig \
-//!   --edits design.ponte --node 1:2
+//! ponte plugin run target/wasm32-unknown-unknown/release/tidy_text.wasm \
+//!   --fig design.fig --edits design.ponte --node 1:2
 //! ```
 
 use serde_json::{Value, json};
