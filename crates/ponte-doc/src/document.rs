@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, Result};
+use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
@@ -118,6 +118,41 @@ impl Document {
     pub fn edit(&mut self, edit: &Edit) -> Result<bool> {
         self.end_gesture();
         self.perform(edit)
+    }
+
+    /// Apply edits in order as one undo step, or none of them if one fails. Returns whether they
+    /// changed anything.
+    pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
+        if edits.len() > MAX_UNDO_STEPS {
+            return Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")));
+        }
+        self.end_gesture();
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        let result = edits.iter().try_for_each(|edit| self.edit(edit).map(drop));
+        if result.is_err() {
+            while self.undo().is_some() {}
+        }
+        let made = std::mem::replace(&mut self.undo, undo);
+        self.redo = redo;
+        result?;
+        let Some(guid) = made.front().map(|step| step.guid) else {
+            return Ok(false);
+        };
+        let changes = made.into_iter().flat_map(|step| step.changes).collect();
+        self.push_step(Step { id: self.next_step, guid, changes });
+        Ok(true)
+    }
+
+    /// Let `work` edit the document, and take everything back. What can be undone and redone stays
+    /// the same too. `work` must not save or reload, nor make more than [`MAX_UNDO_STEPS`] edits.
+    pub fn attempt<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.end_gesture();
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        let oldest_state = self.oldest_state;
+        let result = work(self);
+        while self.undo().is_some() {}
+        (self.undo, self.redo, self.oldest_state) = (undo, redo, oldest_state);
+        result
     }
 
     /// Apply an edit that is part of a drag or slider movement. Consecutive edits of the same kind
@@ -333,6 +368,11 @@ impl Document {
             return Ok(false);
         }
 
+        self.push_step(step);
+        Ok(true)
+    }
+
+    fn push_step(&mut self, step: Step) {
         self.next_step += 1;
         self.redo.clear();
         self.undo.push_back(step);
@@ -341,7 +381,6 @@ impl Document {
         {
             self.oldest_state = dropped.id;
         }
-        Ok(true)
     }
 
     /// Solve the layout around an edit. The document still has the geometry from before it.

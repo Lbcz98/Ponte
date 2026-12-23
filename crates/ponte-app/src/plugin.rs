@@ -1,0 +1,419 @@
+//! The window that runs plugins: it shows what a plugin would change, and hands the edits to the app
+//! when the user says so. The plugin runs in the background.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+
+use egui::{Color32, RichText};
+use ponte_agent::{parse_edits, review, Review};
+use ponte_code::DesignSystemWorkspace;
+use ponte_core::{printable, DesignNode, Edit, Guid, Paint, Result};
+use ponte_doc::Document;
+use ponte_lint::{Finding, Severity};
+use ponte_plugin::{Answer, Plugin, MAX_LAYERS};
+use ponte_render::text_fit;
+use serde_json::Value;
+
+const RED: Color32 = Color32::from_rgb(248, 113, 113);
+const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const GREY: Color32 = Color32::from_rgb(200, 200, 208);
+const MAX_SHOWN_CHARS: usize = 60;
+
+/// The app, as far as this window has to know.
+pub struct Shown<'a> {
+    pub doc: &'a mut Document,
+    pub ws: &'a DesignSystemWorkspace,
+    pub selected: Option<Guid>,
+    pub page: Option<Guid>,
+    /// Changes with every edit.
+    pub edits: (u64, u64),
+}
+
+struct Job {
+    edits: (u64, u64),
+    done: Receiver<Result<Answer>>,
+}
+
+struct Proposal {
+    /// The design that the plugin saw.
+    seen: (u64, u64),
+    edits: Vec<Edit>,
+    can_apply: bool,
+    lines: Vec<(Color32, String)>,
+}
+
+#[derive(Default)]
+pub struct Plugins {
+    pub is_open: bool,
+    plugin: Option<PathBuf>,
+    options: String,
+    job: Option<Job>,
+    /// What the plugin says.
+    said: String,
+    proposal: Option<Proposal>,
+    message: Option<(Color32, String)>,
+}
+
+impl Plugins {
+    /// Returns the edits that the user wants to make.
+    pub fn window(&mut self, ctx: &egui::Context, mut shown: Shown<'_>) -> Option<Vec<Edit>> {
+        self.finish_job(&mut shown);
+        let (mut is_open, mut wanted) = (self.is_open, None);
+        egui::Window::new("Plugins")
+            .open(&mut is_open)
+            // Beside the layers and below the bars.
+            .default_pos([260.0, 90.0])
+            .default_size([560.0, 420.0])
+            .show(ctx, |ui| wanted = self.contents(ui, &shown));
+        self.is_open = is_open;
+        wanted
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, shown: &Shown<'_>) -> Option<Vec<Edit>> {
+        let is_idle = self.job.is_none();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(is_idle, egui::Button::new("Choose plugin…")).clicked()
+                && let Some(file) = rfd::FileDialog::new()
+                    .set_title("Choose a plugin")
+                    .add_filter("Plugins (.wasm)", &["wasm"])
+                    .pick_file()
+            {
+                self.forget();
+                self.plugin = Some(file);
+            }
+            match &self.plugin {
+                Some(file) => ui.add(egui::Label::new(file.display().to_string()).truncate()),
+                None => ui.label("No plugin yet. It is a .wasm file."),
+            };
+        });
+        ui.small("A plugin sees only the layers it runs on. It cannot reach your files or the network, and changes nothing until you apply it.");
+        ui.horizontal(|ui| {
+            let label = ui.label("Options");
+            let field = egui::TextEdit::singleline(&mut self.options).hint_text("Only if the plugin asks for some");
+            ui.add_enabled(is_idle, field).labelled_by(label.id);
+        });
+        let target = shown.selected.or(shown.page).and_then(|guid| shown.doc.get_node(&guid));
+        ui.horizontal(|ui| {
+            let run = match target {
+                Some(node) if shown.selected.is_some() => format!("Run on {}", shorten(&node.name)),
+                _ => "Run on the whole page".into(),
+            };
+            let can_run = is_idle && self.plugin.is_some() && target.is_some();
+            if ui.add_enabled(can_run, egui::Button::new(run)).clicked()
+                && let Some((plugin, target)) = self.plugin.clone().zip(target)
+            {
+                self.run(ui.ctx(), &plugin, target.guid, shown);
+            }
+            if !is_idle {
+                ui.spinner();
+            }
+        });
+        if let Some((color, message)) = &self.message {
+            ui.colored_label(*color, message);
+        }
+        if !self.said.is_empty() {
+            ui.label(format!("The plugin says: {}", self.said));
+        }
+        let proposal = self.proposal.as_ref()?;
+        ui.separator();
+        let is_current = proposal.seen == shown.edits;
+        let mut is_wanted = false;
+        ui.horizontal(|ui| {
+            let count = proposal.edits.len();
+            let apply = format!("Apply {count} {}", if count == 1 { "change" } else { "changes" });
+            is_wanted = ui.add_enabled(is_current && proposal.can_apply, egui::Button::new(apply)).clicked();
+            if !is_current {
+                ui.colored_label(AMBER, "The design changed since. Run the plugin again.");
+            } else if !proposal.can_apply {
+                ui.colored_label(RED, "This cannot be applied.");
+            }
+        });
+        let height = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, height, proposal.lines.len(), |ui, rows| {
+            for (color, line) in &proposal.lines[rows] {
+                ui.add(egui::Label::new(RichText::new(line).color(*color)).extend());
+            }
+        });
+        if !is_wanted {
+            return None;
+        }
+        self.proposal.take().map(|proposal| proposal.edits)
+    }
+
+    /// How the edits from [`Plugins::window`] went.
+    pub fn applied(&mut self, result: &Result<bool>) {
+        self.message = Some(match result {
+            Ok(_) => (GREEN, "Applied. One Undo takes all of it back.".into()),
+            Err(e) => (RED, format!("Nothing was changed: {}", printable(&e.to_string()))),
+        });
+    }
+
+    fn forget(&mut self) {
+        (self.proposal, self.message) = (None, None);
+        self.said.clear();
+    }
+
+    fn run(&mut self, ctx: &egui::Context, plugin: &Path, target: Guid, shown: &Shown<'_>) {
+        self.forget();
+        let (send, done) = channel();
+        let (ctx, plugin, options) = (ctx.clone(), plugin.to_path_buf(), self.options.clone());
+        let layers = layers_in(shown.doc, target);
+        std::thread::spawn(move || {
+            let answer = Plugin::open(&plugin).and_then(|p| p.run(&[target], |guid| layers.get(guid), &options));
+            let _ = send.send(answer);
+            ctx.request_repaint();
+        });
+        self.job = Some(Job { edits: shown.edits, done });
+    }
+
+    fn finish_job(&mut self, shown: &mut Shown<'_>) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let answer = match job.done.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+            Ok(answer) => Some(answer),
+        };
+        let seen = job.edits;
+        self.job = None;
+        let failed = |why: String| Some((RED, printable(&why)));
+        match answer {
+            None => self.message = failed("The plugin could not be run.".into()),
+            Some(Err(e)) => self.message = failed(e.to_string()),
+            Some(Ok(answer)) => {
+                self.said = printable(&answer.message);
+                if answer.edits.is_empty() {
+                    self.message = Some((GREY, "It changes nothing.".into()));
+                    return;
+                }
+                let proposal = parse_edits(&Value::Array(answer.edits)).and_then(|edits| {
+                    let review = review(shown.doc, shown.ws, &edits, &mut text_fit)?;
+                    let lines = lines(shown.doc, &edits, &review);
+                    Ok(Proposal { seen, can_apply: review.can_apply, edits, lines })
+                });
+                match proposal {
+                    Ok(proposal) => self.proposal = Some(proposal),
+                    Err(e) => self.message = failed(e.to_string()),
+                }
+            }
+        }
+    }
+}
+
+/// Copies for another thread. One more than a plugin gets is enough to be refused.
+fn layers_in(doc: &Document, root: Guid) -> HashMap<Guid, DesignNode> {
+    let mut layers = HashMap::new();
+    let mut open = vec![root];
+    while let Some(guid) = open.pop().filter(|_| layers.len() <= MAX_LAYERS) {
+        if let Some(node) = doc.get_node(&guid).filter(|_| !layers.contains_key(&guid)) {
+            open.extend(&node.children);
+            layers.insert(guid, node.clone());
+        }
+    }
+    layers
+}
+
+/// Each edit with what there is to say about it, then what is wrong with the layout.
+fn lines(doc: &Document, edits: &[Edit], review: &Review) -> Vec<(Color32, String)> {
+    let finding = |f: &Finding| {
+        let color = if f.severity == Severity::Error { RED } else { AMBER };
+        (color, format!("    {}", one_line(&f.message)))
+    };
+    let mut lines = Vec::new();
+    for (i, edit) in edits.iter().enumerate() {
+        let Some(node) = doc.get_node(&edit.guid()) else { continue };
+        lines.push((GREY, format!("{}: {}", shorten(&node.name), describe(edit, node))));
+        for about in review.edits.iter().filter(|about| about.index == i) {
+            lines.extend(about.findings.iter().map(finding));
+            lines.extend(about.error.iter().map(|e| (RED, format!("    {}", one_line(e)))));
+        }
+    }
+    let moved = review.layers_total.saturating_sub(edits.len());
+    if moved > 0 {
+        lines.push((GREY, format!("The layout changes {moved} more")));
+    }
+    if review.layout_findings_total > 0 {
+        lines.push((AMBER, format!("New problems in the layout: {}", review.layout_findings_total)));
+        lines.extend(review.layout_findings.iter().map(finding));
+    }
+    lines
+}
+
+fn describe(edit: &Edit, node: &DesignNode) -> String {
+    match edit {
+        Edit::Move { x, y, .. } => format!("move to {x}, {y}"),
+        Edit::Resize { width, height, .. } => format!("size {width} × {height}"),
+        Edit::Reorder { index, .. } => format!("move to place {}", index + 1),
+        Edit::Text { text, .. } => {
+            let before = node.text.as_deref().unwrap_or_default();
+            format!("text “{}” → “{}”", shorten(before), shorten(text))
+        }
+        Edit::Visible { visible: true, .. } => "show".into(),
+        Edit::Visible { visible: false, .. } => "hide".into(),
+        Edit::Opacity { opacity, .. } => format!("opacity {}%", (opacity * 100.0).round()),
+        Edit::CornerRadius { radii, .. } => {
+            let corners = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
+            format!("corners {}", corners.map(|r| r.to_string()).join(", "))
+        }
+        Edit::Fills { fills, .. } => match &fills[..] {
+            [] => "no fill".into(),
+            [Paint::Solid { color, .. }] => format!("fill {}", color.to_hex_rgba()),
+            [Paint::Shader { .. }] => "fill with a shader".into(),
+            fills => format!("{} fills", fills.len()),
+        },
+        Edit::Spacing { spacing, .. } => format!("spacing {spacing}"),
+        Edit::Padding { padding, .. } => format!("padding {}", padding.map(|p| p.to_string()).join(", ")),
+        Edit::Boolean { operation, .. } => format!("combine: {operation:?}"),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    printable(text).replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
+}
+
+/// Names and texts are often long, and one of a plugin can be anything.
+fn shorten(text: &str) -> String {
+    let start: String = text.chars().take(MAX_SHOWN_CHARS + 1).collect();
+    if start.chars().count() <= MAX_SHOWN_CHARS {
+        return one_line(&start);
+    }
+    let cut: String = start.chars().take(MAX_SHOWN_CHARS).collect();
+    format!("{}…", one_line(&cut))
+}
+
+#[cfg(test)]
+mod tests {
+    use ponte_fig::FigDocument;
+    use ponte_render::SkiaTextMeasurer;
+
+    use super::*;
+    use crate::common::{self, design::{write_fig, Node}};
+    use crate::testing::Hand;
+
+    struct Demo {
+        file: PathBuf,
+        doc: Document,
+        ws: DesignSystemWorkspace,
+        edits: u64,
+        selected: Option<Guid>,
+        plugins: Plugins,
+        hand: Hand,
+    }
+
+    impl Drop for Demo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    impl Demo {
+        fn new(name: &str) -> Self {
+            let file = common::temp_fig_path(name);
+            let text = |id, text: &str| Node::new(id, Some(2), "TEXT").pair("size", 200.0, 40.0).text(text);
+            let frame = Node::new(2, Some(1), "FRAME").pair("size", 400.0, 400.0);
+            write_fig(&file, vec![Node::new(1, None, "CANVAS"), frame, text(3, "One"), text(4, "Two")]);
+            let doc = Document::new(FigDocument::open(&file).unwrap(), Box::new(SkiaTextMeasurer));
+            let plugins = Plugins { is_open: true, plugin: Some(file.clone()), ..Default::default() };
+            let ws = DesignSystemWorkspace::new();
+            Self { file, doc, ws, edits: 0, selected: None, plugins, hand: Hand::new(1200.0, 900.0) }
+        }
+
+        /// As the app does it.
+        fn show(&mut self, events: Vec<egui::Event>) {
+            let Self { doc, ws, plugins, .. } = self;
+            let (selected, edits, mut wanted) = (self.selected, (self.edits, 0), None);
+            self.hand.frame(events, |ui| {
+                let shown = Shown { doc: &mut *doc, ws, selected, page: Some(Guid::new(1, 1)), edits };
+                wanted = plugins.window(ui.ctx(), shown).or(wanted.take());
+            });
+            if let Some(edits) = wanted {
+                let result = self.doc.edit_all(&edits);
+                self.plugins.applied(&result);
+                self.edits += 1;
+            }
+        }
+
+        fn click(&mut self, text: &str) {
+            self.hand.click(text).into_iter().for_each(|events| self.show(events));
+            self.show(vec![]);
+        }
+
+        /// Runs a plugin with this answer.
+        fn run(&mut self, answer: &str) {
+            let wat = format!(
+                r#"(module (memory (export "memory") 2) (data (i32.const 0) "{}")
+                (func (export "alloc") (param i32) (result i32) (i32.const 65536))
+                (func (export "run") (param i32 i32) (result i64) (i64.const {})))"#,
+                answer.replace('\\', "\\\\").replace('"', "\\\""),
+                answer.len()
+            );
+            std::fs::write(&self.file, wat::parse_str(wat).unwrap()).unwrap();
+            self.show(vec![]);
+            self.show(vec![]);
+            self.click("Run on");
+            for _ in 0..1000 {
+                self.show(vec![]);
+                if self.plugins.job.is_none() {
+                    return self.show(vec![]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("still busy: {:?}", self.hand.texts);
+        }
+
+        fn text(&self, id: u32) -> &str {
+            self.doc.get_node(&Guid::new(1, id)).unwrap().text.as_deref().unwrap()
+        }
+    }
+
+    const BOTH: &str = r#"{"message":"Done","edits":[{"op":"text","guid":"1:3","text":"First"},{"op":"text","guid":"1:4","text":"Second"}]}"#;
+
+    #[test]
+    fn changes_are_shown_then_applied_and_undone_at_once() {
+        let mut demo = Demo::new("plugin-apply");
+        demo.run(BOTH);
+        for text in ["The plugin says: Done", "text “One” → “First”", "text “Two” → “Second”"] {
+            assert!(demo.hand.has(text), "{text}: {:?}", demo.hand.texts);
+        }
+        assert_eq!((demo.text(3), demo.doc.can_undo()), ("One", false));
+        demo.click("Apply 2 changes");
+        assert_eq!((demo.text(3), demo.text(4)), ("First", "Second"));
+        assert!(demo.hand.has("Applied.") && !demo.hand.has("Apply 2"));
+        demo.doc.undo();
+        assert_eq!((demo.text(3), demo.text(4), demo.doc.can_undo()), ("One", "Two", false));
+    }
+
+    #[test]
+    fn changes_for_an_older_design_are_not_applied() {
+        let mut demo = Demo::new("plugin-old");
+        demo.run(BOTH);
+        demo.doc.edit(&Edit::Visible { guid: Guid::new(1, 4), visible: false }).unwrap();
+        demo.edits += 1;
+        demo.show(vec![]);
+        assert!(demo.hand.has("The design changed since"));
+        demo.click("Apply 2 changes");
+        assert_eq!(demo.text(3), "One");
+    }
+
+    #[test]
+    fn what_cannot_be_applied_says_why() {
+        let mut demo = Demo::new("plugin-wrong");
+        demo.run(r#"{"edits":[{"op":"text","guid":"1:3","text":"First"},{"op":"opacity","guid":"1:4","opacity":7}]}"#);
+        assert!(demo.hand.has("This cannot be applied."), "{:?}", demo.hand.texts);
+        demo.click("Apply 2 changes");
+        assert_eq!((demo.text(3), demo.doc.can_undo()), ("One", false));
+
+        demo.run(r#"{"error":"Select a\u001b[2J table"}"#);
+        assert!(demo.hand.has("the plugin says: Select a[2J table"), "{:?}", demo.hand.texts);
+        assert!(!demo.hand.has("Apply"));
+        demo.run("{}");
+        assert!(demo.hand.has("It changes nothing."));
+        // It only gets what is selected.
+        demo.selected = Some(Guid::new(1, 3));
+        demo.run(BOTH);
+        assert!(demo.hand.has("not for a layer that it was given"), "{:?}", demo.hand.texts);
+    }
+}

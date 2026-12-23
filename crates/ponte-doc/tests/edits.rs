@@ -523,3 +523,33 @@ fn any_sequence_of_edits_can_be_undone_and_redone() {
         }
     }
 }
+
+#[test]
+fn several_edits_are_one_step_or_none() {
+    let mut doc = button_in_column().open();
+    let place = |doc: &Document| [1, 2, 3, 4, 5].map(|n| doc.get_node(&id(n)).cloned().unwrap());
+    let original = format!("{:?}", place(&doc));
+    assert!(doc.edit(&resize(5, 200.0, 30.0)).unwrap());
+    doc.undo();
+
+    // One fails, and what could be redone still can.
+    let wrong = [resize(2, 40.0, 40.0), shift(99, 0.0, 0.0)];
+    assert!(doc.edit_all(&wrong).is_err());
+    assert_eq!(format!("{:?}", place(&doc)), original);
+    assert!(doc.can_redo() && !doc.can_undo() && !doc.has_unsaved_edits());
+    assert!(!doc.edit_all(&[]).unwrap() && doc.can_redo());
+
+    let edits = [resize(2, 40.0, 40.0), text(3, "Hello again"), resize(2, 60.0, 10.0), reorder(3, 0)];
+    assert!(doc.edit_all(&edits).unwrap());
+    assert!(!doc.can_redo() && doc.has_unsaved_edits());
+    let edited = format!("{:?}", place(&doc));
+    let mut alone = button_in_column().open();
+    edits.iter().for_each(|edit| assert!(alone.edit(edit).unwrap()));
+    assert_eq!(edited, format!("{:?}", place(&alone)));
+
+    assert_eq!(doc.undo(), Some(id(2)));
+    assert_eq!(format!("{:?}", place(&doc)), original);
+    assert!(!doc.can_undo() && !doc.has_unsaved_edits());
+    doc.redo();
+    assert_eq!(format!("{:?}", place(&doc)), edited);
+}

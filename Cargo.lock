@@ -2712,15 +2712,19 @@ dependencies = [
  "clap",
  "eframe",
  "egui",
+ "ponte-agent",
  "ponte-code",
  "ponte-core",
  "ponte-doc",
  "ponte-fig",
+ "ponte-lint",
  "ponte-live",
+ "ponte-plugin",
  "ponte-render",
  "ponte-sync",
  "rfd",
  "serde_json",
+ "wat",
 ]
 
 [[package]]

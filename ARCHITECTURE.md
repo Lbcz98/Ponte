@@ -66,6 +66,9 @@ ponte-app  (binary: `ponte-app` — native desktop canvas, Dev Inspect Mode, 0-t
   │     └── ponte-core
   ├── ponte-live    (the real components on the canvas)
   ├── ponte-sync    (sends edits to source code)
+  ├── ponte-plugin  (runs plugins)
+  ├── ponte-agent   (checks what a plugin wants to change)
+  ├── ponte-lint
   ├── ponte-render
   ├── ponte-fig
   ├── ponte-code
@@ -193,6 +196,7 @@ A checkpoint saves the current state of named files before something changes the
 `ponte plugin run tidy_text.wasm --fig design.fig --edits design.ponte --node 1:2` shows layers to a program by anyone, and lists what it would change. With `--apply` the changes are saved, after a checkpoint. `examples/plugins/tidy-text` is a plugin in Rust, and the top of `crates/ponte-plugin/src/lib.rs` says how to write one in another language.
 
 - **Input and answer:** JSON. The plugin gets the chosen layers with everything in them (`Layer` in `input.rs`), at most 5,000, and a text from the user. It answers with edits as agents make them, at most 100. They go through the same proposal: rules, layout checks, checkpoint. An edit for a layer that it was not given is refused.
+- **In the app:** the "Plugins…" window runs one on the selected layer, or on the whole page, in the background. It lists the edits with what the checks say, and makes them when the user says so, all as one undo step (`Document::edit_all`). It refuses edits for a design that has changed since the plugin saw it.
 - **Sandbox (`sandbox.rs`):** a plugin is WebAssembly and runs in `wasmi`, an interpreter. It can import nothing, so it has no files, network, clock or randomness, and a plugin that asks for any is refused before it runs. It has 128 MB of memory and a budget of a billion instructions, which takes a few seconds and does not depend on the machine. Each run starts anew. The interpreter uses `unsafe` code of its own, so its extra checks are on.
 
 ## Native Desktop Application (`ponte-app`)
@@ -338,4 +342,4 @@ What it still cannot see, so check the diff:
 - **Milestone 1 (Complete):** `ponte-render` (`skia-safe` software raster, glyph outlines, vector networks, instance overrides, gradients, masks), `ponte-app` desktop UI (Inspect/Edit modes, redlines, snippets, exports, undo/redo), Open Code Connect, `ponte fig render`, and MCP tool #10 (`ponte_render_image`).
 - **Milestone 2:** `ponte-layout` (`Figma-Exact` vs `CSS-Native`), prompt-cached design-system agent, pre-apply + post-layout geometry linters, shadow-git checkpoints, external Chromium CDP implementation verification.
 - **Milestone 3 (In progress):** Live code portals, live real-code variations, AST sync-back to React/CSS. Phase 8 (`ponte live`) takes pictures of real components. Phase 9 shows them on the app's canvas. Phase 10 changes their props and compares all variants. Phase 11 (`ponte code places`) finds the place in the source for each value of the design, and only reads. Phase 12 (`ponte code change`) changes texts, colors, corners and padding there, and can undo it. Phase 13 (`ponte-sync`) sends the edits of a design there, from the app and for agents (`ponte mcp --write-code`).
-- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has. It also draws fills written in WGSL; they do not move yet. Plugins (`ponte plugin run`) propose edits from the command line, not yet in the app.
+- **Milestone 4 (In progress):** Vector booleans, procedural WGSL shaders, CRDT multiplayer, sandboxed plugins. So far it reads, draws and edits the boolean shapes that a design has. It also draws fills written in WGSL; they do not move yet. Plugins propose edits, from the command line and in the app.

@@ -3,6 +3,7 @@ mod app;
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod common;
 mod live;
+mod plugin;
 mod recent;
 mod redline;
 mod send;
