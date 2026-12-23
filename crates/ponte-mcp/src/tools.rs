@@ -8,8 +8,8 @@ use ponte_code::{
     resolve_component_for_file,
 };
 use ponte_core::{check_media_output, check_png_output, check_svg_output, Guid, Paint, PonteError, Result, TokenCategory};
-use ponte_fig::{diff_documents, diff_subtrees, export_node_svg, FigDocument};
-use ponte_render::text_fit;
+use ponte_fig::{diff_documents, diff_subtrees, FigDocument};
+use ponte_render::{export_svg, text_fit};
 use serde_json::{json, Value};
 
 use crate::state::McpState;
@@ -260,12 +260,12 @@ fn edit_tools() -> [Value; 3] {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_EDITS,
-                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e'; replaces all fills). spacing: spacing. padding: padding [top, right, bottom, left].",
+                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e'; replaces all fills). spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others).",
                         "items": {
                             "type": "object",
                             "required": ["op", "guid"],
                             "properties": {
-                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding"] },
+                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding", "boolean"] },
                                 "guid": { "type": "string" },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
@@ -277,6 +277,7 @@ fn edit_tools() -> [Value; 3] {
                                 "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
                                 "radius": { "type": "number", "minimum": 0 },
                                 "color": { "type": "string" },
+                                "operation": { "type": "string", "enum": ["union", "subtract", "intersect", "exclude"] },
                                 "spacing": { "type": "number" },
                                 "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
                             }
@@ -882,6 +883,7 @@ fn call_tool_inner(
                 "opacity": node.opacity,
                 "clips_content": node.clips_content,
                 "corner_radii": node.corner_radii,
+                "boolean_operation": node.boolean_operation,
                 "auto_layout": node.auto_layout,
                 "layout_child": node.layout_child,
                 "fills": node.fills,
@@ -1106,7 +1108,7 @@ fn call_tool_inner(
 
             match fmt {
                 "svg" => {
-                    let svg = export_node_svg(doc, &guid)?;
+                    let svg = export_svg(doc, &guid)?;
                     if out_path.is_some() {
                         let target = resolve_safe_export_path(
                             &state.export_dir,
