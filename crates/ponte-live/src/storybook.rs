@@ -193,7 +193,8 @@ struct Index {
     entries: Vec<Entry>,
 }
 
-/// The values of an object in their own order, which is the order of the story files.
+/// The values of an object in their own order, which is the order of the story files. One that is
+/// not as it should be says nothing about the others, so it is left out.
 fn in_order<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Entry>, D::Error> {
     struct Entries;
     impl<'de> Visitor<'de> for Entries {
@@ -205,8 +206,8 @@ fn in_order<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<V
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Vec<Entry>, A::Error> {
             let mut entries = Vec::new();
-            while let Some((_, entry)) = map.next_entry::<IgnoredAny, Entry>()? {
-                entries.push(entry);
+            while let Some((_, entry)) = map.next_entry::<IgnoredAny, Value>()? {
+                entries.extend(serde_json::from_value::<Entry>(entry).ok());
             }
             Ok(entries)
         }
@@ -220,8 +221,7 @@ struct Entry {
     id: String,
     name: String,
     title: String,
-    #[serde(default)]
-    import_path: String,
+    import_path: Option<String>,
     component_path: Option<String>,
     #[serde(rename = "type")]
     kind: String,
@@ -239,7 +239,7 @@ fn stories(index: &str) -> Result<Vec<Story>> {
             id: e.id,
             name: e.name,
             title: e.title,
-            file: e.import_path,
+            file: e.import_path.unwrap_or_default(),
             component_file: e.component_path,
         })
         .collect();
@@ -833,5 +833,28 @@ mod tests {
         assert_eq!(ids, ["b--first", "a--one"], "in the order of the file");
         assert_eq!(found[1].file, "./a.stories.tsx");
         assert!(stories(r#"{ "v": 5, "entries": {} }"#).is_err());
+    }
+
+    #[test]
+    fn a_bad_entry_is_left_out() {
+        let list = |entry: &str| {
+            let good = r#""b--one": { "type": "story", "id": "b--one", "name": "One", "title": "B" }"#;
+            let found = stories(&format!(r#"{{ "v": 5, "entries": {{ "a--one": {entry}, {good} }} }}"#));
+            found.unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        for bad in [
+            r#"{ "type": "story", "id": "a--one", "name": null, "title": "A" }"#,
+            r#"{ "type": "story", "id": "a--one", "name": "One" }"#,
+            r#"{ "id": "a--one", "name": "One", "title": "A" }"#,
+            r#"{ "type": "story", "id": 1, "name": "One", "title": "A" }"#,
+            "null", "[]", "\"text\"",
+        ] {
+            assert_eq!(list(bad), ["b--one"], "{bad}");
+        }
+        // Without its file, a story still works.
+        let no_file = r#"{ "type": "story", "id": "a--one", "name": "One", "title": "A", "importPath": null }"#;
+        assert_eq!(list(no_file), ["a--one", "b--one"]);
+        assert!(stories(r#"{ "v": 5, "entries": { "a": null } }"#).is_err(), "no story at all");
+        assert!(stories(r#"{ "v": 5 }"#).is_err() && stories("{ cut").is_err());
     }
 }
