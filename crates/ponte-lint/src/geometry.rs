@@ -405,7 +405,8 @@ fn is_visible(paint: &Paint) -> bool {
         | Paint::GradientRadial { visible, opacity, .. }
         | Paint::GradientAngular { visible, opacity, .. }
         | Paint::Image { visible, opacity, .. }
-        | Paint::Video { visible, opacity, .. } => *visible && *opacity > 0.0,
+        | Paint::Video { visible, opacity, .. }
+        | Paint::Shader { visible, opacity, .. } => *visible && *opacity > 0.0,
         Paint::Other { visible, .. } => *visible,
     }
 }

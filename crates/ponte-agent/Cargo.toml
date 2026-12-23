@@ -10,6 +10,7 @@ ponte-code.workspace = true
 ponte-doc.workspace = true
 ponte-git.workspace = true
 ponte-lint.workspace = true
+ponte-shader.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

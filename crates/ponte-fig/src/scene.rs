@@ -591,6 +591,7 @@ fn sanitize_paints(paints: &mut [ponte_core::Paint]) {
                 *transform = transform.filter(|m| is_finite_matrix(*m));
                 *opacity = f_op(*opacity);
             }
+            ponte_core::Paint::Shader { opacity, .. } => *opacity = f_op(*opacity),
             ponte_core::Paint::Other { .. } => {}
         }
     }

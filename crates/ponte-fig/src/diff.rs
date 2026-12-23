@@ -680,6 +680,10 @@ fn paint_differs(a: &Paint, b: &Paint) -> bool {
                 || matrix_differs(*ta, *tb)
         }
         (
+            Paint::Shader { source: sa, opacity: oa, visible: va },
+            Paint::Shader { source: sb, opacity: ob, visible: vb },
+        ) => va != vb || sa != sb || f32_differs(*oa, *ob, 0.004),
+        (
             Paint::Other {
                 paint_type: ta,
                 visible: va,
