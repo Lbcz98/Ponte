@@ -78,6 +78,8 @@ pub struct LiveView {
     page: Option<LivePage>,
     decoder: Option<Decoder>,
     error: Option<String>,
+    /// The page and the edits that the stories were found for. `None` when all are to be found again,
+    /// which waits while the design is shown.
     found_for: Option<(Guid, u64)>,
     pictures: LivePictures,
     /// `pictures` is out of date.
@@ -249,7 +251,7 @@ impl LiveView {
         };
         page.show_variants(self.variants.as_ref().map(|v| v.copy));
         let now = Some((shown.page, shown.edits));
-        if links || (self.found_for != now && !shown.is_moving) {
+        if self.found_for != now && !shown.is_moving {
             self.found_for = now;
             page.design_changed();
         }
@@ -311,6 +313,7 @@ impl LiveView {
                 ws.code_connect = self.other_links.clone();
                 ws.code_connect.merge(links);
                 self.links_error = None;
+                self.found_for = None;
                 true
             }
             // The links from before stay.
@@ -784,6 +787,7 @@ fn summary(page: &LivePage, doc: &FigDocument) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::{self, design::{write_fig, Node}};
     use serde_json::json;
 
     #[test]
@@ -835,5 +839,36 @@ mod tests {
         assert_eq!(follow(Some(config(&[rule("Tag", "Chip")]))), (true, false, "Chip".into()));
         fs::remove_file(&path).unwrap();
         assert_eq!(follow(None), (false, true, "Chip".into()));
+    }
+    #[test]
+    fn links_saved_while_the_design_is_shown_are_used_later() {
+        let fig = common::temp_fig_path("late-links");
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS")]);
+        let (doc, path) = (FigDocument::open(&fig).unwrap(), fig.with_extension("json"));
+        fs::remove_file(&fig).unwrap();
+        let settings = LiveSettings { from: String::new(), links: Some(path.clone()), start: false };
+        let mut ws = DesignSystemWorkspace::new();
+        let mut live = LiveView::new(settings, &ws);
+        let shown = Shown {
+            page: Guid::new(1, 1),
+            view: Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 1.0,
+            edits: 0,
+            is_moving: false,
+        };
+        // As it is after the live components were shown.
+        live.found_for = Some((shown.page, shown.edits));
+        let ctx = egui::Context::default();
+        let mut update = |live: &mut LiveView| {
+            live.next_links_check = 0.0;
+            let changes = live.update(&ctx, &doc, &LibraryIndex::new(), &mut ws, Some(&shown));
+            (changes.code, live.found_for.is_some())
+        };
+        fs::write(&path, r#"{ "rules": [{ "figmaComponent": "Tag", "codeComponent": "Chip" }] }"#).unwrap();
+        assert_eq!(update(&mut live), (true, false), "the stories have to be found again");
+        assert_eq!(update(&mut live), (false, false), "until they are");
+        live.found_for = Some((shown.page, shown.edits));
+        assert_eq!(update(&mut live), (false, true), "and only once");
+        fs::remove_file(&path).unwrap();
     }
 }
