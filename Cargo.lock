@@ -2852,6 +2852,7 @@ dependencies = [
  "ponte-core",
  "ponte-doc",
  "ponte-fig",
+ "ponte-layout",
  "ponte-render",
  "ponte-sync",
  "serde",

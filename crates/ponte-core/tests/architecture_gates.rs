@@ -87,6 +87,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-core",
                 "ponte-doc",
                 "ponte-fig",
+                "ponte-layout", // tests only
                 "ponte-render",
                 "ponte-sync",
             ][..],

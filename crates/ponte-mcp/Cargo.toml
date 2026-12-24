@@ -19,5 +19,8 @@ tokio.workspace = true
 axum.workspace = true
 getrandom = "0.4"
 
+[dev-dependencies]
+ponte-layout.workspace = true
+
 [lints]
 workspace = true

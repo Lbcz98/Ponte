@@ -1,4 +1,4 @@
-//! Tries the edits that add, remove and move layers on a real design:
+//! Tries the edits that add, remove and move layers, and those of their settings, on a real design:
 //!
 //! ```sh
 //! PONTE_TEST_DESIGN=design.fig cargo test --release -p ponte-mcp --test real_design -- --ignored --nocapture
@@ -6,16 +6,24 @@
 //!
 //! The design is only read. It prints GUIDs and counts, never names or text.
 
+#[path = "../../ponte-doc/tests/common/mod.rs"]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ponte_core::{Color, Guid};
+use common::random_setting;
+use ponte_code::DesignSystemWorkspace;
+use ponte_core::{
+    Color, CounterAlign, DesignNode, Guid, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    StrokeSettings, TextSettings,
+};
 use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
 use ponte_fig::{FigArchive, FigDocument};
-use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
+use ponte_render::{looks_different, GlyphPathCache, ImageCache, LivePicture, SkiaTextMeasurer};
 
 const SEQUENCES: u64 = 12;
 const EDITS: usize = 40;
@@ -27,6 +35,16 @@ fn design() -> PathBuf {
 
 fn open(path: &std::path::Path) -> Opened {
     Document::open(path, None, Box::new(SkiaTextMeasurer)).unwrap()
+}
+
+/// Many designs only use components of libraries, which cannot be edited. Under another name, the page
+/// that Figma keeps them on is one like any other.
+fn open_with_library() -> (FigDocument, FigArchive) {
+    let (mut fig, archive) = FigDocument::open_with_archive(design()).unwrap();
+    if let Some(page) = fig.internal_canvas {
+        fig.nodes[page].name = "Library".into();
+    }
+    (fig, archive)
 }
 
 /// A checksum of each layer, with outlines by what they hold instead of where that is stored.
@@ -83,7 +101,7 @@ impl Rng {
         let guid = self.pick(layers);
         let index = [None, Some(self.below(4))][self.below(2)];
         let v = self.below(400) as f32;
-        match self.below(11) {
+        match self.below(16) {
             0 | 1 => {
                 let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
                 let kind = kinds[self.below(4)];
@@ -96,8 +114,13 @@ impl Rng {
             6 | 7 => Edit::Reparent { guid, parent: self.pick(parents), index },
             8 => Edit::Resize { guid, width: v, height: 100.0 },
             9 => Edit::Move { guid, x: v, y: 3.0 },
-            _ => Edit::Visible { guid, visible: self.below(2) == 0 },
+            10 => Edit::Visible { guid, visible: self.below(2) == 0 },
+            _ => self.setting(guid),
         }
+    }
+
+    fn setting(&mut self, guid: Guid) -> Edit {
+        random_setting(&mut |n| self.below(n as usize) as u32, guid)
     }
 }
 
@@ -177,12 +200,7 @@ fn sequences_of_edits_can_be_undone_and_saved() {
 #[test]
 #[ignore = "needs a real design in PONTE_TEST_DESIGN"]
 fn duplicates_and_copies_of_deleted_components_look_the_same() {
-    let (mut fig, mut archive) = FigDocument::open_with_archive(design()).unwrap();
-    // Many designs only use components of libraries, which cannot be deleted. Under another name,
-    // the page that Figma keeps them on is one like any other.
-    if let Some(page) = fig.internal_canvas {
-        fig.nodes[page].name = "Library".into();
-    }
+    let (fig, mut archive) = open_with_library();
     let mut doc = Document::new(fig, Box::new(SkiaTextMeasurer));
     let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
     let mut picture = |doc: &Document, archive: &mut FigArchive, guid: Guid| {
@@ -233,4 +251,231 @@ fn duplicates_and_copies_of_deleted_components_look_the_same() {
         doc.undo().unwrap();
     }
     println!("{duplicated} duplicates and copies of {} deleted components look as before", deleted.len());
+}
+
+/// The first word of an edit, which holds nothing of the design.
+fn kind(edit: &Edit) -> String {
+    format!("{edit:?}").split_whitespace().next().unwrap().to_string()
+}
+
+/// The components that `layers` are copies of, with these copies.
+fn copies_in(doc: &Document, layers: &[Guid]) -> BTreeMap<Guid, Vec<Guid>> {
+    let mut out: BTreeMap<Guid, Vec<Guid>> = BTreeMap::new();
+    for copy in layers {
+        let shown = doc.get_node(copy).and_then(|n| n.overridden_symbol_id.or(n.symbol_id));
+        if let Some(component) = shown.filter(|s| doc.get_node(s).is_some()) {
+            out.entry(component).or_default().push(*copy);
+        }
+    }
+    out
+}
+
+/// What the checks say about a setting has to be what happens, and what the Edit panel shows for a
+/// copy has to be how it is, also after its component changed.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn the_checks_are_right_about_components_and_their_copies() {
+    let mut doc = Document::new(open_with_library().0, Box::new(SkiaTextMeasurer));
+    let ws = DesignSystemWorkspace::new();
+    let (pickable, _) = on_pages(&doc);
+    let mut copies = copies_in(&doc, &pickable);
+    copies.retain(|component, _| doc.get_node(component).is_some_and(|n| n.auto_layout.is_some()));
+    let stores = |g: &Guid| doc.get_node(g).is_some_and(|n| n.auto_layout.is_some());
+    copies.values_mut().for_each(|all| all.sort_by_key(|g| !stores(g)));
+    let storing = copies.values().flatten().filter(|g| stores(g)).count();
+    let all = copies.values().map(Vec::len).sum::<usize>();
+    let components = copies.len();
+    println!("{components} components with auto-layout have {all} copies, {storing} of them with settings of their own");
+
+    let (mut done, mut refused, mut same, mut shown, mut tried) = (0, 0, 0, 0, 0);
+    let step = (copies.len() / PICTURES).max(1);
+    for (seed, (component, copies)) in copies.iter().step_by(step).enumerate() {
+        tried += 1;
+        let mut rng = Rng(seed as u64);
+        // A copy with settings of its own follows its component when that begins or stops to hug.
+        let sizing = |guid, to| Edit::Sizing { guid, sizing: SizeSettings { width: Some(to), height: Some(to) } };
+        let is_hug = doc.get_node(component).and_then(|n| n.auto_layout.as_ref()).is_some_and(|al| al.hugs(0));
+        let (now, other) = if is_hug { (Sizing::Hug, Sizing::Fixed) } else { (Sizing::Fixed, Sizing::Hug) };
+        let first = [sizing(*component, other), sizing(copies[0], other), sizing(copies[0], now)];
+        let edits = (0..EDITS / 4).map(|i| {
+            let guid = if rng.below(2) == 0 { *component } else { rng.pick(copies) };
+            first.get(i).cloned().unwrap_or_else(|| rng.setting(guid))
+        });
+        for edit in edits {
+            let guid = edit.guid();
+            let review = ponte_agent::review(&mut doc, &ws, std::slice::from_ref(&edit), &mut |_, _| None).unwrap();
+            let result = doc.edit(&edit);
+            let findings = review.edits.first().map(|e| e.findings.as_slice()).unwrap_or_default();
+            assert!(review.edits.iter().all(|e| e.error.is_none()), "{guid}, {}: no finding says why", kind(&edit));
+            let is_wrong = findings.iter().any(|f| format!("{:?}", f.severity) == "Error");
+            assert_eq!(result.is_err(), is_wrong, "seed {seed}, {guid}, {}", kind(&edit));
+            let is_noted = findings.iter().any(|f| f.message == "The layer already has this value.");
+            match result {
+                Err(_) => refused += 1,
+                Ok(true) => {
+                    assert!(!is_noted, "seed {seed}, {guid}, {}: it did change something", kind(&edit));
+                    done += 1;
+                }
+                Ok(false) => {
+                    assert!(!findings.is_empty(), "seed {seed}, {guid}, {}: it changed nothing", kind(&edit));
+                    same += 1;
+                }
+            }
+            for copy in copies.iter().take(3) {
+                let node = doc.get_node(copy).unwrap();
+                let parent = node.parent.and_then(|p| doc.get_node(&p));
+                let own = doc.layout_of(node);
+                let [width, height] = [0, 1].map(|axis| Some(node.sizing(axis, parent, own.as_ref())));
+                let edit = Edit::Sizing { guid: *copy, sizing: SizeSettings { width, height } };
+                assert!(!doc.edit(&edit).unwrap_or(false), "seed {seed}: {copy} is not {width:?} by {height:?}");
+                shown += 1;
+            }
+        }
+        while doc.undo().is_some() {}
+    }
+    println!("{tried} components tried: {done} settings done, {refused} refused, {same} without effect");
+    println!("the sizing of copies was right {shown} times");
+}
+
+/// A setting and the one that brings the old value back, for each kind that `node` has.
+fn there_and_back(doc: &Document, node: &DesignNode) -> Vec<[Edit; 2]> {
+    let guid = node.guid;
+    let mut out = Vec::new();
+    if let Some(al) = node.editable_layout().filter(|_| node.symbol_id.is_none()) {
+        let layout = |layout| Edit::AutoLayout { guid, layout };
+        let p = al.padding;
+        let padding = |by: f32| layout(LayoutSettings { padding: Some(p.map(|p| p + by)), ..Default::default() });
+        out.push([padding(5.0), padding(0.0)]);
+        let primary = |to| layout(LayoutSettings { primary_align: Some(to), ..Default::default() });
+        let now = al.primary_align.as_deref().map_or(Some(PrimaryAlign::Min), PrimaryAlign::from_stored);
+        let other = if now == Some(PrimaryAlign::Max) { PrimaryAlign::Min } else { PrimaryAlign::Max };
+        out.extend(now.map(|now| [primary(other), primary(now)]));
+        let counter = |to| layout(LayoutSettings { counter_align: Some(to), ..Default::default() });
+        let now = al.counter_align.as_deref().map_or(Some(CounterAlign::Min), CounterAlign::from_stored);
+        let other = if now == Some(CounterAlign::Max) { CounterAlign::Min } else { CounterAlign::Max };
+        out.extend(now.map(|now| [counter(other), counter(now)]));
+        let parent = node.parent.and_then(|p| doc.get_node(&p));
+        for axis in [0, 1] {
+            let sizing = |to| {
+                let side = |a| (a == axis).then_some(to);
+                Edit::Sizing { guid, sizing: SizeSettings { width: side(0), height: side(1) } }
+            };
+            if node.sizing(axis, parent, Some(al)) == Sizing::Hug {
+                out.push([sizing(Sizing::Fixed), sizing(Sizing::Hug)]);
+            }
+        }
+    }
+    let align = node.stroke_align.as_deref().and_then(StrokeAlign::from_stored);
+    if let Some(now) = align.filter(|_| !node.strokes.is_empty()) {
+        let stroke = |align, weight| {
+            Edit::Stroke { guid, stroke: StrokeSettings { align, weight, ..Default::default() } }
+        };
+        let other = if now == StrokeAlign::Outside { StrokeAlign::Inside } else { StrokeAlign::Outside };
+        out.push([stroke(Some(other), None), stroke(Some(now), None)]);
+        out.push([stroke(None, Some(node.stroke_weight + 2.0)), stroke(None, Some(node.stroke_weight))]);
+    }
+    if let Some(size) = node.text_style.as_ref().and_then(|s| s.font_size) {
+        let style = |size| {
+            Edit::TextStyle { guid, style: TextSettings { font_size: Some(size), ..Default::default() } }
+        };
+        out.push([style(size + 4.0), style(size)]);
+    }
+    out
+}
+
+/// Ponte lays a design out by itself after an edit, so this compares it with Figma.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
+    let mut doc = open(&design()).document;
+    let (pickable, _) = on_pages(&doc);
+    let boxes = |doc: &Document| -> BTreeMap<Guid, [f32; 4]> {
+        let nodes = pickable.iter().filter_map(|g| doc.get_node(g));
+        nodes.map(|n| (n.guid, [n.transform.m02, n.transform.m12, n.width, n.height])).collect()
+    };
+    let before = boxes(&doc);
+    let mut kinds: BTreeMap<String, (usize, usize, Vec<Guid>)> = BTreeMap::new();
+    let step = (pickable.len() / 2000).max(1);
+    for guid in pickable.iter().step_by(step) {
+        for [there, back] in there_and_back(&doc, doc.get_node(guid).unwrap()) {
+            // Leaves out the values, which are of the design.
+            let set: Vec<String> = match serde_json::to_value(&there).unwrap() {
+                serde_json::Value::Object(fields) => fields
+                    .values()
+                    .filter_map(|v| v.as_object())
+                    .flat_map(|v| v.keys().cloned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let count = kinds.entry(format!("{} {}", kind(&there), set.join(" "))).or_default();
+            if !doc.edit(&there).unwrap_or(false) {
+                continue;
+            }
+            count.0 += 1;
+            doc.edit(&back).unwrap();
+            assert!(!matches!(back, Edit::Stroke { .. }) || doc.edited_layers().is_empty(), "{guid}: another stroke");
+            let after = boxes(&doc);
+            let is_moved = |(g, a): (&Guid, &[f32; 4])| after[g].iter().zip(a).any(|(a, b)| (a - b).abs() > 0.5);
+            if before.iter().any(is_moved) {
+                count.1 += 1;
+                count.2.push(*guid);
+            }
+            while doc.undo().is_some() {}
+        }
+    }
+    assert!(boxes(&doc) == before, "undone");
+    for (kind, (tried, moved, which)) in kinds {
+        let which: Vec<String> = which.iter().take(6).map(Guid::to_string).collect();
+        println!("{kind}: {tried} tried, {moved} did not come back to the same place {which:?}");
+    }
+}
+
+/// After an edit, Ponte draws strokes by itself. They have to look like the outlines that Figma stored.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn strokes_look_like_those_of_figma() {
+    let (mut fig, mut archive) = FigDocument::open_with_archive(design()).unwrap();
+    let has_stroke =
+        |n: &DesignNode| n.visible && !n.strokes.is_empty() && n.stroke_weight > 0.0 && n.node_type != "TEXT";
+    let is_beside = |n: &DesignNode| matches!(n.stroke_align.as_deref(), Some("INSIDE" | "OUTSIDE"));
+    let without = fig.nodes.iter().filter(|n| has_stroke(n) && n.stroke_geometry.is_empty());
+    let (mut unlike, mut middle) = (0, 0);
+    without.for_each(|n| if is_beside(n) { unlike += 1 } else { middle += 1 });
+    println!("without an outline from Figma: {unlike} strokes inside or outside, {middle} along the middle");
+
+    let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+    let mut sides: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for idx in 0..fig.nodes.len() {
+        let node = &fig.nodes[idx];
+        let side = node.width.max(node.height);
+        // A stroke on the wrong side only shows if it is wide enough for the size of the picture.
+        if !has_stroke(node) || node.stroke_geometry.is_empty() || side > 1000.0 || node.stroke_weight < side / 32.0 {
+            continue;
+        }
+        let align = format!("{} {}", node.node_type, node.stroke_align.as_deref().unwrap_or("none"));
+        // Real designs repeat the same few.
+        let look = format!("{align} {} {} {} {:?}", node.width, node.height, node.stroke_weight, node.corner_radii);
+        let guid = node.guid;
+        if seen.len() == PICTURES * 10 || !seen.insert(look) {
+            continue;
+        }
+        let mut picture = |fig: &FigDocument| {
+            let (images, glyphs) = (&mut images, &mut glyphs);
+            ponte_render::render_node_picture(fig, Some(&mut archive), images, glyphs, guid, 1.0, 2.0, 20.0).unwrap()
+        };
+        let figma: LivePicture = picture(&fig);
+        let stored = std::mem::take(&mut fig.nodes[idx].stroke_geometry);
+        let share = figma.difference(&picture(&fig));
+        fig.nodes[idx].stroke_geometry = stored;
+        let count = sides.entry(align).or_default();
+        count.0 += 1;
+        if looks_different(share).is_some() {
+            count.1.push(format!("{guid} {:.0}%", share * 100.0));
+        }
+    }
+    for (align, (compared, differ)) in sides {
+        let some: Vec<_> = differ.iter().take(8).collect();
+        println!("{align}: {compared} compared, {} look different {some:?}", differ.len());
+    }
 }

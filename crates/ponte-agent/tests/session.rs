@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use fig::design::{write_fig, Node};
 use doc::{hug, id, random_setting, row, Doc, Mono};
-use ponte_agent::{manifest, parse_edits, Review, Session, MAX_EDITS};
+use ponte_agent::{manifest, parse_edits, review, Review, Session, MAX_EDITS};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{DesignToken, Edit, Paint, PonteError, TokenCategory, TokenTier};
+use ponte_core::{DesignToken, Edit, Paint, PonteError, SizeSettings, Sizing, TokenCategory, TokenTier};
 use ponte_doc::Document;
 use ponte_lint::{lint_edit, Rule, Severity};
 use serde_json::json;
@@ -293,6 +293,26 @@ fn the_check_and_the_document_agree_about_settings() {
         }
     }
     assert!(refused > 100 && same > 100 && done > 100, "{refused} {same} {done}");
+}
+
+#[test]
+fn a_review_knows_how_a_copy_is_sized_after_its_component_changed() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 50.0, 40.0]).auto_layout = Some(hug(row(0.0, 5.0)));
+    d.add(2, Some(1), "ELLIPSE", [5.0, 5.0, 40.0, 30.0]);
+    d.add(3, None, "INSTANCE", [0.0, 100.0, 50.0, 40.0]).symbol_id = Some(id(1));
+    // As a file stores it, which no longer counts when the component gets another sizing.
+    d.at(3).auto_layout = d.at(1).auto_layout.clone();
+    let mut doc = d.open();
+    let sizing = |n, to| Edit::Sizing { guid: id(n), sizing: SizeSettings { width: Some(to), height: Some(to) } };
+    doc.edit(&sizing(1, Sizing::Fixed)).unwrap();
+
+    let mut says = |to| {
+        let review = review(&mut doc, &DesignSystemWorkspace::new(), &[sizing(3, to)], &mut |_, _| None).unwrap();
+        review.edits.iter().flat_map(|e| &e.findings).map(|f| f.message.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(says(Sizing::Fixed), ["The layer already has this value."]);
+    assert_eq!(says(Sizing::Hug), [""; 0]);
 }
 
 #[test]
