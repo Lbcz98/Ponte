@@ -20,15 +20,18 @@ const MAX_TYPE_BYTES: u32 = 4 * 1024;
 const MAX_VARIABLE_BYTES: u32 = 16 * 1024;
 
 const BUDGET: &str = "ponte_budget";
+const NEVER: &str = "ponte_never";
 pub(crate) const VERTEX: &str = "ponte_vertex";
 pub(crate) const FRAGMENT: &str = "ponte_fragment";
 
 /// Goes after the fill, so that the lines in messages are those of the fill. A pixel that ran out
 /// of budget is red without alpha, which no other pixel can be: their colors are at most the alpha.
+/// `ponte_never` is false, which the driver cannot know: see [`Limiter::charge`].
 const FRAME: &str = "
 struct PonteFrame { size: vec2<f32>, pixels: vec2<f32> }
 @group(0) @binding(0) var<uniform> ponte_frame: PonteFrame;
 var<private> ponte_budget: u32;
+var<private> ponte_never: bool;
 
 @vertex
 fn ponte_vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -38,6 +41,7 @@ fn ponte_vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn ponte_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     ponte_budget = PIXEL_BUDGETu;
+    ponte_never = ponte_frame.pixels.x < 0.0;
     let ponte_out = fill(position.xy / ponte_frame.pixels * ponte_frame.size, ponte_frame.size);
     if ponte_budget == 0u { return vec4<f32>(1.0, 0.0, 0.0, 0.0); }
     let ponte_color = clamp(ponte_out, vec4<f32>(), vec4<f32>(1.0));
@@ -144,7 +148,7 @@ fn check_sizes(module: &Module) -> Result<()> {
 struct Cost {
     /// Of all code, with each loop run once.
     code: u32,
-    /// Of what runs outside loops, which pay for themselves.
+    /// Of what runs, with one round of each loop. The loop pays for the others.
     run: u32,
 }
 
@@ -159,15 +163,18 @@ impl Cost {
 }
 
 fn limit_loops(module: &mut Module, info: &ModuleInfo) -> Result<()> {
-    let budget = module.global_variables.iter().find(|(_, v)| v.name.as_deref() == Some(BUDGET));
-    let budget = budget.map(|(handle, _)| handle).ok_or_else(|| PonteError::Internal("no shader budget".into()))?;
+    let global = |name| {
+        let found = module.global_variables.iter().find(|(_, v)| v.name.as_deref() == Some(name));
+        found.map(|(handle, _)| handle).ok_or_else(|| PonteError::Internal(format!("no {name}")))
+    };
+    let (budget, never) = (global(BUDGET)?, global(NEVER)?);
 
     // A function can only call those before it, and there is no recursion.
     let mut costs: Vec<Cost> = Vec::with_capacity(module.functions.len());
     let handles: Vec<_> = module.functions.iter().map(|(handle, _)| handle).collect();
     for handle in handles {
         let mut f = std::mem::take(&mut module.functions[handle]);
-        let mut limiter = Limiter { budget, costs: &costs, info: &info[handle], ctx: module.to_ctx() };
+        let mut limiter = Limiter { budget, never, costs: &costs, info: &info[handle], ctx: module.to_ctx() };
         let variables = f.local_variables.iter().map(|(_, v)| limiter.size_cost(&module.types[v.ty].inner));
         let variables = variables.fold(1, u32::saturating_add);
         let mut body = std::mem::take(&mut f.body);
@@ -184,6 +191,7 @@ fn limit_loops(module: &mut Module, info: &ModuleInfo) -> Result<()> {
 
 struct Limiter<'a> {
     budget: Handle<GlobalVariable>,
+    never: Handle<GlobalVariable>,
     /// Of the functions before this one.
     costs: &'a [Cost],
     info: &'a FunctionInfo,
@@ -212,13 +220,14 @@ impl Limiter<'_> {
                 Statement::Switch { cases, .. } => {
                     cases.iter_mut().map(|c| self.block(&mut c.body, expressions)).fold(Cost::of(1), Cost::and)
                 }
-                Statement::Loop { body, continuing, .. } => {
+                Statement::Loop { body, continuing, break_if } => {
                     let once = self
                         .block(body, expressions)
                         .and(self.block(continuing, expressions))
                         .and(Cost::of(4));
-                    self.charge(body, expressions, once.run);
-                    Cost { code: once.code, run: 4 }
+                    self.charge(continuing, break_if, expressions, once.run);
+                    // The round in which it breaks or returns does not get to its end.
+                    once
                 }
                 Statement::Call { function, .. } => {
                     self.costs.get(function.index()).copied().unwrap_or(Cost::of(u32::MAX)).and(Cost::of(1))
@@ -229,27 +238,36 @@ impl Limiter<'_> {
         cost
     }
 
-    /// At the start of each round: `if budget <= cost { budget = 0; break; } budget -= cost;`.
-    /// Once the budget is gone, every other loop ends at its next round as well.
-    fn charge(&self, body: &mut Block, expressions: &mut naga::Arena<Expression>, cost: u32) {
+    /// At the end of each round: `budget = select(budget - cost, 0, budget <= cost)`, and the loop ends
+    /// when that is 0. Once the budget is gone, every other loop ends after its round as well.
+    ///
+    /// If the driver knows all that decides when a loop ends, Mesa goes through its rounds while it
+    /// compiles. For thousands of rounds that takes minutes and gigabytes. So the loop also ends if
+    /// `ponte_never`, and the budget is not taken at the start, next to the count of rounds that wgpu adds.
+    fn charge(
+        &self,
+        continuing: &mut Block,
+        break_if: &mut Option<Handle<Expression>>,
+        expressions: &mut naga::Arena<Expression>,
+        cost: u32,
+    ) {
         let span = Span::UNDEFINED;
         let mut add = |e| expressions.append(e, span);
         let pointer = add(Expression::GlobalVariable(self.budget));
+        let never = add(Expression::GlobalVariable(self.never));
         let price = add(Expression::Literal(Literal::U32(cost)));
         let zero = add(Expression::Literal(Literal::U32(0)));
         let left = add(Expression::Load { pointer });
-        let spent = add(Expression::Binary { op: BinaryOperator::LessEqual, left, right: price });
+        let is_spent = add(Expression::Binary { op: BinaryOperator::LessEqual, left, right: price });
         let rest = add(Expression::Binary { op: BinaryOperator::Subtract, left, right: price });
-
-        let mut stop = Block::new();
-        stop.push(Statement::Store { pointer, value: zero }, span);
-        stop.push(Statement::Break, span);
-        let mut charged = Block::with_capacity(body.len() + 3);
-        charged.push(Statement::Emit(naga::Range::new_from_bounds(left, rest)), span);
-        charged.push(Statement::If { condition: spent, accept: stop, reject: Block::new() }, span);
-        charged.push(Statement::Store { pointer, value: rest }, span);
-        charged.append(body);
-        *body = charged;
+        let value = add(Expression::Select { condition: is_spent, accept: zero, reject: rest });
+        let never = add(Expression::Load { pointer: never });
+        let mut ends = add(Expression::Binary { op: BinaryOperator::LogicalOr, left: is_spent, right: never });
+        if let Some(own) = *break_if {
+            ends = add(Expression::Binary { op: BinaryOperator::LogicalOr, left: ends, right: own });
+        }
+        continuing.push(Statement::Emit(naga::Range::new_from_bounds(left, ends)), span);
+        continuing.push(Statement::Store { pointer, value }, span);
+        *break_if = Some(ends);
     }
 }
-
