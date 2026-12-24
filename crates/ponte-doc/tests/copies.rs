@@ -596,6 +596,109 @@ fn edits_reach_a_component_that_a_copy_swapped_in() {
     undoes(&mut doc, 2, &before);
 }
 
+/// Slot 40 in component 21 shows component 20, and layer 6 is a quarter of component 22. All three
+/// are 40 x 40 and scale. Copy 61 of 21 has another size, and shows 22 in the slot if it `swaps`.
+fn scaled_slot(size: [f32; 2], swaps: bool) -> Doc {
+    let mut d = Doc::default();
+    let scales = |node: &mut DesignNode| (node.layout_child.horizontal, node.layout_child.vertical) = (Scale, Scale);
+    d.add(20, None, "SYMBOL", [0.0, 0.0, 40.0, 40.0]);
+    d.add(21, None, "SYMBOL", [100.0, 0.0, 40.0, 40.0]);
+    d.add(22, None, "SYMBOL", [200.0, 0.0, 40.0, 40.0]);
+    scales(d.add(6, Some(22), "FRAME", [0.0, 0.0, 20.0, 20.0]));
+    let slot = d.add(40, Some(21), "INSTANCE", [0.0, 0.0, 40.0, 40.0]);
+    slot.symbol_id = Some(id(if swaps { 20 } else { 22 }));
+    scales(slot);
+    let [w, h] = size;
+    let inside = vec![stored(&[40], [0.0, 0.0, w, h]), stored(&[40, 6], [0.0, 0.0, w / 2.0, h / 2.0])];
+    copy(&mut d, 61, 21, size, inside);
+    if swaps {
+        let own = SymbolOverride { guid_path: path(&[40]), ..SymbolOverride::default() };
+        d.at(61).symbol_overrides = vec![SymbolOverride { overridden_symbol_id: Some(id(22)), ..own }];
+    }
+    d
+}
+
+#[test]
+fn edits_of_a_swapped_in_component_are_scaled_once() {
+    for size in [[80.0, 80.0], [120.0, 120.0], [60.0, 60.0], [40.0, 40.0], [20.0, 20.0], [60.0, 120.0]] {
+        let [x, y] = size.map(|v| v / 40.0);
+        for swaps in [true, false] {
+            let mut doc = scaled_slot(size, swaps).open();
+            let before = state(&doc);
+            doc.edit(&shift(6, 0.0, 8.0)).unwrap();
+            assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 8.0 * y, 20.0 * x, 20.0 * y]);
+            undoes(&mut doc, 1, &before);
+            doc.undo().unwrap();
+
+            doc.edit(&resize(6, 20.0, 28.0)).unwrap();
+            assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 0.0, 20.0 * x, 28.0 * y]);
+            // The slot still moves as far as the copy is scaled, and keeps its size.
+            doc.edit(&shift(40, 4.0, 8.0)).unwrap();
+            assert_rect(drawn(&doc, 61, &[40]), [4.0 * x, 8.0 * y, size[0], size[1]]);
+            assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 0.0, 20.0 * x, 28.0 * y]);
+            undoes(&mut doc, 2, &before);
+        }
+    }
+}
+
+#[test]
+fn edits_of_a_swapped_in_component_are_scaled_once_in_a_group() {
+    // Layers in a group grow with it, whatever they say themselves.
+    for rule in [Scale, Stretch, Min] {
+        let mut d = scaled_slot([80.0, 80.0], true);
+        d.at(21).children.clear();
+        let group = d.add(23, Some(21), "GROUP", [0.0, 0.0, 40.0, 40.0]);
+        (group.layout_child.horizontal, group.layout_child.vertical) = (Stretch, Stretch);
+        group.children = vec![id(40)];
+        let slot = d.at(40);
+        slot.parent = Some(id(23));
+        (slot.layout_child.horizontal, slot.layout_child.vertical) = (rule, rule);
+        d.at(61).derived_symbol_data.push(stored(&[23], [0.0, 0.0, 80.0, 80.0]));
+        let mut doc = d.open();
+        let before = state(&doc);
+        doc.edit(&shift(6, 0.0, 8.0)).unwrap();
+        doc.edit(&resize(6, 20.0, 28.0)).unwrap();
+        assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 16.0, 40.0, 56.0]);
+        assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 80.0, 80.0]);
+        assert_rect(drawn(&doc, 61, &[23]), [0.0, 0.0, 80.0, 80.0]);
+        undoes(&mut doc, 2, &before);
+    }
+}
+
+#[test]
+fn edits_are_scaled_to_the_size_that_the_design_set_for_the_copy() {
+    // The slot is three times as large as its component in a copy that is twice as large.
+    let mut d = scaled_slot([80.0, 80.0], false);
+    let own = stored(&[40], [0.0, 0.0, 120.0, 120.0]);
+    d.at(61).derived_symbol_data = vec![own.clone(), stored(&[40, 6], [0.0, 0.0, 60.0, 60.0])];
+    d.at(61).symbol_overrides = vec![SymbolOverride { transform: None, ..own }];
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&shift(6, 0.0, 8.0)).unwrap();
+    assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 24.0, 60.0, 60.0]);
+    doc.edit(&resize(6, 20.0, 28.0)).unwrap();
+    assert_rect(drawn(&doc, 61, &[40, 6]), [0.0, 24.0, 60.0, 84.0]);
+    assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 120.0, 120.0]);
+    undoes(&mut doc, 2, &before);
+}
+
+#[test]
+fn edits_reach_stretching_layers_of_a_swapped_in_component_in_a_smaller_copy() {
+    // Component 22 is smaller than the slot. Stretching it with the copy would leave it 4 wide, with
+    // no room for layer 6 between its margins.
+    let mut d = scaled_slot([20.0, 20.0], true);
+    (d.at(22).width, d.at(22).height) = (24.0, 24.0);
+    d.at(40).layout_child.horizontal = Stretch;
+    d.at(6).transform.m02 = 8.0;
+    (d.at(6).width, d.at(6).layout_child.horizontal) = (8.0, Stretch);
+    d.at(61).derived_symbol_data[1] = stored(&[40, 6], [8.0, 0.0, 4.0, 10.0]);
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&resize(6, 10.0, 20.0)).unwrap();
+    assert_rect(drawn(&doc, 61, &[40, 6]), [8.0, 0.0, 6.0, 10.0]);
+    undoes(&mut doc, 1, &before);
+}
+
 #[test]
 fn a_layer_that_the_copy_hides_takes_no_room_in_it() {
     let mut d = centered_row();

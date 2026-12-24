@@ -661,6 +661,7 @@ impl Template {
         // Only the layers that the copy changes are copied. They replace those of the template.
         let mut replaced = vec![(0, root)];
         let mut edits = Vec::new();
+        let mut sizes = Vec::new();
         let set = own.iter().filter_map(|(path, own)| Some((*self.index.get(path)?, own)));
         let mut set: Vec<(usize, &Own)> = set.collect();
         set.sort_unstable_by_key(|(i, _)| *i);
@@ -678,8 +679,9 @@ impl Template {
             }
             if let Some(stored) = own.size {
                 let [width, height] = [0, 1].map(|a| stored[a].unwrap_or(layer.size[a]) / scale(inst));
-                edits.push(LayoutEdit::Resize { guid: node.guid, width, height });
-                // This is the size for the copy as it is, so its parent must not stretch it again.
+                sizes.push(LayoutEdit::Resize { guid: node.guid, width, height });
+                // Its parent need not stretch it for that. In a smaller copy, this could leave no
+                // room for the layers inside, which they do not get back.
                 for rule in [&mut node.layout_child.horizontal, &mut node.layout_child.vertical] {
                     if *rule == LayoutConstraint::Stretch {
                         *rule = LayoutConstraint::Min;
@@ -690,6 +692,7 @@ impl Template {
         }
 
         let is_as_drawn = edits.is_empty()
+            && sizes.is_empty()
             && inst.auto_layout.is_none()
             && near(size[0], component.width)
             && near(size[1], component.height);
@@ -698,6 +701,8 @@ impl Template {
         }
         let [width, height] = size;
         edits.push(LayoutEdit::Resize { guid: root_guid, width, height });
+        // These are sizes in the copy as it is. Before it has its own size, it would scale them again.
+        edits.append(&mut sizes);
         let tree = LayoutTree::new(root_guid, |g| {
             let i = g.local_id as usize;
             match replaced.binary_search_by_key(&i, |(i, _)| *i) {
