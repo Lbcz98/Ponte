@@ -148,6 +148,28 @@ fn a_loop_that_ends_in_its_first_round_is_paid_for() {
     }
 }
 
+/// Such as the light of a ray that hits nothing.
+#[test]
+fn a_loop_that_is_not_reached_costs_nothing() {
+    let work = "x = sin(x) + 1.0; ".repeat(100);
+    let looped = format!("for (var j = 0; j < 9; j++) {{ {work} }}");
+    let shaders = [
+        format!("if x < -9.0 {{ {looped} }}"),
+        "if x < -9.0 { x = work(x); }".to_string(),
+        format!("if x > -9.0 {{ continue; }} {looped}"),
+    ];
+    for body in shaders {
+        let source = format!(
+            "fn work(v: f32) -> f32 {{ var x = v; {looped} return x; }}
+             fn fill(at: vec2f, size: vec2f) -> vec4f {{
+                var x = at.x; for (var i = 0; i < 3000; i++) {{ {body} }} return vec4f(x);
+             }}"
+        );
+        let Some(drawn) = picture(&source, (1.0, 1.0), (1, 1)) else { return };
+        assert!(drawn.is_ok(), "{drawn:?} {body}");
+    }
+}
+
 #[test]
 fn a_slow_shader_does_not_take_others_with_it() {
     let red = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(1, 0, 0, 1); }";

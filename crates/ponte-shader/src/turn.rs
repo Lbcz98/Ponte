@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ponte_core::{PonteError, Result};
@@ -34,14 +34,14 @@ struct Turns {
 
 struct Slow {
     source: String,
-    since: Instant,
-    is_done: Arc<AtomicBool>,
+    /// When it was done, once it is.
+    ended: Arc<OnceLock<Instant>>,
 }
 
 impl Slow {
     /// One that is still at work would only be left behind again, with another core and more memory.
     fn is_remembered(&self, now: Instant) -> bool {
-        !self.is_done.load(Ordering::Relaxed) || now.duration_since(self.since) < SLOW_FOR
+        self.ended.get().is_none_or(|ended| now.duration_since(*ended) < SLOW_FOR)
     }
 }
 
@@ -64,11 +64,11 @@ impl Drop for Turn {
 }
 
 /// Counts a shader at work until it is done, however that ends.
-struct AtWork(Arc<AtomicBool>);
+struct AtWork(Arc<OnceLock<Instant>>);
 
 impl Drop for AtWork {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        let _ = self.0.set(Instant::now());
         turns().at_work -= 1;
         CHANGED.notify_all();
     }
@@ -150,8 +150,8 @@ fn take_turn(
         turns.at_work += 1;
         turns.last_began = Some(Instant::now());
     }
-    let is_done = Arc::new(AtomicBool::new(false));
-    let at_work = AtWork(is_done.clone());
+    let ended = Arc::new(OnceLock::new());
+    let at_work = AtWork(ended.clone());
     std::thread::Builder::new().stack_size(STACK).spawn(move || {
         let at_work = at_work;
         let drawn = work(&gpu, stop, &begins);
@@ -168,8 +168,8 @@ fn take_turn(
         }
         Err(RecvTimeoutError::Timeout) => {
             if stop == end && !has_begun.load(Ordering::Relaxed) {
-                // They stay few: each had all of its time, and is forgotten some time after that.
-                turns().slow.push(Slow { source: source.into(), since: Instant::now(), is_done });
+                // They stay few: only so many are at work, and the others are soon forgotten.
+                turns().slow.push(Slow { source: source.into(), ended });
             }
             Err(too_slow())
         }
@@ -247,7 +247,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         let is_remembered = |at| turns().slow[0].is_remembered(at);
-        assert!(is_remembered(Instant::now()) && !is_remembered(later));
+        assert!(is_remembered(later), "the time counts from when it was done");
+        assert!(!is_remembered(Instant::now() + SLOW_FOR));
 
         // When all places are taken for good, the others are told so instead of waiting each time.
         for i in 0..MAX_AT_WORK {
