@@ -1,10 +1,11 @@
 use ponte_core::{
-    why_shape_is_fixed, AutoLayout, BooleanOperation, CornerRadii, DesignNode, Edit, Guid,
-    LayoutChild, Paint, PonteError, Result, MAX_LENGTH,
+    filled_parent, is_sized_by_others, why_invalid, why_not_set, why_shape_is_fixed, AutoLayout, BooleanOperation, CornerRadii, DesignNode, Edit, Guid,
+    LayoutChild, Paint, PonteError, Result, SizeSettings, Sizing, TextStyle, MAX_LENGTH,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::{LayoutEdit, EPSILON};
 
+use crate::instance::Design;
 use crate::layers::Layers;
 
 /// A property value. Swapping it with the node's current value applies it and leaves behind what
@@ -16,10 +17,16 @@ pub(crate) enum Prop {
     Children(Vec<Guid>),
     Text(Option<String>),
     TextAutoResize(Option<String>),
+    TextStyle(Option<TextStyle>),
+    Name(String),
     Visible(bool),
+    Clips(bool),
     Opacity(f32),
     CornerRadii(CornerRadii),
     Fills(Vec<Paint>),
+    Strokes(Vec<Paint>),
+    StrokeWeight(f32),
+    StrokeAlign(Option<String>),
     AutoLayout(Option<AutoLayout>),
     LayoutChild(LayoutChild),
     Boolean(Option<BooleanOperation>),
@@ -47,10 +54,16 @@ impl Prop {
                     swap(v, &mut node.text_style.get_or_insert_default().auto_resize);
                 }
             }
+            Prop::TextStyle(v) => swap(v, &mut node.text_style),
+            Prop::Name(v) => swap(v, &mut node.name),
             Prop::Visible(v) => swap(v, &mut node.visible),
+            Prop::Clips(v) => swap(v, &mut node.clips_content),
             Prop::Opacity(v) => swap(v, &mut node.opacity),
             Prop::CornerRadii(v) => swap(v, &mut node.corner_radii),
             Prop::Fills(v) => swap(v, &mut node.fills),
+            Prop::Strokes(v) => swap(v, &mut node.strokes),
+            Prop::StrokeWeight(v) => swap(v, &mut node.stroke_weight),
+            Prop::StrokeAlign(v) => swap(v, &mut node.stroke_align),
             Prop::AutoLayout(v) => swap(v, &mut node.auto_layout),
             Prop::LayoutChild(v) => swap(v, &mut node.layout_child),
             Prop::Boolean(v) => swap(v, &mut node.boolean_operation),
@@ -85,7 +98,8 @@ pub(crate) struct Plan {
     pub shapes: Vec<Guid>,
 }
 
-pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
+pub(crate) fn plan(design: Design<'_>, edit: &Edit) -> Result<Plan> {
+    let fig = design.fig;
     let guid = edit.guid();
     let node = fig
         .get_node(&guid)
@@ -124,9 +138,8 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
                 (size[1] - node.height).abs() > EPSILON,
             ];
             if resized != [false, false] {
-                for prop in detach(fig, node, resized) {
-                    set(prop);
-                }
+                let own = design.layout_of(node);
+                sized(node, parent(fig, node), own.as_ref(), &fixed(resized)).into_iter().for_each(set);
                 plan.layout.push(LayoutEdit::Resize {
                     guid,
                     width: size[0],
@@ -169,34 +182,19 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
                 plan.layout.extend(node.parent.map(LayoutEdit::Container));
             }
         }
-        Edit::Opacity { opacity, .. } => {
-            finite(&[*opacity])?;
-            let opacity = opacity.clamp(0.0, 1.0);
-            if node.opacity != opacity {
-                set(Prop::Opacity(opacity));
-            }
-        }
-        Edit::CornerRadius { radii, .. } => {
-            let mut r = *radii;
-            for v in [
-                &mut r.top_left,
-                &mut r.top_right,
-                &mut r.bottom_right,
-                &mut r.bottom_left,
-            ] {
-                finite(&[*v])?;
-                *v = v.max(0.0);
-            }
-            if node.corner_radii != r {
-                set(Prop::CornerRadii(r));
-            }
-        }
-        Edit::Fills { fills, .. } => {
-            let mut valid = DesignNode::empty(guid, "NONE");
-            valid.fills = fills.clone();
-            sanitize_node(&mut valid);
-            if node.fills != valid.fills {
-                set(Prop::Fills(valid.fills));
+        Edit::Opacity { .. }
+        | Edit::CornerRadius { .. }
+        | Edit::Fills { .. }
+        | Edit::Name { .. }
+        | Edit::Clip { .. }
+        | Edit::Stroke { .. }
+        | Edit::TextStyle { .. }
+        | Edit::AutoLayout { .. }
+        | Edit::Sizing { .. } => {
+            let own = design.layout_of(node);
+            values(edit, node, fig, own.as_ref())?.into_iter().for_each(set);
+            if !plan.changes.is_empty() {
+                follow_up(edit, node, fig, &mut plan);
             }
         }
         Edit::Spacing { spacing, .. } => {
@@ -275,55 +273,208 @@ pub(crate) fn filled_axes(fig: &FigDocument, node: &DesignNode) -> [bool; 2] {
     })
 }
 
-/// Settings that let `node` keep an explicit size on the `resized` axes.
-fn detach(fig: &FigDocument, node: &DesignNode, resized: [bool; 2]) -> Vec<Prop> {
+/// What `edit` sets about `node` alone. `own` is its auto-layout, see [`Design::layout_of`]. The
+/// layer may be a new one that is not in `fig` yet.
+pub(crate) fn values(
+    edit: &Edit,
+    node: &DesignNode,
+    fig: &FigDocument,
+    own: Option<&AutoLayout>,
+) -> Result<Vec<Prop>> {
+    let why = why_invalid(edit).map(String::from);
+    if let Some(why) = why.or_else(|| why_not_set(edit, node, own, |g| fig.get_node(g))) {
+        return Err(PonteError::InvalidArgument(format!("{}: {why}", node.guid)));
+    }
     let mut props = Vec::new();
-
-    let filled = filled_axes(fig, node);
-    let mut lc = node.layout_child.clone();
-    for a in 0..2 {
-        if resized[a] && filled[a] {
-            let main = in_layout(fig, node)
-                .and_then(|p| p.auto_layout.as_ref())
-                .is_some_and(|al| al.main_axis() == a);
-            if main {
-                lc.grow = 0.0;
-            } else {
-                lc.align_self = None;
+    match edit {
+        Edit::Opacity { opacity, .. } => {
+            finite(&[*opacity])?;
+            let opacity = opacity.clamp(0.0, 1.0);
+            if node.opacity != opacity {
+                props.push(Prop::Opacity(opacity));
             }
         }
-    }
-    if lc != node.layout_child {
-        props.push(Prop::LayoutChild(lc));
-    }
-
-    if let Some(al) = crate::instance::layout_of(fig, node) {
-        let mut fixed = al.clone();
-        for (a, resized) in resized.into_iter().enumerate() {
-            if resized && al.hugs(a) {
-                let sizing = if al.main_axis() == a {
-                    &mut fixed.primary_sizing
-                } else {
-                    &mut fixed.counter_sizing
-                };
-                *sizing = Some("FIXED".into());
+        Edit::CornerRadius { radii, .. } => {
+            let mut r = *radii;
+            for v in [
+                &mut r.top_left,
+                &mut r.top_right,
+                &mut r.bottom_right,
+                &mut r.bottom_left,
+            ] {
+                finite(&[*v])?;
+                *v = v.max(0.0);
+            }
+            if node.corner_radii != r {
+                props.push(Prop::CornerRadii(r));
             }
         }
-        if fixed != *al {
-            props.push(Prop::AutoLayout(Some(fixed)));
+        Edit::Fills { fills, .. } => {
+            let fills = valid_paints(fills);
+            if node.fills != fills {
+                props.push(Prop::Fills(fills));
+            }
+        }
+        Edit::Name { name, .. } => {
+            if node.name != *name {
+                props.push(Prop::Name(name.clone()));
+            }
+        }
+        Edit::Clip { clips, .. } => {
+            if node.clips_content != *clips {
+                props.push(Prop::Clips(*clips));
+            }
+        }
+        Edit::Stroke { stroke, .. } => {
+            let (paints, weight, align) = stroke.applied_to(node);
+            let paints = valid_paints(&paints);
+            if node.strokes != paints {
+                props.push(Prop::Strokes(paints));
+            }
+            if node.stroke_weight != weight {
+                props.push(Prop::StrokeWeight(weight));
+            }
+            if node.stroke_align != align {
+                props.push(Prop::StrokeAlign(align));
+            }
+        }
+        Edit::TextStyle { style, .. } => {
+            let old = node.text_style.clone().unwrap_or_default();
+            let new = style.applied_to(&old);
+            if new != old {
+                props.push(Prop::TextStyle(Some(new)));
+            }
+        }
+        Edit::AutoLayout { layout, .. } => {
+            let new = layout.applied_to(node);
+            if new != node.auto_layout {
+                props.push(Prop::AutoLayout(new));
+            }
+        }
+        Edit::Sizing { sizing, .. } => props = sized(node, parent(fig, node), own, sizing),
+        // These also change other layers, or are planned elsewhere.
+        _ => {}
+    }
+    Ok(props)
+}
+
+fn valid_paints(paints: &[Paint]) -> Vec<Paint> {
+    let mut valid = DesignNode::empty(Guid::new(0, 0), "NONE");
+    valid.fills = paints.to_vec();
+    sanitize_node(&mut valid);
+    valid.fills
+}
+
+fn fixed(axes: [bool; 2]) -> SizeSettings {
+    let [width, height] = axes.map(|is_fixed| is_fixed.then_some(Sizing::Fixed));
+    SizeSettings { width, height }
+}
+
+/// Settings that let `node` follow its content or its `parent` as `sizing` says.
+fn sized(
+    node: &DesignNode,
+    parent: Option<&DesignNode>,
+    own: Option<&AutoLayout>,
+    sizing: &SizeSettings,
+) -> Vec<Prop> {
+    let mut props = Vec::new();
+    let around = parent.and_then(DesignNode::editable_layout).filter(|_| !node.layout_child.absolute);
+    let mut child = node.layout_child.clone();
+    let mut layout = own.cloned();
+    for (axis, to) in [0, 1].into_iter().filter_map(|a| Some((a, sizing.on(a)?))) {
+        if let Some(around) = around.filter(|al| node.fills(al, axis) != (to == Sizing::Fill)) {
+            child.set_fills(around, axis, to == Sizing::Fill);
+        }
+        if let Some(layout) = &mut layout {
+            layout.set_hugs(axis, to == Sizing::Hug);
         }
     }
-
+    if child != node.layout_child {
+        props.push(Prop::LayoutChild(child));
+    }
     if node.node_type == "TEXT" {
-        let current = node.text_style.as_ref().and_then(|s| s.auto_resize.as_deref());
-        let next = match current {
-            Some("WIDTH_AND_HEIGHT" | "HEIGHT") if resized[1] => "NONE",
-            Some("WIDTH_AND_HEIGHT") => "HEIGHT",
-            _ => return props,
-        };
-        props.push(Prop::TextAutoResize(Some(next.into())));
+        let now = node.text_sizing();
+        if let Some(next) = sizing.of_text(now).filter(|next| *next != now) {
+            props.push(Prop::TextAutoResize(Some(next.stored().into())));
+        }
+    } else if layout.as_ref() != own {
+        props.push(Prop::AutoLayout(layout));
     }
     props
+}
+
+/// What an edit of `node` means for the layers around and inside it, and for the layout.
+fn follow_up(edit: &Edit, node: &DesignNode, fig: &FigDocument, plan: &mut Plan) {
+    let guid = node.guid;
+    let mut children = |set: &dyn Fn(&mut LayoutChild)| {
+        for child in node.children.iter().filter_map(|c| fig.get_node(c)).filter(|c| !c.layout_child.absolute) {
+            let mut new = child.layout_child.clone();
+            set(&mut new);
+            if new != child.layout_child {
+                plan.changes.push(Change { guid: child.guid, prop: Prop::LayoutChild(new) });
+            }
+        }
+    };
+    match edit {
+        Edit::Stroke { .. } if node.auto_layout.as_ref().is_some_and(|al| al.strokes_take_space) => {
+            plan.layout.push(LayoutEdit::Container(guid));
+        }
+        Edit::TextStyle { style, .. } => {
+            let unaligned = TextStyle {
+                align_horizontal: None,
+                align_vertical: None,
+                ..node.text_style.clone().unwrap_or_default()
+            };
+            // Its size stays as Figma measured it if the letters stay.
+            let style = ponte_core::TextSettings { align_horizontal: None, align_vertical: None, ..style.clone() };
+            if style.applied_to(&unaligned) != unaligned {
+                plan.layout.push(LayoutEdit::Text(guid));
+            }
+        }
+        Edit::AutoLayout { layout, .. } => {
+            let (old, new) = (node.auto_layout.as_ref(), layout.applied_to(node));
+            match (old, &new) {
+                // What was set for an auto-layout that is gone means nothing in this one.
+                (None, Some(new)) => children(&|c| (0..2).for_each(|a| c.set_fills(new, a, false))),
+                (Some(old), Some(new)) if old.main_axis() != new.main_axis() => {
+                    children(&|c| {
+                        let is_filled = [c.grow > 0.0, c.align_self.as_deref() == Some("STRETCH")];
+                        c.set_fills(new, 1 - old.main_axis(), is_filled[1]);
+                        c.set_fills(new, old.main_axis(), is_filled[0]);
+                    });
+                }
+                _ => {}
+            }
+            plan.layout.push(LayoutEdit::Container(guid));
+        }
+        Edit::Sizing { sizing, .. } => {
+            if let Some(own) = node.editable_layout() {
+                for axis in (0..2).filter(|a| sizing.on(*a) == Some(Sizing::Hug) && !own.hugs(*a)) {
+                    if !is_sized_by_others(node, own, axis, guid, &|g| fig.get_node(g)) {
+                        children(&|c| c.set_fills(own, axis, false));
+                    }
+                }
+            }
+            let is_measured = matches!(sizing.of_text(node.text_sizing()), Some(to) if to != node.text_sizing());
+            plan.layout.push(match node.node_type == "TEXT" && is_measured && sizing_hugs(sizing) {
+                true => LayoutEdit::Text(guid),
+                false => LayoutEdit::Container(guid),
+            });
+            if let Some(parent) = parent(fig, node) {
+                if let Some(layout) = filled_parent(parent, node, sizing, |g| fig.get_node(g)) {
+                    plan.changes.push(Change { guid: parent.guid, prop: Prop::AutoLayout(Some(layout)) });
+                }
+                if parent.auto_layout.is_some() {
+                    plan.layout.push(LayoutEdit::Container(parent.guid));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sizing_hugs(sizing: &SizeSettings) -> bool {
+    [sizing.width, sizing.height].contains(&Some(Sizing::Hug))
 }
 
 /// The parent's children with `guid` moved to `index` among the in-flow ones.

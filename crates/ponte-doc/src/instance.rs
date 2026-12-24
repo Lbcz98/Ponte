@@ -30,7 +30,7 @@ type Size = [f32; 2];
 /// A design as it is now, or as it was before its edits.
 #[derive(Clone, Copy)]
 pub(crate) struct Design<'a> {
-    fig: &'a FigDocument,
+    pub fig: &'a FigDocument,
     /// Edited layers as they were.
     originals: &'a HashMap<Guid, DesignNode>,
     is_now: bool,
@@ -68,29 +68,30 @@ impl<'a> Design<'a> {
     /// Auto-layout settings of `inst`, a version of the instance `guid`. The file may store them on
     /// the copy too, so one that agrees with the component before the edits is not the copy's own,
     /// and follows them. Edits only change how the copy itself hugs its content, but note all of
-    /// the component's settings with that, so the others are taken from the file.
-    fn layout(self, guid: Guid, inst: &DesignNode) -> Option<AutoLayout> {
+    /// the component's settings with that, so the others are not taken from there.
+    pub fn layout(self, guid: Guid, inst: &DesignNode) -> Option<AutoLayout> {
         let component = self.main_component(inst)?;
         let current = component.auto_layout.as_ref();
-        let original = self.originals.get(&guid).unwrap_or(inst);
-        let mut layout = original.auto_layout.as_ref().or(current)?.clone();
+        let original = self.originals.get(&guid).unwrap_or(inst).auto_layout.as_ref();
         let before = self.originals.get(&component.guid).filter(|_| self.is_now);
-        if original.auto_layout.is_some()
-            && let Some((old, new)) = before.and_then(|b| b.auto_layout.as_ref()).zip(current)
-        {
-            let follow = |own: &mut f32, old: f32, new: f32| {
-                if *own == old {
-                    *own = new;
-                }
-            };
-            follow(&mut layout.spacing, old.spacing, new.spacing);
-            (0..4).for_each(|i| follow(&mut layout.padding[i], old.padding[i], new.padding[i]));
-        }
-        if let Some(own) = &inst.auto_layout {
-            layout.primary_sizing.clone_from(&own.primary_sizing);
-            layout.counter_sizing.clone_from(&own.counter_sizing);
+        let mut layout = match (original, before.and_then(|b| b.auto_layout.as_ref()), current) {
+            (None, _, current) => current?.clone(),
+            (Some(_), Some(_), None) => return None,
+            (Some(own), Some(old), Some(new)) => followed(own, old, new),
+            (Some(own), ..) => own.clone(),
+        };
+        if let Some(own) = inst.auto_layout.as_ref().filter(|own| original != Some(*own)) {
+            (0..2).for_each(|a| layout.set_hugs(a, own.hugs(a)));
         }
         Some(layout)
+    }
+
+    /// Auto-layout settings that count for a layer. Those of an instance are mostly its component's.
+    pub fn layout_of(self, node: &DesignNode) -> Option<AutoLayout> {
+        if node.node_type == "INSTANCE" && self.main_component(node).is_some() {
+            return self.layout(node.guid, node);
+        }
+        node.auto_layout.clone()
     }
 
     /// The component an instance shows, taking a swap on the instance itself into account.
@@ -99,15 +100,23 @@ impl<'a> Design<'a> {
     }
 }
 
-/// Auto-layout settings of a layer. An instance without its own uses its component's.
-pub(crate) fn layout_of<'a>(fig: &'a FigDocument, node: &'a DesignNode) -> Option<&'a AutoLayout> {
-    match node.auto_layout {
-        Some(ref al) => Some(al),
-        None if node.node_type == "INSTANCE" => {
-            fig.get_node(&node.overridden_symbol_id.or(node.symbol_id)?)?.auto_layout.as_ref()
-        }
-        None => None,
+/// The settings `own` of a copy, after those of its component went from `old` to `new`.
+fn followed(own: &AutoLayout, old: &AutoLayout, new: &AutoLayout) -> AutoLayout {
+    fn pick<T: PartialEq + Clone>(own: &T, old: &T, new: &T) -> T {
+        if own == old { new.clone() } else { own.clone() }
     }
+    let mut layout = AutoLayout {
+        direction: pick(&own.direction, &old.direction, &new.direction),
+        spacing: pick(&own.spacing, &old.spacing, &new.spacing),
+        counter_spacing: pick(&own.counter_spacing, &old.counter_spacing, &new.counter_spacing),
+        padding: std::array::from_fn(|i| pick(&own.padding[i], &old.padding[i], &new.padding[i])),
+        primary_align: pick(&own.primary_align, &old.primary_align, &new.primary_align),
+        counter_align: pick(&own.counter_align, &old.counter_align, &new.counter_align),
+        wrap: pick(&own.wrap, &old.wrap, &new.wrap),
+        ..own.clone()
+    };
+    (0..2).for_each(|a| layout.set_hugs(a, pick(&own.hugs(a), &old.hugs(a), &new.hugs(a))));
+    layout
 }
 
 fn near(a: f32, b: f32) -> bool {
@@ -430,7 +439,7 @@ fn follow_layer(
         if let Some(glyphs) = stored {
             before.derived_glyphs.clone_from(glyphs);
         }
-        let is_changed = before.text != after.text || !derive::same_size(&before, &after);
+        let is_changed = !derive::same_letters(&before, &after) || !derive::same_size(&before, &after);
         // The copy's own text without glyphs is laid out when it is drawn.
         let needs_glyphs = match stored {
             Some(_) => is_changed,
@@ -463,12 +472,18 @@ fn follow_layer(
         (Redrawn::No, outline) | (Redrawn::IfResized, outline @ Outline::Keep) => outline,
         _ => Outline::Redraw,
     };
+    // Of its own weight or side, a stroke is drawn along the fill.
+    let is_stroke_new = derive::is_stroke_new(&before, &after);
     match outline {
         Outline::Keep => {
+            if is_stroke_new {
+                let redrawn = (!new.node.stroke_geometry.is_empty()).then(Vec::new);
+                entries.set(&mut out.inst, path, |o| &mut o.stroke_geometry, redrawn);
+            }
             if stored_fill.is_none() && !same_outline(fill, &new.node.fill_geometry) {
                 entries.set(&mut out.inst, path, |o| &mut o.fill_geometry, Some(fill.clone()));
             }
-            if stored_stroke.is_none() && !same_outline(stroke, &new.node.stroke_geometry) {
+            if !is_stroke_new && stored_stroke.is_none() && !same_outline(stroke, &new.node.stroke_geometry) {
                 entries.set(&mut out.inst, path, |o| &mut o.stroke_geometry, Some(stroke.clone()));
             }
         }
@@ -485,7 +500,7 @@ fn follow_layer(
         Outline::Scale(x, y) => out.outlines.push(ScaledOutline {
             path: path.to_vec(),
             fill: fill.clone(),
-            stroke: stroke.clone(),
+            stroke: if is_stroke_new { Vec::new() } else { stroke.clone() },
             ratio: (x, y),
         }),
         Outline::Redraw => {
@@ -626,6 +641,8 @@ impl Template {
                 || a.derived_glyphs != b.derived_glyphs
                 || a.fill_geometry != b.fill_geometry
                 || a.stroke_geometry != b.stroke_geometry
+                || !derive::same_style(a, b)
+                || derive::is_stroke_new(a, b)
                 || new.layers[j].redrawn != Redrawn::No;
             Some(Pair { layers: [i, j], is_changed, is_text_changed: a.text != b.text })
         });

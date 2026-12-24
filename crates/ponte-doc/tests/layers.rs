@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{assert_same, glyph, hug, id, outline, rect, row, stack, state, Doc, Mono};
+use common::{assert_same, glyph, hug, id, outline, random_setting, rect, row, stack, state, Doc, Mono};
 use fig::design::{write_fig, Node};
 use ponte_core::AutoLayoutDirection::{Grid, Horizontal, Vertical};
 use ponte_core::{BooleanOperation, Guid, Matrix2D, Paint};
@@ -492,7 +492,8 @@ impl Rng {
         let guid = self.layer(doc);
         let index = [None, Some(self.below(3))][self.below(2)];
         let v = self.below(150) as f32;
-        match self.below(14) {
+        match self.below(18) {
+            14.. => random_setting(&mut |n| self.below(n as usize) as u32, guid),
             0 | 1 => {
                 let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
                 let kind = kinds[self.below(4)];
@@ -689,7 +690,7 @@ fn any_sequence_opens_the_same_after_saving() {
         let guid = again.document.new_guid();
         assert_ne!(guid.session_id, doc.new_guid().session_id);
         fs::remove_file(&path).unwrap();
-        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1")).unwrap();
+        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1").replace("\"version\": 4", "\"version\": 1")).unwrap();
         again.document.reload().unwrap();
         assert_same(&by_guid(&again.document), &by_guid(&dir.open("design.fig").document));
         fs::remove_file(&path).unwrap();
@@ -722,7 +723,7 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
 
     dir.write(1, "\"layers\": [], \"deleted\": [\"1:3\"]");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
-    dir.write(3, "\"layers\": []");
+    dir.write(5, "\"layers\": []");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
 }
 

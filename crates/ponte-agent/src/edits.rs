@@ -1,14 +1,17 @@
 use ponte_code::parse_color;
-use ponte_core::{printable, Color, Edit, Paint, PonteError, Result};
+use ponte_core::{printable, Color, Edit, Paint, PonteError, Result, StrokeSettings, TextSettings};
 use serde_json::{json, Value};
 
 use crate::session::MAX_EDITS;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_FILLS: usize = 64;
+/// Of a layer or font.
+const MAX_NAME_BYTES: usize = 1024;
 
 /// Read a list of edits. Besides the fields of [`Edit`], `fills` accepts a `color` such as
-/// `#1e1e1e` or a `shader` in WGSL in place of a list of paints, and `corner_radius` one `radius` for all corners.
+/// `#1e1e1e` or a `shader` in WGSL in place of a list of paints, the `stroke` of a `stroke` a `color`,
+/// and `corner_radius` one `radius` for all corners.
 pub fn parse_edits(value: &Value) -> Result<Vec<Edit>> {
     let items = value.as_array().ok_or_else(|| {
         PonteError::InvalidArgument("'edits' must be a list of edits".into())
@@ -53,6 +56,14 @@ fn parse_edit(item: &Value) -> Result<Edit> {
                     fields.insert("radii".into(), radii);
                 }
             }
+            Some("stroke") => {
+                if let Some(stroke) = fields.get_mut("stroke").and_then(Value::as_object_mut)
+                    && !stroke.contains_key("paints")
+                    && let Some(color) = stroke.remove("color")
+                {
+                    stroke.insert("paints".into(), serde_json::to_value([solid(&color)?])?);
+                }
+            }
             _ => {}
         }
     }
@@ -64,16 +75,21 @@ fn parse_edit(item: &Value) -> Result<Edit> {
         Edit::Text { text, .. } if text.len() > MAX_TEXT_BYTES => Err(PonteError::LimitExceeded(format!(
             "a text has at most {MAX_TEXT_BYTES} bytes"
         ))),
-        Edit::Fills { fills, .. } if fills.len() > MAX_FILLS => Err(PonteError::LimitExceeded(format!(
-            "a layer has at most {MAX_FILLS} fills"
-        ))),
-        Edit::Fills { fills, .. } => {
-            for fill in fills {
-                if let Paint::Shader { source, .. } = fill {
+        Edit::Fills { fills: paints, .. } | Edit::Stroke { stroke: StrokeSettings { paints: Some(paints), .. }, .. } => {
+            if paints.len() > MAX_FILLS {
+                return Err(PonteError::LimitExceeded(format!("a layer has at most {MAX_FILLS} fills or strokes")));
+            }
+            for paint in paints {
+                if let Paint::Shader { source, .. } = paint {
                     ponte_shader::check(source)?;
                 }
             }
             Ok(edit)
+        }
+        Edit::Name { name, .. } | Edit::TextStyle { style: TextSettings { font_family: Some(name), .. }, .. }
+            if name.len() > MAX_NAME_BYTES =>
+        {
+            Err(PonteError::LimitExceeded(format!("a name has at most {MAX_NAME_BYTES} bytes")))
         }
         _ => Ok(edit),
     }

@@ -180,7 +180,8 @@ fn damaged_files_are_refused() {
     for bad in [
         String::new(),
         good[..good.len() / 2].to_string(),
-        good.replace("\"version\": 1", "\"version\": 4"),
+        good.replace("\"version\": 1", "\"version\": 3"),
+        good.replace("\"version\": 1", "\"version\": 5"),
         good.replace("\"format\": \"ponte\"", "\"format\": \"other\""),
         good.replace("\"width\"", "\"widht\""),
         good.replace("design.fig", "gone.fig"),

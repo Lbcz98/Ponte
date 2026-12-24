@@ -292,7 +292,7 @@ pub fn review(doc: &mut Document, ws: &DesignSystemWorkspace, edits: &[Edit], fi
     let (changed, pages, after, mut layout_findings) = doc.attempt(|doc| {
         let mut steps = 0;
         for (index, edit) in edits.iter().enumerate() {
-            let findings = lint_edit(edit, |g| doc.get_node(g), ws);
+            let findings = lint_edit(edit, |g| doc.get_node(g), |n| doc.layout_of(n), ws);
             let mut error = None;
             // The edits after a broken one are still checked, as far as possible.
             if !findings.iter().any(|f| f.severity == Severity::Error) {

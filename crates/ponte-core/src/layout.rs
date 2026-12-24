@@ -3,7 +3,7 @@
 //!
 //! Axes are numbered: 0 is x, 1 is y.
 
-use crate::types::{AutoLayout, AutoLayoutDirection, DesignNode, Matrix2D};
+use crate::types::{AutoLayout, AutoLayoutDirection, DesignNode, LayoutChild, Matrix2D, TextStyle};
 
 /// How a text layer's box follows its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,25 @@ impl AutoLayout {
                 .map_or(axis == self.main_axis(), |s| s.starts_with("RESIZE_TO_FIT"))
     }
 
+    /// Let the container's size on `axis` follow its content, or stop it.
+    pub fn set_hugs(&mut self, axis: usize, hugs: bool) {
+        if self.hugs(axis) == hugs {
+            return;
+        }
+        let sizing = if axis == self.main_axis() { &mut self.primary_sizing } else { &mut self.counter_sizing };
+        *sizing = Some(if hugs { "RESIZE_TO_FIT" } else { "FIXED" }.into());
+    }
+
+    /// Place the children along another direction. The width and height follow the content as before.
+    pub fn turn(&mut self, direction: AutoLayoutDirection) {
+        if self.direction == direction {
+            return;
+        }
+        let hugs = [0, 1].map(|a| self.hugs(a));
+        self.direction = direction;
+        (0..2).for_each(|a| self.set_hugs(a, hugs[a]));
+    }
+
     pub fn wraps(&self) -> bool {
         self.wrap && self.direction == AutoLayoutDirection::Horizontal
     }
@@ -55,6 +74,28 @@ impl AutoLayout {
     /// Whether free space, not `counter_spacing`, separates wrapped lines.
     pub fn has_auto_line_spacing(&self) -> bool {
         space_between(self.counter_align_content.as_deref())
+    }
+}
+
+impl LayoutChild {
+    /// Let the auto-layout `around` it decide the size on `axis`, or stop it.
+    pub fn set_fills(&mut self, around: &AutoLayout, axis: usize, fills: bool) {
+        if around.main_axis() == axis {
+            self.grow = if fills { 1.0 } else { 0.0 };
+        } else if fills {
+            self.align_self = Some("STRETCH".into());
+        } else if self.align_self.as_deref() == Some("STRETCH") {
+            self.align_self = None;
+        }
+    }
+}
+
+impl TextStyle {
+    pub fn is_italic(&self) -> bool {
+        self.font_style.as_deref().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("italic") || lower.contains("oblique")
+        })
     }
 }
 
@@ -80,6 +121,11 @@ impl DesignNode {
     /// Only nodes without rotation or skew can fill an axis.
     pub fn axis_aligned(&self) -> bool {
         self.transform.is_axis_aligned()
+    }
+
+    /// Whether the auto-layout `around` it decides the node's size on `axis`.
+    pub fn fills(&self, around: &AutoLayout, axis: usize) -> bool {
+        if around.main_axis() == axis { self.fills_main_axis() } else { self.fills_cross_axis() }
     }
 
     /// Fills the auto-layout parent's main axis.

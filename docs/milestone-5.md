@@ -1,6 +1,6 @@
 # Milestone 5: creating layers
 
-Status: phase 5.1 is built. The others are proposed.
+Status: phases 5.1 and 5.2 are built. The others are proposed.
 
 Ponte can change the layers of a design, but not add or delete any. After this milestone, people and
 agents can create layers and whole screens, with the undo, checks and `.ponte` files that edits have
@@ -14,7 +14,6 @@ Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Mile
 |---|---|
 | `component_edits` (`ponte-doc/src/document.rs`) | Edits never move a layer into or out of a main component |
 | `child_override_id` (`ponte-fig/src/instance.rs`) | Copies find the layers of their component by `override_key`, which a duplicate does not have |
-| `Edit` (`ponte-core/src/edit.rs`) | No edit for auto-layout direction, alignment, hug and fill, strokes, or font and text size |
 | `LibraryIndex`, `ImageCache` | A library is only an index of names, and pictures come from one `.fig` |
 | `PonteApp::selected` | One layer at a time, so there is nothing to group |
 
@@ -54,16 +53,26 @@ Random sequences of all edits, undone completely, give exactly the original desi
 opening gives the same design as before saving (`crates/ponte-doc/tests/layers.rs`).
 `crates/ponte-mcp/tests/real_design.rs` tries the same on a real design.
 
-### 5.2 What a new layer needs
+### 5.2 What a new layer needs (built)
 
-- Edits for name, auto-layout (on, off, direction, alignment, wrap), hug, fill and fixed size, strokes,
-  clipping, and font, size, weight, line height and alignment of text.
-- The checks of `ponte-lint` for each: valid values, and a warning if a value is no token.
-- `create` takes the same properties, so a layer can be made in one edit.
-- Fields for them in the Edit panel. They also help with layers that a design already has.
+- **Edits:** `name`, `auto_layout` (on, off, direction, alignment, wrap, spacing, padding), `sizing`
+  (fixed, hug or fill per side), `stroke` (paints, weight, side), `clip`, and `text_style` (font, size,
+  weight, line height, alignment). What an edit leaves out stays as it is.
+- **New layers:** `create` takes the same settings, so a layer can be made in one edit. A frame with
+  auto-layout and no width is as wide as its content, as a text is.
+- **Copies** of a component follow its new settings, except those of its own box: a copy has its own
+  fills, strokes and clipping there.
+- **Checks:** `ponte-lint` refuses exactly what the document refuses, and warns if a value is no token
+  or if a parent would stop following its content.
+- **Agents and plugins** can propose these edits for layers that are there already.
+- **The Edit panel** has fields for all of them.
+- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3.
+- **Strokes** without an outline from Figma are drawn on the side they belong to. Before, they were
+  always along the middle.
+- **Not sent to code:** strokes, text styles and layout, like size and place before. They are counted.
 
-Done when a card with a title, text and button, built only with edits, has the same boxes in
-`Figma-Exact`, `CSS-Native` and a real browser (`ponte fig verify`).
+A card with a title, a text and a button, built only with edits, has the same boxes in `Figma-Exact`,
+`CSS-Native` and a real browser (`crates/ponte-cli/src/verify.rs`).
 
 ### 5.3 Creating in the app
 

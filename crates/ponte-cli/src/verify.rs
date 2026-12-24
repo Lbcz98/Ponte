@@ -220,9 +220,19 @@ fn numbers(values: [f32; 4]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use ponte_core::{AutoLayout, AutoLayoutDirection, CssBaseline, LayoutConstraint};
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod common;
 
+#[cfg(test)]
+mod tests {
+    use ponte_core::{
+        AutoLayout, AutoLayoutDirection, Color, CornerRadii, CounterAlign, CssBaseline, Edit, LayerKind,
+        LayoutConstraint, LayoutDirection, LayoutSettings, LineHeight, NewLayer, Paint, PrimaryAlign, SizeSettings,
+        Sizing, StrokeSettings, TextAlign, TextSettings, TextStyle,
+    };
+    use ponte_doc::Document;
+
+    use super::common::{self, design::{write_fig, Node}};
     use super::*;
 
     fn id(n: u32) -> Guid {
@@ -275,17 +285,129 @@ mod tests {
         nodes
     }
 
-    #[test]
-    fn generated_code_looks_like_the_design_in_a_browser() {
+    fn browser() -> Option<Browser> {
         if ponte_verify::find_browser().is_none() && std::env::var_os("CI").is_none() {
             eprintln!("NOT TESTED: no browser found, name one in PONTE_CHROME");
-            return;
+            return None;
         }
-        let mut browser = Browser::launch(&LaunchOptions {
-            executable: None,
-            no_sandbox: std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some(),
-        })
-        .unwrap();
+        let no_sandbox = std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some();
+        Some(Browser::launch(&LaunchOptions { executable: None, no_sandbox }).unwrap())
+    }
+
+    fn paint(hex: &str) -> Option<Vec<Paint>> {
+        let color = Color::from_hex(hex).unwrap();
+        Some(vec![Paint::Solid { color, opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }])
+    }
+
+    /// A font that both Ponte and a browser find on this machine.
+    fn font() -> String {
+        let installed = |family: &&str| font_installed(&TextStyle { font_family: Some(family.to_string()), ..Default::default() });
+        let fonts = ["Liberation Sans", "DejaVu Sans", "Arial", "Helvetica"];
+        fonts.into_iter().find(installed).expect("no usual font is installed").into()
+    }
+
+    /// A card with a title, a text and a button on an empty page, made only with edits.
+    fn made_card(doc: &mut Document) -> Guid {
+        let ids: [Guid; 5] = std::array::from_fn(|_| doc.new_guid());
+        let [card, title, text, button, label] = ids;
+        let look = |size, weight, line_height| TextSettings {
+            font_family: Some(font()),
+            font_size: Some(size),
+            font_weight: Some(weight),
+            line_height: Some(line_height),
+            ..Default::default()
+        };
+        let fill = Some(SizeSettings { width: Some(Sizing::Fill), height: None });
+        let layers = [
+            (card, id(1), NewLayer {
+                name: Some("Card".into()),
+                width: Some(320.0),
+                fills: paint("#ffffff"),
+                stroke: Some(StrokeSettings { paints: paint("#d0d0d8"), ..Default::default() }),
+                radii: Some(CornerRadii::uniform(12.0)),
+                clips: Some(true),
+                layout: Some(LayoutSettings {
+                    direction: Some(LayoutDirection::Vertical),
+                    spacing: Some(12.0),
+                    padding: Some([20.0, 24.0, 20.0, 24.0]),
+                    ..Default::default()
+                }),
+                ..NewLayer::new(LayerKind::Frame)
+            }),
+            (title, card, NewLayer {
+                text: Some("Order summary".into()),
+                style: Some(look(20.0, 700, LineHeight::Pixels(28.0))),
+                sizing: fill,
+                ..NewLayer::new(LayerKind::Text)
+            }),
+            (text, card, NewLayer {
+                text: Some("Three items leave the warehouse today and arrive before the end of the week.".into()),
+                style: Some(look(14.0, 400, LineHeight::Percent(150.0))),
+                sizing: fill,
+                ..NewLayer::new(LayerKind::Text)
+            }),
+            (button, card, NewLayer { fills: paint("#2050e0"), ..NewLayer::new(LayerKind::Frame) }),
+            (label, button, NewLayer { text: Some("Track it".into()), fills: paint("#ffffff"), ..NewLayer::new(LayerKind::Text) }),
+        ];
+        for (guid, parent, layer) in layers {
+            assert!(doc.edit(&Edit::Create { guid, parent, index: None, layer }).unwrap());
+        }
+        // The button is made first and set up later, one edit after the other.
+        let row = LayoutSettings {
+            direction: Some(LayoutDirection::Horizontal),
+            primary_align: Some(PrimaryAlign::Center),
+            counter_align: Some(CounterAlign::Center),
+            padding: Some([10.0, 16.0, 10.0, 16.0]),
+            ..Default::default()
+        };
+        let style = TextSettings { align_horizontal: Some(TextAlign::Center), ..look(16.0, 700, LineHeight::Pixels(20.0)) };
+        for edit in [
+            Edit::AutoLayout { guid: button, layout: row },
+            Edit::Sizing { guid: button, sizing: SizeSettings { width: Some(Sizing::Fill), height: Some(Sizing::Hug) } },
+            Edit::CornerRadius { guid: button, radii: CornerRadii::uniform(8.0) },
+            Edit::TextStyle { guid: label, style },
+        ] {
+            assert!(doc.edit(&edit).unwrap(), "{edit:?}");
+        }
+        card
+    }
+
+    #[test]
+    fn a_card_made_with_edits_is_the_same_in_a_browser() {
+        let fig = common::temp_fig_path("made-card");
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS")]);
+        let mut doc = Document::open(&fig, None, Box::new(SkiaTextMeasurer)).unwrap().document;
+        std::fs::remove_file(&fig).unwrap();
+        let card = made_card(&mut doc);
+        let get = |g: &Guid| doc.get_node(g);
+        let exact = expected_boxes(card, get, None);
+        assert_eq!(exact.len(), 5);
+        // One line of title, a button of 40, and a text that needs more than one line.
+        let height = exact[0].rect.height;
+        assert_eq!(height, 40.0 + 28.0 + 24.0 + 40.0 + exact[2].rect.height);
+        assert!(exact[2].rect.height >= 42.0, "{exact:?}");
+        assert_eq!((exact[3].rect.width, exact[3].rect.height), (272.0, 40.0));
+
+        let solved = reflow(&LayoutTree::new(card, get), LayoutMode::CssNative, &[], &mut SkiaTextMeasurer);
+        let native = expected_boxes(card, get, Some(&solved));
+        for (a, b) in exact.iter().zip(&native) {
+            let sides = |r: ponte_core::Rect| [r.x, r.y, r.width, r.height];
+            let is_same = sides(a.rect).iter().zip(sides(b.rect)).all(|(a, b)| (a - b).abs() <= 1.0);
+            assert!(is_same, "{}: {:?} and {:?}", a.guid, a.rect, b.rect);
+        }
+
+        let Some(mut browser) = browser() else { return };
+        let html = preview_page(card, get, &DesignSystemWorkspace::new(), DEFAULT_ATTRIBUTE).html;
+        let boxes = browser.measure(Page::Html(&html), [320, height as u32], DEFAULT_ATTRIBUTE).unwrap();
+        for expected in [exact, native] {
+            let report = compare(&expected, &boxes, 1.0);
+            assert_eq!((report.matching, report.missing.len()), (5, 0), "{:?}\n{html}", report.differences);
+        }
+    }
+
+    #[test]
+    fn generated_code_looks_like_the_design_in_a_browser() {
+        let Some(mut browser) = browser() else { return };
         let nodes = card();
         let get = |g: &Guid| nodes.iter().find(|n| n.guid == *g);
         let expected = expected_boxes(id(1), get, None);

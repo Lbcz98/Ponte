@@ -4,7 +4,8 @@ mod common;
 use common::*;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{
-    Color, CornerRadii, DesignToken, Edit, Paint, TokenCategory, TokenTier,
+    own_layout, Color, CornerRadii, DesignToken, Edit, Guid, LayoutDirection, LayoutSettings, LineHeight, Paint,
+    SizeSettings, Sizing, StrokeSettings, TextSettings, TokenCategory, TokenTier,
 };
 use ponte_lint::{lint_edit, Finding, Rule, Severity};
 
@@ -47,7 +48,12 @@ fn doc() -> Doc {
 }
 
 fn check(d: &Doc, edit: Edit) -> Vec<Finding> {
-    lint_edit(&edit, |g| d.nodes.get(g), &workspace())
+    check_with(d, &edit, &workspace())
+}
+
+fn check_with(d: &Doc, edit: &Edit, ws: &DesignSystemWorkspace) -> Vec<Finding> {
+    let get = |g: &Guid| d.nodes.get(g);
+    lint_edit(edit, get, |n| own_layout(n, get).cloned(), ws)
 }
 
 #[track_caller]
@@ -162,7 +168,7 @@ fn values_that_are_not_tokens() {
     // Without tokens there is nothing to compare with.
     let edit = Edit::Fills { guid, fills: fills("#ff0000") };
     let d = doc();
-    assert!(lint_edit(&edit, |g| d.nodes.get(g), &DesignSystemWorkspace::new()).is_empty());
+    assert!(check_with(&d, &edit, &DesignSystemWorkspace::new()).is_empty());
 }
 
 #[test]
@@ -180,4 +186,103 @@ fn boolean_shapes_that_cannot_be_drawn_again() {
     let refused = [(E, Rule::NotApplicable)];
     assert_eq!(rules(&d, boolean(7, Subtract)), refused);
     assert_eq!(rules(&d, Edit::Move { guid: id(8), x: 1.0, y: 1.0 }), refused);
+}
+
+#[test]
+fn settings_are_checked_against_the_layer() {
+    let on = |direction| LayoutSettings { direction: Some(direction), ..Default::default() };
+    let layout = |n, layout| Edit::AutoLayout { guid: id(n), layout };
+    expect(layout(2, on(LayoutDirection::Vertical)), &[]);
+    expect(layout(2, on(LayoutDirection::Horizontal)), &[(W, Rule::NoEffect)]);
+    expect(layout(3, on(LayoutDirection::Horizontal)), &[(E, Rule::NotApplicable)]);
+    let column = LayoutSettings { wrap: Some(true), ..on(LayoutDirection::Vertical) };
+    expect(layout(2, column), &[(E, Rule::NotApplicable)]);
+    let settings = LayoutSettings { padding: Some([-1.0; 4]), ..Default::default() };
+    expect(layout(2, settings), &[(E, Rule::InvalidValue)]);
+    // There are no lines without wrapping.
+    let settings = LayoutSettings { counter_spacing: Some(16.0), ..Default::default() };
+    expect(layout(2, settings.clone()), &[(W, Rule::NoEffect)]);
+    expect(layout(2, LayoutSettings { wrap: Some(true), ..settings }), &[]);
+
+    expect(Edit::Name { guid: id(3), name: String::new() }, &[(E, Rule::InvalidValue)]);
+    expect(Edit::Name { guid: id(3), name: "Icon".into() }, &[]);
+    expect(Edit::Name { guid: id(1), name: "Icons".into() }, &[(E, Rule::NotApplicable)]);
+    expect(Edit::Clip { guid: id(3), clips: true }, &[(E, Rule::NotApplicable)]);
+    let clips = !doc().at(2).clips_content;
+    expect(Edit::Clip { guid: id(2), clips }, &[]);
+    expect(Edit::Clip { guid: id(2), clips: !clips }, &[(W, Rule::NoEffect)]);
+}
+
+#[test]
+fn a_side_that_follows_something_else_is_checked() {
+    use Sizing::{Fill, Fixed, Hug};
+    let sizing = |n, width, height| Edit::Sizing { guid: id(n), sizing: SizeSettings { width, height } };
+    expect(sizing(4, Some(Fill), None), &[(W, Rule::NoEffect)]);
+    expect(sizing(4, Some(Fixed), None), &[]);
+    expect(sizing(3, Some(Fill), None), &[]);
+    expect(sizing(3, Some(Hug), None), &[(E, Rule::NotApplicable)]);
+    expect(sizing(6, Some(Fill), None), &[(E, Rule::NotApplicable)]);
+    expect(sizing(5, Some(Hug), Some(Hug)), &[(W, Rule::NoEffect)]);
+    expect(sizing(5, None, Some(Fixed)), &[]);
+    expect(sizing(3, None, Some(Fill)), &[]);
+
+    // The row is as high as its children. With one left, nothing would tell it how high.
+    let mut d = doc();
+    for n in [4, 5] {
+        d.at(n).layout_child.align_self = Some("STRETCH".into());
+    }
+    let findings = check(&d, sizing(3, None, Some(Fill)));
+    assert_eq!((findings.len(), findings[0].rule, findings[0].related), (1, Rule::Detaches, Some(id(2))));
+}
+
+#[test]
+fn strokes_and_text_styles_are_compared_with_tokens() {
+    let mut ws = workspace();
+    ws.tokens.extend([
+        token(TokenCategory::BorderWidth, "border.thin", "1px"),
+        token(TokenCategory::FontFamily, "font.body", "'Inter', sans-serif"),
+        token(TokenCategory::FontSize, "font.md", "16px"),
+        token(TokenCategory::FontWeight, "weight.bold", "700"),
+        token(TokenCategory::LineHeight, "leading.normal", "1.5"),
+    ]);
+    let mut d = doc();
+    d.at(5).text_style.as_mut().unwrap().font_size = Some(20.0);
+    let problems = |edit: Edit| -> Vec<String> {
+        check_with(&d, &edit, &ws).into_iter().map(|f| f.message).collect()
+    };
+    let stroke = |weight, color| Edit::Stroke {
+        guid: id(6),
+        stroke: StrokeSettings { paints: Some(vec![solid(color)]), weight, ..Default::default() },
+    };
+    let accent = Color::from_hex("#0055ff").unwrap();
+    assert_eq!(problems(stroke(None, accent)), [""; 0], "the first stroke is 1 pixel wide");
+    let found = problems(stroke(Some(9.0), Color::new(1.0, 0.0, 0.0, 1.0)));
+    assert!(found.len() == 2 && found[0].starts_with("Color") && found[1].starts_with("Stroke weight 9px"), "{found:?}");
+
+    let style = |style| Edit::TextStyle { guid: id(5), style };
+    let good = TextSettings {
+        font_family: Some("inter".into()),
+        font_size: Some(16.0),
+        font_weight: Some(700),
+        line_height: Some(LineHeight::Pixels(24.0)),
+        ..Default::default()
+    };
+    assert_eq!(problems(style(good.clone())), [""; 0]);
+    assert_eq!(problems(style(TextSettings { line_height: Some(LineHeight::Percent(150.0)), ..good })), [""; 0]);
+    let bad = TextSettings {
+        font_family: Some("Comic Sans".into()),
+        font_size: Some(17.0),
+        font_weight: Some(300),
+        line_height: Some(LineHeight::Percent(300.0)),
+        ..Default::default()
+    };
+    let found = problems(style(bad.clone()));
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(found[0], "Font Comic Sans is not a token.");
+    assert_eq!(found[2..], ["Font weight 300 is not a token.", "Line height 300% is not a token."]);
+    // Without tokens of a kind, there is nothing to say.
+    expect(style(bad), &[]);
+    expect(style(TextSettings { font_size: Some(0.0), ..Default::default() }), &[(E, Rule::InvalidValue)]);
+    let guid = id(3);
+    expect(Edit::TextStyle { guid, style: TextSettings::default() }, &[(E, Rule::NotApplicable)]);
 }

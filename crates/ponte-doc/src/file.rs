@@ -10,12 +10,14 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ponte_core::{
-    guid_as_text, lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayerKind, LayoutChild, Paint, PonteError, Result,
+    guid_as_text, lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayerKind, LayoutChild, Paint, PonteError,
+    Result, TextStyle,
 };
 use ponte_fig::{sanitize_node, FigArchive, FigDocument};
 use ponte_layout::TextMeasurer;
 use serde::{Deserialize, Serialize};
 
+use crate::derive::same_style;
 use crate::document::Document;
 
 pub const DOCUMENT_EXTENSION: &str = "ponte";
@@ -25,7 +27,9 @@ const FORMAT: &str = "ponte";
 const VERSION_WITHOUT_LAYERS: u32 = 1;
 const VERSION_WITH_LAYERS: u32 = 2;
 /// A design without a `.fig`.
-const VERSION: u32 = 3;
+const VERSION_WITHOUT_FIG: u32 = 3;
+/// Any design with something that [`NodePatch::has_settings`] looks for.
+const VERSION: u32 = 4;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
@@ -117,6 +121,9 @@ struct SavedSource {
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct NodePatch {
     guid: String,
+    /// Of a layer made from a blank one, [`SavedPlace`] has the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     x: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,11 +141,25 @@ pub(crate) struct NodePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     fills: Option<Vec<Paint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    strokes: Option<Vec<Paint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stroke_weight: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stroke_align: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clips_content: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    /// All of it, if more than `text_auto_resize` changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_style: Option<TextStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text_auto_resize: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_layout: Option<AutoLayout>,
+    /// The layer had auto-layout, and has none now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    auto_layout_off: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_child: Option<LayoutChild>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,6 +180,7 @@ impl NodePatch {
         }
         Self {
             guid: node.guid.to_string(),
+            name: changed(&base.name, &node.name),
             x: changed(&base.transform.m02, &node.transform.m02),
             y: changed(&base.transform.m12, &node.transform.m12),
             width: changed(&base.width, &node.width),
@@ -167,15 +189,32 @@ impl NodePatch {
             opacity: changed(&base.opacity, &node.opacity),
             corner_radii: changed(&base.corner_radii, &node.corner_radii),
             fills: changed(&base.fills, &node.fills),
+            strokes: changed(&base.strokes, &node.strokes),
+            stroke_weight: changed(&base.stroke_weight, &node.stroke_weight),
+            stroke_align: changed(&base.stroke_align, &node.stroke_align).flatten(),
+            clips_content: changed(&base.clips_content, &node.clips_content),
             text: changed(&base.text, &node.text).flatten(),
+            text_style: node.text_style.clone().filter(|_| !same_style(base, node)),
             text_auto_resize: changed(&auto_resize(base), &auto_resize(node))
                 .flatten()
                 .cloned(),
             auto_layout: changed(&base.auto_layout, &node.auto_layout).flatten(),
+            auto_layout_off: base.auto_layout.is_some() && node.auto_layout.is_none(),
             layout_child: changed(&base.layout_child, &node.layout_child),
             children: order.map(|c| c.iter().map(Guid::to_string).collect()),
             boolean_operation: changed(&base.boolean_operation, &node.boolean_operation).flatten(),
         }
+    }
+
+    /// Whether it has something that Ponte could not change before version 4 of the file.
+    fn has_settings(&self) -> bool {
+        self.name.is_some()
+            || self.strokes.is_some()
+            || self.stroke_weight.is_some()
+            || self.stroke_align.is_some()
+            || self.clips_content.is_some()
+            || self.text_style.is_some()
+            || self.auto_layout_off
     }
 
     fn is_empty(&self) -> bool {
@@ -192,6 +231,7 @@ impl NodePatch {
                 *target = v.clone();
             }
         }
+        set(&mut node.name, &self.name);
         set(&mut node.transform.m02, &self.x);
         set(&mut node.transform.m12, &self.y);
         set(&mut node.width, &self.width);
@@ -200,6 +240,9 @@ impl NodePatch {
         set(&mut node.opacity, &self.opacity);
         set(&mut node.corner_radii, &self.corner_radii);
         set(&mut node.fills, &self.fills);
+        set(&mut node.strokes, &self.strokes);
+        set(&mut node.stroke_weight, &self.stroke_weight);
+        set(&mut node.clips_content, &self.clips_content);
         set(&mut node.layout_child, &self.layout_child);
         if node.is_boolean() && self.boolean_operation.is_some() {
             node.boolean_operation = self.boolean_operation;
@@ -207,11 +250,19 @@ impl NodePatch {
         if self.text.is_some() {
             node.text = self.text.clone();
         }
+        if self.stroke_align.is_some() {
+            node.stroke_align = self.stroke_align.clone();
+        }
+        if self.text_style.is_some() {
+            node.text_style = self.text_style.clone();
+        }
         if self.text_auto_resize.is_some() {
             node.text_style.get_or_insert_default().auto_resize = self.text_auto_resize.clone();
         }
         if self.auto_layout.is_some() {
             node.auto_layout = self.auto_layout.clone();
+        } else if self.auto_layout_off {
+            node.auto_layout = None;
         }
         // Only an order of the children the design has makes sense.
         if let Some(ref children) = self.children
@@ -522,12 +573,16 @@ impl Document {
 
         let mut placed = self.placed_layers();
         let known: BTreeSet<Guid> = placed.iter().map(|p| p.guid).collect();
+        let named: BTreeSet<Guid> = placed.iter().filter(|p| p.name.is_some()).map(|p| p.guid).collect();
         let mut layers = self.orphans.clone();
         for (guid, base) in &self.base {
             if let Some(node) = self.get_node(guid) {
                 let mut patch = NodePatch::between(base, node, self.new_order(base, node));
                 if known.contains(guid) {
                     (patch.x, patch.y) = (None, None);
+                }
+                if named.contains(guid) {
+                    patch.name = None;
                 }
                 if !patch.is_empty() {
                     layers.insert(*guid, patch);
@@ -538,14 +593,18 @@ impl Document {
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
-        let has_layers = !placed.is_empty() || !deleted.is_empty();
+        let version = if layers.values().any(NodePatch::has_settings) {
+            VERSION
+        } else if source.is_none() {
+            VERSION_WITHOUT_FIG
+        } else if !placed.is_empty() || !deleted.is_empty() {
+            VERSION_WITH_LAYERS
+        } else {
+            VERSION_WITHOUT_LAYERS
+        };
         let saved = SavedDocument {
             format: FORMAT.into(),
-            version: match (&source, has_layers) {
-                (None, _) => VERSION,
-                (Some(_), true) => VERSION_WITH_LAYERS,
-                (Some(_), false) => VERSION_WITHOUT_LAYERS,
-            },
+            version,
             source,
             layers: layers.into_values().collect(),
             placed,
@@ -692,11 +751,16 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     let value = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     check_numbers(&value).map_err(|why| invalid(path, why))?;
     let saved: SavedDocument = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
-    if header.version < VERSION_WITH_LAYERS && !(saved.placed.is_empty() && saved.deleted.is_empty()) {
+    let has_layers = !saved.placed.is_empty() || !saved.deleted.is_empty();
+    if header.version < VERSION_WITH_LAYERS && has_layers {
         return Err(invalid(path, format!("created and deleted layers need version {VERSION_WITH_LAYERS}")));
     }
-    if saved.source.is_none() != (header.version == VERSION) {
-        return Err(invalid(path, format!("version {VERSION} is for designs without a .fig, and only for them")));
+    if header.version < VERSION && saved.source.is_none() != (header.version == VERSION_WITHOUT_FIG) {
+        let why = format!("version {VERSION_WITHOUT_FIG} is for designs without a .fig, and older ones need one");
+        return Err(invalid(path, why));
+    }
+    if header.version < VERSION && saved.layers.iter().any(NodePatch::has_settings) {
+        return Err(invalid(path, format!("names, strokes, clipping and text styles need version {VERSION}")));
     }
     if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {
         return Err(invalid(path, "a layer is both new and a copy"));

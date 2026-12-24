@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
+use ponte_core::{AutoLayout, ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
@@ -369,7 +369,11 @@ impl Document {
         if self.is_deleted(&edit.guid()) {
             return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
         }
-        let plan = if edit.is_structural() { self.plan_layers(edit)? } else { plan(&self.fig, edit)? };
+        let mut plan = if edit.is_structural() {
+            self.plan_layers(edit)?
+        } else {
+            plan(Design::now(&self.fig, &self.base), edit)?
+        };
         if plan.changes.is_empty() && plan.layout.is_empty() {
             return Ok(None);
         }
@@ -384,6 +388,9 @@ impl Document {
         if let Some(why) = plan.shapes.iter().find_map(|s| self.why_shape_is_broken(s)) {
             self.swap_values(&mut step, true);
             return Err(PonteError::InvalidArgument(why));
+        }
+        if matches!(edit, Edit::Sizing { .. }) {
+            plan.layout.extend(self.hug_instance(edit.guid()));
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
@@ -616,22 +623,44 @@ impl Document {
         self.settled_size(&base, size, hug)
     }
 
+    /// The auto-layout that counts for a layer of this document. That of a copy is mostly its
+    /// component's, as it is after the edits.
+    pub fn layout_of(&self, node: &DesignNode) -> Option<AutoLayout> {
+        Design::now(&self.fig, &self.base).layout_of(node)
+    }
+
     /// The axes on which an instance hugs its content, if there are any.
     fn hugged_axes(&self, inst: &DesignNode) -> Option<[bool; 2]> {
-        let layout = instance::layout_of(&self.fig, inst)?;
+        let layout = self.layout_of(inst)?;
         let filled = filled_axes(&self.fig, inst);
         let hug = [0, 1].map(|a| layout.hugs(a) && !filled[a]);
         (hug != [false; 2]).then_some(hug)
+    }
+
+    /// The size an instance needs for its content, if it hugs it. The solver does not look inside.
+    fn hug_instance(&mut self, guid: Guid) -> Option<LayoutEdit> {
+        let node = self.fig.get_node(&guid).filter(|n| n.node_type == "INSTANCE")?;
+        let size = [node.width, node.height];
+        let hug = self.hugged_axes(node)?;
+        let outdated = self.outdated_copies();
+        let base = self.instance_base(&guid, &outdated)?.inst;
+        let [width, height] = self.settled_size(&base, size, hug)?;
+        Some(LayoutEdit::Resize { guid, width, height })
     }
 
     /// `size` with the axes in `hug` adjusted to the content of `base`, an instance that is up to
     /// date with its component.
     fn settled_size(&mut self, base: &DesignNode, size: [f32; 2], hug: [bool; 2]) -> Option<[f32; 2]> {
         let own = [base.width, base.height];
-        if (0..2).all(|a| hug[a] || (own[a] - size[a]).abs() <= EPSILON) {
+        let design = Design::now(&self.fig, &self.base);
+        let layout = design.layout(base.guid, base);
+        let is_settled = |a: usize| match hug[a] {
+            true => layout.as_ref().is_some_and(|al| al.hugs(a)),
+            false => (own[a] - size[a]).abs() <= EPSILON,
+        };
+        if (0..2).all(is_settled) {
             return Some(own);
         }
-        let design = Design::now(&self.fig, &self.base);
         instance::fit(design, base, size, hug, self.measurer.as_mut()).map(|f| f.size)
     }
 
@@ -718,7 +747,9 @@ impl Document {
                 self.refresh_outlines(*guid);
             }
         }
-        let component_edited = guids.iter().any(|g| self.component_around(*g).is_some());
+        // A set of variants has the name that all of them are found by.
+        let is_set = |g: &Guid| self.fig.get_node(g).is_some_and(|n| n.is_state_group);
+        let component_edited = guids.iter().any(|g| self.component_around(*g).is_some() || is_set(g));
         self.component_changes += u64::from(component_edited);
         // The content of an instance also depends on its component.
         let copies = self.copies_showing(guids.iter());
@@ -795,7 +826,7 @@ impl Document {
         let stroke = resolve(&base.stroke_geometry);
         let node = &mut self.fig.nodes[idx];
         node.fill_geometry = fill;
-        node.stroke_geometry = stroke;
+        node.stroke_geometry = if derive::is_stroke_new(base, node) { Vec::new() } else { stroke };
     }
 
     /// Bring the content of an instance up to date with its component and its current size. Returns
@@ -892,6 +923,8 @@ fn changes_copies(old: &DesignNode, new: &DesignNode) -> bool {
         || old.text != new.text
         || old.text_style != new.text_style
         || old.auto_layout != new.auto_layout
+        || derive::is_stroke_new(old, new)
+        || old.strokes.is_empty() != new.strokes.is_empty()
         || old.layout_child != new.layout_child
         || old.children != new.children
         || old.boolean_operation != new.boolean_operation

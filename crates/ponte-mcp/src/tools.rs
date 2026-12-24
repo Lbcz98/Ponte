@@ -264,12 +264,12 @@ fn edit_tools() -> [Value; 3] {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_EDITS,
-                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e') or shader (WGSL source with `fn fill(at: vec2f, size: vec2f) -> vec4f`, which returns the color of a point with straight alpha; both arguments are in points; no textures, no entry points); replaces all fills. spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others).",
+                        "description": "Each edit has an 'op', the layer's 'guid', and the fields of that op. move: x, y (in the parent; not for auto-layout children). resize: width, height. reorder: index (among auto-layout siblings). text: text. visible: visible. opacity: opacity (0-1). corner_radius: radius. fills: color (such as '#1e1e1e') or shader (WGSL source with `fn fill(at: vec2f, size: vec2f) -> vec4f`, which returns the color of a point with straight alpha; both arguments are in points; no textures, no entry points); replaces all fills. spacing: spacing. padding: padding [top, right, bottom, left]. boolean: operation (how a boolean shape combines its children; subtract keeps the lowest without the others). name: name. auto_layout: layout {direction ('none' turns it off, 'horizontal', 'vertical'), primary_align (min, center, max, space_between), counter_align (min, center, max, baseline), wrap, spacing, counter_spacing (between wrapped lines), padding}; only frames and main components. sizing: sizing {width, height}, each 'fixed', 'hug' (as large as the content) or 'fill' (what the auto-layout around it has room for). stroke: stroke {color, weight, align (inside, center, outside)}; 'paints': [] removes it. clip: clips (whether a frame cuts off what is outside of it). text_style: style {font_family, font_size, font_weight (100-900), line_height ('auto', {\"pixels\": 24} or {\"percent\": 150}), align_horizontal (left, center, right, justified), align_vertical (top, center, bottom)}. What you leave out of layout, sizing, stroke or style stays as it is.",
                         "items": {
                             "type": "object",
                             "required": ["op", "guid"],
                             "properties": {
-                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding", "boolean"] },
+                                "op": { "type": "string", "enum": ["move", "resize", "reorder", "text", "visible", "opacity", "corner_radius", "fills", "spacing", "padding", "boolean", "name", "auto_layout", "sizing", "stroke", "clip", "text_style"] },
                                 "guid": { "type": "string" },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
@@ -284,7 +284,13 @@ fn edit_tools() -> [Value; 3] {
                                 "shader": { "type": "string" },
                                 "operation": { "type": "string", "enum": ["union", "subtract", "intersect", "exclude"] },
                                 "spacing": { "type": "number" },
-                                "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                                "padding": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                                "name": { "type": "string" },
+                                "layout": { "type": "object" },
+                                "sizing": { "type": "object" },
+                                "stroke": { "type": "object" },
+                                "clips": { "type": "boolean" },
+                                "style": { "type": "object" }
                             }
                         }
                     }

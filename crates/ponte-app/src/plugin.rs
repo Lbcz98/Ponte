@@ -8,7 +8,10 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use egui::{Color32, RichText};
 use ponte_agent::{parse_edits, review, Review};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{printable, printable_lines, starts_new_line, ColorStop, DesignNode, Edit, Guid, Matrix2D, Paint, Result};
+use ponte_core::{
+    printable, printable_lines, starts_new_line, ColorStop, DesignNode, Edit, Guid, LayoutDirection, LayoutSettings,
+    LineHeight, Matrix2D, Paint, Result, Sizing, StrokeSettings, TextSettings,
+};
 use ponte_doc::Document;
 use ponte_lint::{Finding, Severity};
 use ponte_plugin::{Answer, Plugin, MAX_LAYERS};
@@ -281,6 +284,35 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         Edit::Spacing { spacing, .. } => format!("spacing {spacing}"),
         Edit::Padding { padding, .. } => format!("padding {}", padding.map(|p| p.to_string()).join(", ")),
         Edit::Boolean { operation, .. } => format!("combine: {operation:?}"),
+        Edit::Name { name, .. } => format!("name “{}”", shorten(name, MAX_SHOWN_CHARS)),
+        Edit::AutoLayout { layout, .. } => describe_layout(layout),
+        Edit::Sizing { sizing, .. } => {
+            let side = |name: &str, side: Option<Sizing>| side.map(|to| format!("{name} {}", lower(to.label())));
+            list([side("width", sizing.width), side("height", sizing.height)])
+        }
+        Edit::Stroke { stroke, .. } => {
+            let paints = stroke.paints.as_ref().map(|paints| match &paints[..] {
+                [] => "no stroke".into(),
+                [paint] => format!("stroke {}", describe_fill(paint)),
+                paints => format!("{} strokes", paints.len()),
+            });
+            let weight = stroke.weight.map(|w| format!("stroke weight {w}"));
+            list([paints, weight, stroke.align.map(|align| format!("stroke {}", lower(align.label())))])
+        }
+        Edit::Clip { clips: true, .. } => "cut off what is outside".into(),
+        Edit::Clip { clips: false, .. } => "show what is outside".into(),
+        Edit::TextStyle { style, .. } => list([
+            style.font_family.as_ref().map(|font| format!("font {}", shorten(font, MAX_SHOWN_CHARS))),
+            style.font_size.map(|size| format!("font size {size}")),
+            style.font_weight.map(|weight| format!("font weight {weight}")),
+            style.line_height.map(|height| match height {
+                LineHeight::Auto => "line height auto".into(),
+                LineHeight::Pixels(v) => format!("line height {v}"),
+                LineHeight::Percent(v) => format!("line height {v}%"),
+            }),
+            style.align_horizontal.map(|to| format!("align {}", lower(to.label()))),
+            style.align_vertical.map(|to| format!("align {}", lower(to.label()))),
+        ]),
         // `parse_edits` refuses these for now.
         Edit::Create { layer, parent, .. } => format!("new {:?} in {parent}", layer.kind),
         Edit::Duplicate { of, .. } => format!("duplicate {of}"),
@@ -289,10 +321,40 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
     }
 }
 
+fn describe_layout(layout: &LayoutSettings) -> String {
+    let direction = layout.direction.map(|to| match to {
+        LayoutDirection::None => "no auto-layout".into(),
+        to => format!("auto-layout in a {}", lower(to.label())),
+    });
+    list([
+        direction,
+        layout.primary_align.map(|to| format!("align {}", lower(to.label()))),
+        layout.counter_align.map(|to| format!("align {} across", lower(to.label()))),
+        layout.wrap.map(|wraps| if wraps { "wrap".into() } else { "do not wrap".into() }),
+        layout.spacing.map(|v| format!("spacing {v}")),
+        layout.counter_spacing.map(|v| format!("spacing {v} between lines")),
+        layout.padding.map(|sides| format!("padding {}", sides.map(|p| p.to_string()).join(", "))),
+    ])
+}
+
+fn lower(label: &str) -> String {
+    label.to_lowercase()
+}
+
+fn list<const N: usize>(parts: [Option<String>; N]) -> String {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    if parts.is_empty() { "nothing".into() } else { parts.join(", ") }
+}
+
 /// What does not fit in one line, so that nothing is applied unseen.
 fn details(edit: &Edit, node: &DesignNode) -> Vec<String> {
     match edit {
-        Edit::Fills { fills, .. } => {
+        Edit::Name { name, .. } | Edit::TextStyle { style: TextSettings { font_family: Some(name), .. }, .. }
+            if name.chars().count() > MAX_SHOWN_CHARS =>
+        {
+            std::iter::once("The whole name:".into()).chain(pieces(name)).collect()
+        }
+        Edit::Fills { fills, .. } | Edit::Stroke { stroke: StrokeSettings { paints: Some(fills), .. }, .. } => {
             let is_list = fills.len() > 1;
             fills.iter().flat_map(|fill| is_list.then(|| describe_fill(fill)).into_iter().chain(fill_details(fill))).collect()
         }
@@ -561,6 +623,32 @@ mod tests {
         let last = Edit::Reorder { guid, index: usize::MAX };
         assert!(describe(&last, &node).starts_with("move to place"));
         assert!(shorten(&"x".repeat(99_000), MAX_ERROR_CHARS).len() < 600);
+    }
+
+    #[test]
+    fn settings_are_told_one_by_one() {
+        let node = DesignNode::empty(Guid::new(1, 3), "FRAME");
+        for (edit, told) in [
+            (r#""op":"name","name":"Card""#, "name “Card”"),
+            (
+                r#""op":"auto_layout","layout":{"direction":"vertical","counter_align":"center","wrap":false,"padding":[1,2,3,4]}"#,
+                "auto-layout in a column, align center across, do not wrap, padding 1, 2, 3, 4",
+            ),
+            (r#""op":"auto_layout","layout":{"direction":"none"}"#, "no auto-layout"),
+            (r#""op":"sizing","sizing":{"width":"fill","height":"hug"}"#, "width fill, height hug"),
+            (r#""op":"stroke","stroke":{"paints":[],"weight":2,"align":"inside"}"#, "no stroke, stroke weight 2, stroke inside"),
+            (r#""op":"clip","clips":true"#, "cut off what is outside"),
+            (
+                r#""op":"text_style","style":{"font_weight":700,"line_height":{"percent":150},"align_vertical":"center"}"#,
+                "font weight 700, line height 150%, align middle",
+            ),
+            (r#""op":"sizing","sizing":{}"#, "nothing"),
+        ] {
+            let edit = serde_json::from_str(&format!(r#"{{"guid":"1:3",{edit}}}"#)).unwrap();
+            assert_eq!(describe(&edit, &node), told);
+        }
+        let name = format!("{}hidden", "x".repeat(80));
+        assert!(details(&Edit::Name { guid: node.guid, name }, &node).concat().contains("hidden"));
     }
 
     #[test]

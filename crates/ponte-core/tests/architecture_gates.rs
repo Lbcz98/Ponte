@@ -60,6 +60,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
                 "ponte-code",
                 "ponte-core",
                 "ponte-doc",
+                "ponte-fig", // tests only
                 "ponte-git",
                 "ponte-layout", // tests only
                 "ponte-lint",
@@ -95,6 +96,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
             &[
                 "ponte-code",
                 "ponte-core",
+                "ponte-doc", // tests only
                 "ponte-fig",
                 "ponte-git",
                 "ponte-layout",

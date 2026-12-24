@@ -8,7 +8,8 @@ use std::sync::Arc;
 use common::*;
 use ponte_core::{
     ComponentPropAssignment, ComponentPropField, ComponentPropRef, ComponentPropVal, CornerRadii, DesignNode, Guid,
-    LayoutConstraint, SymbolOverride, TextStyle,
+    CounterAlign, LayoutConstraint, LayoutDirection, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, SymbolOverride,
+    TextStyle,
 };
 use ponte_doc::{Document, Edit};
 use ponte_fig::{apply_override_chain_with_props, ComponentPropMap, InstanceOverrideMap, OverrideChain};
@@ -829,6 +830,65 @@ fn components() -> Doc {
     d
 }
 
+/// Whether or not the file stores the component's settings on the copy, too.
+#[test]
+fn copies_follow_every_auto_layout_setting() {
+    let layout = |layout| Edit::AutoLayout { guid: id(50), layout };
+    let edits = [
+        // Leaves room to align them.
+        resize(52, 60.0, 20.0),
+        layout(LayoutSettings { primary_align: Some(PrimaryAlign::Min), ..Default::default() }),
+        layout(LayoutSettings { counter_align: Some(CounterAlign::Min), ..Default::default() }),
+        layout(LayoutSettings { primary_align: Some(PrimaryAlign::Center), ..Default::default() }),
+        // The text at the end no longer fits.
+        layout(LayoutSettings { wrap: Some(true), spacing: Some(45.0), ..Default::default() }),
+        layout(LayoutSettings { counter_spacing: Some(3.0), ..Default::default() }),
+        layout(LayoutSettings { direction: Some(LayoutDirection::Vertical), ..Default::default() }),
+        layout(LayoutSettings { counter_align: Some(CounterAlign::Max), ..Default::default() }),
+        layout(LayoutSettings { direction: Some(LayoutDirection::None), ..Default::default() }),
+        shift(51, 90.0, 1.0),
+    ];
+    for stores in [false, true] {
+        let mut d = components();
+        d.at(60).auto_layout = d.at(50).auto_layout.clone().filter(|_| stores);
+        let mut doc = d.open();
+        for edit in &edits {
+            let before = [51, 52, 53].map(|n| rect(&doc, n));
+            assert!(doc.edit(edit).unwrap(), "{edit:?}");
+            let after = [51, 52, 53].map(|n| rect(&doc, n));
+            // Without auto-layout, the layers stay where they are.
+            let is_off = matches!(edit, Edit::AutoLayout { layout, .. } if layout.direction == Some(LayoutDirection::None));
+            assert_eq!(before == after, is_off, "{edit:?} says nothing about the copy: {after:?}");
+            assert_eq!([51, 52, 53].map(|n| drawn(&doc, 60, &[n])), after, "{stores}, {edit:?}");
+        }
+    }
+}
+
+/// The settings that count for a copy are what the Edit panel and the checks go by.
+#[test]
+fn a_copy_tells_how_it_hugs_after_edits_of_its_component() {
+    let sizing = |n, to| Edit::Sizing { guid: id(n), sizing: SizeSettings { width: Some(to), height: Some(to) } };
+    let hugs = |doc: &Document, n: u32| {
+        let own = doc.layout_of(doc.get_node(&id(n)).unwrap());
+        own.map(|al| [al.hugs(0), al.hugs(1)])
+    };
+    for stores in [false, true] {
+        let mut d = components();
+        d.at(60).auto_layout = d.at(50).auto_layout.clone().filter(|_| stores);
+        let mut doc = d.open();
+        for (to, is_hug) in [(Sizing::Hug, true), (Sizing::Fixed, false), (Sizing::Hug, true)] {
+            doc.edit(&sizing(50, to)).unwrap();
+            assert_eq!((hugs(&doc, 50), hugs(&doc, 60)), (Some([is_hug; 2]), Some([is_hug; 2])), "{stores}");
+        }
+        doc.edit(&sizing(60, Sizing::Fixed)).unwrap();
+        assert_eq!(hugs(&doc, 60), Some([false; 2]), "{stores}: its own decision");
+        let off = LayoutSettings { direction: Some(LayoutDirection::None), ..Default::default() };
+        doc.edit(&Edit::AutoLayout { guid: id(50), layout: off }).unwrap();
+        assert_eq!(hugs(&doc, 60), None, "{stores}");
+        assert!(doc.edit(&sizing(60, Sizing::Hug)).is_err(), "{stores}: there is nothing left to hug with");
+    }
+}
+
 /// A copy that the file stores at some size must show the edits of its component exactly as one
 /// that gets that size after the edits. Figma's order of the two makes no difference either.
 #[test]
@@ -857,13 +917,18 @@ fn stored_copies_show_the_same_as_copies_resized_later() {
         for _ in 0..6 {
             let guid = id(LAYERS[rng.below(15) as usize]);
             let v = (30 + rng.below(100)) as f32;
-            let edit = match rng.below(7) {
+            let edit = match rng.below(9) {
                 0 | 1 => Edit::Move { guid, x: v, y: 7.0 },
                 2 | 3 => Edit::Resize { guid, width: v, height: v + 5.0 },
                 4 => Edit::Text { guid, text: "word ".repeat(1 + rng.below(3) as usize).trim_end().into() },
                 5 => Edit::Visible { guid, visible: rng.below(2) == 0 },
-                _ => Edit::Spacing { guid, spacing: v / 10.0 },
+                6 => Edit::Spacing { guid, spacing: v / 10.0 },
+                _ => random_setting(&mut |n| rng.below(n), guid),
             };
+            // A copy that starts to hug with its component has another size than one resized later.
+            if matches!(edit, Edit::Sizing { .. }) && [1, 50, 30].map(id).contains(&guid) {
+                continue;
+            }
             if doc.edit(&edit).unwrap_or(false) {
                 states.push(state(&doc));
             }

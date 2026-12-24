@@ -37,7 +37,10 @@ impl Hand {
 
     /// The events of a click on a text, one frame after the other.
     pub fn click(&self, text: &str) -> [Vec<Event>; 3] {
-        let pos = self.find(text).center();
+        self.click_at(self.find(text).center())
+    }
+
+    pub fn click_at(&self, pos: egui::Pos2) -> [Vec<Event>; 3] {
         let button = |pressed| Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

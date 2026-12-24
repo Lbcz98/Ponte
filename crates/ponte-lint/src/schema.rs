@@ -1,7 +1,8 @@
-use ponte_code::{match_color, match_dimension, DesignSystemWorkspace};
-use ponte_core::{why_shape_is_fixed, MAX_LENGTH, MAX_SHADER_BYTES,
-    Color, CornerRadii, DesignNode, Edit, Guid, Paint, TextSizing, TokenCategory, TokenMatch,
-    TokenMatchVerdict,
+use ponte_code::{match_color, match_dimension, parse_dimension_px, DesignSystemWorkspace};
+use ponte_core::{
+    filled_parent, why_invalid, why_not_set, why_shape_is_fixed, AutoLayout, Color, CornerRadii, DesignNode, Edit,
+    Guid, LayoutSettings, LineHeight, Paint, SizeSettings, Sizing, StrokeSettings, TextSettings,
+    TokenCategory, TokenMatch, TokenMatchVerdict, MAX_LENGTH, MAX_SHADER_BYTES,
 };
 use ponte_layout::EPSILON;
 
@@ -10,10 +11,12 @@ use crate::{Finding, Rule, Severity};
 /// Check `edit` against the document as it is now, without applying it.
 ///
 /// An edit with an error would be rejected or would not do what it says. Token findings only
-/// appear when `ws` has tokens of that kind.
+/// appear when `ws` has tokens of that kind. `layout_of` tells which auto-layout counts for a layer:
+/// `Document::layout_of`, or [`ponte_core::own_layout`] for a design without edits.
 pub fn lint_edit<'a>(
     edit: &Edit,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+    layout_of: impl Fn(&'a DesignNode) -> Option<AutoLayout>,
     ws: &DesignSystemWorkspace,
 ) -> Vec<Finding> {
     let guid = edit.guid();
@@ -32,6 +35,7 @@ pub fn lint_edit<'a>(
     let parent = node.parent.and_then(|p| get(&p));
     let mut check = Check {
         node,
+        own: layout_of(node),
         parent,
         ws,
         findings: Vec::new(),
@@ -42,6 +46,14 @@ pub fn lint_edit<'a>(
     }
     if !valid_numbers(edit) {
         check.error(Rule::InvalidValue, "Numbers must be finite and at most a million.");
+        return check.findings;
+    }
+    if let Some(why) = why_invalid(edit) {
+        check.error(Rule::InvalidValue, why);
+        return check.findings;
+    }
+    if let Some(why) = why_not_set(edit, node, check.own.as_ref(), &get) {
+        check.error(Rule::NotApplicable, why);
         return check.findings;
     }
     if let Some(why) = why_shape_is_fixed(edit, &get).filter(|_| node.is_boolean() || !matches!(edit, Edit::Boolean { .. })) {
@@ -79,7 +91,11 @@ fn valid_numbers(edit: &Edit) -> bool {
         Edit::Create { layer, .. } => {
             finite(&[layer.x, layer.y, layer.width.unwrap_or_default(), layer.height.unwrap_or_default()])
         }
+        // `why_invalid` looks at those of the settings.
+        Edit::AutoLayout { .. } | Edit::Sizing { .. } | Edit::Stroke { .. } | Edit::TextStyle { .. } => true,
         Edit::Fills { .. }
+        | Edit::Name { .. }
+        | Edit::Clip { .. }
         | Edit::Reorder { .. }
         | Edit::Text { .. }
         | Edit::Visible { .. }
@@ -96,6 +112,8 @@ fn corners(r: &CornerRadii) -> [f32; 4] {
 
 struct Check<'a, 'w> {
     node: &'a DesignNode,
+    /// The auto-layout that counts for it.
+    own: Option<AutoLayout>,
     parent: Option<&'a DesignNode>,
     ws: &'w DesignSystemWorkspace,
     findings: Vec<Finding>,
@@ -153,20 +171,22 @@ impl<'a> Check<'a, '_> {
                 node.opacity != *opacity
             }
             Edit::CornerRadius { radii, .. } => self.radii(radii),
-            Edit::Fills { fills, .. } => self.fills(fills),
+            Edit::Fills { fills, .. } => {
+                self.paints(fills, &node.fills);
+                node.fills != *fills
+            }
+            Edit::Name { name, .. } => node.name != *name,
+            Edit::Clip { clips, .. } => node.clips_content != *clips,
+            Edit::Stroke { stroke, .. } => self.stroke(stroke),
+            Edit::TextStyle { style, .. } => self.text_style(style),
+            Edit::AutoLayout { layout, .. } => self.auto_layout(layout),
+            Edit::Sizing { sizing, .. } => self.sizing(sizing, get),
             Edit::Spacing { spacing, .. } => {
                 let Some(al) = node.editable_layout() else {
                     self.not_a_container();
                     return true;
                 };
-                if al.has_auto_spacing() {
-                    self.warn(
-                        Rule::NoEffect,
-                        "The children are spread out automatically, so their spacing is not used.",
-                    );
-                } else if al.spacing != *spacing {
-                    self.dimension(TokenCategory::Spacing, "Spacing", spacing.abs());
-                }
+                self.spacing(*spacing, al.spacing, al.has_auto_spacing());
                 al.spacing != *spacing
             }
             Edit::Padding { padding, .. } => {
@@ -177,17 +197,133 @@ impl<'a> Check<'a, '_> {
                 if padding.iter().any(|p| *p < 0.0) {
                     self.error(Rule::InvalidValue, "Padding cannot be negative.");
                 }
-                let mut seen: Vec<f32> = Vec::new();
-                for (new, old) in padding.iter().zip(al.padding) {
-                    if *new != old && !seen.contains(new) {
-                        seen.push(*new);
-                        self.dimension(TokenCategory::Spacing, "Padding", *new);
-                    }
-                }
+                self.padding(*padding, al.padding);
                 al.padding != *padding
             }
             // Refused before this.
             Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => true,
+        }
+    }
+
+    fn spacing(&mut self, new: f32, old: f32, is_spread: bool) {
+        if is_spread {
+            self.warn(
+                Rule::NoEffect,
+                "The children are spread out automatically, so their spacing is not used.",
+            );
+        } else if old != new {
+            self.dimension(TokenCategory::Spacing, "Spacing", new.abs());
+        }
+    }
+
+    fn padding(&mut self, new: [f32; 4], old: [f32; 4]) {
+        let mut seen: Vec<f32> = Vec::new();
+        for (new, old) in new.into_iter().zip(old) {
+            if new != old && !seen.contains(&new) {
+                seen.push(new);
+                self.dimension(TokenCategory::Spacing, "Padding", new);
+            }
+        }
+    }
+
+    fn auto_layout(&mut self, layout: &LayoutSettings) -> bool {
+        let new = layout.applied_to(self.node);
+        if let Some(new) = &new {
+            let old = self.node.auto_layout.clone().unwrap_or_default();
+            if let Some(spacing) = layout.spacing {
+                self.spacing(spacing, old.spacing, new.has_auto_spacing());
+            }
+            match layout.counter_spacing {
+                Some(_) if !new.wraps() => {
+                    self.warn(Rule::NoEffect, "The children do not wrap, so there are no lines to put space between.");
+                }
+                Some(spacing) if spacing != old.counter_spacing => {
+                    self.dimension(TokenCategory::Spacing, "Line spacing", spacing.abs());
+                }
+                _ => {}
+            }
+            self.padding(new.padding, old.padding);
+        }
+        new != self.node.auto_layout
+    }
+
+    fn sizing(&mut self, sizing: &SizeSettings, get: &impl Fn(&Guid) -> Option<&'a DesignNode>) -> bool {
+        let node = self.node;
+        if let Some(parent) = self.parent
+            && let Some(old) = parent.editable_layout()
+            && let Some(new) = filled_parent(parent, node, sizing, get)
+        {
+            for (axis, name) in ["width", "height"].into_iter().enumerate() {
+                if old.hugs(axis) != new.hugs(axis) {
+                    self.warn(
+                        Rule::Detaches,
+                        format!("The {name} of the parent follows its content now, and would become fixed."),
+                    );
+                    self.relate(parent.guid);
+                }
+            }
+        }
+        let own = self.own.as_ref();
+        // A text can only follow its content in some ways, so one side can change the other.
+        let is_text_new = node.node_type == "TEXT" && sizing.of_text(node.text_sizing()) != Some(node.text_sizing());
+        is_text_new || (0..2).any(|a| sizing.on(a).is_some_and(|to| to != node.sizing(a, self.parent, own)))
+    }
+
+    fn stroke(&mut self, stroke: &StrokeSettings) -> bool {
+        let node = self.node;
+        let (paints, weight, align) = stroke.applied_to(node);
+        self.paints(&paints, &node.strokes);
+        if weight != node.stroke_weight {
+            self.dimension(TokenCategory::BorderWidth, "Stroke weight", weight);
+        }
+        (&paints, weight, &align) != (&node.strokes, node.stroke_weight, &node.stroke_align)
+    }
+
+    fn text_style(&mut self, style: &TextSettings) -> bool {
+        let old = self.node.text_style.clone().unwrap_or_default();
+        let new = style.applied_to(&old);
+        if let Some(family) = new.font_family.as_ref().filter(|_| new.font_family != old.font_family) {
+            // A token can have fonts to fall back to.
+            let first = |fonts: &str| fonts.split(',').next().unwrap_or_default().trim().trim_matches(['"', '\'']).to_lowercase();
+            self.one_of(TokenCategory::FontFamily, "Font", family, |token| Some(first(token) == first(family)));
+        }
+        if let Some(size) = new.font_size.filter(|_| new.font_size != old.font_size) {
+            self.dimension(TokenCategory::FontSize, "Font size", size);
+        }
+        if let Some(weight) = new.font_weight.filter(|_| new.font_weight != old.font_weight) {
+            let is_weight = |token: &str| Some(token.trim().parse::<f32>().ok()? == f32::from(weight));
+            self.one_of(TokenCategory::FontWeight, "Font weight", &weight.to_string(), is_weight);
+        }
+        if let Some(height) = style.line_height.filter(|h| *h != LineHeight::Auto)
+            && let Some(px) = new.resolved_line_height_px().filter(|px| Some(*px) != old.resolved_line_height_px())
+        {
+            let shown = match height {
+                LineHeight::Percent(v) => format!("{v}%"),
+                _ => format!("{px}px"),
+            };
+            let (rem, size) = (self.ws.platform.root_font_size, new.font_size);
+            let is_height = |token: &str| {
+                let token = token.trim();
+                // Without a unit, it counts in font sizes.
+                let value = match (token.parse::<f32>(), token.strip_suffix('%').map(|t| t.trim().parse::<f32>())) {
+                    (Ok(times), _) => times * size?,
+                    (_, Some(percent)) => percent.ok()? / 100.0 * size?,
+                    _ => parse_dimension_px(token, rem)?,
+                };
+                Some((value - px).abs() <= 0.1)
+            };
+            self.one_of(TokenCategory::LineHeight, "Line height", &shown, is_height);
+        }
+        new != old
+    }
+
+    /// Warn if none of the tokens is the value `shown`. `is_it` is `None` for a token that says
+    /// something else than a value.
+    fn one_of(&mut self, category: TokenCategory, label: &str, shown: &str, is_it: impl Fn(&str) -> Option<bool>) {
+        let tokens = self.ws.tokens.iter().filter(|t| t.category == category);
+        let matches: Vec<bool> = tokens.filter_map(|t| is_it(&t.value)).collect();
+        if !matches.is_empty() && !matches.contains(&true) {
+            self.warn(Rule::OffToken, format!("{label} {shown} is not a token."));
         }
     }
 
@@ -218,36 +354,12 @@ impl<'a> Check<'a, '_> {
                 continue;
             }
             let axis = ["width", "height"][a];
-            let fills = self
-                .placed_by()
-                .and_then(|p| p.auto_layout.as_ref())
-                .is_some_and(|al| {
-                    if al.main_axis() == a {
-                        node.fills_main_axis()
-                    } else {
-                        node.fills_cross_axis()
-                    }
-                });
-            let hugs = if node.node_type == "TEXT" {
-                match node.text_sizing() {
-                    TextSizing::AutoWidth => true,
-                    TextSizing::AutoHeight => a == 1,
-                    TextSizing::Fixed => false,
-                }
-            } else {
-                node.auto_layout.as_ref().is_some_and(|al| al.hugs(a))
+            let what = match node.sizing(a, self.parent, self.own.as_ref()) {
+                Sizing::Fill => "fills the parent",
+                Sizing::Hug => "follows the content",
+                Sizing::Fixed => continue,
             };
-            if fills {
-                self.warn(
-                    Rule::Detaches,
-                    format!("The {axis} fills the parent now, and would become fixed."),
-                );
-            } else if hugs {
-                self.warn(
-                    Rule::Detaches,
-                    format!("The {axis} follows the content now, and would become fixed."),
-                );
-            }
+            self.warn(Rule::Detaches, format!("The {axis} {what} now, and would become fixed."));
         }
         changed != [false, false]
     }
@@ -294,23 +406,23 @@ impl<'a> Check<'a, '_> {
         node.corner_radii != *radii
     }
 
-    fn fills(&mut self, fills: &[Paint]) -> bool {
+    /// Check the paints that `old` does not have.
+    fn paints(&mut self, paints: &[Paint], old: &[Paint]) {
         let valid = |c: &Color, opacity: f32| {
             [c.r, c.g, c.b, c.a, opacity]
                 .iter()
                 .all(|v| (0.0..=1.0).contains(v))
         };
         let mut invalid = false;
-        if !fills.iter().all(finite_transform) {
+        if !paints.iter().all(finite_transform) {
             self.error(Rule::InvalidValue, "Numbers must be finite.");
         }
-        for paint in fills {
+        for paint in paints {
             match paint {
                 Paint::Solid { color, opacity, visible, variable_ref, .. } => {
                     if !valid(color, *opacity) {
                         invalid = true;
-                    } else if *visible && variable_ref.is_none() && !self.node.fills.contains(paint)
-                    {
+                    } else if *visible && variable_ref.is_none() && !old.contains(paint) {
                         let m = match_color(self.ws, color.with_opacity(*opacity));
                         self.token("Color", &m);
                     }
@@ -340,7 +452,6 @@ impl<'a> Check<'a, '_> {
                 "Color channels, opacities and gradient positions must be between 0 and 1.",
             );
         }
-        self.node.fills != fills
     }
 
     fn dimension(&mut self, category: TokenCategory, label: &str, value: f32) {
