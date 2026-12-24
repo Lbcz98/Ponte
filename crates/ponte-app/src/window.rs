@@ -546,6 +546,8 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("ponte-window-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            // The folder for temporary files is a link on macOS.
+            let dir = dir.canonicalize().unwrap();
             let live = LiveSettings { from: String::new(), links: None, start: false };
             let (project, chroma, repo, storybook) = (None, None, None, None);
             let system = DesignSystem { project, libs: vec![], chroma, repo, storybook, live, send: Default::default() };
