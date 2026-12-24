@@ -70,6 +70,16 @@ fn edits_are_only_for_the_layers_it_was_given() {
 }
 
 #[test]
+fn a_second_layer_in_an_edit_must_be_given_too() {
+    let named = |fields: &str| answers(&format!(r#"{{"edits":[{{"op":"reparent","guid":"1:2",{fields}}}]}}"#));
+    assert_eq!(named(r#""parent":"1:1""#).unwrap().edits.len(), 1);
+    for fields in [r#""parent":"1:9""#, r#""parent":"0:1""#, r#""parent":7"#, r#""parent":null"#, r#""of":"1:9""#] {
+        let error = named(fields).unwrap_err().to_string();
+        assert!(error.contains("not for a layer that it was given"), "{fields}: {error}");
+    }
+}
+
+#[test]
 fn an_answer_that_makes_no_sense_is_refused() {
     let deep = "[".repeat(100_000);
     for (answer, why) in [

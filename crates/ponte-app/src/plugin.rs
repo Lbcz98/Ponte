@@ -281,6 +281,11 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         Edit::Spacing { spacing, .. } => format!("spacing {spacing}"),
         Edit::Padding { padding, .. } => format!("padding {}", padding.map(|p| p.to_string()).join(", ")),
         Edit::Boolean { operation, .. } => format!("combine: {operation:?}"),
+        // `parse_edits` refuses these for now.
+        Edit::Create { layer, parent, .. } => format!("new {:?} in {parent}", layer.kind),
+        Edit::Duplicate { of, .. } => format!("duplicate {of}"),
+        Edit::Delete { .. } => "delete".into(),
+        Edit::Reparent { parent, .. } => format!("move into {parent}"),
     }
 }
 
