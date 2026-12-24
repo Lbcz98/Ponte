@@ -18,6 +18,7 @@ use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use ponte_code::{
@@ -28,8 +29,9 @@ use ponte_core::{
     check_evidence_output, check_png_output, check_svg_output, own_layout, Color, Edit, Guid, LayoutMode, PonteError,
     Result, TokenCategory,
 };
+use ponte_doc::Document;
 use ponte_fig::{
-    diff_documents, export_chroma_evidence, FigDocument, LibraryIndex,
+    diff_documents, export_chroma_evidence, FigArchive, FigDocument, LibraryIndex,
 };
 use ponte_git::Checkpoints;
 use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
@@ -47,7 +49,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect, measure, render, diff, and export offline .fig files
+    /// Inspect, measure, render, diff, and export offline .fig files and .ponte documents
     Fig {
         #[command(subcommand)]
         action: FigCommands,
@@ -153,7 +155,7 @@ impl DsArgs {
 
 #[derive(Subcommand)]
 enum FigCommands {
-    /// Print structural, library, media, and timing summary for a .fig file
+    /// Print structural, library, media, and timing summary for a design
     Summary {
         file: PathBuf,
         #[arg(long = "lib")]
@@ -270,7 +272,7 @@ enum FigCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Diff two revisions of a .fig file
+    /// Diff two revisions of a design, or a .fig file and a .ponte document with edits of it
     Diff {
         old_file: PathBuf,
         new_file: PathBuf,
@@ -313,6 +315,21 @@ fn load_ds(args: &DsArgs) -> Result<DesignSystemWorkspace> {
         load_code_connect(cc, &mut ws)?;
     }
     Ok(ws)
+}
+
+/// A `.fig`, or a `.ponte` document with its edits.
+fn open_design(path: &Path) -> Result<(Document, FigArchive)> {
+    let opened = Document::open(path, None, Box::new(SkiaTextMeasurer))?;
+    if !opened.missing.is_empty() {
+        eprintln!("warning: {} edited layers are not in this design", opened.missing.len());
+    }
+    Ok((opened.document, opened.archive))
+}
+
+/// The same, for a tool of the MCP server that only reads.
+fn serve_design(file: PathBuf, libs: LibraryIndex, ds: DesignSystemWorkspace) -> Result<Arc<McpState>> {
+    let (edits, code, export_dir, checkpoint_store) = (None, None, None, None);
+    McpState::open(McpOptions { fig: file, edits, accept_new_export: false, code, libs, ds, export_dir, checkpoint_store })
 }
 
 fn load_libs(paths: &[PathBuf]) -> Result<LibraryIndex> {
@@ -671,7 +688,7 @@ async fn run() -> Result<()> {
         Commands::Plugin { action } => plugin::run(action)?,
         Commands::Fig { action } => match action {
             FigCommands::Summary { file, libs, json } => {
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 let lib_idx = load_libs(&libs)?;
                 let (by_key, by_pid, by_pg, other) = lib_idx.summarize_matches(&doc);
                 if json {
@@ -766,9 +783,7 @@ async fn run() -> Result<()> {
                 limit,
                 libs,
             } => {
-                let doc = FigDocument::open(&file)?;
-                let lib_idx = load_libs(&libs)?;
-                let state = McpState::new(doc, None, lib_idx, DesignSystemWorkspace::new());
+                let state = serve_design(file, load_libs(&libs)?, DesignSystemWorkspace::new())?;
                 let out = call_tool(
                     &state,
                     "ponte_get_outline",
@@ -789,10 +804,7 @@ async fn run() -> Result<()> {
                 mode,
                 json: _json,
             } => {
-                let doc = FigDocument::open(&file)?;
-                let lib_idx = load_libs(&libs)?;
-                let ws = load_ds(&ds)?;
-                let state = McpState::new(doc, None, lib_idx, ws);
+                let state = serve_design(file, load_libs(&libs)?, load_ds(&ds)?)?;
                 let out = call_tool_unbounded(
                     &state,
                     "ponte_get_node_spec",
@@ -819,7 +831,7 @@ async fn run() -> Result<()> {
                 let background =
                     parse_color(&bg).ok_or_else(|| PonteError::InvalidColor(bg.clone()))?;
                 check_png_output(&out, [file.as_path()])?;
-                let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
+                let (doc, mut archive) = open_design(&file)?;
                 let g: Guid = guid.parse()?;
                 let mut cache = ImageCache::new();
                 let mut glyph_cache = GlyphPathCache::default();
@@ -872,7 +884,7 @@ async fn run() -> Result<()> {
                 guid_a,
                 guid_b,
             } => {
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 let a: Guid = guid_a.parse()?;
                 let b: Guid = guid_b.parse()?;
                 print_json(&doc.measure(a, b)?)?;
@@ -881,7 +893,7 @@ async fn run() -> Result<()> {
                 if let Some(path) = &out {
                     check_svg_output(path, [file.as_path()])?;
                 }
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 let g: Guid = guid.parse()?;
                 let svg = export_svg(&doc, &g)?;
                 if let Some(path) = out {
@@ -895,7 +907,7 @@ async fn run() -> Result<()> {
                 if let Some(path) = &out {
                     check_evidence_output(path, [file.as_path()])?;
                 }
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 let ev = export_chroma_evidence(&doc, &id);
                 if let Some(path) = out {
                     fs::write(&path, serde_json::to_string_pretty(&ev)?)?;
@@ -921,7 +933,7 @@ async fn run() -> Result<()> {
                         "Invalid --tolerance {tolerance}: must be a finite number of pixels"
                     )));
                 }
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 print_layout_check(&doc, tolerance, limit, json)?;
             }
             FigCommands::Verify { args, ds } => verify::run(&args, &load_ds(&ds)?)?,
@@ -942,7 +954,7 @@ async fn run() -> Result<()> {
                     None => None,
                 };
                 let edits = edit.as_deref().map(parse_edits).transpose()?;
-                let doc = FigDocument::open(&file)?;
+                let (doc, _) = open_design(&file)?;
                 let findings = match edits {
                     Some(edits) => {
                         let ws = load_ds(&ds)?;
@@ -960,8 +972,8 @@ async fn run() -> Result<()> {
                 new_file,
                 json: _json,
             } => {
-                let a = FigDocument::open(&old_file)?;
-                let b = FigDocument::open(&new_file)?;
+                let (a, _) = open_design(&old_file)?;
+                let (b, _) = open_design(&new_file)?;
                 let diff = diff_documents(&a, &b, 60);
                 print_json(&diff)?;
             }
