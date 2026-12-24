@@ -73,7 +73,41 @@ pub struct FigDocument {
     pub instances_via_internal_canvas: usize,
 }
 
+/// The page of a design that did not start from a `.fig`.
+pub const FIRST_PAGE: Guid = Guid { session_id: 0, local_id: 1 };
+
 impl FigDocument {
+    /// A design with one empty page. It is always the same, so `.ponte` files can start from it.
+    pub fn blank(name: &str) -> Self {
+        let root = Guid::new(0, 0);
+        let nodes = vec![
+            DesignNode { name: "Document".into(), children: vec![FIRST_PAGE], ..DesignNode::empty(root, "DOCUMENT") },
+            DesignNode { name: "Page 1".into(), parent: Some(root), ..DesignNode::empty(FIRST_PAGE, "CANVAS") },
+        ];
+        Self {
+            path: String::new(),
+            meta: FigMeta { file_name: Some(name.into()), exported_at: None },
+            version: 0,
+            origin_file_key: None,
+            guid_to_idx: nodes.iter().enumerate().map(|(i, n)| (n.guid, i)).collect(),
+            nodes,
+            blobs: Vec::new(),
+            pages: vec![1],
+            internal_canvas: None,
+            variables: VariableTable::default(),
+            media_stats: MediaStats::default(),
+            bytes_consumed: 0,
+            total_msg_bytes: 0,
+            load_timings: LoadTimings::default(),
+            styles_count: 0,
+            state_groups_count: 0,
+            symbols_count: 0,
+            instances_count: 0,
+            instances_resolved_locally: 0,
+            instances_via_internal_canvas: 0,
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let (doc, _archive) = Self::open_with_archive(path)?;
         Ok(doc)

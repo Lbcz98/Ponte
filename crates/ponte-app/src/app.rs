@@ -13,7 +13,7 @@ use ponte_code::{
 };
 use ponte_core::{
     AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
-    Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
+    LayerKind, Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
 };
 use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
@@ -23,6 +23,8 @@ use ponte_render::{
     GlyphPathCache, ImageCache,
 };
 
+use crate::agents::{Agents, Target};
+use crate::draw::{self, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
 use crate::plugin::{self, Plugins};
@@ -103,6 +105,12 @@ pub struct PonteApp {
 
     inspector_cache: Option<InspectorCache>,
     drag_move: Option<DragState>,
+    /// What a drag or click on the canvas draws. `None` selects and moves.
+    tool: Option<LayerKind>,
+    /// Where the layer that is being drawn started, on the page.
+    drawn_from: Option<(f32, f32)>,
+    /// The text of a new layer is to be typed at once.
+    type_text: bool,
     edit_node_guid: Option<Guid>,
     edit_text_buf: String,
     edit_fill_buf: String,
@@ -120,12 +128,16 @@ pub struct PonteApp {
     status_msg: Option<String>,
     confirm_close: bool,
     close_anyway: bool,
+    /// The question about unsaved edits is for the start screen, not for closing.
+    leaves_for_start: bool,
+    start_requested: bool,
     open_requested: bool,
     /// Another program saved while there are edits that are not saved.
     conflict: bool,
     live: LiveView,
     send: SendToCode,
     plugins: Plugins,
+    agents: Agents,
 }
 
 /// The shortcut to open a design.
@@ -185,6 +197,9 @@ impl PonteApp {
             render_error: None,
             inspector_cache: None,
             drag_move: None,
+            tool: None,
+            drawn_from: None,
+            type_text: false,
             edit_node_guid: None,
             edit_text_buf: String::new(),
             edit_fill_buf: String::new(),
@@ -198,11 +213,51 @@ impl PonteApp {
             status_msg,
             confirm_close: false,
             close_anyway: false,
+            leaves_for_start: false,
+            start_requested: false,
             open_requested: false,
             conflict: false,
             live,
             send: SendToCode::new(send),
             plugins: Plugins::default(),
+            agents: Agents::default(),
+        }
+    }
+
+    /// What the window is called.
+    pub fn title(&self) -> String {
+        format!("Ponte — {}", self.doc.meta.file_name.as_deref().unwrap_or(&self.doc.path))
+    }
+
+    /// For a design that starts here: there is more to draw than to inspect.
+    pub fn start_drawing(&mut self) {
+        self.mode = AppMode::Edit;
+    }
+
+    pub fn use_agents(&mut self, agents: Agents) {
+        self.agents = agents;
+    }
+
+    /// Write a new design to its file, so that it is there from the start.
+    pub fn save_new(&mut self) {
+        self.save();
+    }
+
+    /// Whether the user wants to go back to the start screen, and nothing would be lost.
+    pub fn take_start_request(&mut self) -> bool {
+        std::mem::take(&mut self.start_requested)
+    }
+
+    /// The files an agent needs for this design.
+    fn agent_target(&self) -> Target {
+        let fig = || Some(PathBuf::from(&self.doc.path)).and_then(|p| std::path::absolute(p).ok());
+        match (self.doc.path(), self.doc.has_no_fig()) {
+            (Some(path), _) if path.is_file() => Target::File { edits: path.to_path_buf(), fig: None },
+            (_, true) => Target::Unsaved,
+            (_, false) => match self.doc.default_path() {
+                Some(edits) => Target::File { edits, fig: fig() },
+                None => Target::Unsaved,
+            },
         }
     }
 
@@ -213,6 +268,7 @@ impl PonteApp {
 
     /// Whether another design can take the place of this one. Says why if not.
     pub fn can_be_replaced(&mut self) -> bool {
+        self.keep_typed_text();
         if self.doc.has_unsaved_changes() {
             self.status_msg = Some("Save your edits before opening another design".into());
             return false;
@@ -304,7 +360,26 @@ impl PonteApp {
         }
     }
 
+    /// Make the text typed for a layer part of the design, as if **Apply Text** was clicked.
+    fn keep_typed_text(&mut self) {
+        let Some(guid) = self.edit_node_guid.filter(|_| self.edit_text_buf != self.edit_text_from) else {
+            return;
+        };
+        if self.mode != AppMode::Edit || !self.doc.get_node(&guid).is_some_and(|n| n.node_type == "TEXT") {
+            return;
+        }
+        let text = self.edit_text_buf.clone();
+        let result = self.doc.edit(&Edit::Text { guid, text });
+        if result.is_ok() {
+            self.edit_text_from.clone_from(&self.edit_text_buf);
+        }
+        self.edited(result, Some("Updated text"));
+    }
+
     fn select_node(&mut self, guid: Option<Guid>) {
+        if guid != self.edit_node_guid {
+            self.keep_typed_text();
+        }
         self.selected = guid;
         self.doc.end_gesture();
         self.sync_edit_buffers(guid);
@@ -341,7 +416,8 @@ impl PonteApp {
             self.current_page = Some(target_page);
             self.fitted_once = false;
         }
-        self.select_node(Some(guid));
+        // Undoing a new layer takes it away.
+        self.select_node(Some(guid).filter(|g| self.doc.get_node(g).is_some()));
         let label = self
             .doc
             .get_node(&guid)
@@ -416,9 +492,17 @@ impl PonteApp {
         if self.drag_move.is_some() {
             return false;
         }
-        let Some(path) = self.doc.default_path() else {
-            self.status_msg = Some("Save failed: no free file name next to the .fig".into());
-            return false;
+        self.keep_typed_text();
+        let path = match self.doc.default_path() {
+            Some(path) => path,
+            None if self.doc.has_no_fig() => match ask_where_to_save() {
+                Some(path) => path,
+                None => return false,
+            },
+            None => {
+                self.status_msg = Some("Save failed: no free file name next to the .fig".into());
+                return false;
+            }
         };
         let result = self.doc.save(&path);
         self.status_msg = Some(match &result {
@@ -525,6 +609,7 @@ impl PonteApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
+            self.leaves_for_start = false;
         }
         if !self.confirm_close {
             return;
@@ -533,7 +618,9 @@ impl PonteApp {
             let unsaved = self.doc.has_unsaved_changes();
             if unsaved {
                 ui.heading("Save your edits before closing?");
-                ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+                if !self.doc.has_no_fig() {
+                    ui.label("The .fig file itself is never changed. Edits go to a .ponte file next to it.");
+                }
             } else {
                 ui.heading("Close without applying what you typed?");
             }
@@ -559,7 +646,9 @@ impl PonteApp {
         if modal.should_close() {
             self.confirm_close = false;
         }
-        if self.close_anyway {
+        if self.close_anyway && self.leaves_for_start {
+            self.start_requested = true;
+        } else if self.close_anyway {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -591,10 +680,80 @@ impl PonteApp {
         }
     }
 
+    fn is_page_empty(&self) -> bool {
+        self.current_page.and_then(|page| self.doc.get_node(&page)).is_some_and(|page| page.children.is_empty())
+    }
+
+    /// Choose a tool, which only works while editing.
+    fn take_tool(&mut self, tool: Option<LayerKind>) {
+        (self.tool, self.drawn_from) = (tool, None);
+        if tool.is_some() {
+            self.mode = AppMode::Edit;
+        }
+    }
+
+    /// Add the layer drawn between two points of the page.
+    fn draw_layer(&mut self, kind: LayerKind, from: (f32, f32), to: (f32, f32)) {
+        self.take_tool(None);
+        self.keep_typed_text();
+        let Some(page) = self.current_page else {
+            return;
+        };
+        let parent = draw::parent_at(&self.doc, page, from.0, from.1);
+        let layer = draw::layer(&self.doc, parent, kind, from, to);
+        let guid = self.doc.new_guid();
+        let result = self.doc.edit(&Edit::Create { guid, parent, index: None, layer });
+        let is_there = result.is_ok();
+        self.edited(result, Some("Added a layer"));
+        if is_there {
+            self.expanded.insert(parent);
+            self.select_node(Some(guid));
+            self.type_text = kind == LayerKind::Text;
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(guid) = self.selected.filter(|_| self.mode == AppMode::Edit && self.drag_move.is_none()) else {
+            return;
+        };
+        let result = self.doc.edit(&Edit::Delete { guid });
+        if result.is_ok() {
+            self.select_node(None);
+        }
+        self.edited(result, Some("Deleted a layer"));
+    }
+
+    /// The tools, over the lower edge of the canvas.
+    fn tool_bar(&mut self, ctx: &egui::Context, canvas: EguiRect) {
+        let area = egui::Area::new(egui::Id::unique("ponte_tools"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(canvas.center_bottom() - Vec2::new(0.0, 16.0))
+            .order(egui::Order::Middle);
+        area.show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.tool.is_none(), "Move  V").clicked() {
+                        self.take_tool(None);
+                    }
+                    for (kind, name, key) in TOOLS {
+                        let label = format!("{name}  {}", key.symbol_or_name());
+                        if ui.selectable_label(self.tool == Some(kind), label).clicked() {
+                            self.take_tool(Some(kind));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
     fn fit_current_page(&mut self, view_w: f32, view_h: f32) {
         if let Some(pg) = self.current_page {
             let b = self.page_bounds(pg);
-            self.camera = Camera2D::fit_rect(b, view_w.max(100.0), view_h.max(100.0), 48.0);
+            self.camera = match self.is_page_empty() {
+                // At full size, with the origin a bit off the corner.
+                true => Camera2D { pan_x: 80.0, pan_y: 80.0, zoom: 1.0 },
+                false => Camera2D::fit_rect(b, view_w.max(100.0), view_h.max(100.0), 48.0),
+            };
             self.dirty = true;
             self.fitted_once = true;
         }
@@ -733,6 +892,15 @@ impl PonteApp {
                 cmd && i.key_pressed(Key::Num0),
             )
         });
+        // Only without Cmd or Ctrl, which make other shortcuts of these keys.
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        if let Some((kind, ..)) = TOOLS.into_iter().find(|(_, _, key)| pressed(*key)) {
+            self.take_tool(Some(kind));
+        } else if pressed(Key::V) || self.tool.is_some() && pressed(Key::Escape) {
+            self.take_tool(None);
+        } else if pressed(Key::Delete) || pressed(Key::Backspace) {
+            self.delete_selected();
+        }
         if undo_pressed {
             self.perform_undo();
         } else if redo_pressed {
@@ -772,8 +940,12 @@ impl PonteApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            if ui.button("Open…").clicked() {
-                self.open_requested = true;
+            if ui.button("Home").on_hover_text("Back to the start screen, to open or start another design").clicked() {
+                if self.doc.has_unsaved_changes() || self.has_typing() {
+                    (self.confirm_close, self.leaves_for_start) = (true, true);
+                } else {
+                    self.start_requested = true;
+                }
             }
             ui.separator();
             ui.selectable_value(&mut self.mode, AppMode::Inspect, "Inspect");
@@ -810,7 +982,7 @@ impl PonteApp {
                             .selectable_value(&mut self.current_page, Some(g), name)
                             .changed()
                         {
-                            self.selected = None;
+                            self.select_node(None);
                             self.hovered = None;
                             self.fitted_once = false;
                             self.dirty = true;
@@ -1108,8 +1280,34 @@ impl PonteApp {
             self.hovered = None;
         }
 
+        // Draw with the chosen tool. Space and the middle button still move the canvas.
+        let tool = self.tool.filter(|_| !space_down && !response.dragged_by(egui::PointerButton::Middle));
+        let to_page = |camera: Camera2D, pos: Pos2| camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
+        if let Some(kind) = tool {
+            if response.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if response.drag_started() {
+                // The pointer has moved a bit before it counts as a drag.
+                let start = ctx.input(|i| i.pointer.press_origin());
+                self.drawn_from = start.map(|pos| to_page(self.camera, pos));
+            }
+            if let Some(pos) = response.interact_pointer_pos() {
+                let at = to_page(self.camera, pos);
+                if response.clicked() {
+                    self.draw_layer(kind, at, at);
+                } else if response.drag_stopped()
+                    && let Some(from) = self.drawn_from
+                {
+                    self.draw_layer(kind, from, at);
+                }
+            }
+        }
+        let is_drawing = tool.is_some();
+
         // Click selection (Cmd/Ctrl+Click deep-selects).
         if response.clicked()
+            && !is_drawing
             && let Some(pos) = response.interact_pointer_pos()
             && let Some(pg) = self.current_page
         {
@@ -1121,6 +1319,7 @@ impl PonteApp {
         // Drag: pan with middle/space or in Inspect mode; move selected node in Edit mode.
         let middle_drag = response.dragged_by(egui::PointerButton::Middle);
         if response.drag_started()
+            && !is_drawing
             && self.mode == AppMode::Edit
             && !space_down
             && !middle_drag
@@ -1157,7 +1356,7 @@ impl PonteApp {
             }
         }
 
-        if response.dragged() {
+        if response.dragged() && !is_drawing {
             if let Some(ref drag) = self.drag_move
                 && let Some(pos) = response.interact_pointer_pos()
             {
@@ -1229,6 +1428,7 @@ impl PonteApp {
         }
 
         self.dirty |= self.live.split_line(ui, rect);
+        self.tool_bar(ctx, rect);
 
         // Paint selection, hover, and Alt redline overlays.
         let painter = ui.painter().with_clip_rect(rect);
@@ -1246,11 +1446,26 @@ impl PonteApp {
             );
         }
 
+        let blue = Color32::from_rgb(13, 153, 255);
+        if let Some(from) = self.drawn_from
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let (x, y) = self.camera.world_to_screen(from.0, from.1);
+            let drawn = EguiRect::from_two_pos(rect.min + Vec2::new(x, y), pos);
+            painter.rect_stroke(drawn, CornerRadius::ZERO, Stroke::new(1.5, blue), StrokeKind::Inside);
+            let size = drawn.size() / self.camera.zoom;
+            draw_pill(&painter, drawn.center_bottom() + Vec2::new(0.0, 14.0), &format!("{:.0} × {:.0}", size.x, size.y), blue);
+        } else if self.is_page_empty() {
+            let hint = "Press F and drag to draw a frame. Rectangle R, ellipse O, text T.";
+            let color = Color32::from_rgb(130, 130, 140);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, hint, FontId::proportional(15.0), color);
+        }
+
         if let Some(sel) = self.selected
             && let Some(node) = self.doc.get_node(&sel)
         {
             let sr = self.world_rect_to_screen(rect.min, node.abs_bounds);
-            let sel_blue = Color32::from_rgb(13, 153, 255);
+            let sel_blue = blue;
             painter.rect_stroke(
                 sr,
                 CornerRadius::ZERO,
@@ -1312,6 +1527,20 @@ impl PonteApp {
         }
     }
 
+    /// What the right side shows while no layer is selected.
+    fn nothing_selected(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Agents");
+        self.agents.list(ui);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label("Click any layer or frame on the canvas to see and change its values.");
+        ui.small(
+            "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
+             • Cmd/Ctrl+Click: deep select\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
+             • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
+        );
+    }
+
     fn world_rect_to_screen(&self, origin: Pos2, r: Rect) -> EguiRect {
         let (x0, y0) = self.camera.world_to_screen(r.x, r.y);
         let (x1, y1) = self.camera.world_to_screen(r.right(), r.bottom());
@@ -1323,10 +1552,7 @@ impl PonteApp {
 
     fn right_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(sel) = self.selected else {
-            ui.heading("Inspector");
-            ui.label("Click any layer or frame on the canvas.");
-            ui.separator();
-            ui.small("Shortcuts:\n• Cmd/Ctrl+Click: deep select\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n• Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits");
+            self.nothing_selected(ui);
             return;
         };
         let Some(node) = self.doc.get_node(&sel).cloned() else {
@@ -1807,14 +2033,16 @@ impl PonteApp {
                     ),
                 );
             }
-            ui.text_edit_multiline(&mut self.edit_text_buf);
+            let field = egui::TextEdit::multiline(&mut self.edit_text_buf).show(ui);
+            if std::mem::take(&mut self.type_text) {
+                let mut state = field.state;
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::default(), field.galley.end());
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), field.response.id);
+                field.response.request_focus();
+            }
             if ui.button("Apply Text").clicked() {
-                let text = self.edit_text_buf.clone();
-                let result = self.doc.edit(&Edit::Text { guid, text });
-                if result.is_ok() {
-                    self.edit_text_from.clone_from(&self.edit_text_buf);
-                }
-                self.edited(result, Some("Updated text"));
+                self.keep_typed_text();
             }
         }
 
@@ -1952,8 +2180,8 @@ fn fill(at: vec2f, size: vec2f) -> vec4f {
 }
 ";
 
-impl eframe::App for PonteApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl PonteApp {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.confirm_close {
             self.handle_shortcuts(&ctx);
@@ -1996,6 +2224,8 @@ impl eframe::App for PonteApp {
         };
         self.send.window(&ctx, &shown);
         self.show_plugins(&ctx);
+        let target = self.agent_target();
+        self.agents.window(&ctx, &target);
 
         if self.dirty {
             ctx.request_repaint();
@@ -2003,7 +2233,7 @@ impl eframe::App for PonteApp {
     }
 }
 
-fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32, f32) {
+pub(crate) fn world_delta_to_parent_local(parent_xf: Matrix2D, dwx: f32, dwy: f32) -> (f32, f32) {
     let det = parent_xf.m00 * parent_xf.m11 - parent_xf.m01 * parent_xf.m10;
     if det.abs() < 1e-6 || !det.is_finite() {
         return (dwx, dwy);
@@ -2068,10 +2298,23 @@ fn short_type_tag(node_type: &str) -> &'static str {
         "VECTOR" => "[V]",
         "BOOLEAN_OPERATION" => "[B]",
         "ELLIPSE" => "[O]",
-        "RECTANGLE" => "[R]",
+        "RECTANGLE" | "ROUNDED_RECTANGLE" => "[R]",
         "SECTION" => "[S]",
         _ => "[-]",
     }
+}
+
+/// The file for a design that has none yet. The window waits meanwhile.
+fn ask_where_to_save() -> Option<PathBuf> {
+    let path = rfd::FileDialog::new()
+        .set_title("Save the design")
+        .add_filter("Ponte designs (.ponte)", &["ponte"])
+        .set_file_name("Untitled.ponte")
+        .save_file()?;
+    Some(match path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ponte")) {
+        true => path,
+        false => PathBuf::from(format!("{}.ponte", path.display())),
+    })
 }
 
 /// A name next to `path` that no file has yet.

@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use common::{assert_same, id, rect, state, Mono};
 use fig::design::{write_fig, Node};
-use ponte_core::{Color, PonteError, Paint};
+use ponte_core::{Color, LayerKind, NewLayer, Paint, PonteError};
 use ponte_doc::{Document, Edit, Opened};
+use ponte_fig::FIRST_PAGE;
 
 struct Folder(PathBuf);
 
@@ -179,7 +180,7 @@ fn damaged_files_are_refused() {
     for bad in [
         String::new(),
         good[..good.len() / 2].to_string(),
-        good.replace("\"version\": 1", "\"version\": 3"),
+        good.replace("\"version\": 1", "\"version\": 4"),
         good.replace("\"format\": \"ponte\"", "\"format\": \"other\""),
         good.replace("\"width\"", "\"widht\""),
         good.replace("design.fig", "gone.fig"),
@@ -192,6 +193,71 @@ fn damaged_files_are_refused() {
     // Values that cannot be drawn are corrected.
     fs::write(&path, good.replace("\"width\": 81.3", "\"width\": -5")).unwrap();
     assert_eq!(rect(&open(&path).unwrap().document, 3)[2], 0.0);
+}
+
+#[test]
+fn a_design_can_start_from_an_empty_page() {
+    let dir = Folder::new("blank");
+    let path = dir.path("edits/Mine.ponte");
+    let mut doc = Document::blank(None, Box::new(Mono));
+    assert_eq!((doc.default_path(), doc.has_unsaved_changes()), (None, false));
+    let (frame, text) = (doc.new_guid(), doc.new_guid());
+    let layer = NewLayer { x: 5.0, y: 6.0, width: Some(300.0), height: Some(200.0), ..NewLayer::new(LayerKind::Frame) };
+    doc.edit(&Edit::Create { guid: frame, parent: FIRST_PAGE, index: None, layer }).unwrap();
+    let layer = NewLayer { text: Some("Hello".into()), ..NewLayer::new(LayerKind::Text) };
+    doc.edit(&Edit::Create { guid: text, parent: frame, index: None, layer }).unwrap();
+    doc.save(&path).unwrap();
+    assert!(!doc.has_unsaved_changes());
+    assert_eq!(doc.meta.file_name.as_deref(), Some("Mine"));
+
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"version\": 3") && !saved.contains("source"), "{saved}");
+    assert_eq!(Document::design_of(&path).unwrap(), None);
+    let opened = open(&path).unwrap();
+    assert!(opened.missing.is_empty() && !opened.new_export && opened.document.has_no_fig());
+    assert_same(&state(&opened.document), &state(&doc));
+
+    // Another program goes on with it, which names no .fig.
+    let mut other = Document::open_with_edits(&path, &path, false, Box::new(Mono)).unwrap().document;
+    other.edit(&Edit::Text { guid: text, text: "Bye".into() }).unwrap();
+    other.save(&path).unwrap();
+    assert!(doc.changed_on_disk().unwrap());
+    doc.reload().unwrap();
+    assert_same(&state(&doc), &state(&other));
+
+    // No .fig can be given for it, and its file is not one for a .fig.
+    assert!(Document::open(&path, Some(&dir.path("design.fig")), Box::new(Mono)).is_err());
+    let saved = fs::read_to_string(&path).unwrap();
+    for version in [1, 2] {
+        fs::write(&path, saved.replace("\"version\": 3", &format!("\"version\": {version}"))).unwrap();
+        assert!(open(&path).is_err());
+    }
+}
+
+#[test]
+fn a_new_design_waits_for_its_file() {
+    let dir = Folder::new("blank-file");
+    let path = dir.path("new.ponte");
+    let mut doc = Document::blank(Some(&path), Box::new(Mono));
+    assert_eq!(doc.default_path(), Some(path.clone()));
+    assert!(!path.exists() && !doc.changed_on_disk().unwrap());
+    doc.save(&path).unwrap();
+    assert!(open(&path).unwrap().document.has_no_fig());
+    // A file that somebody else made meanwhile stays.
+    let mut late = Document::blank(Some(&path), Box::new(Mono));
+    assert!(late.save(&path).is_err());
+}
+
+#[test]
+fn a_document_says_itself_which_design_it_is_for() {
+    let dir = Folder::new("itself");
+    let path = dir.path("edits/mine.ponte");
+    edited(&dir.path("design.fig")).save(&path).unwrap();
+    let open = |accept| Document::open_with_edits(&path, &path, accept, Box::new(Mono));
+    assert!(!open(false).unwrap().new_export);
+    write_fig(&dir.path("design.fig"), design(140.0));
+    assert!(ponte_doc::is_design_changed(&open(false).err().unwrap()));
+    assert!(open(true).unwrap().new_export);
 }
 
 #[test]
@@ -388,7 +454,7 @@ fn a_conflict_and_a_new_export_can_be_told_apart() {
     doc.edit(&Edit::Spacing { guid: id(2), spacing: 9.0 }).unwrap();
     doc.save(&path).unwrap();
     assert!(!doc.changed_by_another().unwrap());
-    assert_eq!(fs::canonicalize(Document::design_of(&path).unwrap()).unwrap(), fs::canonicalize(&fig).unwrap());
+    assert_eq!(fs::canonicalize(Document::design_of(&path).unwrap().unwrap()).unwrap(), fs::canonicalize(&fig).unwrap());
 
     let text = fs::read_to_string(&path).unwrap();
     fs::write(&path, format!("{text}\n")).unwrap();
