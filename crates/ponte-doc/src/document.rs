@@ -56,7 +56,8 @@ pub struct Document {
     pub(crate) created: HashSet<Guid>,
     /// Deleted layers of the `.fig`, with their slot in it. `base` has the layers.
     pub(crate) removed: BTreeMap<Guid, usize>,
-    /// Those of `removed` that an edit deleted, not only a layer around them.
+    /// The layers of the `.fig` that edits deleted, without those that only went with one around them.
+    /// Main components that copies still show are among them.
     pub(crate) deleted_themselves: BTreeSet<Guid>,
     pub(crate) guids: Guids,
     /// The instances that may show each component. Adding or removing layers changes them.
@@ -74,7 +75,10 @@ pub struct Document {
     pub(crate) absent: BTreeSet<Guid>,
     /// Layers that were already deleted in the file.
     pub(crate) deleted_before: BTreeSet<Guid>,
+    /// `None` if the design did not start from a `.fig`.
     pub(crate) source: Option<Source>,
+    /// Whether the design started from an empty page, and not from a `.fig`.
+    pub(crate) blank: bool,
     pub(crate) path: Option<PathBuf>,
     /// Fingerprint of the `.ponte` file as this document last read or wrote it.
     pub(crate) on_disk: Option<u64>,
@@ -123,6 +127,7 @@ impl Document {
             absent: BTreeSet::new(),
             deleted_before: BTreeSet::new(),
             source: None,
+            blank: false,
             path: None,
             on_disk: None,
             file_missing: false,
@@ -648,12 +653,18 @@ impl Document {
     }
 
     fn swap_one(&mut self, change: &mut Change) {
-        if let Prop::Layers(layers) = &mut change.prop {
-            self.swap_layers(change.guid, layers);
-            return;
-        }
-        if let Some(node) = self.node_mut(change.guid) {
-            change.prop.swap(node);
+        match &mut change.prop {
+            Prop::Layers(layers) => self.swap_layers(layers),
+            Prop::Deleted => {
+                if !self.deleted_themselves.remove(&change.guid) {
+                    self.deleted_themselves.insert(change.guid);
+                }
+            }
+            prop => {
+                if let Some(node) = self.node_mut(change.guid) {
+                    prop.swap(node);
+                }
+            }
         }
     }
 

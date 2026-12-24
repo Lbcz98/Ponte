@@ -26,6 +26,8 @@ pub(crate) enum Prop {
     Parent(Option<Guid>),
     /// Layers that are added or removed, see `Document::swap_layers`.
     Layers(Layers),
+    /// Whether the edit deletes this very layer, see `Document::deleted_themselves`.
+    Deleted,
 }
 
 impl Prop {
@@ -53,7 +55,7 @@ impl Prop {
             Prop::LayoutChild(v) => swap(v, &mut node.layout_child),
             Prop::Boolean(v) => swap(v, &mut node.boolean_operation),
             Prop::Parent(v) => swap(v, &mut node.parent),
-            Prop::Layers(_) => {}
+            Prop::Layers(_) | Prop::Deleted => {}
         }
     }
 }

@@ -1,4 +1,4 @@
-//! The window: a start screen until a design is open, and opening another one.
+//! The window: a start screen until a design is open, and opening or starting another one.
 
 use std::path::{Path, PathBuf};
 
@@ -6,9 +6,16 @@ use eframe::egui::{self, Color32, RichText};
 use ponte_core::PonteError;
 use ponte_doc::Document;
 
+use crate::agents::{Agents, Target};
 use crate::app::{PonteApp, OPEN};
+use crate::project::{self, designs_in, first_design, is_design, Clone};
 use crate::recent::Recent;
-use crate::{open_design, DesignSystem};
+use crate::{new_design, open_design, DesignSystem};
+
+const RED: Color32 = Color32::from_rgb(255, 120, 110);
+const BLUE: Color32 = Color32::from_rgb(84, 148, 250);
+/// How wide the start screen is.
+const WIDTH: f32 = 620.0;
 
 pub fn set_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
@@ -22,13 +29,21 @@ pub fn set_style(ctx: &egui::Context) {
 
 pub struct Window {
     design: Option<PonteApp>,
+    title: String,
     system: DesignSystem,
     recent: Recent,
-    /// The recent designs that exist, looked up when the start screen appears.
+    /// The recent designs and projects that exist, looked up when the start screen appears.
     listed: Vec<PathBuf>,
     error: Option<String>,
     /// A `.ponte` whose design cannot be used as it is, until the user says which to use.
     blocked: Option<Blocked>,
+    /// The designs of a project that has several, until the user chooses one.
+    several: Option<(PathBuf, Vec<PathBuf>)>,
+    cloning: Option<CloneForm>,
+    agents: Agents,
+    logo: Option<egui::TextureHandle>,
+    /// Whether what the first frame starts was started.
+    has_started: bool,
 }
 
 pub struct Blocked {
@@ -41,7 +56,7 @@ pub struct Blocked {
 impl Blocked {
     /// What can be offered when `path` could not be opened, if anything.
     pub fn from(path: &Path, error: &PonteError) -> Option<Self> {
-        let design = Document::design_of(path).ok()?;
+        let design = Document::design_of(path).ok()??;
         let new_export = ponte_doc::is_design_changed(error).then(|| design.clone());
         (new_export.is_some() || !design.is_file()).then(|| Self {
             path: path.to_path_buf(),
@@ -51,58 +66,174 @@ impl Blocked {
     }
 }
 
-fn is_design(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("fig") || e.eq_ignore_ascii_case("ponte"))
+/// What to clone, and where to.
+struct CloneForm {
+    address: String,
+    /// The folder that gets the one of the repository.
+    into: PathBuf,
+    running: Option<Clone>,
+    error: Option<String>,
 }
 
-/// Ask for a file. The window waits meanwhile.
-fn choose_design() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Open a design")
-        .add_filter("Designs (.fig, .ponte)", &["fig", "ponte"])
-        .pick_file()
+/// What the user wants to work on.
+enum Start {
+    /// Asks for a file or project.
+    Open,
+    Path(PathBuf),
+    NewProject,
+    NewCanvas,
+    Clone,
+}
+
+/// Ask for a design or the folder of a project. The window waits meanwhile.
+fn choose_project() -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Open a project folder or a design");
+    // Only the dialog of macOS can offer both.
+    #[cfg(target_os = "macos")]
+    return dialog.add_filter("Projects and designs (.fig, .ponte)", &["fig", "ponte"]).pick_file_or_folder();
+    #[cfg(not(target_os = "macos"))]
+    dialog.pick_folder()
+}
+
+fn logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()?;
+    let size = [icon.width as usize, icon.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+    // It is drawn much smaller than it is.
+    let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    Some(ctx.load_texture("ponte_logo", image, options))
+}
+
+fn choose_new_project() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Name the folder of the new project").set_file_name("New project").save_file()
 }
 
 impl Window {
     pub fn new(
-        design: Option<PonteApp>,
+        mut design: Option<PonteApp>,
         system: DesignSystem,
         recent: Recent,
         blocked: Option<Blocked>,
     ) -> Self {
+        let agents = Agents::default();
+        if let Some(design) = &mut design {
+            design.use_agents(agents.clone());
+        }
         Self {
             design,
+            title: String::new(),
             system,
             listed: recent.existing(),
             recent,
             error: None,
             blocked,
+            several: None,
+            cloning: None,
+            agents,
+            logo: None,
+            has_started: false,
         }
     }
 
-    fn open(&mut self, path: &Path, fig: Option<&Path>, ctx: &egui::Context) {
-        if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
-            return;
-        }
+    /// The design system for another design, which keeps what was set for the last one.
+    fn system_for(&mut self, project: Option<&Path>) -> DesignSystem {
         if let Some(design) = &mut self.design {
             self.system.live = design.live_settings();
             self.system.send = design.send_settings();
         }
-        match open_design(path, fig, &self.system) {
-            Ok((mut design, title)) => {
+        let mut system = self.system.clone();
+        if let Some(project) = project {
+            system.project = Some(project.to_path_buf());
+            // Only a suggestion: nothing is written before the user says so.
+            system.send.folder = system.project.clone();
+        }
+        system
+    }
+
+    fn show(&mut self, mut design: PonteApp) {
+        design.use_agents(self.agents.clone());
+        self.design = Some(design);
+        (self.error, self.several, self.cloning) = (None, None, None);
+    }
+
+    fn open(&mut self, path: &Path, fig: Option<&Path>, project: Option<&Path>, ctx: &egui::Context) {
+        if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
+            return;
+        }
+        let system = self.system_for(project);
+        match open_design(path, fig, &system) {
+            Ok(mut design) => {
                 if fig.is_some() {
                     design.keep_new_export();
                 }
-                self.recent.add(path);
-                self.design = Some(design);
-                self.error = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                self.recent.add(project.unwrap_or(path));
+                self.show(design);
             }
             Err(e) => match Blocked::from(path, &e) {
                 Some(blocked) => self.blocked = Some(blocked),
                 None => self.report(format!("Can't open this design: {e}")),
             },
+        }
+        ctx.request_repaint();
+    }
+
+    /// Open the design of a project, ask which one, or start its first one.
+    fn open_project(&mut self, folder: &Path, ctx: &egui::Context) {
+        if self.design.as_mut().is_some_and(|d| !d.can_be_replaced()) {
+            return;
+        }
+        let designs = designs_in(folder);
+        match &designs[..] {
+            [] => self.start_design(Some(folder), false),
+            [design] => self.open(design, None, Some(folder), ctx),
+            _ => self.several = Some((folder.to_path_buf(), designs)),
+        }
+    }
+
+    /// Start from an empty page, in a project or without a file. `write` makes the file at once.
+    fn start_design(&mut self, project: Option<&Path>, write: bool) {
+        let file = project.map(first_design);
+        let system = self.system_for(project);
+        match new_design(file.as_deref(), &system) {
+            Ok(mut design) => {
+                if write {
+                    design.save_new();
+                }
+                if let Some(project) = project {
+                    self.recent.add(project);
+                }
+                self.show(design);
+            }
+            Err(e) => self.report(format!("Can't start a design: {e}")),
+        }
+    }
+
+    fn new_project(&mut self, folder: &Path) {
+        match project::make_folder(folder) {
+            Ok(()) => self.start_design(Some(folder), true),
+            Err(e) => self.report(e),
+        }
+    }
+
+    fn start(&mut self, start: Start, ctx: &egui::Context) {
+        match start {
+            Start::Open => {
+                if let Some(path) = choose_project() {
+                    self.start(Start::Path(path), ctx);
+                }
+            }
+            Start::Path(path) if path.is_dir() => self.open_project(&path, ctx),
+            Start::Path(path) => self.open(&path, None, None, ctx),
+            Start::NewProject => {
+                if let Some(folder) = choose_new_project() {
+                    self.new_project(&folder);
+                }
+            }
+            Start::NewCanvas => self.start_design(None, false),
+            Start::Clone => {
+                let into = std::env::home_dir().unwrap_or_default();
+                self.cloning = Some(CloneForm { address: String::new(), into, running: None, error: None });
+            }
         }
     }
 
@@ -135,10 +266,109 @@ impl Window {
         if let Some(fig) = chosen {
             let path = blocked.path.clone();
             self.blocked = None;
-            self.open(&path, Some(&fig), ctx);
+            self.open(&path, Some(&fig), None, ctx);
             ctx.request_repaint();
         } else if close || modal.should_close() {
             self.blocked = None;
+        }
+    }
+
+    fn offer_designs(&mut self, ctx: &egui::Context) {
+        let Some((folder, designs)) = &self.several else {
+            return;
+        };
+        let (mut chosen, mut close) = (None, false);
+        let modal = egui::Modal::new(egui::Id::unique("several_designs")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Which design?");
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for design in designs {
+                    let name = design.strip_prefix(folder).unwrap_or(design).display().to_string();
+                    if ui.link(name).clicked() {
+                        chosen = Some(design.clone());
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            close = ui.button("Cancel").clicked();
+        });
+        if let Some(design) = chosen {
+            let folder = folder.clone();
+            self.several = None;
+            self.open(&design, None, Some(&folder), ctx);
+        } else if close || modal.should_close() {
+            self.several = None;
+        }
+    }
+
+    fn clone_window(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.cloning else {
+            return;
+        };
+        let mut done = None;
+        if let Some(result) = form.running.as_mut().and_then(Clone::result) {
+            form.running = None;
+            match result {
+                Ok(folder) => done = Some(folder),
+                Err(e) => form.error = Some(e),
+            }
+        }
+        let (mut close, mut go) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("clone")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Clone a repository");
+            let is_running = form.running.is_some();
+            ui.add_enabled_ui(!is_running, |ui| {
+                let field = egui::TextEdit::singleline(&mut form.address)
+                    .hint_text("https://github.com/owner/name or owner/name")
+                    .desired_width(f32::INFINITY);
+                let field = ui.add(field);
+                go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if form.address.is_empty() && form.error.is_none() {
+                    field.request_focus();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Change folder…").clicked()
+                        && let Some(into) = rfd::FileDialog::new().set_title("Clone into this folder").pick_folder()
+                    {
+                        form.into = into;
+                    }
+                    let name = project::repository(&form.address).map(|(_, name)| name).unwrap_or_default();
+                    ui.add(egui::Label::new(form.into.join(name).display().to_string()).truncate());
+                });
+            });
+            if let Some(error) = &form.error {
+                ui.colored_label(RED, error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                go |= ui.add_enabled(!is_running, egui::Button::new("Clone")).clicked();
+                close = ui.button("Cancel").clicked();
+                if is_running {
+                    ui.spinner();
+                    ui.label("Cloning…");
+                }
+            });
+        });
+        if go && form.running.is_none() && done.is_none() {
+            let started = project::repository(&form.address)
+                .map_err(String::from)
+                .and_then(|(address, name)| Clone::start(&address, &form.into.join(name)));
+            match started {
+                Ok(clone) => (form.running, form.error) = (Some(clone), None),
+                Err(e) => form.error = Some(e),
+            }
+        }
+        if form.running.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // A click beside the window does not stop a clone.
+        if close || modal.should_close() && form.running.is_none() {
+            self.cloning = None;
+        }
+        if let Some(folder) = done {
+            self.cloning = None;
+            self.open_project(&folder, ctx);
         }
     }
 
@@ -153,72 +383,311 @@ impl Window {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let paths: Vec<PathBuf> =
             dropped.iter().map(|f| f.path().to_path_buf()).collect();
-        let found = paths.iter().find(|p| is_design(p)).cloned();
+        let found = paths.iter().find(|p| is_design(p) || p.is_dir()).cloned();
         if found.is_none() && !paths.is_empty() {
-            self.report("Drop a .fig or .ponte file".into());
+            self.report("Drop a project folder, or a .fig or .ponte file".into());
         }
         found
     }
 
-    /// Returns the design to open, or `None` inside to ask for one.
-    fn start_screen(&self, ui: &mut egui::Ui) -> Option<Option<PathBuf>> {
+    /// Returns what the user chose.
+    fn start_screen(&mut self, ui: &mut egui::Ui) -> Option<Start> {
         let mut chosen = None;
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.25);
-                ui.label(RichText::new("Ponte").size(34.0).strong());
-                ui.add_space(18.0);
-                let button = egui::Button::new(RichText::new("Open a design…").size(16.0));
-                if ui.add(button.min_size(egui::vec2(180.0, 36.0))).clicked() {
-                    chosen = Some(None);
-                }
-                ui.add_space(6.0);
-                ui.weak("or drop a .fig or .ponte file here");
-                if let Some(error) = &self.error {
-                    ui.add_space(12.0);
-                    ui.colored_label(Color32::from_rgb(255, 120, 110), error);
-                }
-                if !self.listed.is_empty() {
-                    ui.add_space(28.0);
-                    ui.label(RichText::new("Recent").strong());
-                    for path in &self.listed {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let link = ui.link(name).on_hover_text(path.display().to_string());
-                        if link.clicked() {
-                            chosen = Some(Some(path.clone()));
-                        }
-                    }
-                }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let side = ((ui.available_width() - WIDTH) * 0.5).max(0.0);
+                let top = (ui.available_height() * 0.16).max(16.0);
+                ui.add_space(top);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_width(WIDTH.min(ui.available_width()));
+                        self.start_column(ui, &mut chosen);
+                    });
+                });
             });
         });
         chosen
     }
-}
 
-impl eframe::App for Window {
-    /// The browser behind live components must not outlive the window.
-    fn on_exit(&mut self) {
-        self.design = None;
+    fn start_column(&mut self, ui: &mut egui::Ui, chosen: &mut Option<Start>) {
+        if let Some(logo) = &self.logo {
+            // Without the empty edge of the icon.
+            let inner = egui::Rect::from_min_max(egui::pos2(0.1, 0.1), egui::pos2(0.9, 0.9));
+            ui.add(egui::Image::new((logo.id(), egui::vec2(56.0, 56.0))).uv(inner));
+            ui.add_space(10.0);
+        }
+        ui.label(RichText::new("Ponte").size(30.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new("Design here, with your own agents and your own code.").size(16.0));
+        ui.add_space(20.0);
+        ui.horizontal_wrapped(|ui| {
+            const GAP: f32 = 10.0;
+            ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+            let width = ((ui.available_width() - 3.0 * GAP) / 4.0).floor().max(130.0);
+            let choices = [
+                ("Open project…", "A folder, or a .fig or .ponte file", Start::Open),
+                ("New project…", "A new folder with a design in it", Start::NewProject),
+                ("New canvas", "Start drawing now, and choose a file when you save", Start::NewCanvas),
+                ("Clone…", "Get a project from a git repository", Start::Clone),
+            ];
+            for (i, (name, about, start)) in choices.into_iter().enumerate() {
+                let text = RichText::new(name).size(16.0);
+                let button = match i {
+                    0 => egui::Button::new(text.color(Color32::from_rgb(12, 18, 30))).fill(BLUE),
+                    _ => egui::Button::new(text),
+                };
+                let button = button.min_size(egui::vec2(width, 42.0)).corner_radius(6.0);
+                if ui.add(button).on_hover_text(about).clicked() {
+                    *chosen = Some(start);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.weak("or drop a folder, .fig or .ponte file here");
+        if let Some(error) = &self.error {
+            ui.add_space(12.0);
+            ui.colored_label(RED, error);
+        }
+
+        ui.add_space(26.0);
+        ui.label(RichText::new("Agents").size(15.0).weak());
+        ui.add_space(6.0);
+        self.agents.list(ui);
+
+        if !self.listed.is_empty() {
+            ui.add_space(26.0);
+            ui.label(RichText::new("Recent").size(15.0).weak());
+            ui.add_space(6.0);
+            for path in &self.listed {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                ui.horizontal(|ui| {
+                    let link = ui.link(name).on_hover_text(path.display().to_string());
+                    if link.clicked() {
+                        *chosen = Some(Start::Path(path.clone()));
+                    }
+                    if let Some(folder) = path.parent() {
+                        ui.add(egui::Label::new(RichText::new(folder.display().to_string()).weak().small()).truncate());
+                    }
+                });
+            }
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn contents(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut chosen = self.dropped_file(&ctx).map(Some);
+        if !std::mem::replace(&mut self.has_started, true) {
+            self.agents.search(&ctx);
+            self.logo = logo(&ctx);
+        }
+        let mut chosen = self.dropped_file(&ctx).map(Start::Path);
         if let Some(design) = &mut self.design {
-            design.ui(ui, frame);
+            design.ui(ui);
             if design.take_open_request() && design.can_be_replaced() {
-                chosen = Some(None);
+                chosen = Some(Start::Open);
+            }
+            if design.take_start_request() {
+                self.system = self.system_for(None);
+                self.design = None;
+                self.listed = self.recent.existing();
+                ctx.request_repaint();
             }
         } else {
             if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
-                chosen = Some(None);
+                chosen = Some(Start::Open);
             }
             chosen = self.start_screen(ui).or(chosen);
+            self.agents.window(&ctx, &Target::Nothing);
         }
         self.offer_design(&ctx);
-        if let Some(path) = chosen.and_then(|path| path.or_else(choose_design)) {
-            self.open(&path, None, &ctx);
+        self.offer_designs(&ctx);
+        self.clone_window(&ctx);
+        if let Some(start) = chosen {
+            self.start(start, &ctx);
             ctx.request_repaint();
         }
+        // The name of a new design changes when it is saved.
+        let title = self.design.as_ref().map_or("Ponte".into(), PonteApp::title);
+        if self.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+impl eframe::App for Window {
+    /// The browser behind live components must not outlive the window, nor a running clone.
+    fn on_exit(&mut self) {
+        (self.design, self.cloning) = (None, None);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.contents(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::LiveSettings;
+    use crate::testing::Hand;
+    use egui::{Event, Key, Modifiers, Pos2};
+
+    struct Screen {
+        window: Window,
+        hand: Hand,
+        dir: PathBuf,
+    }
+
+    impl Screen {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ponte-window-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let live = LiveSettings { from: String::new(), links: None, start: false };
+            let (project, chroma, repo, storybook) = (None, None, None, None);
+            let system = DesignSystem { project, libs: vec![], chroma, repo, storybook, live, send: Default::default() };
+            let mut window = Window::new(None, system, Recent::default(), None);
+            // The agents of this machine do not matter here.
+            window.has_started = true;
+            let mut screen = Self { window, hand: Hand::new(1440.0, 900.0), dir };
+            screen.show(vec![]);
+            screen
+        }
+
+        fn show(&mut self, events: Vec<Event>) {
+            self.hand.frame(events, |ui| self.window.contents(ui));
+        }
+
+        fn click(&mut self, text: &str) {
+            self.hand.click(text).into_iter().for_each(|events| self.show(events));
+            // A window that opens is measured first, and then shown.
+            (0..3).for_each(|_| self.show(vec![]));
+        }
+
+        fn press(&mut self, key: Key) {
+            let modifiers = Modifiers::NONE;
+            let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            self.show(vec![event(true)]);
+            self.show(vec![event(false)]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| {
+                let button = egui::PointerButton::Primary;
+                Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+            };
+            self.show(vec![Event::PointerMoved(from)]);
+            self.show(vec![button(from, true)]);
+            self.show(vec![Event::PointerMoved(from + (to - from) * 0.5)]);
+            self.show(vec![Event::PointerMoved(to)]);
+            self.show(vec![button(to, false)]);
+            self.show(vec![]);
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn the_start_screen_offers_every_way_to_start() {
+        let mut screen = Screen::new("start");
+        for text in ["Open project…", "New project…", "New canvas", "Clone…", "Agents"] {
+            assert!(screen.hand.has(text), "{text} is not in {:?}", screen.hand.texts);
+        }
+        screen.click("Clone…");
+        screen.click("Clone a repository");
+        assert!(screen.hand.has("Change folder…"));
+        screen.show(vec![Event::Text("not an address".into())]);
+        screen.press(Key::Enter);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Type the address of a repository"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_new_canvas_can_be_drawn_on_without_a_file() {
+        let mut screen = Screen::new("canvas");
+        screen.click("New canvas");
+        assert!(screen.hand.has("Press F and drag"), "{:?}", screen.hand.texts);
+        assert_eq!(screen.window.title, "Ponte — Untitled");
+
+        screen.press(Key::F);
+        screen.drag(Pos2::new(400.0, 200.0), Pos2::new(800.0, 500.0));
+        assert!(screen.hand.has("[F]  Frame") && screen.hand.has("400 × 300"), "{:?}", screen.hand.texts);
+        // Inside the frame, and ready to type.
+        screen.press(Key::T);
+        screen.drag(Pos2::new(450.0, 250.0), Pos2::new(450.0, 250.0));
+        assert!(screen.hand.has("[T]"), "{:?}", screen.hand.texts);
+        screen.show(vec![Event::Text("Hello".into())]);
+        screen.click("Apply Text");
+        assert!(screen.hand.has("Hello") && !screen.hand.has("TextHello"), "{:?}", screen.hand.texts);
+        // Clicking away keeps what was typed.
+        screen.press(Key::Escape);
+        screen.press(Key::T);
+        screen.drag(Pos2::new(450.0, 400.0), Pos2::new(450.0, 400.0));
+        screen.show(vec![Event::Text("Goodbye".into())]);
+        screen.drag(Pos2::new(1000.0, 600.0), Pos2::new(1000.0, 600.0));
+        assert!(screen.hand.has("Click any layer"), "{:?}", screen.hand.texts);
+        for (y, text) in [(135.0, "Hello"), (159.0, "Goodbye")] {
+            let at = Pos2::new(70.0, y);
+            screen.drag(at, at);
+            screen.show(vec![]);
+            assert!(screen.hand.has(text), "{text}: {:?}", screen.hand.texts);
+        }
+
+        // Nothing is lost by leaving.
+        screen.click("Home");
+        assert!(screen.hand.has("Save your edits before closing?") && !screen.hand.has(".fig file itself"));
+        screen.click("Cancel");
+        assert!(screen.window.design.is_some());
+        screen.click("Home");
+        screen.click("Don't save");
+        assert!(screen.window.design.is_none() && screen.hand.has("New canvas"));
+    }
+
+    #[test]
+    fn layers_are_deleted_and_come_back() {
+        let mut screen = Screen::new("delete");
+        screen.click("New canvas");
+        screen.press(Key::R);
+        screen.drag(Pos2::new(400.0, 200.0), Pos2::new(500.0, 300.0));
+        assert!(screen.hand.has("[R]"), "{:?}", screen.hand.texts);
+        screen.press(Key::Backspace);
+        screen.show(vec![]);
+        assert!(!screen.hand.has("[R]") && screen.hand.has("Press F and drag"), "{:?}", screen.hand.texts);
+        screen.click("Undo");
+        assert!(screen.hand.has("[R]"));
+        screen.click("Undo");
+        assert!(!screen.hand.has("[R]"));
+    }
+
+    #[test]
+    fn a_project_opens_its_design_or_asks_which_one() {
+        let mut screen = Screen::new("project");
+        let (folder, ctx) = (screen.dir.join("shop"), screen.hand.ctx.clone());
+        screen.window.new_project(&folder);
+        screen.show(vec![]);
+        assert_eq!(screen.window.title, "Ponte — shop");
+        assert!(folder.join("shop.ponte").is_file());
+        // It is not there to be taken by another project.
+        screen.click("Home");
+        std::fs::write(folder.join("code.ts"), "").unwrap();
+        screen.window.new_project(&folder);
+        screen.show(vec![]);
+        assert!(screen.window.design.is_none() && screen.hand.has("is there already"), "{:?}", screen.hand.texts);
+
+        screen.window.start(Start::Path(folder.clone()), &ctx);
+        screen.show(vec![]);
+        assert_eq!(screen.window.title, "Ponte — shop");
+        screen.click("Home");
+        std::fs::copy(folder.join("shop.ponte"), folder.join("cart.ponte")).unwrap();
+        screen.window.start(Start::Path(folder.clone()), &ctx);
+        (0..2).for_each(|_| screen.show(vec![]));
+        assert!(screen.window.design.is_none() && screen.hand.has("Which design?"));
+        screen.click("cart.ponte");
+        assert_eq!(screen.window.title, "Ponte — cart");
     }
 }
