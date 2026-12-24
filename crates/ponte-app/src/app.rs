@@ -1661,8 +1661,9 @@ impl PonteApp {
         let guid = node.guid;
         let is_page = matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT");
         let can = |doc: &Document, edit: &Edit| !is_page && why_not_set(edit, node, |g| doc.get_node(g)).is_none();
-        // What a click asks for, and what to say when it is done.
-        let mut chosen: Option<(Edit, &str)> = None;
+        // What a click asks for, and what to say when it is done. A click can also end the typing in
+        // another field.
+        let mut chosen: Vec<(Edit, &str)> = Vec::new();
         let mut live: Option<Edit> = None;
         let mut released = false;
         let before = self.before_typing.take().filter(|before| before.guid == guid).unwrap_or_else(|| node.clone());
@@ -1693,7 +1694,7 @@ impl PonteApp {
         };
 
         if !is_page && typed_field(ui, "Name", &mut self.typed.name, &mut self.typed_from.name) {
-            chosen = Some((Edit::Name { guid, name: self.typed.name.clone() }, "Renamed the layer"));
+            chosen.push((Edit::Name { guid, name: self.typed.name.clone() }, "Renamed the layer"));
         }
 
         let placed = self.doc.is_placed_by_layout(&guid);
@@ -1747,7 +1748,7 @@ impl PonteApp {
             if options.len() > 1
                 && let Some(to) = choice(ui, label, Some(node.sizing(axis, parent, own)), &options, Sizing::label)
             {
-                chosen = Some((set(to), "Updated size"));
+                chosen.push((set(to), "Updated size"));
             }
         }
 
@@ -1761,11 +1762,11 @@ impl PonteApp {
                 Some(AutoLayoutDirection::Grid) => None,
             };
             if let Some(to) = choice(ui, "Auto-layout", now, LayoutDirection::ALL, LayoutDirection::label) {
-                chosen = Some((turn(to), "Updated auto-layout"));
+                chosen.push((turn(to), "Updated auto-layout"));
             }
         }
         if let Some(al) = node.editable_layout() {
-            let mut set = |settings| chosen = Some((layout(settings), "Updated auto-layout"));
+            let mut set = |settings| chosen.push((layout(settings), "Updated auto-layout"));
             let now = match al.primary_align.as_deref() {
                 _ if al.has_auto_spacing() => Some(PrimaryAlign::SpaceBetween),
                 now => PrimaryAlign::from_stored(now.unwrap_or("MIN")),
@@ -1817,7 +1818,7 @@ impl PonteApp {
         }
         let mut clips = node.clips_content;
         if can(&self.doc, &Edit::Clip { guid, clips }) && ui.checkbox(&mut clips, "Clip Content").changed() {
-            chosen = Some((Edit::Clip { guid, clips }, "Updated clipping"));
+            chosen.push((Edit::Clip { guid, clips }, "Updated clipping"));
         }
 
         let mut opacity = node.opacity;
@@ -1851,7 +1852,7 @@ impl PonteApp {
             });
             let now = StrokeAlign::from_stored(node.stroke_align.as_deref().unwrap_or("CENTER"));
             if let Some(to) = choice(ui, "Stroke Side", now, StrokeAlign::ALL, StrokeAlign::label) {
-                chosen = Some((stroke(StrokeSettings { align: Some(to), ..Default::default() }), "Updated stroke"));
+                chosen.push((stroke(StrokeSettings { align: Some(to), ..Default::default() }), "Updated stroke"));
             }
         }
 
@@ -1861,7 +1862,7 @@ impl PonteApp {
             let set = |style| Edit::TextStyle { guid, style };
             if typed_field(ui, "Font", &mut self.typed.font, &mut self.typed_from.font) {
                 let font_family = Some(self.typed.font.clone());
-                chosen = Some((set(TextSettings { font_family, ..Default::default() }), "Updated font"));
+                chosen.push((set(TextSettings { font_family, ..Default::default() }), "Updated font"));
             }
             ui.horizontal(|ui| {
                 ui.label("Font Size");
@@ -1885,7 +1886,7 @@ impl PonteApp {
                     // About what most fonts ask for.
                     let own = (look.font_size.unwrap_or(12.0) * 1.2).round().max(1.0);
                     let line_height = Some(if is_auto { LineHeight::Auto } else { LineHeight::Pixels(own) });
-                    chosen = Some((set(TextSettings { line_height, ..Default::default() }), "Updated line height"));
+                    chosen.push((set(TextSettings { line_height, ..Default::default() }), "Updated line height"));
                 }
                 if let Some(mut px) = height {
                     let old = old.resolved_line_height_px().unwrap_or(px);
@@ -1897,12 +1898,12 @@ impl PonteApp {
                 }
             });
             let now = TextAlign::from_stored(look.align_horizontal.as_deref().unwrap_or("LEFT"));
-            if let Some(to) = choice(ui, "Text", now, TextAlign::ALL, TextAlign::label) {
-                chosen = Some((set(TextSettings { align_horizontal: Some(to), ..Default::default() }), "Updated alignment"));
+            if let Some(to) = choice(ui, "Align Text", now, TextAlign::ALL, TextAlign::label) {
+                chosen.push((set(TextSettings { align_horizontal: Some(to), ..Default::default() }), "Updated alignment"));
             }
             let now = TextVerticalAlign::from_stored(look.align_vertical.as_deref().unwrap_or("TOP"));
             if let Some(to) = choice(ui, "In Its Box", now, TextVerticalAlign::ALL, TextVerticalAlign::label) {
-                chosen = Some((set(TextSettings { align_vertical: Some(to), ..Default::default() }), "Updated alignment"));
+                chosen.push((set(TextSettings { align_vertical: Some(to), ..Default::default() }), "Updated alignment"));
             }
         }
 
@@ -1923,11 +1924,16 @@ impl PonteApp {
         if released {
             self.doc.end_gesture();
         }
-        if let Some((edit, done)) = chosen {
+        for (edit, done) in chosen {
             let result = self.doc.edit(&edit);
             if result.is_ok() {
-                self.typed_from.name.clone_from(&self.typed.name);
-                self.typed_from.font.clone_from(&self.typed.font);
+                match &edit {
+                    Edit::Name { .. } => self.typed_from.name.clone_from(&self.typed.name),
+                    Edit::TextStyle { style, .. } if style.font_family.is_some() => {
+                        self.typed_from.font.clone_from(&self.typed.font);
+                    }
+                    _ => {}
+                }
             }
             self.edited(result, Some(done));
         }
@@ -2530,6 +2536,15 @@ mod tests {
         screen.type_here(" ", Key::Enter);
         assert_eq!(name(&screen), "New card");
         assert!(screen.app.status_msg.as_ref().unwrap().contains("needs a name"));
+
+        // A click elsewhere counts too, and does what it is for.
+        let mut screen = Screen::new("name-left", Node::new(2, Some(1), "FRAME"));
+        screen.app.typed.name = "Kept".into();
+        screen.show(vec![]);
+        screen.click_in("Name", "Kept");
+        screen.click("Column");
+        assert_eq!(name(&screen), "Kept");
+        assert!(screen.app.doc.get_node(&FRAME).unwrap().auto_layout.is_some());
     }
 
     #[test]
@@ -2586,7 +2601,7 @@ mod tests {
         assert_eq!(style(&screen).resolved_line_height_px(), None);
         screen.click_in("Line Height", "Auto");
         assert_eq!(style(&screen).resolved_line_height_px(), Some(40.0));
-        screen.click_in("Text", "Center");
+        screen.click_in("Align Text", "Center");
         screen.click_in("In Its Box", "Middle");
         let now = style(&screen);
         assert_eq!((now.align_horizontal.as_deref(), now.align_vertical.as_deref()), (Some("CENTER"), Some("CENTER")));
