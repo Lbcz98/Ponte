@@ -276,6 +276,42 @@ fn edits_start_in_a_file_that_does_not_exist_yet() {
     assert!(Document::open_with_edits(&path, &fig, false, Box::new(Mono)).is_err());
 }
 
+/// The same place, starting from the folder that the tests run in.
+fn from_here(path: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap();
+    let up: PathBuf = here.ancestors().skip(1).map(|_| "..").collect();
+    up.join(path.strip_prefix("/").unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_document_is_the_same_however_its_path_is_written() {
+    let dir = Folder::new("same");
+    let path = dir.path("edits/mine.ponte");
+    let mut doc = edited(&dir.path("design.fig"));
+    doc.save(&path).unwrap();
+    edited(&dir.path("design.fig")).save(&dir.path("edits/other.ponte")).unwrap();
+    std::os::unix::fs::symlink(dir.path("edits"), dir.path("link")).unwrap();
+    std::os::unix::fs::symlink(&path, dir.path("mine.ponte")).unwrap();
+    let ways = [
+        path.clone(),
+        from_here(&path),
+        dir.path("edits/../edits/./mine.ponte"),
+        dir.path("link/mine.ponte"),
+        dir.path("mine.ponte"),
+    ];
+    let open = |fig: &Path, path: &Path| Document::open_with_edits(fig, path, false, Box::new(Mono));
+    for (fig, path) in ways.iter().flat_map(|fig| ways.iter().map(move |path| (fig, path))) {
+        let opened = open(fig, path).unwrap_or_else(|e| panic!("{} and {}: {e}", fig.display(), path.display()));
+        assert_same(&state(&opened.document), &state(&doc));
+    }
+    // Edits of another document, or one that is not there, are still refused.
+    for name in ["edits/other.ponte", "edits/gone.ponte"] {
+        assert!(open(&dir.path(name), &path).is_err() && open(&path, &dir.path(name)).is_err(), "{name}");
+    }
+    assert!(open(&dir.path("edits/gone.ponte"), &from_here(&dir.path("edits/gone.ponte"))).is_err());
+}
+
 #[test]
 fn reloading_tells_when_a_component_changed() {
     let dir = Folder::new("reload-component");

@@ -254,17 +254,10 @@ impl PonteApp {
         std::mem::take(&mut self.start_requested)
     }
 
-    /// The files an agent needs for this design.
+    /// The file an agent needs for this design.
     fn agent_target(&self) -> Target {
-        let fig = || Some(PathBuf::from(&self.doc.path)).and_then(|p| std::path::absolute(p).ok());
-        match (self.doc.path(), self.doc.has_no_fig()) {
-            (Some(path), _) if path.is_file() => Target::File { edits: path.to_path_buf(), fig: None },
-            (_, true) => Target::Unsaved,
-            (_, false) => match self.doc.default_path() {
-                Some(edits) => Target::File { edits, fig: fig() },
-                None => Target::Unsaved,
-            },
-        }
+        let file = self.doc.path().filter(|path| path.is_file());
+        file.and_then(|path| std::path::absolute(path).ok()).map_or(Target::Unsaved, Target::File)
     }
 
     /// Whether the user asked for another design since the last call.
@@ -2465,7 +2458,9 @@ impl PonteApp {
         self.send.window(&ctx, &shown);
         self.show_plugins(&ctx);
         let target = self.agent_target();
-        self.agents.window(&ctx, &target);
+        if self.agents.window(&ctx, &target) {
+            self.save();
+        }
 
         if self.dirty {
             ctx.request_repaint();
