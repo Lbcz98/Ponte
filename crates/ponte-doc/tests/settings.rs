@@ -14,6 +14,7 @@ use ponte_core::{
     StrokeSettings, SymbolOverride, TextAlign, TextSettings,
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer};
+use ponte_fig::FIRST_PAGE;
 use Sizing::{Fill, Fixed, Hug};
 
 fn layout(n: u32, layout: LayoutSettings) -> Edit {
@@ -420,11 +421,11 @@ fn settings_are_saved_in_a_newer_version_of_the_file() {
     let version = || fs::read_to_string(&path).unwrap().lines().nth(2).unwrap().trim().to_string();
     let edits: [(u32, Edit); 7] = [
         (1, layout(2, LayoutSettings { spacing: Some(4.0), ..Default::default() })),
-        (3, turn(2, LayoutDirection::None)),
-        (3, Edit::Name { guid: id(3), name: "Box".into() }),
-        (3, Edit::Clip { guid: id(2), clips: !open("design.fig").get_node(&id(2)).unwrap().clips_content }),
-        (3, stroke(3, StrokeSettings { paints: Some(vec![solid()]), ..Default::default() })),
-        (3, style(4, TextSettings { font_weight: Some(700), ..Default::default() })),
+        (4, turn(2, LayoutDirection::None)),
+        (4, Edit::Name { guid: id(3), name: "Box".into() }),
+        (4, Edit::Clip { guid: id(2), clips: !open("design.fig").get_node(&id(2)).unwrap().clips_content }),
+        (4, stroke(3, StrokeSettings { paints: Some(vec![solid()]), ..Default::default() })),
+        (4, style(4, TextSettings { font_weight: Some(700), ..Default::default() })),
         (1, sizing(4, Some(Fill), None)),
     ];
     for (needs, edit) in edits {
@@ -433,11 +434,11 @@ fn settings_are_saved_in_a_newer_version_of_the_file() {
         doc.save(&path).unwrap();
         assert_eq!(version(), format!("\"version\": {needs},"), "{edit:?}");
         assert_same(&state(&open("a.ponte")), &state(&doc));
-        if needs == 3 {
-            let text = fs::read_to_string(&path).unwrap().replace("\"version\": 3", "\"version\": 2");
+        if needs == 4 {
+            let text = fs::read_to_string(&path).unwrap().replace("\"version\": 4", "\"version\": 2");
             fs::write(&path, text).unwrap();
             let error = Document::open(&path, None, Box::new(Mono)).err().unwrap().to_string();
-            assert!(error.contains("need version 3"), "{error}");
+            assert!(error.contains("need version 4"), "{error}");
         }
         fs::remove_file(&path).unwrap();
     }
@@ -451,4 +452,40 @@ fn settings_are_saved_in_a_newer_version_of_the_file() {
     doc.save(&path).unwrap();
     assert_eq!(version(), "\"version\": 2,");
     assert_eq!(open("a.ponte").get_node(&guid).unwrap().name, "Mine");
+}
+
+#[test]
+fn a_design_without_a_fig_can_have_settings() {
+    let dir = Folder(std::env::temp_dir().join(format!("ponte-settings-blank-{}", std::process::id())));
+    fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("a.ponte");
+    let mut doc = Document::blank(Some(&path), Box::new(Mono));
+    let [frame, text] = std::array::from_fn(|_| doc.new_guid());
+    for (guid, parent, kind) in [(frame, FIRST_PAGE, LayerKind::Frame), (text, frame, LayerKind::Text)] {
+        doc.edit(&Edit::Create { guid, parent, index: None, layer: NewLayer::new(kind) }).unwrap();
+    }
+    doc.save(&path).unwrap();
+    let saved = || fs::read_to_string(&path).unwrap();
+    assert!(saved().contains("\"version\": 3"));
+
+    let row = LayoutSettings { direction: Some(LayoutDirection::Horizontal), ..Default::default() };
+    let bold = TextSettings { font_weight: Some(700), ..Default::default() };
+    for edit in [
+        Edit::AutoLayout { guid: frame, layout: row },
+        Edit::Stroke { guid: frame, stroke: StrokeSettings { paints: Some(vec![solid()]), ..Default::default() } },
+        Edit::TextStyle { guid: text, style: bold },
+    ] {
+        assert!(doc.edit(&edit).unwrap(), "{edit:?}");
+    }
+    doc.save(&path).unwrap();
+    assert!(saved().contains("\"version\": 4") && !saved().contains("source"), "{}", saved());
+    let opened = Document::open(&path, None, Box::new(Mono)).unwrap();
+    assert!(opened.missing.is_empty() && opened.document.has_no_fig());
+    assert_same(&state(&opened.document), &state(&doc));
+
+    let whole = saved();
+    for version in 1..4 {
+        fs::write(&path, whole.replace("\"version\": 4", &format!("\"version\": {version}"))).unwrap();
+        assert!(Document::open(&path, None, Box::new(Mono)).is_err(), "{version}");
+    }
 }

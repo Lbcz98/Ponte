@@ -39,6 +39,7 @@ In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents y
   again. If its new parent is gone, only its place has to wait, and its other edits still apply. A duplicate names the
   layer it comes from, so outlines and pictures stay in the `.fig`. Such files are version 2. Files
   without created, deleted or moved layers stay version 1, and older versions of Ponte still open them.
+  A design without a `.fig` is version 3.
 - **A new export:** a created layer whose parent or original is gone stays in the file and is reported,
   like edits of missing layers now.
 - **Deleted components:** a main component that copies still show leaves the page, but stays in the
@@ -65,7 +66,7 @@ opening gives the same design as before saving (`crates/ponte-doc/tests/layers.r
   or if a parent would stop following its content.
 - **Agents and plugins** can propose these edits for layers that are there already.
 - **The Edit panel** has fields for all of them.
-- **`.ponte` files** with these settings are version 3. Others stay version 1 or 2.
+- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3.
 - **Strokes** without an outline from Figma are drawn on the side they belong to. Before, they were
   always along the middle.
 - **Not sent to code:** strokes, text styles and layout, like size and place before. They are counted.
@@ -74,6 +75,8 @@ A card with a title, a text and a button, built only with edits, has the same bo
 `CSS-Native` and a real browser (`crates/ponte-cli/src/verify.rs`).
 
 ### 5.3 Creating in the app
+
+Already there, with the start screen: designs without a `.fig`, the four tools, and Delete.
 
 - Tools for frame (F), rectangle (R), ellipse (O) and text (T), drawn on the canvas into the frame
   under the pointer.

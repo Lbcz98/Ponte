@@ -1,5 +1,6 @@
 //! The `.ponte` file: a readable JSON list of what differs from the original design. It refers to
-//! the `.fig` instead of copying it, so it stays small and works with plain-text diffs.
+//! the `.fig` instead of copying it, so it stays small and works with plain-text diffs. A design that
+//! did not start from a `.fig` is what differs from an empty page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -24,9 +25,11 @@ const FORMAT: &str = "ponte";
 /// Written when no layer was created, moved to another parent or deleted, so that an older Ponte can
 /// open the file.
 const VERSION_WITHOUT_LAYERS: u32 = 1;
-/// Written when no layer has what [`NodePatch::has_settings`] looks for.
-const VERSION_WITHOUT_SETTINGS: u32 = 2;
-const VERSION: u32 = 3;
+const VERSION_WITH_LAYERS: u32 = 2;
+/// A design without a `.fig`.
+const VERSION_WITHOUT_FIG: u32 = 3;
+/// Any design with something that [`NodePatch::has_settings`] looks for.
+const VERSION: u32 = 4;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
@@ -49,7 +52,9 @@ struct Header {
 struct SavedDocument {
     format: String,
     version: u32,
-    source: SavedSource,
+    /// Missing if the design started from an empty page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<SavedSource>,
     layers: Vec<NodePatch>,
     /// Created layers and those with another parent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,7 +206,7 @@ impl NodePatch {
         }
     }
 
-    /// Whether it has something that Ponte could not change before version 3 of the file.
+    /// Whether it has something that Ponte could not change before version 4 of the file.
     fn has_settings(&self) -> bool {
         self.name.is_some()
             || self.strokes.is_some()
@@ -290,7 +295,39 @@ fn is_document(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(DOCUMENT_EXTENSION))
 }
 
+/// The name of a file without its extension.
+fn stem_of(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 impl Document {
+    /// A design with one empty page, which needs no `.fig`. It is written to `path` when it is saved
+    /// first, or wherever [`Document::save`] says if there is no path yet.
+    pub fn blank(path: Option<&Path>, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Self {
+        let name = path.map_or_else(|| "Untitled".into(), stem_of);
+        let mut document = Self::new(FigDocument::blank(&name), measurer);
+        document.blank = true;
+        if let Some(path) = path {
+            document.is_at(path);
+        }
+        document
+    }
+
+    fn is_at(&mut self, path: &Path) {
+        self.path = Some(path.to_path_buf());
+        if self.blank {
+            // There is no other file to name the design after, or to tell it apart from others.
+            let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            self.fig.path = whole.display().to_string();
+            self.fig.meta.file_name = Some(stem_of(path));
+        }
+    }
+
+    /// Whether the design started from an empty page, and not from a `.fig`.
+    pub fn has_no_fig(&self) -> bool {
+        self.blank
+    }
+
     /// Open a `.ponte` document, or a `.fig` as a new document. `fig` names the design to use
     /// instead of the one the `.ponte` refers to, which also accepts a newer export of it.
     pub fn open(path: &Path, fig: Option<&Path>, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Result<Opened> {
@@ -321,16 +358,25 @@ impl Document {
         }
 
         let (saved, on_disk) = parse(path, &read_text(path)?)?;
+        let Some(saved_source) = &saved.source else {
+            if fig.is_some() {
+                return Err(invalid(path, "this design did not start from a .fig, so none can be given for it"));
+            }
+            let mut document = Self::blank(Some(path), measurer);
+            let missing = document.apply_saved(parse_layers(saved)?, BTreeSet::new());
+            document.on_disk = Some(on_disk);
+            return Ok(Opened { document, archive: FigArchive::none(), missing, new_export: false });
+        };
         let source = match fig {
             Some(fig) => fig.to_path_buf(),
-            None => path.parent().unwrap_or(Path::new("")).join(&saved.source.path),
+            None => path.parent().unwrap_or(Path::new("")).join(&saved_source.path),
         };
-        let saved_crc32 = source_crc32(path, &saved);
+        let saved_crc32 = source_crc32(path, saved_source);
         let expected = match same_export {
             true => Some(saved_crc32?),
             false => None,
         };
-        let saved_crc32 = u32::from_str_radix(&saved.source.canvas_crc32, 16).ok();
+        let saved_crc32 = u32::from_str_radix(&saved_source.canvas_crc32, 16).ok();
         let (mut document, archive) = open_source(&source, expected, measurer).map_err(|e| match e {
             PonteError::Io(e) => invalid(path, format!("cannot open {}: {e}", source.display())),
             e => e,
@@ -350,13 +396,18 @@ impl Document {
 
     /// Open the design `fig` with the edits in the `.ponte` file `path`, which [`Document::save`]
     /// creates if there is none yet. Edits saved for another design are refused, unless
-    /// `accept_new_export` says that `fig` is a newer export of the same one.
+    /// `accept_new_export` says that `fig` is a newer export of the same one. If `fig` is `path`, the
+    /// file has to be there, and says itself which design it is for.
     pub fn open_with_edits(
         fig: &Path,
         path: &Path,
         accept_new_export: bool,
         measurer: Box<dyn TextMeasurer + Send + Sync>,
     ) -> Result<Opened> {
+        if is_document(path) && follow_link(fig) == follow_link(path) {
+            let design = Self::design_of(path)?.filter(|_| accept_new_export);
+            return Self::open_checked(path, design.as_deref(), !accept_new_export, measurer);
+        }
         if is_document(fig) || !is_document(path) {
             return Err(PonteError::InvalidArgument(format!(
                 "edits are kept in a .{DOCUMENT_EXTENSION} file, next to a .fig design"
@@ -394,11 +445,11 @@ impl Document {
         Ok(read_if_there(path)?.is_some_and(|text| Some(fingerprint(&text)) != self.on_disk))
     }
 
-    /// The design that the `.ponte` file `path` was saved for.
-    pub fn design_of(path: &Path) -> Result<PathBuf> {
+    /// The `.fig` that the `.ponte` file `path` was saved for, unless it started from an empty page.
+    pub fn design_of(path: &Path) -> Result<Option<PathBuf>> {
         let path = &follow_link(path);
         let (saved, _) = parse(path, &read_text(path)?)?;
-        Ok(path.parent().unwrap_or(Path::new("")).join(saved.source.path))
+        Ok(saved.source.map(|source| path.parent().unwrap_or(Path::new("")).join(source.path)))
     }
 
     /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the layers
@@ -424,7 +475,8 @@ impl Document {
             Some(text) => {
                 let (saved, on_disk) = parse(&path, &text)?;
                 let ours = self.source.as_ref().map(|s| s.canvas_crc32);
-                if Some(source_crc32(&path, &saved)?) != ours {
+                let theirs = saved.source.as_ref().map(|s| source_crc32(&path, s)).transpose()?;
+                if theirs != ours {
                     return Err(invalid(&path, "the edits now belong to another version of the design"));
                 }
                 (parse_layers(saved)?, Some(on_disk))
@@ -510,10 +562,14 @@ impl Document {
                 "the file changed on disk; move it aside to save, or open it again",
             ));
         }
-        let source = self
-            .source
-            .as_ref()
-            .ok_or_else(|| PonteError::Unsupported("saving a design that has no .fig file".into()))?;
+        let source = match &self.source {
+            Some(source) => Some(SavedSource {
+                path: relative_to(path, &source.path)?,
+                canvas_crc32: format!("{:08x}", source.canvas_crc32),
+            }),
+            None if self.blank => None,
+            None => return Err(PonteError::Unsupported("saving a design that has no .fig file".into())),
+        };
 
         let mut placed = self.placed_layers();
         let known: BTreeSet<Guid> = placed.iter().map(|p| p.guid).collect();
@@ -539,18 +595,17 @@ impl Document {
         deleted.extend(&self.orphan_deletions);
         let version = if layers.values().any(NodePatch::has_settings) {
             VERSION
+        } else if source.is_none() {
+            VERSION_WITHOUT_FIG
         } else if !placed.is_empty() || !deleted.is_empty() {
-            VERSION_WITHOUT_SETTINGS
+            VERSION_WITH_LAYERS
         } else {
             VERSION_WITHOUT_LAYERS
         };
         let saved = SavedDocument {
             format: FORMAT.into(),
             version,
-            source: SavedSource {
-                path: relative_to(path, &source.path)?,
-                canvas_crc32: format!("{:08x}", source.canvas_crc32),
-            },
+            source,
             layers: layers.into_values().collect(),
             placed,
             deleted: deleted.iter().map(Guid::to_string).collect(),
@@ -567,13 +622,14 @@ impl Document {
         // Never replace a file by one that cannot be opened again.
         parse(path, &text)?;
         replace_file(path, text.as_bytes())?;
-        self.path = Some(path.to_path_buf());
+        self.is_at(path);
         self.on_disk = Some(fingerprint(&text));
         self.mark_saved();
         Ok(())
     }
 
-    /// Where to save: the current file, or a free name next to the `.fig`.
+    /// Where to save: the current file, or a free name next to the `.fig`. A design without either
+    /// needs a name first.
     pub fn default_path(&self) -> Option<PathBuf> {
         if self.path.is_some() {
             return self.path.clone();
@@ -676,8 +732,8 @@ fn parse_layers(saved: SavedDocument) -> Result<SavedLayers> {
     })
 }
 
-fn source_crc32(path: &Path, saved: &SavedDocument) -> Result<u32> {
-    u32::from_str_radix(&saved.source.canvas_crc32, 16)
+fn source_crc32(path: &Path, source: &SavedSource) -> Result<u32> {
+    u32::from_str_radix(&source.canvas_crc32, 16)
         .map_err(|_| invalid(path, "the source checksum is malformed"))
 }
 
@@ -696,8 +752,12 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     check_numbers(&value).map_err(|why| invalid(path, why))?;
     let saved: SavedDocument = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     let has_layers = !saved.placed.is_empty() || !saved.deleted.is_empty();
-    if header.version < VERSION_WITHOUT_SETTINGS && has_layers {
-        return Err(invalid(path, format!("created and deleted layers need version {VERSION_WITHOUT_SETTINGS}")));
+    if header.version < VERSION_WITH_LAYERS && has_layers {
+        return Err(invalid(path, format!("created and deleted layers need version {VERSION_WITH_LAYERS}")));
+    }
+    if header.version < VERSION && saved.source.is_none() != (header.version == VERSION_WITHOUT_FIG) {
+        let why = format!("version {VERSION_WITHOUT_FIG} is for designs without a .fig, and older ones need one");
+        return Err(invalid(path, why));
     }
     if header.version < VERSION && saved.layers.iter().any(NodePatch::has_settings) {
         return Err(invalid(path, format!("names, strokes, clipping and text styles need version {VERSION}")));

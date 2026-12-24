@@ -690,7 +690,7 @@ fn any_sequence_opens_the_same_after_saving() {
         let guid = again.document.new_guid();
         assert_ne!(guid.session_id, doc.new_guid().session_id);
         fs::remove_file(&path).unwrap();
-        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1").replace("\"version\": 3", "\"version\": 1")).unwrap();
+        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1").replace("\"version\": 4", "\"version\": 1")).unwrap();
         again.document.reload().unwrap();
         assert_same(&by_guid(&again.document), &by_guid(&dir.open("design.fig").document));
         fs::remove_file(&path).unwrap();
@@ -723,7 +723,7 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
 
     dir.write(1, "\"layers\": [], \"deleted\": [\"1:3\"]");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
-    dir.write(4, "\"layers\": []");
+    dir.write(5, "\"layers\": []");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
 }
 

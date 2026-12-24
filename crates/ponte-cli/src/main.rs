@@ -83,9 +83,10 @@ enum Commands {
     },
     /// Start the unlimited local MCP server (stdio by default, or --http)
     Mcp {
-        /// A .fig design, or a .ponte document to read with its edits.
-        #[arg(long)]
-        fig: PathBuf,
+        /// A .fig design, or a .ponte document to read with its edits. Not needed with an --edits file
+        /// that is there already, because it says which design it is for.
+        #[arg(long, required_unless_present = "edits")]
+        fig: Option<PathBuf>,
         /// Let the agent propose and apply design edits, kept in this .ponte file. It is created
         /// when needed, and the .fig is never changed. Without this, the server only reads.
         #[arg(long, value_name = "FILE.ponte")]
@@ -1049,6 +1050,8 @@ async fn run() -> Result<()> {
             let code = write_code.map(|folder| CodeOptions { folder, code_connect, checkpoint_store: None });
             let ds = load_ds(&ds)?;
             let (symbols, tokens, components) = (libs.symbol_count(), ds.tokens.len(), ds.components.len());
+            // Clap asks for one of them.
+            let fig = fig.or_else(|| edits.clone()).unwrap_or_default();
             let state = McpState::open(McpOptions { fig, edits, accept_new_export, code, libs, ds, export_dir, checkpoint_store: None })?;
             {
                 let doc = state.doc()?;
