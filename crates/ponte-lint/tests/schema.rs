@@ -58,6 +58,20 @@ fn expect(edit: Edit, expected: &[(Severity, Rule)]) {
 }
 
 const E: Severity = Severity::Error;
+
+#[test]
+fn whole_layers_cannot_be_checked_yet() {
+    let new = ponte_core::Guid::new(1 << 31, 1);
+    let layer = ponte_core::NewLayer::new(ponte_core::LayerKind::Frame);
+    for edit in [
+        Edit::Create { guid: new, parent: id(2), index: None, layer },
+        Edit::Duplicate { guid: new, of: id(3) },
+        Edit::Delete { guid: id(3) },
+        Edit::Reparent { guid: id(3), parent: id(1), index: None },
+    ] {
+        expect(edit, &[(E, Rule::NotApplicable)]);
+    }
+}
 const W: Severity = Severity::Warning;
 
 #[test]

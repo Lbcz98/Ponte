@@ -40,13 +40,12 @@ pub(crate) fn is_word(c: char) -> bool {
 
 /// Where the comment at `at` ends, if there is one.
 pub(crate) fn after_comment(code: &[char], at: usize) -> Option<usize> {
-    let is_newline = |c: &char| matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
     let mut open = 0;
     let mut i = at;
     loop {
         match code.get(i..)? {
             ['/', '/', line @ ..] if open == 0 => {
-                return Some(line.iter().position(is_newline).map_or(code.len(), |n| i + 2 + n));
+                return Some(line.iter().position(|c| ponte_core::starts_new_line(*c)).map_or(code.len(), |n| i + 2 + n));
             }
             ['/', '*', ..] => (open, i) = (open + 1, i + 2),
             ['*', '/', ..] if open > 0 => (open, i) = (open - 1, i + 2),

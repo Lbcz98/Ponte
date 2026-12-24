@@ -242,6 +242,19 @@ fn edits_can_be_written_short() {
 }
 
 #[test]
+fn layers_cannot_be_added_or_removed_yet() {
+    for edit in [
+        json!({ "op": "create", "guid": "2147483649:1", "parent": "1:1", "layer": { "kind": "frame" } }),
+        json!({ "op": "duplicate", "guid": "2147483649:1", "of": "1:2" }),
+        json!({ "op": "delete", "guid": "1:2" }),
+        json!({ "op": "reparent", "guid": "1:3", "parent": "1:1" }),
+    ] {
+        let e = parse_edits(&json!([edit])).unwrap_err().to_string();
+        assert!(e.contains("Unsupported"), "{e}");
+    }
+}
+
+#[test]
 fn the_manifest_is_stable_and_bounded() {
     let mut ws = DesignSystemWorkspace::new();
     assert!(manifest(&ws).contains("None is connected"));

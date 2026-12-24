@@ -5,6 +5,8 @@ use ponte_core::{
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::{LayoutEdit, EPSILON};
 
+use crate::layers::Layers;
+
 /// A property value. Swapping it with the node's current value applies it and leaves behind what
 /// is needed to undo it.
 #[derive(Debug, Clone)]
@@ -21,6 +23,9 @@ pub(crate) enum Prop {
     AutoLayout(Option<AutoLayout>),
     LayoutChild(LayoutChild),
     Boolean(Option<BooleanOperation>),
+    Parent(Option<Guid>),
+    /// Layers that are added or removed, see `Document::swap_layers`.
+    Layers(Layers),
 }
 
 impl Prop {
@@ -47,6 +52,8 @@ impl Prop {
             Prop::AutoLayout(v) => swap(v, &mut node.auto_layout),
             Prop::LayoutChild(v) => swap(v, &mut node.layout_child),
             Prop::Boolean(v) => swap(v, &mut node.boolean_operation),
+            Prop::Parent(v) => swap(v, &mut node.parent),
+            Prop::Layers(_) => {}
         }
     }
 }
@@ -57,11 +64,23 @@ pub(crate) struct Change {
     pub prop: Prop,
 }
 
+impl Change {
+    /// The layers that change.
+    pub fn guids(&self) -> Vec<Guid> {
+        match &self.prop {
+            Prop::Layers(layers) => layers.guids(),
+            _ => vec![self.guid],
+        }
+    }
+}
+
 /// Direct property changes, and what the layout solver has to be told about them.
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
     pub changes: Vec<Change>,
     pub layout: Vec<LayoutEdit>,
+    /// Boolean shapes that get other operands. If one could no longer be drawn, the edit is refused.
+    pub shapes: Vec<Guid>,
 }
 
 pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
@@ -205,11 +224,13 @@ pub(crate) fn plan(fig: &FigDocument, edit: &Edit) -> Result<Plan> {
                 set(Prop::Boolean(Some(*operation)));
             }
         }
+        // `Document::plan_layers` plans these.
+        Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => {}
     }
     Ok(plan)
 }
 
-fn finite(values: &[f32]) -> Result<()> {
+pub(crate) fn finite(values: &[f32]) -> Result<()> {
     if values.iter().all(|v| v.abs() <= MAX_LENGTH) {
         return Ok(());
     }

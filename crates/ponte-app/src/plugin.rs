@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use egui::{Color32, RichText};
 use ponte_agent::{parse_edits, review, Review};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{printable, printable_lines, DesignNode, Edit, Guid, Paint, Result};
+use ponte_core::{printable, printable_lines, starts_new_line, ColorStop, DesignNode, Edit, Guid, Matrix2D, Paint, Result};
 use ponte_doc::Document;
 use ponte_lint::{Finding, Severity};
 use ponte_plugin::{Answer, Plugin, MAX_LAYERS};
@@ -281,24 +281,69 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         Edit::Spacing { spacing, .. } => format!("spacing {spacing}"),
         Edit::Padding { padding, .. } => format!("padding {}", padding.map(|p| p.to_string()).join(", ")),
         Edit::Boolean { operation, .. } => format!("combine: {operation:?}"),
+        // `parse_edits` refuses these for now.
+        Edit::Create { layer, parent, .. } => format!("new {:?} in {parent}", layer.kind),
+        Edit::Duplicate { of, .. } => format!("duplicate {of}"),
+        Edit::Delete { .. } => "delete".into(),
+        Edit::Reparent { parent, .. } => format!("move into {parent}"),
     }
 }
 
 /// What does not fit in one line, so that nothing is applied unseen.
 fn details(edit: &Edit, node: &DesignNode) -> Vec<String> {
     match edit {
-        Edit::Fills { fills, .. } if fills.len() > 1 => fills.iter().map(describe_fill).collect(),
+        Edit::Fills { fills, .. } => {
+            let is_list = fills.len() > 1;
+            fills.iter().flat_map(|fill| is_list.then(|| describe_fill(fill)).into_iter().chain(fill_details(fill))).collect()
+        }
         Edit::Text { text, .. } => {
             let chars: Vec<char> = text.chars().collect();
             let same = same_start(node.text.as_deref().unwrap_or_default(), text);
             if chars.len() <= part_start(same) + MAX_SHOWN_CHARS {
                 return Vec::new();
             }
-            let lines = chars.chunks(100).map(|line| in_one_line(&line.iter().collect::<String>()));
-            std::iter::once("The whole new text:".into()).chain(lines).collect()
+            std::iter::once("The whole new text:".into()).chain(pieces(text)).collect()
         }
         _ => Vec::new(),
     }
+}
+
+/// The code of a shader, the colors of a gradient, or the file of a picture.
+fn fill_details(fill: &Paint) -> Vec<String> {
+    let placed = |transform: &Option<Matrix2D>| {
+        transform.map(|t| format!("placed by {}, {}, {}, {}, {}, {}", t.m00, t.m01, t.m02, t.m10, t.m11, t.m12))
+    };
+    match fill {
+        Paint::Shader { source, .. } => {
+            let lines = source.split(starts_new_line).filter(|line| !line.trim().is_empty());
+            // The rest of a long line is marked, or the rest of a comment would look like code.
+            lines.flat_map(|line| {
+                pieces(line).into_iter().enumerate().map(|(i, piece)| if i == 0 { piece } else { format!("  … {piece}") })
+            }).collect()
+        },
+        Paint::GradientLinear { stops, transform, .. }
+        | Paint::GradientRadial { stops, transform, .. }
+        | Paint::GradientAngular { stops, transform, .. } => {
+            let stop = |stop: &ColorStop| format!("{} at {}", stop.color.to_hex_rgba(), percent(stop.position));
+            stops.iter().map(stop).chain(placed(transform)).collect()
+        }
+        Paint::Image { hash, scale_mode, transform, .. } | Paint::Video { hash, scale_mode, transform, .. } => {
+            let hash = hash.iter().map(|hash| format!("file {}", shorten(hash, MAX_ERROR_CHARS)));
+            let mode = scale_mode.iter().map(|mode| format!("scale mode {}", shorten(mode, MAX_SHOWN_CHARS)));
+            hash.chain(mode).chain(placed(transform)).collect()
+        }
+        Paint::Solid { .. } | Paint::Other { .. } => Vec::new(),
+    }
+}
+
+fn percent(part: f32) -> String {
+    format!("{}%", (part * 1000.0).round() / 10.0)
+}
+
+/// A long text in lines that fit.
+fn pieces(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.chunks(100).map(|line| in_one_line(&line.iter().collect::<String>())).collect()
 }
 
 fn describe_fill(fill: &Paint) -> String {
@@ -313,16 +358,16 @@ fn describe_fill(fill: &Paint) -> String {
             }
             (text, *opacity, *visible)
         }
-        Paint::GradientLinear { opacity, visible, .. }
-        | Paint::GradientRadial { opacity, visible, .. }
-        | Paint::GradientAngular { opacity, visible, .. } => ("gradient".into(), *opacity, *visible),
+        Paint::GradientLinear { opacity, visible, .. } => ("linear gradient".into(), *opacity, *visible),
+        Paint::GradientRadial { opacity, visible, .. } => ("radial gradient".into(), *opacity, *visible),
+        Paint::GradientAngular { opacity, visible, .. } => ("angular gradient".into(), *opacity, *visible),
         Paint::Image { opacity, visible, .. } => ("image".into(), *opacity, *visible),
         Paint::Video { opacity, visible, .. } => ("video".into(), *opacity, *visible),
         Paint::Shader { opacity, visible, .. } => ("with a shader".into(), *opacity, *visible),
         Paint::Other { paint_type, visible } => (shorten(paint_type, MAX_SHOWN_CHARS), 1.0, *visible),
     };
     if opacity != 1.0 {
-        text += &format!(", opacity {}%", (opacity * 1000.0).round() / 10.0);
+        text += &format!(", opacity {}", percent(opacity));
     }
     if !visible {
         text += ", hidden";
@@ -496,6 +541,17 @@ mod tests {
         let shader = Paint::Shader { source: String::new(), opacity: 0.5, visible: true };
         let fills = Edit::Fills { guid, fills: vec![shader.clone(), shader] };
         assert_eq!(details(&fills, &node), ["with a shader, opacity 50%"; 2]);
+        let inside = |json: &str| fill_details(&serde_json::from_str(json).unwrap());
+        let code = |source: String| fill_details(&Paint::Shader { source, opacity: 1.0, visible: true });
+        for end in ["\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            assert_eq!(code(format!("// a comment{end}{end}code")), ["// a comment", "code"], "{end:?}");
+        }
+        assert_eq!(code(format!("//{}code", " ".repeat(98))), [format!("//{}", " ".repeat(98)), "  … code".into()]);
+        let gradient = format!(r#"{{"kind":"gradient_linear","opacity":1.0,"visible":true,"stops":[{{{red},"position":0.25}}]}}"#);
+        assert_eq!(inside(&gradient), ["#ff0000 at 25%"]);
+        let image = r#"{"kind":"image","opacity":1.0,"visible":true,"hash":"abc\nd","scale_mode":"FILL",
+            "transform":{"m00":1.0,"m01":0.0,"m02":0.5,"m10":0.0,"m11":1.0,"m12":0.0}}"#;
+        assert_eq!(inside(image), ["file abc d", "scale mode FILL", "placed by 1, 0, 0.5, 0, 1, 0"]);
 
         let long = "word ".repeat(40);
         node.text = Some(format!("old {long}"));
@@ -505,6 +561,18 @@ mod tests {
         let last = Edit::Reorder { guid, index: usize::MAX };
         assert!(describe(&last, &node).starts_with("move to place"));
         assert!(shorten(&"x".repeat(99_000), MAX_ERROR_CHARS).len() < 600);
+    }
+
+    #[test]
+    fn the_window_shows_long_texts_and_shaders_whole() {
+        let mut demo = Demo::new("plugin-details");
+        let long = "word ".repeat(40);
+        demo.run(&format!(
+            r#"{{"edits":[{{"op":"text","guid":"1:3","text":"{long}surprise"}},{{"op":"fills","guid":"1:2","fills":[{{"kind":"shader","opacity":1.0,"visible":true,"source":"fn fill(at: vec2f, size: vec2f) -> vec4f {{\n\n  return vec4f(1); // red\n}}"}}]}}]}}"#
+        ));
+        for text in ["The whole new text:", "surprise", "fill with a shader", "return vec4f(1); // red"] {
+            assert!(demo.hand.has(text), "{text}: {:?}", demo.hand.texts);
+        }
     }
 
     #[test]

@@ -1,0 +1,854 @@
+//! Layers that come and go: creating, duplicating, deleting, and moving to another parent.
+//!
+//! `base` in a [`Document`] has the original of each edited layer. The one of a created layer is
+//! what it was made from: a blank layer, or the layer of the `.fig` that it is a copy of, with the
+//! GUID it has there. Outlines, glyphs and pictures are worked out from it as for any other layer,
+//! and never have to be saved.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
+
+use ponte_core::{
+    why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, Color, DesignNode, Edit, Guid,
+    LayerKind, Matrix2D, NewLayer, Paint, PonteError, Result, TextStyle,
+};
+use ponte_fig::{sanitize_node, FigDocument};
+use ponte_layout::LayoutEdit;
+
+use crate::boolean;
+use crate::document::Document;
+use crate::edit::{finite, Change, Plan, Prop};
+use crate::file::SavedPlace;
+
+/// Layers that one document can create.
+const MAX_CREATED: usize = 50_000;
+/// How deep below its page a layer can be put. Deeper ones would not be laid out or drawn.
+const MAX_DEPTH: usize = 60;
+/// How far out to look for a layer that moves.
+const MAX_ANCESTORS: usize = 256;
+/// Figma numbers its sessions from 0. Those of Ponte have this bit, so their GUIDs differ.
+const OWN_SESSION: u32 = 1 << 31;
+
+/// Where the GUIDs of created layers come from. Each open document has a session of its own, so
+/// that programs with the same `.ponte` file can create layers at the same time.
+#[derive(Debug)]
+pub(crate) struct Guids {
+    session: u32,
+    next: u32,
+}
+
+impl Guids {
+    pub fn new() -> Self {
+        let random = RandomState::new().hash_one(std::process::id()) as u32 | OWN_SESSION;
+        // That number means "none" in a design.
+        Self { session: random.min(u32::MAX - 1), next: 1 }
+    }
+
+    fn take(&mut self) -> Guid {
+        let guid = Guid::new(self.session, self.next);
+        self.next = self.next.saturating_add(1);
+        guid
+    }
+
+    fn was_used(&mut self, guid: Guid) {
+        if guid.session_id == self.session {
+            self.next = self.next.max(guid.local_id.saturating_add(1));
+        }
+    }
+}
+
+/// A layer that is not in the design at the moment.
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    slot: usize,
+    node: DesignNode,
+    /// What a created layer was made from. `None` for a layer of the `.fig`.
+    made_from: Option<DesignNode>,
+}
+
+struct Leaving {
+    gone: Vec<Guid>,
+    /// Main components that leave the page only.
+    kept: Vec<Guid>,
+}
+
+/// Layers to add or remove. Doing one leaves behind the other.
+#[derive(Debug, Clone)]
+pub(crate) enum Layers {
+    Here(Vec<Guid>),
+    Gone(Vec<Held>),
+}
+
+impl Layers {
+    pub fn guids(&self) -> Vec<Guid> {
+        match self {
+            Layers::Here(guids) => guids.clone(),
+            Layers::Gone(held) => held.iter().map(|h| h.node.guid).collect(),
+        }
+    }
+}
+
+fn refused(why: impl Into<String>) -> PonteError {
+    PonteError::InvalidArgument(why.into())
+}
+
+/// A layer as Figma creates it. `.ponte` files only have what differs from this, so it must stay as
+/// it is.
+pub(crate) fn blank(guid: Guid, kind: LayerKind) -> DesignNode {
+    let (node_type, name) = match kind {
+        LayerKind::Frame => ("FRAME", "Frame"),
+        LayerKind::Rectangle => ("ROUNDED_RECTANGLE", "Rectangle"),
+        LayerKind::Ellipse => ("ELLIPSE", "Ellipse"),
+        LayerKind::Text => ("TEXT", "Text"),
+    };
+    let mut node = DesignNode::empty(guid, node_type);
+    node.name = name.into();
+    node.clips_content = kind == LayerKind::Frame;
+    let gray = match kind {
+        LayerKind::Frame => 1.0,
+        LayerKind::Rectangle | LayerKind::Ellipse => 217.0 / 255.0,
+        LayerKind::Text => 0.0,
+    };
+    node.fills = vec![Paint::Solid {
+        color: Color::new(gray, gray, gray, 1.0),
+        opacity: 1.0,
+        visible: true,
+        blend_mode: None,
+        variable_ref: None,
+    }];
+    if kind == LayerKind::Text {
+        node.text = Some(String::new());
+        node.text_style = Some(TextStyle {
+            font_family: Some("Inter".into()),
+            font_style: Some("Regular".into()),
+            font_size: Some(12.0),
+            font_weight: Some(400),
+            align_horizontal: Some("LEFT".into()),
+            align_vertical: Some("TOP".into()),
+            auto_resize: Some("WIDTH_AND_HEIGHT".into()),
+            ..TextStyle::default()
+        });
+    }
+    node
+}
+
+/// The kind that [`blank`] made `node` from.
+pub(crate) fn kind_of(node: &DesignNode) -> Option<LayerKind> {
+    let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
+    kinds.into_iter().find(|k| blank(node.guid, *k).node_type == node.node_type)
+}
+
+/// `node` as a layer of its own, without a place yet.
+pub(crate) fn as_copy(node: &DesignNode, guid: Guid) -> DesignNode {
+    DesignNode {
+        guid,
+        parent: None,
+        children: Vec::new(),
+        sort_position: None,
+        // Copies of a component find its layers by this, and it has no meaning outside of one.
+        override_key: None,
+        component_prop_refs: Vec::new(),
+        ..node.clone()
+    }
+}
+
+/// Why `node` cannot be duplicated, if so.
+fn why_not_copied(node: &DesignNode) -> Option<String> {
+    if node.is_page() {
+        return Some(format!("{} is a page, not a layer.", node.guid));
+    }
+    if node.node_type == "SYMBOL" || node.is_state_group {
+        return Some(format!("{} is a main component, which cannot be duplicated.", node.guid));
+    }
+    node.style_type.is_some().then(|| format!("{} defines a style.", node.guid))
+}
+
+/// `guid` and everything inside it, parents first.
+fn subtree(fig: &FigDocument, guid: Guid) -> Vec<Guid> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    let mut stack = vec![guid];
+    while let Some(guid) = stack.pop() {
+        if let Some(node) = fig.get_node(&guid)
+            && seen.insert(guid)
+        {
+            found.push(guid);
+            stack.extend(node.children.iter().rev());
+        }
+    }
+    found
+}
+
+/// The layers around `guid`, from the inside out.
+fn around(fig: &FigDocument, guid: Guid) -> impl Iterator<Item = &DesignNode> {
+    std::iter::successors(fig.get_node(&guid), |n| n.parent.and_then(|p| fig.get_node(&p)))
+        .skip(1)
+        .take(fig.layer_count())
+}
+
+/// How many layers are below the page down to `guid`, with it.
+fn depth(fig: &FigDocument, guid: Guid) -> usize {
+    around(fig, guid).filter(|n| !n.is_page()).count()
+        + usize::from(fig.get_node(&guid).is_some_and(|n| !n.is_page()))
+}
+
+/// How many levels of layers `guid` has, with itself but without the `deleted` ones.
+fn height(fig: &FigDocument, guid: Guid, deleted: &BTreeSet<Guid>) -> usize {
+    let mut level = vec![guid];
+    let mut height = 0;
+    while !level.is_empty() && height <= MAX_DEPTH {
+        height += 1;
+        let around = level.iter().filter_map(|g| fig.get_node(g));
+        // While a file is opened, a parent also lists the layers that are leaving it.
+        let is_inside = |c: &Guid, parent: Guid| fig.get_node(c).is_some_and(|c| c.parent == Some(parent));
+        level = around
+            .flat_map(|n| n.children.iter().filter(move |c| is_inside(c, n.guid)))
+            .filter(|c| !deleted.contains(c))
+            .copied()
+            .collect();
+    }
+    height
+}
+
+fn inverse(m: Matrix2D) -> Option<Matrix2D> {
+    let det = m.m00 * m.m11 - m.m01 * m.m10;
+    if det.abs() < 1e-6 || !det.is_finite() {
+        return None;
+    }
+    let (m00, m01, m10, m11) = (m.m11 / det, -m.m01 / det, -m.m10 / det, m.m00 / det);
+    Some(Matrix2D {
+        m00,
+        m01,
+        m02: -(m00 * m.m02 + m01 * m.m12),
+        m10,
+        m11,
+        m12: -(m10 * m.m02 + m11 * m.m12),
+    })
+}
+
+/// New lists of children, while an edit is planned.
+struct Children<'a> {
+    fig: &'a FigDocument,
+    changed: BTreeMap<Guid, Vec<Guid>>,
+}
+
+impl Children<'_> {
+    fn of(&mut self, parent: Guid) -> &mut Vec<Guid> {
+        self.changed
+            .entry(parent)
+            .or_insert_with(|| self.fig.get_node(&parent).map_or_else(Vec::new, |n| n.children.clone()))
+    }
+
+    fn insert(&mut self, parent: Guid, index: Option<usize>, guid: Guid) {
+        let children = self.of(parent);
+        children.insert(index.unwrap_or(usize::MAX).min(children.len()), guid);
+    }
+
+    /// Take `guid` out of its parent, and the groups and boolean shapes that this leaves empty. They
+    /// are returned from the outside in.
+    fn remove(&mut self, guid: Guid) -> Vec<Guid> {
+        let mut emptied = Vec::new();
+        let mut gone = guid;
+        while let Some(parent) = self.fig.get_node(&gone).and_then(|n| n.parent) {
+            self.of(parent).retain(|c| *c != gone);
+            let holds_nothing = self.of(parent).is_empty();
+            if !holds_nothing || !self.fig.get_node(&parent).is_some_and(|p| p.is_group() || p.is_boolean()) {
+                break;
+            }
+            self.changed.remove(&parent);
+            emptied.push(parent);
+            gone = parent;
+        }
+        emptied.reverse();
+        emptied
+    }
+
+    /// The layers of the design that have other children now, and what the layout needs to know.
+    fn into_plan(self, plan: &mut Plan) {
+        for (guid, children) in self.changed {
+            let Some(node) = self.fig.get_node(&guid).filter(|n| n.children != children) else { continue };
+            plan.changes.push(Change { guid, prop: Prop::Children(children) });
+            if node.auto_layout.is_some() || node.is_group() {
+                plan.layout.push(LayoutEdit::Container(guid));
+            }
+        }
+    }
+}
+
+impl Document {
+    /// A GUID for a layer to create. It is never given out again.
+    pub fn new_guid(&mut self) -> Guid {
+        self.guids.take()
+    }
+
+    /// Whether the layer is not from the `.fig`.
+    pub fn is_created(&self, guid: &Guid) -> bool {
+        self.created.contains(guid)
+    }
+
+    /// The GUIDs for `count` layers, the first of which is `first`.
+    fn free_guids(&self, first: Guid, count: usize) -> Result<Vec<Guid>> {
+        if first.session_id & OWN_SESSION == 0 || first.session_id == u32::MAX {
+            return Err(refused(format!("{first} is not a GUID for a new layer")));
+        }
+        if self.created.len() + count > MAX_CREATED {
+            return Err(PonteError::LimitExceeded(format!("a document can have {MAX_CREATED} new layers")));
+        }
+        let guid = |i: usize| {
+            let local_id = first.local_id.checked_add(u32::try_from(i).ok()?)?;
+            let guid = Guid::new(first.session_id, local_id);
+            let is_used = self.fig.guid_to_idx.contains_key(&guid)
+                || self.base.contains_key(&guid)
+                || self.orphans.contains_key(&guid)
+                || self.absent.contains(&guid);
+            (!is_used).then_some(guid)
+        };
+        (0..count)
+            .map(|i| guid(i).ok_or_else(|| refused(format!("the GUIDs from {first} on are already used"))))
+            .collect()
+    }
+
+    fn known(&self, guid: Guid) -> Result<&DesignNode> {
+        self.fig.get_node(&guid).ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))
+    }
+
+    /// `parent`, if something with `levels` levels of layers can be put into it.
+    fn roomy_parent(&self, parent: Guid, levels: usize) -> Result<&DesignNode> {
+        let node = self.known(parent)?;
+        if let Some(why) = why_not_a_parent(node, |g| self.fig.get_node(g)) {
+            return Err(refused(why));
+        }
+        if depth(&self.fig, parent) + levels > MAX_DEPTH {
+            return Err(PonteError::LimitExceeded(format!("layers can be nested {MAX_DEPTH} deep")));
+        }
+        Ok(node)
+    }
+
+    /// `parent` and the shapes around it that would be combined from other operands.
+    fn shapes_from(&self, parent: Guid) -> Vec<Guid> {
+        let itself = self.fig.get_node(&parent).filter(|p| p.is_boolean()).map(|p| p.guid);
+        itself.into_iter().chain(boolean::shapes_around(&self.fig, parent)).collect()
+    }
+
+    pub(crate) fn plan_layers(&self, edit: &Edit) -> Result<Plan> {
+        if let Some(why) = why_shape_is_fixed(edit, |g| self.fig.get_node(g)) {
+            return Err(refused(why));
+        }
+        match edit {
+            Edit::Create { guid, parent, index, layer } => self.plan_create(*guid, *parent, *index, layer),
+            Edit::Duplicate { guid, of } => self.plan_duplicate(*guid, *of),
+            Edit::Delete { guid } => self.plan_delete(*guid),
+            Edit::Reparent { guid, parent, index } => self.plan_reparent(*guid, *parent, *index),
+            _ => Err(refused("this edit does not add, move or remove a layer")),
+        }
+    }
+
+    fn plan_create(&self, guid: Guid, parent: Guid, index: Option<usize>, layer: &NewLayer) -> Result<Plan> {
+        self.free_guids(guid, 1)?;
+        self.roomy_parent(parent, 1)?;
+        let is_text = layer.kind == LayerKind::Text;
+        if layer.text.is_some() && !is_text {
+            return Err(refused("only a text layer has a text"));
+        }
+        let size = [layer.width, layer.height].map(|v| v.unwrap_or(if is_text { 0.0 } else { 100.0 }));
+        finite(&[layer.x, layer.y, size[0], size[1]])?;
+
+        let mut made_from = blank(guid, layer.kind);
+        if let Some(name) = &layer.name {
+            made_from.name.clone_from(name);
+        }
+        let mut node = DesignNode { parent: Some(parent), ..made_from.clone() };
+        (node.transform.m02, node.transform.m12) = (layer.x, layer.y);
+        [node.width, node.height] = size;
+        if let Some(fills) = &layer.fills {
+            node.fills.clone_from(fills);
+        }
+        if let Some(text) = &layer.text {
+            node.text = Some(text.clone());
+        }
+        if let Some(style) = &mut node.text_style {
+            let resize = match (layer.width, layer.height) {
+                (_, Some(_)) => "NONE",
+                (Some(_), None) => "HEIGHT",
+                (None, None) => "WIDTH_AND_HEIGHT",
+            };
+            style.auto_resize = Some(resize.into());
+        }
+        sanitize_node(&mut node);
+
+        let held = Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) };
+        let mut plan = self.plan_added(parent, index, vec![held]);
+        if is_text {
+            plan.layout.push(LayoutEdit::Text(guid));
+        }
+        Ok(plan)
+    }
+
+    fn plan_duplicate(&self, guid: Guid, of: Guid) -> Result<Plan> {
+        let original = self.known(of)?;
+        let layers = subtree(&self.fig, of);
+        let nodes: Vec<&DesignNode> = layers.iter().filter_map(|g| self.fig.get_node(g)).collect();
+        if let Some(why) = nodes.iter().find_map(|n| why_not_copied(n)) {
+            return Err(refused(why));
+        }
+        let new: HashMap<Guid, Guid> =
+            layers.iter().copied().zip(self.free_guids(guid, layers.len())?).collect();
+        let parent = original.parent.ok_or_else(|| refused(format!("{of} is not on a page")))?;
+        let siblings = &self.roomy_parent(parent, height(&self.fig, of, &BTreeSet::new()))?.children;
+        let index = siblings.iter().position(|c| *c == of).map(|i| i + 1);
+
+        let first = self.fig.nodes.len();
+        let copy = |(i, old): (usize, &DesignNode)| {
+            let guid = new[&old.guid];
+            let mut node = as_copy(old, guid);
+            node.parent = match old.guid == of {
+                true => Some(parent),
+                false => old.parent.and_then(|p| new.get(&p).copied()),
+            };
+            node.children = old.children.iter().filter_map(|c| new.get(c).copied()).collect();
+            let mut made_from = self.base.get(&old.guid).unwrap_or(old).clone();
+            if self.is_blank(&old.guid) {
+                made_from.guid = guid;
+            }
+            Held { slot: first + i, node, made_from: Some(made_from) }
+        };
+        let held = nodes.into_iter().enumerate().map(copy).collect();
+        Ok(self.plan_added(parent, index, held))
+    }
+
+    /// Whether the layer was created without an original.
+    pub(crate) fn is_blank(&self, guid: &Guid) -> bool {
+        self.is_created(guid) && self.base.get(guid).is_some_and(|b| b.guid == *guid)
+    }
+
+    /// `held` are a layer and what is inside it.
+    fn plan_added(&self, parent: Guid, index: Option<usize>, held: Vec<Held>) -> Plan {
+        let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
+        let mut plan = Plan { shapes: self.shapes_from(parent), ..Plan::default() };
+        if let Some(top) = held.first() {
+            children.insert(parent, index, top.node.guid);
+            plan.changes.push(Change { guid: top.node.guid, prop: Prop::Layers(Layers::Gone(held)) });
+        }
+        children.into_plan(&mut plan);
+        plan
+    }
+
+    /// A layer that can be taken out of its parent.
+    fn movable(&self, guid: Guid) -> Result<&DesignNode> {
+        let node = self.known(guid)?;
+        match why_not_movable(node, |g| self.fig.get_node(g)) {
+            Some(why) => Err(refused(why)),
+            None => Ok(node),
+        }
+    }
+
+    fn plan_delete(&self, guid: Guid) -> Result<Plan> {
+        self.movable(guid)?;
+        let mut plan = Plan { shapes: boolean::shapes_around(&self.fig, guid), ..Plan::default() };
+        let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
+        let mut gone = children.remove(guid);
+        gone.extend(subtree(&self.fig, guid));
+        children.into_plan(&mut plan);
+        let leaving = self.leaving(gone);
+        for component in leaving.kept {
+            plan.changes.push(Change { guid: component, prop: Prop::Parent(None) });
+        }
+        if !leaving.gone.is_empty() {
+            plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Here(leaving.gone)) });
+        }
+        Ok(plan)
+    }
+
+    /// What happens to layers that are deleted. As in Figma, a main component that a copy elsewhere
+    /// shows leaves the page but stays in the document, with the set it is a variant of. Once the last
+    /// copy is deleted, it goes too.
+    fn leaving(&self, mut gone: Vec<Guid>) -> Leaving {
+        let mut components: Vec<Guid> = Vec::new();
+        let mut inside: HashMap<Guid, Guid> = HashMap::new();
+        for guid in gone.iter().copied().chain(self.kept_components()) {
+            let is_component = self.fig.get_node(&guid).is_some_and(|n| n.node_type == "SYMBOL" || n.is_state_group);
+            if is_component && !inside.contains_key(&guid) {
+                components.push(guid);
+                inside.extend(subtree(&self.fig, guid).into_iter().map(|g| (g, guid)));
+            }
+        }
+        if components.is_empty() {
+            return Leaving { gone, kept: Vec::new() };
+        }
+
+        // Which components each of them shows, and those that a layer elsewhere shows.
+        let deleted: HashSet<Guid> = gone.iter().copied().collect();
+        let mut shows: HashMap<Guid, Vec<Guid>> = HashMap::new();
+        let mut needed: Vec<Guid> = Vec::new();
+        let shown_by = self.shown_by();
+        for (layer, component) in &inside {
+            for copy in shown_by.get(layer).into_iter().flatten() {
+                match inside.get(copy) {
+                    Some(around) => shows.entry(*around).or_default().push(*component),
+                    None if deleted.contains(copy) => {}
+                    None => needed.push(*component),
+                }
+            }
+        }
+        let mut stay: HashSet<Guid> = HashSet::new();
+        while let Some(component) = needed.pop() {
+            if stay.insert(component) {
+                needed.extend(shows.get(&component).into_iter().flatten());
+            }
+        }
+
+        gone.retain(|g| !inside.get(g).is_some_and(|c| stay.contains(c)));
+        let mut kept = Vec::new();
+        for component in components {
+            match (deleted.contains(&component), stay.contains(&component)) {
+                (true, true) => kept.push(component),
+                (false, false) => gone.extend(subtree(&self.fig, component)),
+                _ => {}
+            }
+        }
+        Leaving { gone, kept }
+    }
+
+    /// The deleted main components, and sets of them, that copies still show.
+    fn kept_components(&self) -> impl Iterator<Item = Guid> {
+        self.base.keys().copied().filter(|g| self.is_kept(g))
+    }
+
+    fn is_kept(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| n.parent.is_none())
+            && self.base.get(guid).is_some_and(|b| b.parent.is_some())
+    }
+
+    /// Whether the layer belongs to a deleted main component that is only there for its copies.
+    pub fn is_deleted(&self, guid: &Guid) -> bool {
+        self.is_kept(&self.top_layer(*guid))
+    }
+
+    fn plan_reparent(&self, guid: Guid, parent: Guid, index: Option<usize>) -> Result<Plan> {
+        let node = self.movable(guid)?;
+        if guid == parent || around(&self.fig, parent).any(|n| n.guid == guid) {
+            return Err(refused(format!("{guid} cannot be moved into itself")));
+        }
+        let new_parent = self.roomy_parent(parent, height(&self.fig, guid, &BTreeSet::new()))?;
+        let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
+        let mut plan = Plan { shapes: self.shapes_from(parent), ..Plan::default() };
+        if node.parent == Some(parent) {
+            children.of(parent).retain(|c| *c != guid);
+            children.insert(parent, index, guid);
+            children.into_plan(&mut plan);
+            return Ok(plan);
+        }
+        plan.shapes.extend(boolean::shapes_around(&self.fig, guid));
+        // In this order, a group is not taken for empty when the layer moves into it from one inside.
+        children.insert(parent, index, guid);
+        let emptied = children.remove(guid);
+        children.into_plan(&mut plan);
+        plan.changes.push(Change { guid, prop: Prop::Parent(Some(parent)) });
+
+        // Its corner stays at the same place on the page.
+        let to_page = |n: &DesignNode| match n.is_page() {
+            true => Matrix2D::identity(),
+            false => self.fig.parent_world_transform(&n.guid).multiply(n.transform),
+        };
+        if let Some(from_page) = inverse(to_page(new_parent)) {
+            let old = self.fig.parent_world_transform(&guid);
+            let (x, y) = old.transform_point(node.transform.m02, node.transform.m12);
+            let (x, y) = from_page.transform_point(x, y);
+            finite(&[x, y])?;
+            if (x, y) != (node.transform.m02, node.transform.m12) {
+                plan.changes.push(Change { guid, prop: Prop::Geometry([x, y, node.width, node.height]) });
+            }
+        }
+        if !emptied.is_empty() {
+            plan.changes.push(Change { guid: emptied[0], prop: Prop::Layers(Layers::Here(emptied)) });
+        }
+        Ok(plan)
+    }
+
+    /// Why a boolean shape can no longer be drawn with the operands it has now.
+    pub(crate) fn why_shape_is_broken(&self, shape: &Guid) -> Option<String> {
+        let node = self.fig.get_node(shape)?;
+        let why = match node.boolean_operation {
+            None => "its operation is not known",
+            Some(_) => why_not_combined(node, |g| self.fig.get_node(g))?,
+        };
+        Some(format!("The boolean shape {shape} could not be drawn: {why}."))
+    }
+
+    /// Add or remove layers, and leave behind what takes that back. The edit was for `guid`.
+    pub(crate) fn swap_layers(&mut self, guid: Guid, layers: &mut Layers) {
+        *layers = match std::mem::replace(layers, Layers::Here(Vec::new())) {
+            Layers::Here(guids) => {
+                self.component_changes += u64::from(guids.iter().any(|g| self.is_symbol(g)));
+                let held = self.take_out(&guids);
+                if self.removed.contains_key(&guid) {
+                    self.deleted_themselves.insert(guid);
+                }
+                Layers::Gone(held)
+            }
+            Layers::Gone(held) => {
+                self.component_changes += u64::from(held.iter().any(|h| h.node.node_type == "SYMBOL"));
+                let guids = held.iter().map(|h| h.node.guid).collect();
+                held.into_iter().for_each(|h| self.put_in(h));
+                Layers::Here(guids)
+            }
+        };
+        self.shown_by = OnceLock::new();
+    }
+
+    fn take_out(&mut self, guids: &[Guid]) -> Vec<Held> {
+        // Notes the originals, for which the layers around them must still be there.
+        for guid in guids {
+            self.node_mut(*guid);
+        }
+        let mut held = Vec::with_capacity(guids.len());
+        for guid in guids {
+            let Some((slot, node)) = self.fig.take_node(guid) else { continue };
+            let made_from = if self.created.remove(guid) {
+                self.base.remove(guid)
+            } else {
+                self.removed.insert(*guid, slot);
+                None
+            };
+            held.push(Held { slot, node, made_from });
+        }
+        held
+    }
+
+    fn put_in(&mut self, held: Held) {
+        let guid = held.node.guid;
+        if let Some(made_from) = held.made_from {
+            self.guids.was_used(guid);
+            self.created.insert(guid);
+            self.base.insert(guid, made_from);
+        } else {
+            self.removed.remove(&guid);
+            self.deleted_themselves.remove(&guid);
+        }
+        self.fig.put_node(held.slot, held.node);
+    }
+
+    /// Take out all created layers, and put back all removed ones as they were in the `.fig`.
+    pub(crate) fn reset_layers(&mut self) {
+        for guid in std::mem::take(&mut self.created) {
+            self.fig.take_node(&guid);
+            self.base.remove(&guid);
+        }
+        self.deleted_themselves.clear();
+        for (guid, slot) in std::mem::take(&mut self.removed) {
+            if let Some(original) = self.base.remove(&guid) {
+                self.fig.put_node(slot, original);
+            }
+        }
+        self.shown_by = OnceLock::new();
+    }
+
+    /// The places in a file, each after those of what is around its parent and of the layer below it.
+    pub(crate) fn parents_first(&self, placed: Vec<SavedPlace>) -> Vec<SavedPlace> {
+        // The first one counts if a layer has several.
+        let by_guid: HashMap<Guid, usize> = placed.iter().enumerate().rev().map(|(i, p)| (p.guid, i)).collect();
+        // The parent can be in a layer that moves. Nothing can be put into one that is nested deeper.
+        let parent = |place: &SavedPlace| {
+            let around = around(&self.fig, place.parent).take(MAX_ANCESTORS).map(|n| n.guid);
+            std::iter::once(place.parent).chain(around).find_map(|g| by_guid.get(&g).copied())
+        };
+        let mut seen = vec![false; placed.len()];
+        let mut order = Vec::with_capacity(placed.len());
+        let mut stack = Vec::new();
+        for start in 0..placed.len() {
+            stack.push((start, false));
+            while let Some((i, is_ready)) = stack.pop() {
+                if is_ready {
+                    order.push(i);
+                } else if !std::mem::replace(&mut seen[i], true) {
+                    stack.push((i, true));
+                    let below = placed[i].after.and_then(|g| by_guid.get(&g).copied());
+                    stack.extend(below.into_iter().chain(parent(&placed[i])).map(|i| (i, false)));
+                }
+            }
+        }
+        let mut placed: Vec<Option<SavedPlace>> = placed.into_iter().map(Some).collect();
+        order.into_iter().filter_map(|i| placed[i].take()).collect()
+    }
+
+    /// Take the layers that a file moves off the page, for [`Document::place`] to put each where it
+    /// belongs. Nothing then depends on where the others are on the way there. Their old parents
+    /// list them until [`Document::leave_old_parents`], so that one can also stay where it is.
+    pub(crate) fn lift(&mut self, placed: &[SavedPlace]) -> BTreeSet<Guid> {
+        let moved = placed.iter().filter(|p| p.kind.is_none() && p.copy_of.is_none()).map(|p| p.guid);
+        let lifted: BTreeSet<Guid> = moved.filter(|g| self.movable(*g).is_ok()).collect();
+        for guid in &lifted {
+            if let Some(node) = self.node_mut(*guid) {
+                node.parent = None;
+            }
+        }
+        lifted
+    }
+
+    /// Take the layers `moved` off the lists of the parents they had in the design.
+    pub(crate) fn leave_old_parents<'a>(&mut self, moved: impl Iterator<Item = &'a Guid>) {
+        let old: BTreeSet<Guid> = moved.filter_map(|g| self.base.get(g)?.parent).collect();
+        for parent in old {
+            let is_inside = |c: &Guid| self.fig.get_node(c).is_some_and(|c| c.parent == Some(parent));
+            let Some(node) = self.fig.get_node(&parent) else { continue };
+            let children: Vec<Guid> = node.children.iter().copied().filter(is_inside).collect();
+            if children.len() != node.children.len()
+                && let Some(node) = self.node_mut(parent)
+            {
+                node.children = children;
+            }
+        }
+    }
+
+    /// Create or move a layer as a file says, which deletes the layers `deleted` later.
+    pub(crate) fn place(
+        &mut self,
+        saved: &SavedPlace,
+        lifted: &mut BTreeSet<Guid>,
+        deleted: &BTreeSet<Guid>,
+    ) -> Result<()> {
+        let (guid, parent) = (saved.guid, saved.parent);
+        let made_from = match (saved.kind, saved.copy_of) {
+            (Some(kind), _) => {
+                let blank = blank(guid, kind);
+                Some(DesignNode { name: saved.name.clone().unwrap_or(blank.name), ..blank })
+            }
+            (None, Some(original)) if self.is_created(&original) => {
+                return Err(refused(format!("{original} is not in the design")));
+            }
+            (None, Some(original)) => {
+                let node = self.base.get(&original).map_or_else(|| self.known(original), Ok)?;
+                if let Some(why) = why_not_copied(node) {
+                    return Err(refused(why));
+                }
+                Some(node.clone())
+            }
+            (None, None) => None,
+        };
+        if let Some(made_from) = made_from {
+            self.roomy_parent(parent, 1)?;
+            self.free_guids(guid, 1)?;
+            let node = as_copy(&made_from, guid);
+            self.put_in(Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) });
+        } else {
+            if !lifted.remove(&guid) {
+                return Err(refused(format!("{guid} cannot be moved")));
+            }
+            // What is inside it is not on a page now, and no parent for it either.
+            let room = self.roomy_parent(parent, height(&self.fig, guid, deleted)).map(|_| ());
+            if room.is_err() {
+                let old = self.base.get(&guid).and_then(|b| b.parent);
+                if let Some(node) = self.node_mut(guid) {
+                    node.parent = old;
+                }
+                return room;
+            }
+            // A newer export can have it there already.
+            if let Some(parent) = self.node_mut(parent) {
+                parent.children.retain(|c| *c != guid);
+            }
+        }
+        if let Some(node) = self.node_mut(guid) {
+            node.parent = Some(parent);
+            node.transform.m02 = saved.x.unwrap_or(node.transform.m02);
+            node.transform.m12 = saved.y.unwrap_or(node.transform.m12);
+            sanitize_node(node);
+        }
+        if let Some(parent) = self.node_mut(parent) {
+            // Mostly the topmost one, so look from there.
+            let below = saved.after.and_then(|after| parent.children.iter().rposition(|c| *c == after));
+            let index = match saved.after {
+                None => 0,
+                Some(_) => below.map_or(parent.children.len(), |i| i + 1),
+            };
+            parent.children.insert(index, guid);
+        }
+        self.shown_by = OnceLock::new();
+        Ok(())
+    }
+
+    /// Delete layers of the design as a file says. Returns those that could not be deleted.
+    pub(crate) fn delete_saved(&mut self, layers: BTreeSet<Guid>) -> BTreeSet<Guid> {
+        let (going, staying): (BTreeSet<Guid>, BTreeSet<Guid>) =
+            layers.into_iter().partition(|g| !self.is_created(g) && self.movable(*g).is_ok());
+        let mut seen = HashSet::new();
+        let all = going.iter().flat_map(|g| subtree(&self.fig, *g)).filter(|g| seen.insert(*g)).collect();
+        for guid in &going {
+            let parent = self.fig.get_node(guid).and_then(|n| n.parent);
+            if let Some(parent) = parent.and_then(|p| self.node_mut(p)) {
+                parent.children.retain(|c| c != guid);
+            }
+        }
+        let leaving = self.leaving(all);
+        for component in leaving.kept {
+            if let Some(node) = self.node_mut(component) {
+                node.parent = None;
+            }
+        }
+        self.take_out(&leaving.gone);
+        self.shown_by = OnceLock::new();
+        staying
+    }
+
+    /// Whether a layer has another parent than in the `.fig`, or is not in it.
+    fn is_placed(&self, node: &DesignNode) -> bool {
+        self.is_created(&node.guid) || self.base.get(&node.guid).is_some_and(|b| b.parent != node.parent)
+    }
+
+    /// The created and moved layers, each after its parent and the layer below it.
+    pub(crate) fn placed_layers(&self) -> Vec<SavedPlace> {
+        let of = |guid: &Guid| self.fig.get_node(guid).filter(|n| self.is_placed(n));
+        if !self.base.keys().any(|g| of(g).is_some()) {
+            return Vec::new();
+        }
+        let mut placed = Vec::new();
+        let pages = self.fig.pages.iter().filter_map(|i| self.fig.nodes.get(*i));
+        for parent in pages.flat_map(|page| subtree(&self.fig, page.guid)) {
+            let children = self.fig.get_node(&parent).map_or(&[][..], |n| &n.children);
+            for (i, guid) in children.iter().enumerate() {
+                let Some(node) = of(guid) else { continue };
+                let made_from = self.base.get(guid).filter(|_| self.is_created(guid));
+                let kind = made_from.filter(|b| b.guid == *guid).and_then(kind_of);
+                placed.push(SavedPlace {
+                    guid: *guid,
+                    parent,
+                    after: i.checked_sub(1).map(|i| children[i]),
+                    x: Some(node.transform.m02),
+                    y: Some(node.transform.m12),
+                    kind,
+                    name: kind.map(|k| blank(*guid, k).name).filter(|n| *n != node.name).map(|_| node.name.clone()),
+                    copy_of: made_from.map(|b| b.guid).filter(|g| g != guid),
+                });
+            }
+        }
+        placed
+    }
+
+    /// The order of the children, if more changed than what [`Document::placed_layers`] and
+    /// [`Document::deleted_layers`] say.
+    pub(crate) fn new_order(&self, base: &DesignNode, node: &DesignNode) -> Option<Vec<Guid>> {
+        if base.children == node.children || self.is_created(&node.guid) {
+            return None;
+        }
+        let stayed = |c: &&Guid| {
+            self.fig.get_node(c).is_some_and(|c| c.parent == Some(node.guid) && !self.is_placed(c))
+        };
+        let is_same = base.children.iter().filter(stayed).eq(node.children.iter().filter(stayed));
+        (!is_same).then(|| node.children.clone())
+    }
+
+    /// The deleted layers of the `.fig`, without those that are gone with one around them anyway.
+    pub(crate) fn deleted_layers(&self) -> BTreeSet<Guid> {
+        let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
+        let all = deleted.clone();
+        let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
+        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)) && !self.absent.contains(g));
+        // Another design can have such a layer somewhere else, where it must not come back.
+        let elsewhere = self.orphan_places.iter().map(|p| p.guid);
+        deleted.extend(elsewhere.filter(|g| self.deleted_themselves.contains(g)));
+        // One of these can be inside a layer that is only absent.
+        deleted.extend(&self.deleted_before);
+        deleted
+    }
+}

@@ -71,6 +71,84 @@ pub enum Edit {
         guid: Guid,
         operation: BooleanOperation,
     },
+    /// Add a layer. `guid` comes from `Document::new_guid`.
+    Create {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        #[serde(serialize_with = "guid_as_text")]
+        parent: Guid,
+        /// Position among all children of the parent, the lowest first. On top of them if missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        layer: NewLayer,
+    },
+    /// Add a copy of the layer `of` with everything inside it, at the same place. The layers inside
+    /// get the GUIDs that follow `guid`.
+    Duplicate {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        #[serde(serialize_with = "guid_as_text")]
+        of: Guid,
+    },
+    /// Remove a layer with everything inside it. A group or boolean shape that would be left empty
+    /// goes too. Copies of a main component keep showing it.
+    Delete {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+    },
+    /// Move a layer into `parent`, which may be the one it is in. Its corner stays at the same place
+    /// on the page, but in a turned parent it turns too. A group or boolean shape that would be left
+    /// empty is removed.
+    Reparent {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        #[serde(serialize_with = "guid_as_text")]
+        parent: Guid,
+        /// Position among the other children of the parent, the lowest first. On top of them if
+        /// missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+}
+
+/// The kinds of layers that can be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    Frame,
+    Rectangle,
+    Ellipse,
+    Text,
+}
+
+/// A layer to create. What is missing is as in a new layer in Figma.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewLayer {
+    pub kind: LayerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Position in the parent's coordinate space, unless auto-layout places the layer.
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    /// A text without a width is as wide as its content, and one without a height as high.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fills: Option<Vec<Paint>>,
+    /// Only for a text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl NewLayer {
+    pub fn new(kind: LayerKind) -> Self {
+        Self { kind, name: None, x: 0.0, y: 0.0, width: None, height: None, fills: None, text: None }
+    }
 }
 
 /// The largest position, size or spacing an edit may set, in pixels. Sums of such numbers stay
@@ -90,8 +168,20 @@ impl Edit {
             | Edit::Fills { guid, .. }
             | Edit::Spacing { guid, .. }
             | Edit::Padding { guid, .. }
-            | Edit::Boolean { guid, .. } => *guid,
+            | Edit::Boolean { guid, .. }
+            | Edit::Create { guid, .. }
+            | Edit::Duplicate { guid, .. }
+            | Edit::Delete { guid }
+            | Edit::Reparent { guid, .. } => *guid,
         }
+    }
+
+    /// Whether the edit adds or removes layers, or moves one to another parent.
+    pub fn is_structural(&self) -> bool {
+        matches!(
+            self,
+            Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. }
+        )
     }
 }
 
@@ -111,5 +201,17 @@ mod tests {
         let parts = r#"{"op":"padding","guid":{"session_id":1,"local_id":2},"padding":[1,2,3,4]}"#;
         assert_eq!(serde_json::from_str::<Edit>(parts).unwrap(), edit);
         assert!(serde_json::from_str::<Edit>(r#"{"op":"visible","guid":"x","visible":true}"#).is_err());
+    }
+
+    #[test]
+    fn a_new_layer_only_needs_its_kind() {
+        let json = r#"{"op":"create","guid":"1:2","parent":"1:1","layer":{"kind":"text","text":"Hi"}}"#;
+        let layer = NewLayer { text: Some("Hi".into()), ..NewLayer::new(LayerKind::Text) };
+        let edit = Edit::Create { guid: Guid::new(1, 2), parent: Guid::new(1, 1), index: None, layer };
+        assert_eq!(serde_json::from_str::<Edit>(json).unwrap(), edit);
+        let written = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<Edit>(&written).unwrap(), edit);
+        let odd = json.replace("text\":\"Hi", "color\":\"red");
+        assert!(serde_json::from_str::<Edit>(&odd).is_err());
     }
 }

@@ -1,14 +1,16 @@
 //! The `.ponte` file: a readable JSON list of what differs from the original design. It refers to
 //! the `.fig` instead of copying it, so it stays small and works with plain-text diffs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use ponte_core::{lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayoutChild, Paint, PonteError, Result};
+use ponte_core::{
+    guid_as_text, lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayerKind, LayoutChild, Paint, PonteError, Result,
+};
 use ponte_fig::{sanitize_node, FigArchive, FigDocument};
 use ponte_layout::TextMeasurer;
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,10 @@ use crate::document::Document;
 
 pub const DOCUMENT_EXTENSION: &str = "ponte";
 const FORMAT: &str = "ponte";
-const VERSION: u32 = 1;
+/// Written when no layer was created, moved to another parent or deleted, so that an older Ponte can
+/// open the file.
+const VERSION_WITHOUT_LAYERS: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
@@ -42,6 +47,55 @@ struct SavedDocument {
     version: u32,
     source: SavedSource,
     layers: Vec<NodePatch>,
+    /// Created layers and those with another parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placed: Vec<SavedPlace>,
+    /// Layers of the design that were deleted, with everything still inside them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted: Vec<String>,
+}
+
+/// Where a layer is. It was created if it has a `kind` or is a `copy_of` a layer of the design.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedPlace {
+    #[serde(serialize_with = "guid_as_text")]
+    pub guid: Guid,
+    #[serde(serialize_with = "guid_as_text")]
+    pub parent: Guid,
+    /// The layer below it in the parent, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
+    pub after: Option<Guid>,
+    /// The position in the parent. It is saved here and not with the other properties, because it
+    /// means nothing in another parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LayerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
+    pub copy_of: Option<Guid>,
+}
+
+fn some_guid_as_text<S: serde::Serializer>(
+    guid: &Option<Guid>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match guid {
+        Some(guid) => guid_as_text(guid, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// What a file says about the layers.
+#[derive(Default)]
+struct SavedLayers {
+    patches: Vec<(Guid, NodePatch)>,
+    placed: Vec<SavedPlace>,
+    deleted: BTreeSet<Guid>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,7 +147,8 @@ fn auto_resize(node: &DesignNode) -> Option<&String> {
 }
 
 impl NodePatch {
-    fn between(base: &DesignNode, node: &DesignNode) -> Self {
+    /// `order` is the order of the children, if it changed.
+    fn between(base: &DesignNode, node: &DesignNode, order: Option<Vec<Guid>>) -> Self {
         fn changed<T: PartialEq + Clone>(old: &T, new: &T) -> Option<T> {
             (old != new).then(|| new.clone())
         }
@@ -113,8 +168,7 @@ impl NodePatch {
                 .cloned(),
             auto_layout: changed(&base.auto_layout, &node.auto_layout).flatten(),
             layout_child: changed(&base.layout_child, &node.layout_child),
-            children: changed(&base.children, &node.children)
-                .map(|c| c.iter().map(Guid::to_string).collect()),
+            children: order.map(|c| c.iter().map(Guid::to_string).collect()),
             boolean_operation: changed(&base.boolean_operation, &node.boolean_operation).flatten(),
         }
     }
@@ -169,7 +223,8 @@ impl NodePatch {
 pub struct Opened {
     pub document: Document,
     pub archive: FigArchive,
-    /// Edited layers that the design no longer has. Their edits are kept in the `.ponte` file.
+    /// Layers whose edits do not fit the design, mostly because it no longer has them. Their edits
+    /// are kept in the `.ponte` file.
     pub missing: Vec<Guid>,
     /// Whether the edits were saved for another export of the design than the one that was opened.
     pub new_export: bool,
@@ -230,7 +285,7 @@ impl Document {
             e => e,
         })?;
 
-        let missing = document.apply_saved(parse_layers(saved.layers)?, BTreeSet::new());
+        let missing = document.apply_saved(parse_layers(saved)?, BTreeSet::new());
         document.path = Some(path.to_path_buf());
         document.on_disk = Some(on_disk);
         let new_export = document.source.as_ref().map(|s| s.canvas_crc32) != saved_crc32;
@@ -295,8 +350,8 @@ impl Document {
         Ok(path.parent().unwrap_or(Path::new("")).join(saved.source.path))
     }
 
-    /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the edited
-    /// layers that the design does not have. Nothing changes on error.
+    /// Replace the edits by those in the `.ponte` file. The undo history is lost. Returns the layers
+    /// whose edits do not fit the design. Nothing changes on error.
     ///
     /// If the file was removed, the edits and their history stay, [`Document::file_missing`] says
     /// so, and saving writes the file again. They also stay if it comes back as it was.
@@ -310,7 +365,7 @@ impl Document {
                 self.file_missing = true;
                 return Ok(Vec::new());
             }
-            None => (Vec::new(), None),
+            None => (SavedLayers::default(), None),
             Some(text) if self.file_missing && Some(fingerprint(&text)) == self.on_disk => {
                 self.file_missing = false;
                 return Ok(Vec::new());
@@ -321,7 +376,7 @@ impl Document {
                 if Some(source_crc32(&path, &saved)?) != ours {
                     return Err(invalid(&path, "the edits now belong to another version of the design"));
                 }
-                (parse_layers(saved.layers)?, Some(on_disk))
+                (parse_layers(saved)?, Some(on_disk))
             }
         };
         let restored = self.reset();
@@ -329,27 +384,49 @@ impl Document {
         Ok(self.apply_saved(layers, restored))
     }
 
-    /// Returns the layers that the design does not have.
-    fn apply_saved(
-        &mut self,
-        layers: Vec<(Guid, NodePatch)>,
-        mut touched: BTreeSet<Guid>,
-    ) -> Vec<Guid> {
-        let mut missing = Vec::new();
-        for (guid, patch) in layers {
+    /// Returns the layers whose edits do not fit the design.
+    fn apply_saved(&mut self, saved: SavedLayers, mut touched: BTreeSet<Guid>) -> Vec<Guid> {
+        let mut missing = BTreeSet::new();
+        let mut placed = BTreeMap::new();
+        let places = self.parents_first(saved.placed);
+        let mut lifted = self.lift(&places);
+        for place in places {
+            if self.place(&place, &mut lifted, &saved.deleted).is_ok() {
+                touched.extend([place.guid, place.parent]);
+                placed.insert(place.guid, place);
+            } else {
+                missing.insert(place.guid);
+                self.orphan_places.push(place);
+            }
+        }
+        self.leave_old_parents(placed.keys());
+        // A layer that the design does not have either is no loss, but it may come back.
+        self.orphan_deletions = self.delete_saved(saved.deleted.clone());
+        self.deleted_before = &saved.deleted - &self.orphan_deletions;
+        // What went with a layer around it was not deleted itself, and has to come back with a design
+        // where it is somewhere else.
+        let is_gone = |g: &Guid| self.fig.get_node(g).is_none() && !saved.deleted.contains(g);
+        let gone: Vec<Guid> = placed.keys().copied().filter(is_gone).collect();
+        self.absent = self.orphan_places.iter().map(|p| p.guid).filter(is_gone).chain(gone.iter().copied()).collect();
+        self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));
+        missing.extend(gone);
+        missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
+        for (guid, mut patch) in saved.patches {
+            if placed.contains_key(&guid) {
+                (patch.x, patch.y) = (None, None);
+            }
             match self.node_mut(guid) {
-                Some(node) => {
-                    patch.apply(node);
-                    touched.insert(guid);
-                }
+                Some(node) => patch.apply(node),
                 None => {
-                    missing.push(guid);
+                    missing.insert(guid);
                     self.orphans.insert(guid, patch);
                 }
             }
         }
+        // Those that lost a layer are among them.
+        touched.extend(self.base.keys());
         self.refresh_layers(touched);
-        missing
+        missing.into_iter().collect()
     }
 
     /// Save to `path`, which must end in `.ponte`. An existing file is only replaced when the
@@ -385,23 +462,35 @@ impl Document {
             .as_ref()
             .ok_or_else(|| PonteError::Unsupported("saving a design that has no .fig file".into()))?;
 
+        let mut placed = self.placed_layers();
+        let known: BTreeSet<Guid> = placed.iter().map(|p| p.guid).collect();
         let mut layers = self.orphans.clone();
         for (guid, base) in &self.base {
             if let Some(node) = self.get_node(guid) {
-                let patch = NodePatch::between(base, node);
+                let mut patch = NodePatch::between(base, node, self.new_order(base, node));
+                if known.contains(guid) {
+                    (patch.x, patch.y) = (None, None);
+                }
                 if !patch.is_empty() {
                     layers.insert(*guid, patch);
                 }
             }
         }
+        let mut deleted = self.deleted_layers();
+        let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
+        placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
+        deleted.extend(&self.orphan_deletions);
+        let has_layers = !placed.is_empty() || !deleted.is_empty();
         let saved = SavedDocument {
             format: FORMAT.into(),
-            version: VERSION,
+            version: if has_layers { VERSION } else { VERSION_WITHOUT_LAYERS },
             source: SavedSource {
                 path: relative_to(path, &source.path)?,
                 canvas_crc32: format!("{:08x}", source.canvas_crc32),
             },
             layers: layers.into_values().collect(),
+            placed,
+            deleted: deleted.iter().map(Guid::to_string).collect(),
         };
         let mut text = serde_json::to_string_pretty(&saved)?;
         text.push('\n');
@@ -516,8 +605,12 @@ fn read_if_there(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn parse_layers(layers: Vec<NodePatch>) -> Result<Vec<(Guid, NodePatch)>> {
-    layers.into_iter().map(|p| Ok((p.guid.parse()?, p))).collect()
+fn parse_layers(saved: SavedDocument) -> Result<SavedLayers> {
+    Ok(SavedLayers {
+        patches: saved.layers.into_iter().map(|p| Ok((p.guid.parse()?, p))).collect::<Result<_>>()?,
+        placed: saved.placed,
+        deleted: saved.deleted.iter().map(|g| g.parse()).collect::<Result<_>>()?,
+    })
 }
 
 fn source_crc32(path: &Path, saved: &SavedDocument) -> Result<u32> {
@@ -530,7 +623,7 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     if header.format != FORMAT {
         return Err(invalid(path, "not a Ponte document"));
     }
-    if header.version != VERSION {
+    if !(VERSION_WITHOUT_LAYERS..=VERSION).contains(&header.version) {
         return Err(invalid(
             path,
             format!("version {} needs a newer Ponte", header.version),
@@ -538,7 +631,13 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     }
     let value = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
     check_numbers(&value).map_err(|why| invalid(path, why))?;
-    let saved = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
+    let saved: SavedDocument = serde_json::from_str(text).map_err(|e| invalid(path, e))?;
+    if header.version < VERSION && !(saved.placed.is_empty() && saved.deleted.is_empty()) {
+        return Err(invalid(path, format!("created and deleted layers need version {VERSION}")));
+    }
+    if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {
+        return Err(invalid(path, "a layer is both new and a copy"));
+    }
     Ok((saved, fingerprint(text)))
 }
 

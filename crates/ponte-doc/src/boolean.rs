@@ -25,7 +25,7 @@ pub(crate) fn outline(
     node: &DesignNode,
 ) -> Outline {
     if node.is_boolean()
-        && (is_combined_differently(base, node) || operands_changed(fig, originals, node))
+        && (is_combined_differently(originals, base, node) || operands_changed(fig, originals, node))
         && node.boolean_operation.is_some()
         && why_not_combined(node, |g| fig.get_node(g)).is_none()
     {
@@ -55,7 +55,7 @@ pub(crate) fn growth(
     base: &DesignNode,
     shape: &DesignNode,
 ) -> Growth {
-    if is_combined_differently(base, shape) || base.width <= 1e-3 || base.height <= 1e-3 {
+    if is_combined_differently(originals, base, shape) || base.width <= 1e-3 || base.height <= 1e-3 {
         return Growth::Edited;
     }
     // Each edit of a drag rounds a little.
@@ -76,7 +76,7 @@ pub(crate) fn growth(
         let (from, to) = (middle(old), middle(node));
         if old.visible != node.visible
             || old.corner_radii != node.corner_radii
-            || is_combined_differently(old, node)
+            || is_combined_differently(originals, old, node)
             || (was.m00, was.m01, was.m10, was.m11) != (is.m00, is.m01, is.m10, is.m11)
             || !near(to[0], from[0] * by[0])
             || !near(to[1], from[1] * by[1])
@@ -98,8 +98,15 @@ pub(crate) fn growth(
     Growth::Edited
 }
 
-fn is_combined_differently(base: &DesignNode, node: &DesignNode) -> bool {
-    base.boolean_operation != node.boolean_operation || base.children != node.children
+fn is_combined_differently(
+    originals: &HashMap<Guid, DesignNode>,
+    base: &DesignNode,
+    node: &DesignNode,
+) -> bool {
+    // The original of a duplicate has the layers that those of the duplicate were made from.
+    let made_from = |c: &Guid| originals.get(c).map_or(*c, |o| o.guid);
+    base.boolean_operation != node.boolean_operation
+        || !base.children.iter().copied().eq(node.children.iter().map(made_from))
 }
 
 fn operands_changed(
@@ -116,7 +123,7 @@ fn operands_changed(
                 || !derive::same_size(old, node)
                 || old.visible != node.visible
                 || old.corner_radii != node.corner_radii
-                || is_combined_differently(old, node))
+                || is_combined_differently(originals, old, node))
         {
             return true;
         }

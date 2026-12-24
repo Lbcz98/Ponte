@@ -29,6 +29,8 @@ pub use input::{Layer, MAX_LAYERS};
 pub use sandbox::{Plugin, MAX_PLUGIN_BYTES};
 
 const MAX_MESSAGE_CHARS: usize = 2000;
+/// The fields in which an edit can name a second layer.
+const OTHER_LAYERS: [&str; 2] = ["parent", "of"];
 
 /// What a plugin wants. Only that the layers are those it was given has been checked.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -72,8 +74,9 @@ impl Plugin {
         answer.message = shorten(&answer.message);
         let given: BTreeSet<Guid> = layers.iter().map(|layer| layer.guid).collect();
         for (i, edit) in answer.edits.iter().enumerate() {
-            let guid = edit.get("guid").and_then(|guid| Guid::deserialize(guid).ok());
-            if !guid.is_some_and(|guid| given.contains(&guid)) {
+            let is_given = |layer: &Value| Guid::deserialize(layer).is_ok_and(|guid| given.contains(&guid));
+            let others = OTHER_LAYERS.iter().filter_map(|field| edit.get(field));
+            if !edit.get("guid").is_some_and(is_given) || !others.into_iter().all(is_given) {
                 return Err(PonteError::InvalidArgument(format!(
                     "edit {i} of the plugin is not for a layer that it was given"
                 )));

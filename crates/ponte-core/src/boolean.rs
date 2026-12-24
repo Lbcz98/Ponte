@@ -119,7 +119,11 @@ pub fn why_shape_is_fixed<'a>(
         | Edit::Reorder { .. }
         | Edit::Text { .. }
         | Edit::Visible { .. }
-        | Edit::CornerRadius { .. } => boolean_shapes_around(node, &get),
+        | Edit::CornerRadius { .. }
+        | Edit::Delete { .. }
+        | Edit::Reparent { .. } => boolean_shapes_around(node, &get),
+        // The layer is new, so it is not in a shape yet.
+        Edit::Create { .. } | Edit::Duplicate { .. } => return None,
         Edit::Opacity { .. } | Edit::Fills { .. } | Edit::Spacing { .. } | Edit::Padding { .. } => {
             return None;
         }
