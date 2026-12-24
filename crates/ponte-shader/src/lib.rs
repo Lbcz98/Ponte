@@ -26,12 +26,22 @@ pub fn check(source: &str) -> Result<()> {
 /// The time that a shader has to be compiled and drawn, once it is its turn on the GPU.
 pub const DRAW_TIME: Duration = Duration::from_secs(3);
 
+/// Why [`draw`] fails while others that are left behind take every place on the GPU. They may only be
+/// slow, so this is over once there [is a place](has_place).
+pub const NO_PLACE: &str = "too many shaders are stuck on the GPU: if this stays, restart Ponte";
+
+/// Whether there is a place for another shader on the GPU, now or after the one whose turn it is.
+pub fn has_place() -> bool {
+    turn::has_place()
+}
+
 /// Draw a fill of `size` points as `pixels`, in RGBA with premultiplied alpha.
 ///
 /// `None` if `until` passed first because of other shaders: it can be tried again.
 ///
 /// Fails with [`PonteError::Unsupported`] without a GPU, [`PonteError::InvalidArgument`] if the
-/// shader is wrong, and [`PonteError::LimitExceeded`] if it does too much or takes [`DRAW_TIME`].
+/// shader is wrong, and [`PonteError::LimitExceeded`] if it does too much, takes [`DRAW_TIME`], or has
+/// [`NO_PLACE`].
 pub fn draw(source: &str, size: (f32, f32), pixels: (u32, u32), until: Instant) -> Result<Option<Vec<u8>>> {
     let sides = 1..=MAX_SIDE;
     if !sides.contains(&pixels.0) || !sides.contains(&pixels.1) || !size.0.is_finite() || !size.1.is_finite() {

@@ -3,8 +3,8 @@ use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ponte_core::Result;
-use ponte_shader::{draw, MAX_SIDE};
+use ponte_core::{PonteError, Result};
+use ponte_shader::{draw, has_place, MAX_SIDE, NO_PLACE};
 use skia_safe::{images, AlphaType, ColorType, Data, Image, ImageInfo};
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -49,7 +49,7 @@ impl Key {
 }
 
 struct Entry {
-    /// Or why there is none. Trying again would fail again.
+    /// Or why there is none. Trying again would fail again, except after [`NO_PLACE`].
     picture: std::result::Result<Image, String>,
     /// The last render that wanted it.
     pass: u64,
@@ -75,6 +75,7 @@ pub(crate) struct Shaders {
 
 impl Shaders {
     pub fn begin_pass(&mut self) {
+        self.forget_those_without_a_place();
         self.pass += 1;
         self.wanted.clear();
         self.problem = None;
@@ -108,8 +109,8 @@ impl Shaders {
 
     /// Take in what was drawn in the background. Returns whether to draw the design again.
     pub fn new_pictures(&mut self) -> bool {
-        let Some(mut job) = self.job.take() else { return false };
-        let mut any = false;
+        let mut any = self.forget_those_without_a_place();
+        let Some(mut job) = self.job.take() else { return any };
         loop {
             match job.done.try_recv() {
                 Ok((key, drawn)) => {
@@ -133,6 +134,17 @@ impl Shaders {
                 }
             }
         }
+    }
+
+    /// Once there is a place, so that they are tried again. Returns whether there were any.
+    fn forget_those_without_a_place(&mut self) -> bool {
+        let why = PonteError::LimitExceeded(NO_PLACE.into()).to_string();
+        let had_none = |e: &Entry| e.picture.as_ref().err() == Some(&why);
+        let is_over = self.entries.values().any(had_none) && has_place();
+        if is_over {
+            self.entries.retain(|_, e| !had_none(e));
+        }
+        is_over
     }
 
     /// The picture of a fill of `w` x `h` points, shown at `scale` pixels per point. In the
@@ -199,5 +211,36 @@ impl Shaders {
             let Some(oldest) = oldest.map(|(k, _)| k.clone()) else { return false };
             self.entries.remove(&oldest);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shader_that_had_no_place_is_tried_again() {
+        // This one fails for another reason once it is tried, with or without a GPU.
+        let source = "nonsense";
+        let had_no_place = || {
+            let mut shaders = Shaders::default();
+            shaders.begin_pass();
+            let why = PonteError::LimitExceeded(NO_PLACE.into()).to_string();
+            shaders.insert(Key::new(source, 9.0, 9.0, 1.0).unwrap(), Err(why), 1);
+            assert!(shaders.picture(source, (9.0, 9.0), 1.0, false).is_none());
+            assert!(shaders.problem.as_ref().unwrap().contains("restart Ponte"));
+            shaders.end_pass();
+            shaders
+        };
+
+        let mut shaders = had_no_place();
+        shaders.begin_pass();
+        shaders.picture(source, (9.0, 9.0), 1.0, false);
+        assert!(shaders.problem.as_ref().unwrap().contains("line 1"), "{:?}", shaders.problem);
+
+        // Nothing else would draw the canvas again.
+        let mut shaders = had_no_place();
+        assert!(shaders.new_pictures());
+        assert!(!shaders.new_pictures(), "only once");
     }
 }
