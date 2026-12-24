@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use egui::{Color32, RichText};
 use ponte_agent::{parse_edits, review, Review};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{printable, printable_lines, ColorStop, DesignNode, Edit, Guid, Matrix2D, Paint, Result};
+use ponte_core::{printable, printable_lines, starts_new_line, ColorStop, DesignNode, Edit, Guid, Matrix2D, Paint, Result};
 use ponte_doc::Document;
 use ponte_lint::{Finding, Severity};
 use ponte_plugin::{Answer, Plugin, MAX_LAYERS};
@@ -309,7 +309,13 @@ fn fill_details(fill: &Paint) -> Vec<String> {
         transform.map(|t| format!("placed by {}, {}, {}, {}, {}, {}", t.m00, t.m01, t.m02, t.m10, t.m11, t.m12))
     };
     match fill {
-        Paint::Shader { source, .. } => source.lines().filter(|l| !l.trim().is_empty()).flat_map(pieces).collect(),
+        Paint::Shader { source, .. } => {
+            let lines = source.split(starts_new_line).filter(|line| !line.trim().is_empty());
+            // The rest of a long line is marked, or the rest of a comment would look like code.
+            lines.flat_map(|line| {
+                pieces(line).into_iter().enumerate().map(|(i, piece)| if i == 0 { piece } else { format!("  … {piece}") })
+            }).collect()
+        },
         Paint::GradientLinear { stops, transform, .. }
         | Paint::GradientRadial { stops, transform, .. }
         | Paint::GradientAngular { stops, transform, .. } => {
@@ -531,6 +537,11 @@ mod tests {
         let fills = Edit::Fills { guid, fills: vec![shader.clone(), shader] };
         assert_eq!(details(&fills, &node), ["with a shader, opacity 50%"; 2]);
         let inside = |json: &str| fill_details(&serde_json::from_str(json).unwrap());
+        let code = |source: String| fill_details(&Paint::Shader { source, opacity: 1.0, visible: true });
+        for end in ["\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            assert_eq!(code(format!("// a comment{end}{end}code")), ["// a comment", "code"], "{end:?}");
+        }
+        assert_eq!(code(format!("//{}code", " ".repeat(98))), [format!("//{}", " ".repeat(98)), "  … code".into()]);
         let gradient = format!(r#"{{"kind":"gradient_linear","opacity":1.0,"visible":true,"stops":[{{{red},"position":0.25}}]}}"#);
         assert_eq!(inside(&gradient), ["#ff0000 at 25%"]);
         let image = r#"{"kind":"image","opacity":1.0,"visible":true,"hash":"abc\nd","scale_mode":"FILL",
