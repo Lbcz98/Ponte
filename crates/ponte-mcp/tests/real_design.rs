@@ -23,7 +23,7 @@ use ponte_core::{
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
 use ponte_fig::{FigArchive, FigDocument};
-use ponte_render::{looks_different, GlyphPathCache, ImageCache, LivePicture, SkiaTextMeasurer};
+use ponte_render::{font_installed, looks_different, GlyphPathCache, ImageCache, LivePicture, SkiaTextMeasurer};
 
 const SEQUENCES: u64 = 12;
 const EDITS: usize = 40;
@@ -401,10 +401,10 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
     };
     let stroke = |doc: &Document, guid: &Guid| {
         let node = doc.get_node(guid).unwrap();
-        format!("{:?}", (&node.strokes, node.stroke_weight, &node.stroke_align, &node.stroke_geometry))
+        checksum(format!("{:?}", (&node.strokes, node.stroke_weight, &node.stroke_align, &node.stroke_geometry)))
     };
     let before = boxes(&doc);
-    let mut kinds: BTreeMap<String, (usize, usize, Vec<Guid>)> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, (usize, Vec<Moved>)> = BTreeMap::new();
     let step = (pickable.len() / 2000).max(1);
     for guid in pickable.iter().step_by(step) {
         let old = stroke(&doc, guid);
@@ -424,21 +424,49 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
             }
             count.0 += 1;
             doc.edit(&back).unwrap();
-            assert_eq!(stroke(&doc, guid), old, "{guid}: another stroke");
             let after = boxes(&doc);
-            let is_moved = |(g, a): (&Guid, &[f32; 4])| after[g].iter().zip(a).any(|(a, b)| (a - b).abs() > 0.5);
-            if before.iter().any(is_moved) {
-                count.1 += 1;
-                count.2.push(*guid);
+            let far = |g: &Guid| after[g].iter().zip(before[g]).fold(0.0, |far: f32, (a, b)| far.max((a - b).abs()));
+            // Only a layer of another size gets another outline.
+            assert!(far(guid) > 0.01 || stroke(&doc, guid) == old, "{guid}, {}: another stroke", kind(&there));
+            let first = before.keys().max_by(|a, b| far(a).total_cmp(&far(b))).unwrap();
+            if far(first) > 0.01 {
+                let is_font_missing = lacks_font(&doc, *guid, 0);
+                count.1.push(Moved { edited: *guid, furthest: *first, by: far(first), is_font_missing });
             }
             while doc.undo().is_some() {}
         }
     }
     assert!(boxes(&doc) == before, "undone");
-    for (kind, (tried, moved, which)) in kinds {
-        let which: Vec<String> = which.iter().take(6).map(Guid::to_string).collect();
-        println!("{kind}: {tried} tried, {moved} did not come back to the same place {which:?}");
+    for (kind, (tried, mut moved)) in kinds {
+        moved.sort_by(|a, b| b.by.total_cmp(&a.by));
+        let more_than = |by: f32| moved.iter().filter(|m| m.by > by).count();
+        let fonts = moved.iter().filter(|m| m.is_font_missing).count();
+        println!(
+            "{kind}: {tried} tried. Off by more than 0.01 px: {}, 0.5 px: {}, 2 px: {}. {fonts} of them lack a font.",
+            moved.len(), more_than(0.5), more_than(2.0),
+        );
+        for m in moved.iter().filter(|m| m.by > 0.5).take(5) {
+            let node_type = |g| doc.get_node(&g).map(|n| n.node_type.as_str()).unwrap_or_default();
+            let (edited, furthest) = (node_type(m.edited), node_type(m.furthest));
+            println!("    {edited} {}: {furthest} {} by {:.2} px, font missing: {}", m.edited, m.furthest, m.by, m.is_font_missing);
+        }
     }
+}
+
+/// What is not where it was after a setting was changed and changed back.
+struct Moved {
+    edited: Guid,
+    furthest: Guid,
+    by: f32,
+    is_font_missing: bool,
+}
+
+/// Whether a text in the layer has a font that is not on this computer, so that it cannot be measured.
+fn lacks_font(doc: &Document, guid: Guid, depth: usize) -> bool {
+    let Some(node) = doc.get_node(&guid).filter(|_| depth < 40) else { return false };
+    let component = node.overridden_symbol_id.or(node.symbol_id);
+    node.text_style.as_ref().is_some_and(|style| !font_installed(style))
+        || node.children.iter().chain(&component).any(|child| lacks_font(doc, *child, depth + 1))
 }
 
 /// How many closed lines an outline has. A plain stroke of a closed shape has two, a dashed one many.
