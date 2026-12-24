@@ -56,7 +56,8 @@ pub struct Document {
     pub(crate) created: HashSet<Guid>,
     /// Deleted layers of the `.fig`, with their slot in it. `base` has the layers.
     pub(crate) removed: BTreeMap<Guid, usize>,
-    /// Those of `removed` that an edit deleted, not only a layer around them.
+    /// The layers of the `.fig` that edits deleted, without those that only went with one around them.
+    /// Main components that copies still show are among them.
     pub(crate) deleted_themselves: BTreeSet<Guid>,
     pub(crate) guids: Guids,
     /// The instances that may show each component. Adding or removing layers changes them.
@@ -648,12 +649,18 @@ impl Document {
     }
 
     fn swap_one(&mut self, change: &mut Change) {
-        if let Prop::Layers(layers) = &mut change.prop {
-            self.swap_layers(change.guid, layers);
-            return;
-        }
-        if let Some(node) = self.node_mut(change.guid) {
-            change.prop.swap(node);
+        match &mut change.prop {
+            Prop::Layers(layers) => self.swap_layers(layers),
+            Prop::Deleted => {
+                if !self.deleted_themselves.remove(&change.guid) {
+                    self.deleted_themselves.insert(change.guid);
+                }
+            }
+            prop => {
+                if let Some(node) = self.node_mut(change.guid) {
+                    prop.swap(node);
+                }
+            }
         }
     }
 

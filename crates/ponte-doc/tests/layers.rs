@@ -646,7 +646,18 @@ fn design() -> Vec<Node> {
         size(14, 1, "INSTANCE", 60.0, 20.0).copy_of(12, &[(13, "other")]),
         Node::new(15, None, "CANVAS"),
         size(16, 15, "FRAME", 60.0, 40.0),
+        // A component in a group, and a copy of it elsewhere.
+        size(17, 1, "FRAME", 20.0, 20.0).raw("resizeToFit", |o| o.push(1)),
+        size(18, 17, "SYMBOL", 20.0, 20.0),
+        size(19, 17, "RECTANGLE", 10.0, 10.0),
+        size(20, 1, "INSTANCE", 20.0, 20.0).copy_of(18, &[]),
     ]
+}
+
+/// The design without some of its layers, like an older or newer export.
+fn design_without(layers: &[u32]) -> Vec<Node> {
+    // Layer n is at n - 1.
+    design().into_iter().zip(1..).filter(|(_, n)| !layers.contains(n)).map(|(node, _)| node).collect()
 }
 
 /// The layers by GUID, whatever order they are stored in.
@@ -703,6 +714,9 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
     assert!(!text.contains("children"), "the places already say it: {text}");
     doc.undo();
     doc.undo();
+    // A new layer that is deleted again leaves nothing behind.
+    let new = create(&mut doc, id(5), None, NewLayer::new(LayerKind::Frame));
+    doc.edit(&Edit::Delete { guid: new }).unwrap();
     doc.save(&path).unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains("\"version\": 1"));
 
@@ -727,11 +741,8 @@ fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
     doc.save(&dir.path("a.ponte")).unwrap();
 
     // Without the frames 3, 5 and 16, and with another layer in frame 2.
-    let mut nodes = design();
-    for i in [15, 7, 6, 5, 4, 2] {
-        nodes.remove(i);
-    }
-    nodes.push(Node::new(17, Some(2), "FRAME").pair("size", 10.0, 10.0));
+    let mut nodes = design_without(&[3, 5, 6, 7, 8, 16]);
+    nodes.push(Node::new(30, Some(2), "FRAME").pair("size", 10.0, 10.0));
     write_fig(&dir.path("new.fig"), nodes);
     let new = dir.path("new.fig");
     let mut opened = Document::open(&dir.path("a.ponte"), Some(&new), Box::new(Mono)).unwrap();
@@ -752,7 +763,7 @@ fn layers_that_no_longer_fit_the_design_stay_in_the_file() {
     doc.keep_new_export();
     doc.save(&dir.path("a.ponte")).unwrap();
     let old = Document::open(&dir.path("a.ponte"), Some(&dir.path("design.fig")), Box::new(Mono)).unwrap();
-    assert_eq!(old.missing, [id(17)], "it moved, and only the new export has it");
+    assert_eq!(old.missing, [id(30)], "it moved, and only the new export has it");
     assert_eq!(old.document.get_node(&inside).unwrap().parent, Some(own));
     let moved = old.document.get_node(&id(4)).unwrap();
     assert_eq!((moved.parent, moved.text.as_deref(), moved.opacity), (Some(id(5)), Some("my words"), 0.5));
@@ -776,9 +787,7 @@ fn through_another_export(dir: &Folder, doc: &mut Document, without: &[u32]) -> 
     let path = dir.path("a.ponte");
     let _ = fs::remove_file(&path);
     doc.save(&path).unwrap();
-    // Layer n is at n - 1.
-    let nodes = design().into_iter().zip(1..).filter(|(_, n)| !without.contains(n)).map(|(node, _)| node);
-    write_fig(&dir.path("new.fig"), nodes.collect());
+    write_fig(&dir.path("new.fig"), design_without(without));
     let mut new = Document::open(&path, Some(&dir.path("new.fig")), Box::new(Mono)).unwrap();
     check_tree(&new.document);
     new.document.keep_new_export();
@@ -806,6 +815,8 @@ fn a_layer_that_goes_with_its_old_group_comes_back() {
     doc.edit(&Edit::Opacity { guid: new, opacity: 0.5 }).unwrap();
     doc.edit(&delete(8)).unwrap();
     doc.edit(&reparent(5, 3)).unwrap();
+    // A component that a copy shows stays in the document, but not on the page.
+    doc.edit(&reparent(18, 3)).unwrap();
     doc.edit(&delete(2)).unwrap();
     let old = through_another_export(&dir, &mut doc, &[16]);
     assert_eq!(old.missing, []);
@@ -815,19 +826,29 @@ fn a_layer_that_goes_with_its_old_group_comes_back() {
 #[test]
 fn what_is_deleted_in_another_export_stays_deleted() {
     let dir = Folder::new("later");
-    let nodes = design().into_iter().take(15).collect();
-    write_fig(&dir.path("new.fig"), nodes);
-    // One layer of group 6 moves to frame 16, which the new export lacks. There it is in the group again.
-    let cases = [
-        (7, &[7][..], false),
-        (7, &[7, 6], false),
-        (7, &[7, 5], false),
+    write_fig(&dir.path("new.fig"), design_without(&[16]));
+    // One layer moves to frame 16, which the new export lacks. There it is where it was again. Then
+    // come the layers that are deleted there, and those that must not come back with the design.
+    let cases: [(u32, &[u32], &[u32]); 12] = [
+        (7, &[7], &[7]),
+        (7, &[7, 6], &[7, 6, 8]),
+        (7, &[7, 5], &[7, 5, 6, 8]),
         // Then the group is empty, and goes too.
-        (8, &[7, 8], false),
+        (8, &[7, 8], &[7, 8, 6]),
         // Nobody deleted the layer itself, and the group did not have it any more.
-        (7, &[6], true),
+        (7, &[6], &[6, 8]),
+        // A layer in the one that moves.
+        (6, &[7, 5], &[7, 5]),
+        (6, &[7, 8, 5], &[7, 8, 6, 5]),
+        // Component 18 stays in the document for its copy, but not on the page.
+        (18, &[18], &[18]),
+        (18, &[18, 17], &[18, 17, 19]),
+        (18, &[18, 19], &[18, 19, 17]),
+        (18, &[17], &[17, 19]),
+        // Without its last copy, it goes.
+        (18, &[18, 20, 17], &[18, 20, 17, 19]),
     ];
-    for ((moved, deleted, comes_back), with_undo) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+    for ((moved, deleted, gone), with_undo) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
         let path = dir.path("a.ponte");
         let _ = fs::remove_file(&path);
         let open = |fig| Document::open(&path, Some(&dir.path(fig)), Box::new(Mono)).unwrap().document;
@@ -838,15 +859,21 @@ fn what_is_deleted_in_another_export_stays_deleted() {
         new.keep_new_export();
         new.save(&path).unwrap();
 
-        // A deletion that is taken back does not count.
-        new.edit(&delete(moved)).unwrap();
+        // Deletions that are taken back do not count.
+        let before = state(&new);
+        for n in deleted {
+            new.edit(&delete(*n)).unwrap();
+        }
         if with_undo {
-            new.undo();
+            while new.undo().is_some() {}
         } else {
             fs::write(&path, fs::read_to_string(&path).unwrap() + "\n").unwrap();
             new.reload().unwrap();
         }
-        assert_eq!(new.get_node(&id(moved)).unwrap().parent, Some(id(6)));
+        assert_same(&state(&new), &before);
+        new.save(&path).unwrap();
+        assert_eq!(unordered(&open("design.fig")), unordered(&doc));
+
         for n in deleted {
             new.edit(&delete(*n)).unwrap();
         }
@@ -854,11 +881,73 @@ fn what_is_deleted_in_another_export_stays_deleted() {
         for _ in 0..2 {
             new.save(&path).unwrap();
             let old = open("design.fig");
-            let parent = old.get_node(&id(moved)).map(|n| n.parent);
-            assert_eq!(parent, comes_back.then_some(Some(id(16))), "{moved}, without {deleted:?}");
-            assert!(old.get_node(&id(6)).is_none() || deleted == [7]);
+            let is_here = |n: &u32| old.get_node(&id(*n)).is_some() && !old.is_deleted(&id(*n));
+            let now_gone: Vec<u32> = (1..=20).filter(|n| !is_here(n)).collect();
+            let mut gone = gone.to_vec();
+            gone.sort();
+            assert_eq!(now_gone, gone, "{moved} moved, then {deleted:?} deleted");
+            if !gone.contains(&moved) {
+                assert_eq!(old.get_node(&id(moved)).unwrap().parent, Some(id(16)));
+            }
             new = open("new.fig");
         }
+    }
+}
+
+#[test]
+fn a_group_that_is_left_empty_in_another_export_stays_deleted() {
+    let dir = Folder::new("empty");
+    let path = dir.path("a.ponte");
+    let open = |fig| Document::open(&path, Some(&dir.path(fig)), Box::new(Mono)).unwrap().document;
+    write_fig(&dir.path("new.fig"), design_without(&[16]));
+    let mut doc = dir.open("design.fig").document;
+    doc.edit(&reparent(6, 16)).unwrap();
+    doc.save(&path).unwrap();
+    let mut new = open("new.fig");
+    new.keep_new_export();
+    for n in [7, 8] {
+        new.edit(&reparent(n, 3)).unwrap();
+    }
+    new.edit(&delete(5)).unwrap();
+    new.save(&path).unwrap();
+    let old = open("design.fig");
+    assert!(old.get_node(&id(6)).is_none() && children(&old, id(16)).is_empty());
+    assert_eq!(children(&old, id(3)), [id(7), id(8)]);
+}
+
+#[test]
+fn any_deletion_in_another_export_stays() {
+    let dir = Folder::new("deletions");
+    for seed in 0..150 {
+        let mut rng = Rng(seed);
+        let path = dir.path("a.ponte");
+        let _ = fs::remove_file(&path);
+        let open = |fig| Document::open(&path, Some(&dir.path(fig)), Box::new(Mono)).unwrap().document;
+        let mut doc = dir.open("design.fig").document;
+        for _ in 0..8 {
+            let edit = rng.edit(&mut doc);
+            let _ = doc.edit(&edit);
+        }
+        doc.save(&path).unwrap();
+        let without: &[u32] = [&[16][..], &[5, 6, 7, 8], &[2, 3, 4], &[3, 16]][seed as usize % 4];
+        write_fig(&dir.path("new.fig"), design_without(without));
+        let mut new = open("new.fig");
+        new.keep_new_export();
+        let mut deleted = Vec::new();
+        for _ in 0..4 {
+            let guid = rng.layer(&new);
+            if new.edit(&Edit::Delete { guid }).is_ok() {
+                deleted.push(guid);
+            }
+            if rng.below(4) == 0 && new.undo().is_some() {
+                deleted.pop();
+            }
+        }
+        new.save(&path).unwrap();
+        let old = open("design.fig");
+        check_tree(&old);
+        let back: Vec<_> = deleted.iter().filter(|g| old.get_node(g).is_some() && !old.is_deleted(g)).collect();
+        assert_eq!(back, Vec::<&Guid>::new(), "seed {seed}");
     }
 }
 
