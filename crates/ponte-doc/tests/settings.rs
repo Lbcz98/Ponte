@@ -1,0 +1,454 @@
+//! Names, auto-layout, sizing, strokes, clipping and text styles of new and existing layers.
+
+mod common;
+#[path = "../../ponte-fig/tests/common/mod.rs"]
+mod fig;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::*;
+use fig::design::{write_fig, Node};
+use ponte_core::{
+    CounterAlign, Guid, LayoutDirection, LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    StrokeSettings, SymbolOverride, TextAlign, TextSettings,
+};
+use ponte_doc::{Document, Edit, LayerKind, NewLayer};
+use Sizing::{Fill, Fixed, Hug};
+
+fn layout(n: u32, layout: LayoutSettings) -> Edit {
+    Edit::AutoLayout { guid: id(n), layout }
+}
+
+fn turn(n: u32, direction: LayoutDirection) -> Edit {
+    layout(n, LayoutSettings { direction: Some(direction), ..Default::default() })
+}
+
+fn sizing(n: u32, width: Option<Sizing>, height: Option<Sizing>) -> Edit {
+    Edit::Sizing { guid: id(n), sizing: SizeSettings { width, height } }
+}
+
+fn stroke(n: u32, stroke: StrokeSettings) -> Edit {
+    Edit::Stroke { guid: id(n), stroke }
+}
+
+fn style(n: u32, style: TextSettings) -> Edit {
+    Edit::TextStyle { guid: id(n), style }
+}
+
+#[track_caller]
+fn refused(doc: &mut Document, edit: &Edit, why: &str) {
+    let before = state(doc);
+    let error = doc.edit(edit).unwrap_err().to_string();
+    assert!(error.contains(why), "{error}");
+    assert_same(&state(doc), &before);
+}
+
+/// Do the edit, check that it can be undone and redone, and leave it done.
+#[track_caller]
+fn done(doc: &mut Document, edit: &Edit) {
+    let before = state(doc);
+    assert!(doc.edit(edit).unwrap(), "{edit:?} changed nothing");
+    let after = state(doc);
+    doc.undo().unwrap();
+    assert_same(&state(doc), &before);
+    doc.redo().unwrap();
+    assert_same(&state(doc), &after);
+    assert!(!doc.edit(edit).unwrap(), "{edit:?} changed something twice");
+}
+
+/// Frame 1 of 100 by 100 with boxes 2 and 3, and text 4.
+fn plain() -> Doc {
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 100.0, 100.0]);
+    d.add(2, Some(1), "RECTANGLE", [40.0, 40.0, 20.0, 20.0]);
+    d.add(3, Some(1), "RECTANGLE", [0.0, 0.0, 30.0, 10.0]);
+    d.text(4, 1, "Hi", "WIDTH_AND_HEIGHT", [0.0, 80.0, 20.0, 20.0]).derived_glyphs = vec![glyph(0.0)];
+    d
+}
+
+/// Component 10, a row of box 11 and text 12 that hugs them, and copy 20 of it on the page.
+fn component() -> Doc {
+    let mut d = Doc::default();
+    let main = d.add(10, None, "SYMBOL", [0.0, 0.0, 80.0, 20.0]);
+    main.auto_layout = Some(hug(row(10.0, 0.0)));
+    d.add(11, Some(10), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]).fill_geometry = vec![outline(1)];
+    d.at(11).stroke_geometry = vec![outline(1)];
+    d.at(11).stroke_weight = 1.0;
+    d.at(11).strokes = vec![solid()];
+    d.text(12, 10, "Hello", "WIDTH_AND_HEIGHT", [30.0, 0.0, 50.0, 20.0]).derived_glyphs = vec![glyph(0.0)];
+    let copy = d.add(20, None, "INSTANCE", [0.0, 100.0, 80.0, 20.0]);
+    copy.symbol_id = Some(id(10));
+    copy.auto_layout = Some(hug(row(10.0, 0.0)));
+    copy.derived_symbol_data = vec![
+        SymbolOverride {
+            guid_path: vec![id(12)],
+            derived_glyphs: Some(vec![glyph(0.0)]),
+            ..SymbolOverride::default()
+        },
+        SymbolOverride {
+            guid_path: vec![id(11)],
+            stroke_geometry: Some(vec![outline(1)]),
+            ..SymbolOverride::default()
+        },
+    ];
+    d
+}
+
+fn own_of(doc: &Document, n: u32, inside: u32) -> SymbolOverride {
+    let copy = doc.get_node(&id(n)).unwrap();
+    copy.derived_symbol_data.iter().find(|o| o.guid_path == [id(inside)]).cloned().unwrap_or_default()
+}
+
+#[test]
+fn turning_auto_layout_on_places_the_children_and_keeps_the_size() {
+    let mut doc = plain().open();
+    done(&mut doc, &turn(1, LayoutDirection::Horizontal));
+    assert_eq!(rect(&doc, 1), [0.0, 0.0, 100.0, 100.0]);
+    assert_eq!([2, 3, 4].map(|n| rect(&doc, n)[0]), [0.0, 20.0, 50.0]);
+
+    let settings = LayoutSettings {
+        primary_align: Some(PrimaryAlign::Max),
+        counter_align: Some(CounterAlign::Center),
+        spacing: Some(5.0),
+        padding: Some([0.0, 10.0, 0.0, 0.0]),
+        ..Default::default()
+    };
+    done(&mut doc, &layout(1, settings));
+    assert_eq!(rect(&doc, 4), [70.0, 40.0, 20.0, 20.0]);
+    assert_eq!(rect(&doc, 3), [35.0, 45.0, 30.0, 10.0]);
+
+    done(&mut doc, &turn(1, LayoutDirection::Vertical));
+    assert_eq!(rect(&doc, 4), [35.0, 80.0, 20.0, 20.0]);
+    let before = [1, 2, 3, 4].map(|n| rect(&doc, n));
+    done(&mut doc, &turn(1, LayoutDirection::None));
+    assert_eq!([1, 2, 3, 4].map(|n| rect(&doc, n)), before, "the layers stay where they are");
+    done(&mut doc, &Edit::Move { guid: id(2), x: 1.0, y: 2.0 });
+}
+
+#[test]
+fn wrapping_moves_what_does_not_fit_to_the_next_line() {
+    let mut doc = plain().open();
+    let settings = LayoutSettings {
+        direction: Some(LayoutDirection::Horizontal),
+        wrap: Some(true),
+        spacing: Some(30.0),
+        counter_spacing: Some(5.0),
+        ..Default::default()
+    };
+    done(&mut doc, &layout(1, settings));
+    assert_eq!(rect(&doc, 3), [50.0, 0.0, 30.0, 10.0]);
+    assert_eq!(rect(&doc, 4), [0.0, 25.0, 20.0, 20.0]);
+    let not_in_a_column = LayoutSettings {
+        direction: Some(LayoutDirection::Vertical),
+        wrap: Some(true),
+        ..Default::default()
+    };
+    refused(&mut doc, &layout(1, not_in_a_column), "Only a row can wrap");
+}
+
+#[test]
+fn filling_layers_keep_their_side_when_the_direction_changes() {
+    let mut doc = plain().open();
+    doc.edit(&turn(1, LayoutDirection::Horizontal)).unwrap();
+    done(&mut doc, &sizing(3, Some(Fill), None));
+    assert_eq!(rect(&doc, 3), [20.0, 0.0, 60.0, 10.0]);
+    done(&mut doc, &sizing(2, None, Some(Fill)));
+    assert_eq!(rect(&doc, 2), [0.0, 0.0, 20.0, 100.0]);
+
+    done(&mut doc, &turn(1, LayoutDirection::Vertical));
+    assert_eq!(rect(&doc, 3), [0.0, 70.0, 100.0, 10.0]);
+    assert_eq!(rect(&doc, 2), [0.0, 0.0, 20.0, 70.0]);
+
+    // They keep the size they have, and other settings than that are gone.
+    doc.edit(&turn(1, LayoutDirection::None)).unwrap();
+    doc.edit(&turn(1, LayoutDirection::Horizontal)).unwrap();
+    assert_eq!(rect(&doc, 2)[3], 70.0);
+    assert_eq!(rect(&doc, 3)[2], 100.0);
+}
+
+#[test]
+fn a_side_is_fixed_or_follows_the_content_or_the_parent() {
+    let mut doc = plain().open();
+    doc.edit(&turn(1, LayoutDirection::Horizontal)).unwrap();
+    done(&mut doc, &sizing(1, Some(Hug), Some(Hug)));
+    assert_eq!(rect(&doc, 1), [0.0, 0.0, 70.0, 20.0]);
+    done(&mut doc, &sizing(1, Some(Fixed), None));
+    doc.edit(&Edit::Text { guid: id(4), text: "Hello".into() }).unwrap();
+    assert_eq!(rect(&doc, 1), [0.0, 0.0, 70.0, 20.0], "it no longer follows");
+
+    // The text wraps in what is left for it.
+    doc.edit(&Edit::Resize { guid: id(1), width: 90.0, height: 20.0 }).unwrap();
+    doc.edit(&Edit::Text { guid: id(4), text: "Hi you".into() }).unwrap();
+    done(&mut doc, &sizing(4, Some(Fill), None));
+    assert_eq!(rect(&doc, 4), [50.0, 0.0, 40.0, 40.0]);
+    done(&mut doc, &sizing(4, Some(Hug), None));
+    assert_eq!(rect(&doc, 4), [50.0, 0.0, 60.0, 20.0]);
+    done(&mut doc, &sizing(4, None, Some(Fixed)));
+
+    refused(&mut doc, &sizing(2, Some(Hug), None), "as large as its content");
+    refused(&mut doc, &sizing(4, Some(Hug), Some(Fixed)), "is as high, too");
+    refused(&mut doc, &sizing(1, Some(Fill), None), "that auto-layout places");
+}
+
+#[test]
+fn a_parent_is_not_as_large_as_what_fills_it() {
+    let hugging = || {
+        let mut d = plain();
+        d.at(1).auto_layout = Some(hug(row(0.0, 0.0)));
+        d.open()
+    };
+    // Along the row, the parent has to know how much room there is.
+    let mut doc = hugging();
+    doc.edit(&sizing(1, None, Some(Hug))).unwrap();
+    let hugs = |doc: &Document, axis| doc.get_node(&id(1)).unwrap().auto_layout.as_ref().unwrap().hugs(axis);
+    done(&mut doc, &sizing(2, Some(Fill), None));
+    assert_eq!((hugs(&doc, 0), hugs(&doc, 1)), (false, true));
+
+    // Across it, the others still decide until there are none.
+    let mut doc = hugging();
+    done(&mut doc, &sizing(2, None, Some(Fill)));
+    done(&mut doc, &sizing(3, None, Some(Fill)));
+    assert!(hugs(&doc, 1));
+    assert_eq!(rect(&doc, 2)[3], 20.0);
+    done(&mut doc, &sizing(4, None, Some(Fill)));
+    assert!(!hugs(&doc, 1));
+
+    // The other way round, the children keep the size they have.
+    done(&mut doc, &sizing(1, None, Some(Hug)));
+    let child = &doc.get_node(&id(2)).unwrap().layout_child;
+    assert_eq!((child.grow, child.align_self.as_deref()), (0.0, None));
+}
+
+#[test]
+fn only_frames_and_components_have_auto_layout() {
+    let mut d = component();
+    d.add(1, None, "GROUP", [0.0, 0.0, 20.0, 20.0]);
+    d.add(2, Some(1), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(3, None, "FRAME", [0.0, 0.0, 20.0, 20.0]);
+    let mut doc = d.open();
+    for n in [1, 2, 12] {
+        refused(&mut doc, &turn(n, LayoutDirection::Vertical), "Only frames and main components");
+    }
+    refused(&mut doc, &turn(20, LayoutDirection::Vertical), "in its main component");
+    refused(&mut doc, &turn(0, LayoutDirection::Vertical), "a page");
+    let spacing = LayoutSettings { spacing: Some(1.0), ..Default::default() };
+    refused(&mut doc, &layout(3, spacing), "Give a direction");
+    refused(&mut doc, &Edit::Clip { guid: id(2), clips: true }, "Only frames");
+    refused(&mut doc, &stroke(1, StrokeSettings::default()), "A group has no stroke");
+    refused(&mut doc, &style(2, TextSettings::default()), "not a text");
+    refused(&mut doc, &Edit::Name { guid: id(2), name: " ".into() }, "needs a name");
+}
+
+#[test]
+fn copies_follow_the_auto_layout_of_their_component() {
+    let mut doc = component().open();
+    done(&mut doc, &turn(10, LayoutDirection::Vertical));
+    assert_eq!(rect(&doc, 10), [0.0, 0.0, 50.0, 50.0]);
+    assert_eq!(rect(&doc, 20), [0.0, 100.0, 50.0, 50.0]);
+    let mut doc = component().open();
+    done(&mut doc, &sizing(10, Some(Fixed), None));
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello you".into() }).unwrap();
+    assert_eq!(rect(&doc, 20), [0.0, 100.0, 80.0, 20.0]);
+}
+
+#[test]
+fn a_copy_can_hug_its_content_again() {
+    let mut doc = component().open();
+    doc.edit(&Edit::Resize { guid: id(20), width: 200.0, height: 20.0 }).unwrap();
+    done(&mut doc, &sizing(20, Some(Hug), None));
+    assert_eq!(rect(&doc, 20), [0.0, 100.0, 80.0, 20.0]);
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello you".into() }).unwrap();
+    assert_eq!(rect(&doc, 20), [0.0, 100.0, 120.0, 20.0]);
+}
+
+#[test]
+fn copies_follow_strokes_and_text_styles() {
+    let mut doc = component().open();
+    let thick = StrokeSettings { weight: Some(4.0), align: Some(StrokeAlign::Outside), ..Default::default() };
+    done(&mut doc, &stroke(11, thick));
+    assert!(doc.get_node(&id(11)).unwrap().stroke_geometry.is_empty(), "the outline had the old weight");
+    assert!(own_of(&doc, 20, 11).stroke_geometry.is_none_or(|g| g.is_empty()));
+    done(&mut doc, &style(12, TextSettings { font_weight: Some(700), ..Default::default() }));
+    assert!(doc.get_node(&id(12)).unwrap().derived_glyphs.is_empty(), "the letters are others now");
+    assert!(own_of(&doc, 20, 12).derived_glyphs.is_none_or(|g| g.is_empty()));
+    doc.undo();
+    doc.undo();
+    assert_eq!(own_of(&doc, 20, 12).derived_glyphs, Some(vec![glyph(0.0)]));
+    assert_eq!(own_of(&doc, 20, 11).stroke_geometry, Some(vec![outline(1)]));
+}
+
+#[test]
+fn a_stroke_only_loses_its_outline_when_that_no_longer_fits() {
+    let mut doc = component().open();
+    let paint = StrokeSettings { paints: Some(vec![solid(), solid()]), ..Default::default() };
+    done(&mut doc, &stroke(11, paint));
+    assert_eq!(doc.get_node(&id(11)).unwrap().stroke_geometry, [outline(1)]);
+
+    let mut d = Doc::default();
+    let icon = d.add(1, None, "VECTOR", [0.0, 0.0, 20.0, 20.0]);
+    (icon.stroke_weight, icon.strokes, icon.stroke_geometry) = (2.0, vec![solid()], vec![outline(1)]);
+    let mut doc = d.open();
+    done(&mut doc, &stroke(1, StrokeSettings { paints: Some(Vec::new()), ..Default::default() }));
+    let thick = StrokeSettings { weight: Some(4.0), ..Default::default() };
+    refused(&mut doc, &stroke(1, thick), "finished outline");
+}
+
+#[test]
+fn strokes_that_take_space_reflow_the_container() {
+    let mut d = plain();
+    let mut settings = row(0.0, 0.0);
+    settings.strokes_take_space = true;
+    d.at(1).auto_layout = Some(settings);
+    let mut doc = d.open();
+    let paints = Some(vec![solid()]);
+    done(&mut doc, &stroke(1, StrokeSettings { paints, weight: Some(3.0), ..Default::default() }));
+    assert_eq!(rect(&doc, 2), [3.0, 3.0, 20.0, 20.0]);
+}
+
+/// Texts are as wide as their font size, and their lines as high.
+struct Sized;
+
+impl ponte_layout::TextMeasurer for Sized {
+    fn measure(
+        &mut self,
+        text: &str,
+        style: &ponte_core::TextStyle,
+        _: Option<f32>,
+    ) -> ponte_layout::TextMetrics {
+        let size = style.font_size.unwrap_or(10.0);
+        let height = style.resolved_line_height_px().unwrap_or(size);
+        ponte_layout::TextMetrics { width: text.len() as f32 * size, height, baseline: size }
+    }
+}
+
+#[test]
+fn a_text_is_measured_again_when_its_letters_change() {
+    let mut doc = plain().open_with(Box::new(Sized));
+    let font = |font_size| TextSettings { font_size: Some(font_size), ..Default::default() };
+    done(&mut doc, &style(4, font(30.0)));
+    assert_eq!(rect(&doc, 4), [0.0, 80.0, 60.0, 30.0]);
+    let line = TextSettings { line_height: Some(LineHeight::Percent(150.0)), ..Default::default() };
+    done(&mut doc, &style(4, line));
+    assert_eq!(rect(&doc, 4), [0.0, 80.0, 60.0, 45.0]);
+
+    let mut doc = plain().open_with(Box::new(Sized));
+    let align = TextSettings { align_horizontal: Some(TextAlign::Center), ..Default::default() };
+    done(&mut doc, &style(4, align));
+    assert_eq!(rect(&doc, 4), [0.0, 80.0, 20.0, 20.0], "Figma measured it");
+}
+
+#[test]
+fn a_new_layer_takes_every_setting_at_once() {
+    let mut doc = plain().open();
+    let parent = doc.new_guid();
+    let card = NewLayer {
+        name: Some("Card".into()),
+        layout: Some(LayoutSettings {
+            direction: Some(LayoutDirection::Vertical),
+            spacing: Some(8.0),
+            padding: Some([10.0; 4]),
+            ..Default::default()
+        }),
+        clips: Some(true),
+        width: Some(200.0),
+        stroke: Some(StrokeSettings { paints: Some(vec![solid()]), ..Default::default() }),
+        opacity: Some(0.5),
+        ..NewLayer::new(LayerKind::Frame)
+    };
+    done_once(&mut doc, &Edit::Create { guid: parent, parent: id(0), index: None, layer: card });
+    let node = doc.get_node(&parent).unwrap();
+    assert_eq!((node.width, node.height), (200.0, 20.0));
+    assert_eq!((node.name.as_str(), node.clips_content, node.stroke_weight, node.opacity), ("Card", true, 1.0, 0.5));
+
+    let title = doc.new_guid();
+    let text = NewLayer {
+        text: Some("Some title".into()),
+        style: Some(TextSettings { font_weight: Some(600), font_size: Some(20.0), ..Default::default() }),
+        sizing: Some(SizeSettings { width: Some(Fill), height: None }),
+        ..NewLayer::new(LayerKind::Text)
+    };
+    done_once(&mut doc, &Edit::Create { guid: title, parent, index: None, layer: text });
+    let node = doc.get_node(&title).unwrap();
+    assert_eq!((node.transform.m02, node.width, node.height), (10.0, 180.0, 20.0));
+    assert_eq!(node.text_style.as_ref().unwrap().font_style.as_deref(), Some("Semi Bold"));
+    assert_eq!(doc.get_node(&parent).unwrap().height, 40.0);
+
+    let wrong = NewLayer { style: Some(TextSettings::default()), ..NewLayer::new(LayerKind::Frame) };
+    let guid = doc.new_guid();
+    refused(&mut doc, &Edit::Create { guid, parent, index: None, layer: wrong }, "not a text");
+    let wrong = NewLayer {
+        sizing: Some(SizeSettings { width: Some(Fill), height: None }),
+        ..NewLayer::new(LayerKind::Frame)
+    };
+    refused(&mut doc, &Edit::Create { guid, parent: id(0), index: None, layer: wrong }, "that auto-layout places");
+}
+
+#[track_caller]
+fn done_once(doc: &mut Document, edit: &Edit) {
+    let before = state(doc);
+    assert!(doc.edit(edit).unwrap());
+    let after = state(doc);
+    doc.undo().unwrap();
+    assert_same(&state(doc), &before);
+    doc.redo().unwrap();
+    assert_same(&state(doc), &after);
+}
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn settings_are_saved_in_a_newer_version_of_the_file() {
+    let dir = Folder(std::env::temp_dir().join(format!("ponte-settings-{}", std::process::id())));
+    fs::create_dir_all(&dir.0).unwrap();
+    let size = |n: u32, parent, kind: &str| Node::new(n, Some(parent), kind).pair("size", 40.0, 40.0);
+    let nodes = vec![
+        Node::new(1, None, "CANVAS"),
+        size(2, 1, "FRAME").name("stackMode", "HORIZONTAL"),
+        size(3, 2, "RECTANGLE"),
+        size(4, 2, "TEXT").text("four"),
+    ];
+    write_fig(&dir.0.join("design.fig"), nodes);
+    let path = dir.0.join("a.ponte");
+    let open = |name: &str| Document::open(&dir.0.join(name), None, Box::new(Mono)).unwrap().document;
+    let version = || fs::read_to_string(&path).unwrap().lines().nth(2).unwrap().trim().to_string();
+    let edits: [(u32, Edit); 7] = [
+        (1, layout(2, LayoutSettings { spacing: Some(4.0), ..Default::default() })),
+        (3, turn(2, LayoutDirection::None)),
+        (3, Edit::Name { guid: id(3), name: "Box".into() }),
+        (3, Edit::Clip { guid: id(2), clips: !open("design.fig").get_node(&id(2)).unwrap().clips_content }),
+        (3, stroke(3, StrokeSettings { paints: Some(vec![solid()]), ..Default::default() })),
+        (3, style(4, TextSettings { font_weight: Some(700), ..Default::default() })),
+        (1, sizing(4, Some(Fill), None)),
+    ];
+    for (needs, edit) in edits {
+        let mut doc = open("design.fig");
+        assert!(doc.edit(&edit).unwrap(), "{edit:?}");
+        doc.save(&path).unwrap();
+        assert_eq!(version(), format!("\"version\": {needs},"), "{edit:?}");
+        assert_same(&state(&open("a.ponte")), &state(&doc));
+        if needs == 3 {
+            let text = fs::read_to_string(&path).unwrap().replace("\"version\": 3", "\"version\": 2");
+            fs::write(&path, text).unwrap();
+            let error = Document::open(&path, None, Box::new(Mono)).err().unwrap().to_string();
+            assert!(error.contains("need version 3"), "{error}");
+        }
+        fs::remove_file(&path).unwrap();
+    }
+
+    // The name of a new layer was there before.
+    let mut doc = open("design.fig");
+    let guid: Guid = doc.new_guid();
+    let layer = NewLayer::new(LayerKind::Frame);
+    doc.edit(&Edit::Create { guid, parent: id(1), index: None, layer }).unwrap();
+    doc.edit(&Edit::Name { guid, name: "Mine".into() }).unwrap();
+    doc.save(&path).unwrap();
+    assert_eq!(version(), "\"version\": 2,");
+    assert_eq!(open("a.ponte").get_node(&guid).unwrap().name, "Mine");
+}

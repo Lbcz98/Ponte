@@ -461,7 +461,9 @@ impl Rng {
 
 #[test]
 fn a_document_tells_when_a_component_changed() {
-    let mut doc = component().open();
+    let mut d = component();
+    d.add(50, None, "FRAME", [0.0, 500.0, 10.0, 10.0]).is_state_group = true;
+    let mut doc = d.open();
     let mut last = 0;
     let mut has_changed = |doc: &Document| {
         let now = doc.component_changes();
@@ -481,6 +483,10 @@ fn a_document_tells_when_a_component_changed() {
     assert!(has_changed(&doc));
     doc.redo();
     assert!(has_changed(&doc));
+    for (n, is_component) in [(10, true), (50, true), (22, false)] {
+        doc.edit(&Edit::Name { guid: id(n), name: "Other".into() }).unwrap();
+        assert_eq!(has_changed(&doc), is_component, "the name of {n}");
+    }
 }
 
 #[test]
@@ -495,7 +501,8 @@ fn any_sequence_of_edits_can_be_undone_and_redone() {
         for _ in 0..25 {
             let guid = id(LAYERS[rng.below(11) as usize]);
             let v = rng.below(150) as f32;
-            let edit = match rng.below(9) {
+            let edit = match rng.below(13) {
+                9.. => random_setting(&mut |n| rng.below(n), guid),
                 0 => Edit::Move { guid, x: v, y: 3.0 },
                 1 => Edit::Resize { guid, width: v, height: 30.0 },
                 2 => Edit::Reorder { guid, index: rng.below(3) as usize },

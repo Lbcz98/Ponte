@@ -6,6 +6,7 @@ mod layout;
 mod lock;
 mod nesting;
 mod output;
+mod settings;
 pub mod types;
 
 pub use boolean::{
@@ -18,4 +19,9 @@ pub use layout::TextSizing;
 pub use lock::lock_folder;
 pub use nesting::{why_not_a_parent, why_not_movable, INTERNAL_PAGE};
 pub use output::{check_evidence_output, check_media_output, check_output, check_png_output, check_svg_output};
+pub use settings::{
+    filled_parent, is_sized_by_others, own_layout, why_invalid, why_not_set, CounterAlign, LayoutDirection,
+    LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign,
+    TextSettings, TextVerticalAlign,
+};
 pub use types::*;

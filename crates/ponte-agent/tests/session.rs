@@ -2,19 +2,19 @@
 
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod fig;
-#[path = "../../ponte-layout/tests/common/mod.rs"]
-mod layout;
+#[path = "../../ponte-doc/tests/common/mod.rs"]
+mod doc;
 
 use std::fs;
 use std::path::PathBuf;
 
 use fig::design::{write_fig, Node};
-use layout::{id, Mono};
+use doc::{hug, id, random_setting, row, Doc, Mono};
 use ponte_agent::{manifest, parse_edits, Review, Session, MAX_EDITS};
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{DesignToken, Edit, Paint, PonteError, TokenCategory, TokenTier};
 use ponte_doc::Document;
-use ponte_lint::Rule;
+use ponte_lint::{lint_edit, Rule, Severity};
 use serde_json::json;
 
 struct Setup {
@@ -226,10 +226,18 @@ fn edits_can_be_written_short() {
     let Edit::Fills { fills, .. } = &edits[0] else { panic!() };
     assert_eq!(fills[..], [Paint::Shader { source: source.into(), opacity: 1.0, visible: true }]);
 
+    let edits = parse_edits(&json!([{ "op": "stroke", "guid": "1:2", "stroke": { "color": "#f00", "weight": 2 } }])).unwrap();
+    let Edit::Stroke { stroke, .. } = &edits[0] else { panic!() };
+    assert_eq!((stroke.paints.as_ref().unwrap().len(), stroke.weight, stroke.align), (1, Some(2.0), None));
+
     let broken = json!({ "kind": "shader", "source": "fn fill() {}", "opacity": 1, "visible": true });
     for (bad, why) in [
         (json!([{ "op": "fills", "guid": "1:2", "shader": "\nfn fill( {" }]), "edit 0: Invalid argument: shader: line 2"),
         (json!([{ "op": "fills", "guid": "1:2", "fills": [broken] }]), "fn fill(at: vec2f, size: vec2f)"),
+        (json!([{ "op": "stroke", "guid": "1:2", "stroke": { "paints": [broken] } }]), "fn fill(at: vec2f, size: vec2f)"),
+        (json!([{ "op": "stroke", "guid": "1:2", "stroke": { "color": "blurple" } }]), "edit 0"),
+        (json!([{ "op": "name", "guid": "1:2", "name": "x".repeat(2000) }]), "at most 1024 bytes"),
+        (json!([{ "op": "text_style", "guid": "1:2", "style": { "font_family": "x".repeat(2000) } }]), "at most 1024 bytes"),
         (json!({}), "must be a list"),
         (json!([]), "empty"),
         (json!([{ "op": "fills", "guid": "1:2", "color": "blurple" }]), "edit 0"),
@@ -239,6 +247,50 @@ fn edits_can_be_written_short() {
         let e = parse_edits(&bad).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     }
+}
+
+/// An edit is refused exactly if the check before it finds an error, and changes something unless
+/// the check says that it does not.
+#[test]
+fn the_check_and_the_document_agree_about_settings() {
+    let ws = DesignSystemWorkspace::new();
+    let (mut refused, mut same, mut done) = (0, 0, 0);
+    let mut seed = 7u64;
+    let mut below = |n: u32| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) % u64::from(n)) as u32
+    };
+    for _ in 0..150 {
+        let mut d = Doc::default();
+        d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 100.0]).auto_layout = Some(hug(row(4.0, 2.0)));
+        d.add(2, Some(1), "FRAME", [0.0, 0.0, 50.0, 40.0]);
+        d.add(3, Some(2), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+        d.text(4, 1, "Some words", "WIDTH_AND_HEIGHT", [0.0, 0.0, 100.0, 20.0]);
+        d.add(5, None, "SYMBOL", [0.0, 200.0, 50.0, 40.0]).auto_layout = Some(hug(row(0.0, 5.0)));
+        d.add(6, Some(5), "ELLIPSE", [5.0, 5.0, 40.0, 30.0]);
+        d.add(7, Some(1), "INSTANCE", [0.0, 0.0, 50.0, 40.0]).symbol_id = Some(id(5));
+        d.add(8, None, "GROUP", [0.0, 300.0, 10.0, 10.0]);
+        d.add(9, Some(8), "VECTOR", [0.0, 0.0, 10.0, 10.0]);
+        let mut doc = d.open();
+        for _ in 0..20 {
+            let guid = id(below(10));
+            let edit = random_setting(&mut below, guid);
+            let findings = lint_edit(&edit, |g| doc.get_node(g), &ws);
+            let is_wrong = findings.iter().any(|f| f.severity == Severity::Error);
+            let is_same = findings.iter().any(|f| f.message == "The layer already has this value.");
+            let result = doc.edit(&edit);
+            assert_eq!(result.is_err(), is_wrong, "{edit:?}: {findings:?} {result:?}");
+            match result {
+                Err(_) => refused += 1,
+                Ok(changed) => {
+                    // A warning can say why nothing changes.
+                    assert!(if changed { !is_same } else { !findings.is_empty() }, "{edit:?}: {findings:?} {changed}");
+                    if changed { done += 1 } else { same += 1 }
+                }
+            }
+        }
+    }
+    assert!(refused > 100 && same > 100 && done > 100, "{refused} {same} {done}");
 }
 
 #[test]

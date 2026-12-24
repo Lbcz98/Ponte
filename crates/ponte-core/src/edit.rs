@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::boolean::BooleanOperation;
+use crate::settings::{LayoutSettings, SizeSettings, StrokeSettings, TextSettings};
 use crate::types::{guid_as_text, CornerRadii, Guid, Paint};
 
 /// One change to a document, described by its outcome so that it can be written as JSON.
+// There are never many of them, so a new layer does not have to be in a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
@@ -71,6 +74,41 @@ pub enum Edit {
         guid: Guid,
         operation: BooleanOperation,
     },
+    Name {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        name: String,
+    },
+    /// Turn the auto-layout of a frame on or off, or change it. The size stays unless it follows the
+    /// content. Turned on, the children are placed in their order, the lowest first.
+    AutoLayout {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        layout: LayoutSettings,
+    },
+    /// Let the sides of a layer follow its content or its parent, or stop that at the size it has. A
+    /// parent that follows its content stops doing so where nothing but filling layers is left.
+    Sizing {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        sizing: SizeSettings,
+    },
+    Stroke {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        stroke: StrokeSettings,
+    },
+    /// Whether a frame cuts off what is outside of it.
+    Clip {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        clips: bool,
+    },
+    TextStyle {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        style: TextSettings,
+    },
     /// Add a layer. `guid` comes from `Document::new_guid`.
     Create {
         #[serde(serialize_with = "guid_as_text")]
@@ -133,7 +171,8 @@ pub struct NewLayer {
     pub x: f32,
     #[serde(default)]
     pub y: f32,
-    /// A text without a width is as wide as its content, and one without a height as high.
+    /// A text or a container without a width is as wide as its content, and one without a height as
+    /// high, unless `sizing` says something else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,11 +182,44 @@ pub struct NewLayer {
     /// Only for a text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Only for a text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TextSettings>,
+    /// Only for a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutSettings>,
+    /// Only for a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clips: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<SizeSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<StrokeSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radii: Option<CornerRadii>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
 }
 
 impl NewLayer {
     pub fn new(kind: LayerKind) -> Self {
-        Self { kind, name: None, x: 0.0, y: 0.0, width: None, height: None, fills: None, text: None }
+        Self {
+            kind,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: None,
+            height: None,
+            fills: None,
+            text: None,
+            style: None,
+            layout: None,
+            clips: None,
+            sizing: None,
+            stroke: None,
+            radii: None,
+            opacity: None,
+        }
     }
 }
 
@@ -169,6 +241,12 @@ impl Edit {
             | Edit::Spacing { guid, .. }
             | Edit::Padding { guid, .. }
             | Edit::Boolean { guid, .. }
+            | Edit::Name { guid, .. }
+            | Edit::AutoLayout { guid, .. }
+            | Edit::Sizing { guid, .. }
+            | Edit::Stroke { guid, .. }
+            | Edit::Clip { guid, .. }
+            | Edit::TextStyle { guid, .. }
             | Edit::Create { guid, .. }
             | Edit::Duplicate { guid, .. }
             | Edit::Delete { guid }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use ponte_code::source::{Answer, Named, NewFile, NotChanged, Placed, Places, Plan, Refusal, Shared, Source, Spot, Value, Wish};
 use ponte_code::{load_code_connect, load_generic_repo, DesignSystemWorkspace, NodeLookup};
-use ponte_core::{DesignNode, Guid, PonteError, Result};
+use ponte_core::{AutoLayout, DesignNode, Guid, PonteError, Result};
 use ponte_git::{Checkpoint, Checkpoints, NewText, Undone};
 
 pub use memory::DesignId;
@@ -410,6 +410,9 @@ pub fn is_same(a: &[NewFile], b: &[NewFile]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (&a.path, &a.before, &a.after) == (&b.path, &b.before, &b.after))
 }
 
+/// What [`Edited::not_sent`] counts, in words.
+pub const NOT_SENT: &str = "size, place, layout, strokes, clipping, text style, visibility or how shapes are combined";
+
 /// What was edited in a design.
 #[derive(Debug, Default, PartialEq)]
 pub struct Edited {
@@ -425,24 +428,36 @@ impl Edited {
         let mut all = Self::default();
         for (before, now) in layers {
             all.values.extend(edited_values(before, now).into_iter().map(|value| (now.guid, value)));
-            let rest = |n: &DesignNode| (n.width, n.height, n.transform.m02, n.transform.m12, n.visible, n.boolean_operation);
-            all.not_sent += usize::from(rest(before) != rest(now));
+            all.not_sent += usize::from(is_more_edited(before, now));
         }
         all
     }
 }
 
+/// Whether anything changed that [`edited_values`] does not list. Code does not have the names of
+/// layers, so those do not count.
+fn is_more_edited(before: &DesignNode, now: &DesignNode) -> bool {
+    let place = |n: &DesignNode| (n.width, n.height, n.transform.m02, n.transform.m12, n.visible, n.boolean_operation);
+    let layout = |n: &DesignNode| n.auto_layout.clone().map(|al| AutoLayout { padding: [0.0; 4], spacing: 0.0, ..al });
+    place(before) != place(now)
+        || layout(before) != layout(now)
+        || before.layout_child != now.layout_child
+        || before.text_style != now.text_style
+        || before.clips_content != now.clips_content
+        || (&before.strokes, before.stroke_weight, &before.stroke_align) != (&now.strokes, now.stroke_weight, &now.stroke_align)
+}
+
 fn edited_values(before: &DesignNode, now: &DesignNode) -> Vec<Value> {
-    let padding = |n: &DesignNode| n.auto_layout.as_ref().map(|al| al.padding);
-    let spacing = |n: &DesignNode| n.auto_layout.as_ref().map(|al| al.spacing);
+    // Turning auto-layout on or off is more than another padding.
+    let layouts = before.auto_layout.as_ref().zip(now.auto_layout.as_ref());
     let fill = if now.node_type == "TEXT" { Value::TextColor } else { Value::Fill };
     let all = [
         (Value::Text, before.text != now.text),
         (fill, before.fills != now.fills),
         (Value::CornerRadius, before.corner_radii != now.corner_radii),
-        (Value::Padding, padding(before) != padding(now)),
+        (Value::Padding, layouts.is_some_and(|(before, now)| before.padding != now.padding)),
         // These cannot be written so far, which the plan says.
-        (Value::Spacing, spacing(before) != spacing(now)),
+        (Value::Spacing, layouts.is_some_and(|(before, now)| before.spacing != now.spacing)),
         (Value::Opacity, before.opacity != now.opacity),
     ];
     all.into_iter().filter(|(_, is_edited)| *is_edited).map(|(value, _)| value).collect()

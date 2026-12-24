@@ -134,11 +134,7 @@ fn resolve_font(style: &TextStyle) -> Option<Font> {
         .font_weight
         .map(|w| i32::from(w).clamp(100, 900))
         .unwrap_or(400);
-    let italic = style.font_style.as_deref().is_some_and(|s| {
-        let lower = s.to_ascii_lowercase();
-        lower.contains("italic") || lower.contains("oblique")
-    });
-    let typeface = FONT_CACHE.with(|cache| cache.borrow_mut().get(family, weight, italic))?;
+    let typeface = FONT_CACHE.with(|cache| cache.borrow_mut().get(family, weight, style.is_italic()))?;
     let mut font = Font::from_typeface(typeface, font_size(style));
     font.set_subpixel(true);
     // Figma does not snap letters to the pixel grid, so their widths grow evenly with the size.

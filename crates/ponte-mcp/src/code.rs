@@ -142,7 +142,7 @@ impl CodeAccess {
         });
         if not_sent > 0 {
             answer["not_sent"] =
-                json!(format!("{not_sent} edited layers changed in size, place, visibility or how shapes are combined, which is not sent to code"));
+                json!(format!("{not_sent} edited layers changed in {}, which is not sent to code", ponte_sync::NOT_SENT));
         }
         if let (Some(edited), Scope::Values(all)) = (edited, &scope)
             && let Some(told) = ponte_sync::written_earlier(all.len(), edited.values.len())

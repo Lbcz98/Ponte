@@ -10,15 +10,15 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
 use ponte_core::{
-    why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, Color, DesignNode, Edit, Guid,
-    LayerKind, Matrix2D, NewLayer, Paint, PonteError, Result, TextStyle,
+    filled_parent, why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, Color, DesignNode, Edit, Guid,
+    LayerKind, LayoutDirection, Matrix2D, NewLayer, Paint, PonteError, Result, SizeSettings, Sizing, TextStyle,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::LayoutEdit;
 
 use crate::boolean;
 use crate::document::Document;
-use crate::edit::{finite, Change, Plan, Prop};
+use crate::edit::{finite, values, Change, Plan, Prop};
 use crate::file::SavedPlace;
 
 /// Layers that one document can create.
@@ -131,6 +131,35 @@ pub(crate) fn blank(guid: Guid, kind: LayerKind) -> DesignNode {
         });
     }
     node
+}
+
+/// How large a new layer is. A container without a width is as wide as its content, as a text is.
+fn sizing_of(layer: &NewLayer) -> SizeSettings {
+    let mut sizing = layer.sizing.unwrap_or_default();
+    let is_container = layer.layout.as_ref().is_some_and(|l| l.direction.is_some_and(|d| d != LayoutDirection::None));
+    if is_container {
+        let hug = |size: Option<f32>| size.is_none().then_some(Sizing::Hug);
+        sizing.width = sizing.width.or(hug(layer.width));
+        sizing.height = sizing.height.or(hug(layer.height));
+    }
+    sizing
+}
+
+/// The edits that give a new layer what `layer` asks for, besides its place, size and text.
+fn settings_of(guid: Guid, layer: &NewLayer, sizing: SizeSettings) -> Vec<Edit> {
+    let layer = layer.clone();
+    let edits = [
+        layer.name.map(|name| Edit::Name { guid, name }),
+        layer.fills.map(|fills| Edit::Fills { guid, fills }),
+        layer.style.map(|style| Edit::TextStyle { guid, style }),
+        layer.layout.map(|layout| Edit::AutoLayout { guid, layout }),
+        layer.clips.map(|clips| Edit::Clip { guid, clips }),
+        layer.stroke.map(|stroke| Edit::Stroke { guid, stroke }),
+        layer.radii.map(|radii| Edit::CornerRadius { guid, radii }),
+        layer.opacity.map(|opacity| Edit::Opacity { guid, opacity }),
+        (sizing != SizeSettings::default()).then_some(Edit::Sizing { guid, sizing }),
+    ];
+    edits.into_iter().flatten().collect()
 }
 
 /// The kind that [`blank`] made `node` from.
@@ -361,9 +390,6 @@ impl Document {
         let mut node = DesignNode { parent: Some(parent), ..made_from.clone() };
         (node.transform.m02, node.transform.m12) = (layer.x, layer.y);
         [node.width, node.height] = size;
-        if let Some(fills) = &layer.fills {
-            node.fills.clone_from(fills);
-        }
         if let Some(text) = &layer.text {
             node.text = Some(text.clone());
         }
@@ -376,11 +402,25 @@ impl Document {
             style.auto_resize = Some(resize.into());
         }
         sanitize_node(&mut node);
+        let sizing = sizing_of(layer);
+        for edit in settings_of(guid, layer, sizing) {
+            let own = node.auto_layout.clone();
+            for mut prop in values(&edit, &node, &self.fig, own.as_ref())? {
+                prop.swap(&mut node);
+            }
+        }
 
+        let before = self.known(parent)?;
+        let is_container = node.auto_layout.is_some();
+        let unsized_node = DesignNode { layout_child: Default::default(), ..node.clone() };
+        let around = filled_parent(before, &unsized_node, &sizing, |g| self.fig.get_node(g));
         let held = Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) };
         let mut plan = self.plan_added(parent, index, vec![held]);
+        plan.changes.extend(around.map(|al| Change { guid: parent, prop: Prop::AutoLayout(Some(al)) }));
         if is_text {
             plan.layout.push(LayoutEdit::Text(guid));
+        } else if is_container {
+            plan.layout.push(LayoutEdit::Container(guid));
         }
         Ok(plan)
     }

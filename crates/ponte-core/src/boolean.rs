@@ -120,13 +120,20 @@ pub fn why_shape_is_fixed<'a>(
         | Edit::Text { .. }
         | Edit::Visible { .. }
         | Edit::CornerRadius { .. }
+        | Edit::Sizing { .. }
+        | Edit::TextStyle { .. }
         | Edit::Delete { .. }
         | Edit::Reparent { .. } => boolean_shapes_around(node, &get),
         // The layer is new, so it is not in a shape yet.
         Edit::Create { .. } | Edit::Duplicate { .. } => return None,
-        Edit::Opacity { .. } | Edit::Fills { .. } | Edit::Spacing { .. } | Edit::Padding { .. } => {
-            return None;
-        }
+        Edit::Opacity { .. }
+        | Edit::Fills { .. }
+        | Edit::Spacing { .. }
+        | Edit::Padding { .. }
+        | Edit::Name { .. }
+        | Edit::AutoLayout { .. }
+        | Edit::Stroke { .. }
+        | Edit::Clip { .. } => return None,
     };
     changed.into_iter().find_map(|shape| {
         let own_operation = matches!(edit, Edit::Boolean { .. }) && shape.guid == node.guid;

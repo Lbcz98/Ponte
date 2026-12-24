@@ -12,8 +12,10 @@ use ponte_code::{
     NodeCodeSnippets,
 };
 use ponte_core::{
-    AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CssBaseline, DesignNode, Guid,
-    Matrix2D, Paint, Rect, Result, TokenMatchVerdict,
+    own_layout, why_not_set, AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CounterAlign,
+    CssBaseline, DesignNode, Guid, LayoutDirection, LayoutSettings, LineHeight, Matrix2D, Paint, PrimaryAlign, Rect,
+    Result, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign, TextSettings, TextVerticalAlign,
+    TokenMatchVerdict, MAX_LENGTH,
 };
 use ponte_doc::{Document, Edit, FlowSiblings};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
@@ -39,6 +41,18 @@ enum CodeTab {
     Css,
     Tailwind,
     Jsx,
+}
+
+/// What the fields of the edit panel hold. Numbers are not here, because they are applied as they are
+/// typed.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Fields {
+    name: String,
+    text: String,
+    font: String,
+    fill: String,
+    stroke: String,
+    shader: String,
 }
 
 struct DragState {
@@ -104,15 +118,11 @@ pub struct PonteApp {
     inspector_cache: Option<InspectorCache>,
     drag_move: Option<DragState>,
     edit_node_guid: Option<Guid>,
-    edit_text_buf: String,
-    edit_fill_buf: String,
-    edit_shader_buf: String,
+    typed: Fields,
     /// Why the typed shader was not applied. Too long for the toolbar.
     shader_error: Option<String>,
-    /// What the three fields were filled with. A field that differs holds typing that was not applied.
-    edit_text_from: String,
-    edit_fill_from: String,
-    edit_shader_from: String,
+    /// What the fields were filled with. One that differs holds typing that was not applied.
+    typed_from: Fields,
     /// What is wrong with the last value typed in the edit panel.
     edit_note: Option<String>,
     /// The selected layer before a number is typed for it.
@@ -186,13 +196,9 @@ impl PonteApp {
             inspector_cache: None,
             drag_move: None,
             edit_node_guid: None,
-            edit_text_buf: String::new(),
-            edit_fill_buf: String::new(),
-            edit_shader_buf: String::new(),
+            typed: Fields::default(),
             shader_error: None,
-            edit_text_from: String::new(),
-            edit_fill_from: String::new(),
-            edit_shader_from: String::new(),
+            typed_from: Fields::default(),
             edit_note: None,
             before_typing: None,
             status_msg,
@@ -229,9 +235,7 @@ impl PonteApp {
 
     /// Whether something was typed in a field and not applied.
     fn has_typing(&self) -> bool {
-        self.edit_text_buf != self.edit_text_from
-            || self.edit_fill_buf != self.edit_fill_from
-            || self.edit_shader_buf != self.edit_shader_from
+        self.typed != self.typed_from
     }
 
     /// What another design in this window is to keep.
@@ -672,20 +676,17 @@ impl PonteApp {
         }
         self.edit_node_guid = guid;
         self.edit_note = None;
-        let (text, fill, shader) = self.field_values(guid);
-        self.edit_text_buf.clone_from(&text);
-        self.edit_fill_buf.clone_from(&fill);
-        self.edit_shader_buf.clone_from(&shader);
+        self.typed = self.field_values(guid);
+        self.typed_from.clone_from(&self.typed);
         self.shader_error = None;
-        (self.edit_text_from, self.edit_fill_from, self.edit_shader_from) = (text, fill, shader);
     }
 
-    /// The text, fill color and shader of a layer, as the edit fields show them.
-    fn field_values(&self, guid: Option<Guid>) -> (String, String, String) {
+    /// The values of a layer as the edit fields show them.
+    fn field_values(&self, guid: Option<Guid>) -> Fields {
         let Some(node) = guid.and_then(|g| self.doc.get_node(&g)) else {
-            return Default::default();
+            return Fields::default();
         };
-        let fill = match top_color(&node.fills).map(|i| &node.fills[i]) {
+        let color = |paints: &[Paint]| match top_color(paints).map(|i| &paints[i]) {
             Some(Paint::Solid { color, .. }) => color.to_hex_rgba(),
             _ => String::new(),
         };
@@ -693,17 +694,30 @@ impl PonteApp {
             Paint::Shader { source, visible: true, .. } => Some(source.clone()),
             _ => None,
         });
-        (node.text.clone().unwrap_or_default(), fill, shader.unwrap_or_default())
+        Fields {
+            name: node.name.clone(),
+            text: node.text.clone().unwrap_or_default(),
+            font: node.text_style.as_ref().and_then(|s| s.font_family.clone()).unwrap_or_default(),
+            fill: color(&node.fills),
+            stroke: color(&node.strokes),
+            shader: shader.unwrap_or_default(),
+        }
     }
 
     /// Follow a reloaded document without losing what was typed. Returns whether typing had to
     /// make way, because the same property changed.
     fn reload_edit_buffers(&mut self) -> bool {
-        let (text, fill, shader) = self.field_values(self.edit_node_guid);
-        let text_lost = follow_field(&mut self.edit_text_buf, &mut self.edit_text_from, text);
-        let fill_lost = follow_field(&mut self.edit_fill_buf, &mut self.edit_fill_from, fill);
-        let shader_lost = follow_field(&mut self.edit_shader_buf, &mut self.edit_shader_from, shader);
-        text_lost || fill_lost || shader_lost
+        let now = self.field_values(self.edit_node_guid);
+        let (typed, from) = (&mut self.typed, &mut self.typed_from);
+        let lost = [
+            follow_field(&mut typed.name, &mut from.name, now.name),
+            follow_field(&mut typed.text, &mut from.text, now.text),
+            follow_field(&mut typed.font, &mut from.font, now.font),
+            follow_field(&mut typed.fill, &mut from.fill, now.fill),
+            follow_field(&mut typed.stroke, &mut from.stroke, now.stroke),
+            follow_field(&mut typed.shader, &mut from.shader, now.shader),
+        ];
+        lost.contains(&true)
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1646,6 +1660,9 @@ impl PonteApp {
 
         let guid = node.guid;
         let is_page = matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT");
+        let can = |doc: &Document, edit: &Edit| !is_page && why_not_set(edit, node, |g| doc.get_node(g)).is_none();
+        // What a click asks for, and what to say when it is done.
+        let mut chosen: Option<(Edit, &str)> = None;
         let mut live: Option<Edit> = None;
         let mut released = false;
         let before = self.before_typing.take().filter(|before| before.guid == guid).unwrap_or_else(|| node.clone());
@@ -1674,6 +1691,10 @@ impl PonteApp {
             }
             r.changed()
         };
+
+        if !is_page && typed_field(ui, "Name", &mut self.typed.name, &mut self.typed_from.name) {
+            chosen = Some((Edit::Name { guid, name: self.typed.name.clone() }, "Renamed the layer"));
+        }
 
         let placed = self.doc.is_placed_by_layout(&guid);
         let mut x = node.transform.m02;
@@ -1712,11 +1733,59 @@ impl PonteApp {
             });
         });
 
-        if let Some(ref al) = node.auto_layout
-            && al.direction != AutoLayoutDirection::Grid
-            && node.node_type != "INSTANCE"
-        {
+        let parent = node.parent.and_then(|p| self.doc.get_node(&p));
+        let own = own_layout(node, |g| self.doc.get_node(g));
+        for (axis, label) in ["Width", "Height"].into_iter().enumerate() {
+            let set = |to| {
+                let sizing = match axis {
+                    0 => SizeSettings { width: Some(to), height: None },
+                    _ => SizeSettings { width: None, height: Some(to) },
+                };
+                Edit::Sizing { guid, sizing }
+            };
+            let options: Vec<Sizing> = Sizing::ALL.iter().copied().filter(|to| can(&self.doc, &set(*to))).collect();
+            if options.len() > 1
+                && let Some(to) = choice(ui, label, Some(node.sizing(axis, parent, own)), &options, Sizing::label)
+            {
+                chosen = Some((set(to), "Updated size"));
+            }
+        }
+
+        let layout = |layout| Edit::AutoLayout { guid, layout };
+        let turn = |to| layout(LayoutSettings { direction: Some(to), ..Default::default() });
+        if can(&self.doc, &turn(LayoutDirection::Horizontal)) {
+            let now = match node.auto_layout.as_ref().map(|al| al.direction) {
+                None => Some(LayoutDirection::None),
+                Some(AutoLayoutDirection::Horizontal) => Some(LayoutDirection::Horizontal),
+                Some(AutoLayoutDirection::Vertical) => Some(LayoutDirection::Vertical),
+                Some(AutoLayoutDirection::Grid) => None,
+            };
+            if let Some(to) = choice(ui, "Auto-layout", now, LayoutDirection::ALL, LayoutDirection::label) {
+                chosen = Some((turn(to), "Updated auto-layout"));
+            }
+        }
+        if let Some(al) = node.editable_layout() {
+            let mut set = |settings| chosen = Some((layout(settings), "Updated auto-layout"));
+            let now = match al.primary_align.as_deref() {
+                _ if al.has_auto_spacing() => Some(PrimaryAlign::SpaceBetween),
+                now => PrimaryAlign::from_stored(now.unwrap_or("MIN")),
+            };
+            if let Some(to) = choice(ui, "Align", now, PrimaryAlign::ALL, PrimaryAlign::label) {
+                set(LayoutSettings { primary_align: Some(to), ..Default::default() });
+            }
+            let is_row = al.direction == AutoLayoutDirection::Horizontal;
+            let across = if is_row { CounterAlign::ALL } else { &CounterAlign::ALL[..3] };
+            let now = CounterAlign::from_stored(al.counter_align.as_deref().unwrap_or("MIN"));
+            if let Some(to) = choice(ui, "Across", now, across, CounterAlign::label) {
+                set(LayoutSettings { counter_align: Some(to), ..Default::default() });
+            }
+            let mut wraps = al.wrap;
+            if is_row && ui.checkbox(&mut wraps, "Wrap").changed() {
+                set(LayoutSettings { wrap: Some(wraps), ..Default::default() });
+            }
+
             let mut spacing = al.spacing;
+            let mut counter_spacing = al.counter_spacing;
             let mut padding = al.padding;
             let old = before.auto_layout.as_ref().unwrap_or(al);
             ui.horizontal(|ui| {
@@ -1724,6 +1793,14 @@ impl PonteApp {
                 let field = egui::DragValue::new(&mut spacing).speed(1.0).custom_parser(parse(old.spacing));
                 if track(ui.add(field)) {
                     live = Some(Edit::Spacing { guid, spacing });
+                }
+                if al.wraps() {
+                    ui.label("Lines");
+                    let field = egui::DragValue::new(&mut counter_spacing).speed(1.0).custom_parser(parse(old.counter_spacing));
+                    if track(ui.add(field).on_hover_text("Space between wrapped lines")) {
+                        let counter_spacing = Some(counter_spacing);
+                        live = Some(layout(LayoutSettings { counter_spacing, ..Default::default() }));
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -1737,6 +1814,10 @@ impl PonteApp {
                     live = Some(Edit::Padding { guid, padding });
                 }
             });
+        }
+        let mut clips = node.clips_content;
+        if can(&self.doc, &Edit::Clip { guid, clips }) && ui.checkbox(&mut clips, "Clip Content").changed() {
+            chosen = Some((Edit::Clip { guid, clips }, "Updated clipping"));
         }
 
         let mut opacity = node.opacity;
@@ -1752,6 +1833,77 @@ impl PonteApp {
                 guid,
                 radii: CornerRadii::uniform(radius),
             });
+        }
+
+        let stroke = |stroke| Edit::Stroke { guid, stroke };
+        let is_adjustable = {
+            let weight = Some(node.stroke_weight + 1.0);
+            can(&self.doc, &stroke(StrokeSettings { weight, ..Default::default() }))
+        };
+        if !node.strokes.is_empty() && is_adjustable {
+            let mut weight = node.stroke_weight;
+            ui.horizontal(|ui| {
+                ui.label("Stroke Weight");
+                let field = egui::DragValue::new(&mut weight).speed(0.1).range(0.0..=MAX_LENGTH);
+                if track(ui.add(field.custom_parser(parse(before.stroke_weight)))) {
+                    live = Some(stroke(StrokeSettings { weight: Some(weight), ..Default::default() }));
+                }
+            });
+            let now = StrokeAlign::from_stored(node.stroke_align.as_deref().unwrap_or("CENTER"));
+            if let Some(to) = choice(ui, "Stroke Side", now, StrokeAlign::ALL, StrokeAlign::label) {
+                chosen = Some((stroke(StrokeSettings { align: Some(to), ..Default::default() }), "Updated stroke"));
+            }
+        }
+
+        if node.node_type == "TEXT" {
+            let look = node.text_style.clone().unwrap_or_default();
+            let old = before.text_style.clone().unwrap_or_default();
+            let set = |style| Edit::TextStyle { guid, style };
+            if typed_field(ui, "Font", &mut self.typed.font, &mut self.typed_from.font) {
+                let font_family = Some(self.typed.font.clone());
+                chosen = Some((set(TextSettings { font_family, ..Default::default() }), "Updated font"));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Font Size");
+                let mut size = look.font_size.unwrap_or(12.0);
+                let field = egui::DragValue::new(&mut size).speed(0.5).range(1.0..=MAX_LENGTH);
+                if track(ui.add(field.custom_parser(parse(old.font_size.unwrap_or(12.0))))) {
+                    live = Some(set(TextSettings { font_size: Some(size), ..Default::default() }));
+                }
+                ui.label("Weight");
+                let mut weight = f32::from(look.font_weight.unwrap_or(400));
+                let field = egui::DragValue::new(&mut weight).speed(10.0).range(100.0..=900.0).fixed_decimals(0);
+                if track(ui.add(field.custom_parser(parse(f32::from(old.font_weight.unwrap_or(400)))))) {
+                    live = Some(set(TextSettings { font_weight: Some(weight.round() as u16), ..Default::default() }));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Line Height");
+                let height = look.resolved_line_height_px();
+                let mut is_auto = height.is_none();
+                if ui.checkbox(&mut is_auto, "Auto").changed() {
+                    // About what most fonts ask for.
+                    let own = (look.font_size.unwrap_or(12.0) * 1.2).round().max(1.0);
+                    let line_height = Some(if is_auto { LineHeight::Auto } else { LineHeight::Pixels(own) });
+                    chosen = Some((set(TextSettings { line_height, ..Default::default() }), "Updated line height"));
+                }
+                if let Some(mut px) = height {
+                    let old = old.resolved_line_height_px().unwrap_or(px);
+                    let field = egui::DragValue::new(&mut px).speed(0.5).range(1.0..=MAX_LENGTH);
+                    if track(ui.add(field.custom_parser(parse(old)))) {
+                        let line_height = Some(LineHeight::Pixels(px));
+                        live = Some(set(TextSettings { line_height, ..Default::default() }));
+                    }
+                }
+            });
+            let now = TextAlign::from_stored(look.align_horizontal.as_deref().unwrap_or("LEFT"));
+            if let Some(to) = choice(ui, "Text", now, TextAlign::ALL, TextAlign::label) {
+                chosen = Some((set(TextSettings { align_horizontal: Some(to), ..Default::default() }), "Updated alignment"));
+            }
+            let now = TextVerticalAlign::from_stored(look.align_vertical.as_deref().unwrap_or("TOP"));
+            if let Some(to) = choice(ui, "In Its Box", now, TextVerticalAlign::ALL, TextVerticalAlign::label) {
+                chosen = Some((set(TextSettings { align_vertical: Some(to), ..Default::default() }), "Updated alignment"));
+            }
         }
 
         if live.is_some() || note.is_some() {
@@ -1770,6 +1922,14 @@ impl PonteApp {
         }
         if released {
             self.doc.end_gesture();
+        }
+        if let Some((edit, done)) = chosen {
+            let result = self.doc.edit(&edit);
+            if result.is_ok() {
+                self.typed_from.name.clone_from(&self.typed.name);
+                self.typed_from.font.clone_from(&self.typed.font);
+            }
+            self.edited(result, Some(done));
         }
 
         let mut visible = node.visible;
@@ -1807,12 +1967,12 @@ impl PonteApp {
                     ),
                 );
             }
-            ui.text_edit_multiline(&mut self.edit_text_buf);
+            ui.text_edit_multiline(&mut self.typed.text);
             if ui.button("Apply Text").clicked() {
-                let text = self.edit_text_buf.clone();
+                let text = self.typed.text.clone();
                 let result = self.doc.edit(&Edit::Text { guid, text });
                 if result.is_ok() {
-                    self.edit_text_from.clone_from(&self.edit_text_buf);
+                    self.typed_from.text.clone_from(&self.typed.text);
                 }
                 self.edited(result, Some("Updated text"));
             }
@@ -1820,19 +1980,22 @@ impl PonteApp {
 
         ui.separator();
         ui.label("Primary Solid Fill (Hex)");
-        let mut apply = false;
-        // The button first: the field gets what is left, so that the panel does not have to grow.
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                apply |= ui.button("Apply Fill").clicked();
-                let field = ui.add(egui::TextEdit::singleline(&mut self.edit_fill_buf).desired_width(f32::INFINITY));
-                apply |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            },
-        );
-        if apply {
+        if color_field(ui, "Apply Fill", &mut self.typed.fill) {
             self.apply_fill(node);
+        }
+        if can(&self.doc, &stroke(StrokeSettings::default())) {
+            ui.label("Stroke Color (Hex)");
+            if color_field(ui, "Apply Stroke", &mut self.typed.stroke) {
+                self.apply_stroke(node);
+            }
+            if !node.strokes.is_empty() && ui.button("Remove Stroke").clicked() {
+                let result = self.doc.edit(&stroke(StrokeSettings { paints: Some(Vec::new()), ..Default::default() }));
+                if result.is_ok() {
+                    self.typed.stroke.clear();
+                    self.typed_from.stroke.clear();
+                }
+                self.edited(result, Some("Removed stroke"));
+            }
         }
         if let Some(note) = &self.edit_note {
             ui.colored_label(Color32::from_rgb(248, 113, 113), note);
@@ -1841,28 +2004,28 @@ impl PonteApp {
     }
 
     fn shader_field(&mut self, ui: &mut egui::Ui, guid: Guid, node: &DesignNode) {
-        let has_shader = !self.edit_shader_from.is_empty();
+        let has_shader = !self.typed_from.shader.is_empty();
         egui::CollapsingHeader::new("Shader Fill (WGSL)")
             .id_salt(("shader", guid))
             .default_open(has_shader)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     ui.add(
-                        egui::TextEdit::multiline(&mut self.edit_shader_buf)
+                        egui::TextEdit::multiline(&mut self.typed.shader)
                             .code_editor()
                             .desired_width(f32::INFINITY),
                     );
                 });
                 ui.horizontal(|ui| {
-                    if self.edit_shader_buf.is_empty() && ui.button("Insert Example").clicked() {
-                        self.edit_shader_buf = EXAMPLE_SHADER.into();
+                    if self.typed.shader.is_empty() && ui.button("Insert Example").clicked() {
+                        self.typed.shader = EXAMPLE_SHADER.into();
                     }
                     if ui.button("Apply Shader").clicked() {
                         self.apply_shader(guid, node);
                     }
                 });
                 let problem = self.shader_error.as_deref();
-                let problem = problem.or_else(|| self.image_cache.problem_of_shader(&self.edit_shader_from));
+                let problem = problem.or_else(|| self.image_cache.problem_of_shader(&self.typed_from.shader));
                 if let Some(why) = problem {
                     ui.colored_label(Color32::from_rgb(251, 191, 36), why);
                 }
@@ -1871,7 +2034,7 @@ impl PonteApp {
     }
 
     fn apply_shader(&mut self, guid: Guid, node: &DesignNode) {
-        let source = self.edit_shader_buf.clone();
+        let source = self.typed.shader.clone();
         let is_empty = source.trim().is_empty();
         if !is_empty && let Err(e) = check_shader(&source) {
             self.shader_error = Some(e.to_string());
@@ -1892,31 +2055,44 @@ impl PonteApp {
         }
         let result = self.doc.edit(&Edit::Fills { guid, fills });
         if result.is_ok() {
-            self.edit_shader_from.clone_from(&self.edit_shader_buf);
+            self.typed_from.shader.clone_from(&self.typed.shader);
         }
         self.edited(result, Some("Updated shader"));
     }
 
     fn apply_fill(&mut self, node: &DesignNode) {
-        let typed = parse_color(&self.edit_fill_buf);
-        let Some(color) = typed.filter(|c| [c.r, c.g, c.b, c.a].iter().all(|part| part.is_finite())) else {
-            self.edit_note =
-                Some(format!("“{}” is not a color. Use #RGB, #RRGGBB or rgba(...)", self.edit_fill_buf));
-            return;
+        let Some(fills) = self.with_typed_color(&self.typed.fill.clone(), &node.fills) else { return };
+        let result = self.doc.edit(&Edit::Fills { guid: node.guid, fills });
+        if result.is_ok() {
+            self.typed_from.fill.clone_from(&self.typed.fill);
+        }
+        self.edited(result, Some("Updated fill"));
+    }
+
+    fn apply_stroke(&mut self, node: &DesignNode) {
+        let Some(paints) = self.with_typed_color(&self.typed.stroke.clone(), &node.strokes) else { return };
+        let stroke = StrokeSettings { paints: Some(paints), ..Default::default() };
+        let result = self.doc.edit(&Edit::Stroke { guid: node.guid, stroke });
+        if result.is_ok() {
+            self.typed_from.stroke.clone_from(&self.typed.stroke);
+        }
+        self.edited(result, Some("Updated stroke"));
+    }
+
+    /// The paints with the typed color as the topmost one. `None`, with a note, if it is no color.
+    fn with_typed_color(&mut self, typed: &str, paints: &[Paint]) -> Option<Vec<Paint>> {
+        let color = parse_color(typed).filter(|c| [c.r, c.g, c.b, c.a].iter().all(|part| part.is_finite()));
+        let Some(color) = color else {
+            self.edit_note = Some(format!("“{typed}” is not a color. Use #RGB, #RRGGBB or rgba(...)"));
+            return None;
         };
         self.edit_note = None;
-        let mut fills = node.fills.clone();
-        let top = top_color(&fills).map(|i| &mut fills[i]);
-        // A design can have finer values than the text of a color.
-        if let Some(Paint::Solid { color: old, .. }) = &top
-            && old.to_hex_rgba() == color.to_hex_rgba()
-        {
-            self.edit_fill_from.clone_from(&self.edit_fill_buf);
-            return;
-        }
-        match top {
+        let mut paints = paints.to_vec();
+        match top_color(&paints).map(|i| &mut paints[i]) {
+            // A design can have finer values than the text of a color.
+            Some(Paint::Solid { color: old, .. }) if old.to_hex_rgba() == color.to_hex_rgba() => {}
             Some(Paint::Solid { color: old, .. }) => *old = color,
-            _ => fills.push(Paint::Solid {
+            _ => paints.push(Paint::Solid {
                 color,
                 opacity: 1.0,
                 visible: true,
@@ -1924,12 +2100,56 @@ impl PonteApp {
                 variable_ref: None,
             }),
         }
-        let result = self.doc.edit(&Edit::Fills { guid: node.guid, fills });
-        if result.is_ok() {
-            self.edit_fill_from.clone_from(&self.edit_fill_buf);
-        }
-        self.edited(result, Some("Updated fill"));
+        Some(paints)
     }
+}
+
+/// One of a few values. Returns another one if it is clicked.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    now: Option<T>,
+    options: &[T],
+    name: impl Fn(T) -> &'static str,
+) -> Option<T> {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let clicked = |to: &&T| {
+            let is_set = now == Some(**to);
+            ui.selectable_label(is_set, name(**to)).clicked() && !is_set
+        };
+        options.iter().filter(clicked).last().copied()
+    })
+    .inner
+}
+
+/// A line of text that counts when Enter is pressed or something else is clicked. Escape brings
+/// back `from`.
+fn typed_field(ui: &mut egui::Ui, label: &str, typed: &mut String, from: &mut String) -> bool {
+    let left = ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY)).lost_focus()
+    });
+    if left.inner && ui.input(|i| i.key_pressed(Key::Escape)) {
+        typed.clone_from(from);
+    }
+    left.inner && typed != from
+}
+
+/// Whether the color in the field is to be applied, by the button or Enter.
+fn color_field(ui: &mut egui::Ui, button: &str, typed: &mut String) -> bool {
+    let mut apply = false;
+    // The button first: the field gets what is left, so that the panel does not have to grow.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            apply |= ui.button(button).clicked();
+            let field = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY));
+            apply |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        },
+    );
+    apply
 }
 
 /// Which fill the color field shows and changes: the topmost color that is seen.
@@ -2136,9 +2356,22 @@ mod tests {
             self.hand.click(text).into_iter().for_each(|events| self.show(events));
         }
 
+        /// Click one of the values behind a label.
+        fn click_in(&mut self, label: &str, value: &str) {
+            let row = self.hand.texts.iter().find(|(text, _)| text == label).expect(label).1;
+            let is_it = |(text, at): &&(String, EguiRect)| text == value && (at.center().y - row.center().y).abs() < 6.0;
+            let pos = self.hand.texts.iter().find(is_it).unwrap_or_else(|| panic!("{value}: {:?}", self.hand.texts)).1.center();
+            self.hand.click_at(pos).into_iter().for_each(|events| self.show(events));
+            self.show(vec![]);
+        }
+
         /// Letter by letter, and then the last key.
         fn type_in(&mut self, field: &str, text: &str, end: Key) {
             self.click(field);
+            self.type_here(text, end);
+        }
+
+        fn type_here(&mut self, text: &str, end: Key) {
             let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             self.show(vec![key(Key::A, egui::Modifiers::COMMAND)]);
             for letter in text.chars() {
@@ -2174,7 +2407,7 @@ mod tests {
     #[test]
     fn enter_applies_a_color_and_a_wrong_one_is_told_in_the_panel() {
         let mut screen = Screen::new("enter-color", Node::new(2, Some(1), "FRAME").grey(0.5));
-        let field = |screen: &Screen| screen.app.edit_fill_buf.clone();
+        let field = |screen: &Screen| screen.app.typed.fill.clone();
         let old = field(&screen);
         screen.enter(&old, &old);
         assert!(!screen.app.doc.can_undo(), "the same color is not an edit");
@@ -2197,7 +2430,7 @@ mod tests {
             variable_ref: None,
         };
         screen.app.doc.edit(&Edit::Fills { guid: FRAME, fills: vec![solid(0.0), solid(1.0)] }).unwrap();
-        assert_eq!(parse_color(&screen.app.field_values(Some(FRAME)).1).unwrap().r, 1.0);
+        assert_eq!(parse_color(&screen.app.field_values(Some(FRAME)).fill).unwrap().r, 1.0);
     }
 
     #[test]
@@ -2275,6 +2508,93 @@ mod tests {
         screen.enter("17", "19");
         let node = screen.app.doc.get_node(&FRAME).unwrap();
         assert_eq!(node.auto_layout.as_ref().unwrap().padding, [19.0, 13.0, 17.0, 13.0]);
+    }
+
+    #[test]
+    fn a_name_counts_when_the_field_is_left() {
+        let mut screen = Screen::new("name-field", Node::new(2, Some(1), "FRAME"));
+        screen.app.doc.edit(&Edit::Name { guid: FRAME, name: "Old card".into() }).unwrap();
+        screen.app.edit_node_guid = None;
+        (0..2).for_each(|_| screen.show(vec![]));
+        let name = |screen: &Screen| screen.app.doc.get_node(&FRAME).unwrap().name.clone();
+        screen.click_in("Name", "Old card");
+        screen.type_here("New card", Key::F1);
+        assert_eq!((name(&screen).as_str(), screen.app.typed.name.as_str()), ("Old card", "New card"));
+        screen.type_here("Newer card", Key::Escape);
+        assert_eq!((name(&screen).as_str(), screen.app.typed.name.as_str()), ("Old card", "Old card"));
+        screen.click_in("Name", "Old card");
+        screen.type_here("New card", Key::Enter);
+        assert_eq!(name(&screen), "New card");
+        assert!(!screen.app.has_typing());
+        screen.click_in("Name", "New card");
+        screen.type_here(" ", Key::Enter);
+        assert_eq!(name(&screen), "New card");
+        assert!(screen.app.status_msg.as_ref().unwrap().contains("needs a name"));
+    }
+
+    #[test]
+    fn auto_layout_strokes_and_clipping_are_set_with_clicks() {
+        let mut screen = Screen::new("settings", Node::new(2, Some(1), "FRAME").grey(0.5));
+        let node = |screen: &Screen| screen.app.doc.get_node(&FRAME).unwrap().clone();
+        assert!(!screen.hand.has("Across") && !screen.hand.has("Hug") && !screen.hand.has("Stroke Side"));
+        screen.click("Column");
+        screen.show(vec![]);
+        let layout = |screen: &Screen| node(screen).auto_layout.unwrap();
+        assert_eq!((layout(&screen).direction, node(&screen).width), (AutoLayoutDirection::Vertical, 208.0));
+        assert!(!screen.hand.has("Baseline") && !screen.hand.has("Wrap"), "only a row has them");
+        screen.click("Row");
+        screen.click_in("Align", "Spread");
+        screen.click_in("Across", "Center");
+        screen.click("Wrap");
+        let now = layout(&screen);
+        assert_eq!((now.primary_align.as_deref(), now.counter_align.as_deref()), (Some("SPACE_BETWEEN"), Some("CENTER")));
+        assert!(now.wrap);
+        screen.click_in("Height", "Hug");
+        assert_eq!((node(&screen).height, layout(&screen).hugs(1), layout(&screen).hugs(0)), (0.0, true, false));
+
+        let clips = node(&screen).clips_content;
+        screen.click("Clip Content");
+        assert_eq!(node(&screen).clips_content, !clips);
+
+        screen.app.typed.stroke = "#ff0000".into();
+        screen.show(vec![]);
+        screen.click("Apply Stroke");
+        screen.show(vec![]);
+        assert_eq!((node(&screen).strokes.len(), node(&screen).stroke_weight), (1, 1.0));
+        screen.click_in("Stroke Side", "Outside");
+        assert_eq!(node(&screen).stroke_align.as_deref(), Some("OUTSIDE"));
+        screen.click("Remove Stroke");
+        assert!(node(&screen).strokes.is_empty() && !screen.app.has_typing());
+
+        screen.click_in("Auto-layout", "None");
+        assert_eq!(node(&screen).auto_layout, None);
+        while screen.app.doc.undo().is_some() {}
+        assert!(!screen.app.doc.has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_text_is_styled_in_the_panel() {
+        let mut screen = Screen::new("text-style", Node::new(2, Some(1), "TEXT").text("Words"));
+        let size = TextSettings { font_size: Some(21.0), ..Default::default() };
+        screen.app.doc.edit(&Edit::TextStyle { guid: FRAME, style: size }).unwrap();
+        screen.show(vec![]);
+        let style = |screen: &Screen| screen.app.doc.get_node(&FRAME).unwrap().text_style.clone().unwrap();
+        screen.enter("21", "33");
+        assert_eq!(style(&screen).font_size, Some(33.0));
+        screen.enter("400", "700");
+        assert_eq!((style(&screen).font_weight, style(&screen).font_style.as_deref()), (Some(700), Some("Bold")));
+        assert_eq!(style(&screen).resolved_line_height_px(), None);
+        screen.click_in("Line Height", "Auto");
+        assert_eq!(style(&screen).resolved_line_height_px(), Some(40.0));
+        screen.click_in("Text", "Center");
+        screen.click_in("In Its Box", "Middle");
+        let now = style(&screen);
+        assert_eq!((now.align_horizontal.as_deref(), now.align_vertical.as_deref()), (Some("CENTER"), Some("CENTER")));
+        // Each is one step, and the size from the start is another.
+        for _ in 0..6 {
+            assert_eq!(screen.app.doc.undo(), Some(FRAME));
+        }
+        assert!(!screen.app.doc.can_undo());
     }
 
     #[test]

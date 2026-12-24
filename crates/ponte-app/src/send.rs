@@ -250,8 +250,7 @@ impl SendToCode {
         }
         if edited.not_sent > 0 && !self.is_layer {
             let layers = count(edited.not_sent, "edited layer");
-            let what = "size, place, visibility or how shapes are combined";
-            ui.small(format!("{layers} changed in {what}, which is not sent to code."));
+            ui.small(format!("{layers} changed in {}, which is not sent to code.", ponte_sync::NOT_SENT));
         }
         let all = self.review.as_ref().filter(|r| r.asked.edits == shown.edits && !self.is_layer).and_then(|r| r.edits);
         if let Some(told) = all.and_then(|all| written_earlier(all, edited.values.len())) {

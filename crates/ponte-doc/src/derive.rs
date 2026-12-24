@@ -9,13 +9,28 @@ pub(crate) fn same_size(a: &DesignNode, b: &DesignNode) -> bool {
     (a.width - b.width).abs() <= EPSILON && (a.height - b.height).abs() <= EPSILON
 }
 
+/// Whether two texts look the same, wherever their lines break.
+pub(crate) fn same_style(a: &DesignNode, b: &DesignNode) -> bool {
+    let style = |n: &DesignNode| TextStyle { auto_resize: None, ..n.text_style.clone().unwrap_or_default() };
+    a.text_style == b.text_style || style(a) == style(b)
+}
+
+pub(crate) fn same_letters(a: &DesignNode, b: &DesignNode) -> bool {
+    a.text == b.text && same_style(a, b)
+}
+
+/// Whether the outline that Figma made of a stroke no longer fits it.
+pub(crate) fn is_stroke_new(base: &DesignNode, node: &DesignNode) -> bool {
+    (base.stroke_weight, &base.stroke_align) != (node.stroke_weight, &node.stroke_align)
+}
+
 /// Figma's glyphs for `node`, or none when the text has to be laid out again.
 pub(crate) fn glyphs(
     base: &DesignNode,
     node: &DesignNode,
     measurer: &mut dyn TextMeasurer,
 ) -> Vec<GlyphRun> {
-    if node.text != base.text {
+    if !same_letters(base, node) {
         return Vec::new();
     }
     if same_size(base, node) {

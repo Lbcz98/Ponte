@@ -628,7 +628,7 @@ fn draw_node_recursive(
             draw_strokes(
                 canvas,
                 ctx,
-                node.stroke_weight,
+                (node.stroke_weight, stroke_side(node).filter(|_| cached_fill_paths.iter().all(is_closed))),
                 w,
                 h,
                 &cached_fill_paths,
@@ -675,7 +675,7 @@ fn draw_node_recursive(
         draw_strokes(
             canvas,
             ctx,
-            node.stroke_weight,
+            (node.stroke_weight, stroke_side(node).filter(|_| cached_fill_paths.iter().all(is_closed))),
             w,
             h,
             &cached_fill_paths,
@@ -707,30 +707,30 @@ fn draw_text_strokes(
     for letter in &letters {
         outline.add_path(letter, None);
     }
-    let outline = outline.detach();
-    canvas.save();
-    // Skia only draws strokes along the middle, so half of a wider one is cut away.
-    let weight = match node.stroke_align.as_deref() {
-        Some("OUTSIDE") => {
-            canvas.clip_path(&outline, ClipOp::Difference, true);
-            node.stroke_weight * 2.0
-        }
-        Some("INSIDE") => {
-            canvas.clip_path(&outline, ClipOp::Intersect, true);
-            node.stroke_weight * 2.0
-        }
-        _ => node.stroke_weight,
-    };
-    draw_strokes(canvas, ctx, weight, w, h, &[outline], eff.strokes, &[]);
-    canvas.restore();
+    let side = stroke_side(node);
+    draw_strokes(canvas, ctx, (node.stroke_weight, side), w, h, &[outline.detach()], eff.strokes, &[]);
     missing
+}
+
+/// What of a stroke is left when it is not along the middle: only what is in the shape, or what is not.
+fn stroke_side(node: &DesignNode) -> Option<ClipOp> {
+    match node.stroke_align.as_deref() {
+        Some("INSIDE") => Some(ClipOp::Intersect),
+        Some("OUTSIDE") => Some(ClipOp::Difference),
+        _ => None,
+    }
+}
+
+/// A line has no inside, so its stroke is always along the middle.
+fn is_closed(path: &skia_safe::Path) -> bool {
+    skia_safe::ContourMeasureIter::from_path(path, false, None).all(|contour| contour.is_closed())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_strokes(
     canvas: &Canvas,
     ctx: &mut DrawCtx<'_>,
-    weight: f32,
+    (weight, side): (f32, Option<ClipOp>),
     w: f32,
     h: f32,
     fill_paths: &[skia_safe::Path],
@@ -771,12 +771,18 @@ fn draw_strokes(
             ctx.image_cache,
             ctx.archive.as_deref_mut(),
             true,
-            weight,
+            // Skia only draws strokes along the middle, so half of a wider one is cut away.
+            if side.is_some() { weight * 2.0 } else { weight },
             canvas,
         ) {
             for p in fill_paths {
                 if charge(ctx, p) {
+                    canvas.save();
+                    if let Some(op) = side {
+                        canvas.clip_path(p, op, true);
+                    }
                     canvas.draw_path(p, &sp);
+                    canvas.restore();
                 }
             }
         } else if is_paint_visible(stroke) {
@@ -2430,6 +2436,35 @@ mod tests {
     fn solid(r: f32, g: f32, b: f32, a: f32) -> PontePaint {
         let color = Color::new(r, g, b, a);
         PontePaint::Solid { color, opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }
+    }
+
+    #[test]
+    fn a_stroke_is_on_its_side_of_the_edge() {
+        // 4 pixels of blue around a red box from 10 to 30.
+        let drawn = |kind: &str, align: Option<&str>| {
+            let mut node = shape(1, 0, kind, 10.0, 20.0);
+            node.fills = vec![solid(1.0, 0.0, 0.0, 1.0)];
+            node.strokes = vec![solid(0.0, 0.0, 1.0, 1.0)];
+            (node.stroke_weight, node.stroke_align) = (4.0, align.map(String::from));
+            let (pixels, _) = view(vec![node], Vec::new());
+            [5, 7, 9, 10, 11, 13, 15].map(|x| match rgb(&pixels, x, 8) {
+                [255, 0, 0] => 'r',
+                [0, 0, 255] => 'b',
+                _ => '-',
+            })
+        };
+        for kind in ["RECTANGLE", "FRAME"] {
+            assert_eq!(drawn(kind, Some("INSIDE")), ['-', '-', '-', 'b', 'b', 'b', 'r']);
+            assert_eq!(drawn(kind, Some("OUTSIDE")), ['-', 'b', 'b', 'r', 'r', 'r', 'r']);
+            assert_eq!(drawn(kind, None), ['-', '-', 'b', 'b', 'b', 'r', 'r']);
+        }
+
+        // A line has no inside.
+        let mut line = shape(1, 0, "LINE", 10.0, 20.0);
+        line.strokes = vec![solid(0.0, 0.0, 1.0, 1.0)];
+        (line.stroke_weight, line.stroke_align) = (4.0, Some("INSIDE".into()));
+        let (pixels, _) = view(vec![line], Vec::new());
+        assert_eq!([1, 3].map(|y| rgb(&pixels, 20, y)), [[0, 0, 255], [0, 0, 0]]);
     }
 
     /// Text whose only letter is a block from 10, 10 to 30, 30.

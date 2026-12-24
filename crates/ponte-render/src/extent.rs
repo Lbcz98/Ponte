@@ -210,14 +210,14 @@ fn own_extent(ctx: &mut DrawCtx<'_>, node: &DesignNode, eff: &EffectiveProps<'_>
     }
     let (w, h) = (eff.width, eff.height);
     let weight = if has_strokes { node.stroke_weight.max(0.5) } else { 0.0 };
+    // All of a stroke can be outside.
+    let reach = stroke_reach(weight * 2.0);
     if node.node_type == "TEXT" {
-        // All of a stroke can be outside the letters.
-        let reach = stroke_reach(weight * 2.0);
         text_bounds(ctx.doc, node, (w, h), eff.text, eff.derived_glyphs, ctx.glyph_cache, |letter| {
             painted.add(Extent::of(letter.with_outset((reach, reach))));
         });
     } else {
-        let reach = if eff.stroke_geometry.is_empty() { stroke_reach(weight) } else { 0.0 };
+        let reach = if eff.stroke_geometry.is_empty() { reach } else { 0.0 };
         for path in node_fill_paths(ctx.doc, node, w, h, eff.fill_geometry, &mut ctx.geometry) {
             painted.add(Extent::of(path.bounds().with_outset((reach, reach))));
         }

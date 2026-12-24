@@ -7,7 +7,10 @@ mod layout;
 use std::collections::HashMap;
 
 pub use layout::*;
-use ponte_core::{GeometryRef, GlyphRun, Guid};
+use ponte_core::{
+    Color, CounterAlign, Edit, GeometryRef, GlyphRun, Guid, LayoutDirection, LayoutSettings, LineHeight, Paint,
+    PrimaryAlign, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign, TextSettings,
+};
 use ponte_doc::Document;
 use ponte_fig::{FigDocument, FigMeta, LoadTimings, MediaStats, VariableTable};
 use ponte_layout::TextMeasurer;
@@ -109,4 +112,56 @@ pub fn assert_same(actual: &str, expected: &str) {
         assert_eq!(a, e);
     }
     assert_eq!(actual.len(), expected.len());
+}
+
+pub fn solid() -> Paint {
+    Paint::Solid { color: Color::new(1.0, 0.0, 0.0, 1.0), opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }
+}
+
+/// An edit of a name, auto-layout, size, stroke, clipping or text style. `below` gives random numbers
+/// under the one it gets. Often the layer cannot take the edit.
+pub fn random_setting(below: &mut dyn FnMut(u32) -> u32, guid: Guid) -> Edit {
+    fn pick<T: Copy>(below: &mut dyn FnMut(u32) -> u32, all: &[T]) -> Option<T> {
+        (below(2) == 0).then(|| all[below(all.len() as u32) as usize])
+    }
+    let v = below(40) as f32;
+    match below(9) {
+        0 => Edit::Name { guid, name: format!("Layer {v}") },
+        1 | 2 => {
+            let direction = pick(below, LayoutDirection::ALL);
+            if direction == Some(LayoutDirection::None) {
+                return Edit::AutoLayout { guid, layout: LayoutSettings { direction, ..Default::default() } };
+            }
+            let layout = LayoutSettings {
+                direction,
+                primary_align: pick(below, PrimaryAlign::ALL),
+                counter_align: pick(below, CounterAlign::ALL),
+                wrap: pick(below, &[true, false]),
+                spacing: pick(below, &[v, 0.0]),
+                counter_spacing: pick(below, &[v]),
+                padding: pick(below, &[[v, 1.0, 2.0, 3.0]]),
+            };
+            Edit::AutoLayout { guid, layout }
+        }
+        3..=5 => {
+            let sizing = SizeSettings { width: pick(below, Sizing::ALL), height: pick(below, Sizing::ALL) };
+            Edit::Sizing { guid, sizing }
+        }
+        6 => {
+            let paints = pick(below, &[0, 1]).map(|n| vec![solid(); n]);
+            let stroke = StrokeSettings { paints, weight: pick(below, &[v]), align: pick(below, StrokeAlign::ALL) };
+            Edit::Stroke { guid, stroke }
+        }
+        7 => Edit::Clip { guid, clips: below(2) == 0 },
+        _ => {
+            let style = TextSettings {
+                font_size: pick(below, &[v + 1.0]),
+                font_weight: pick(below, &[400, 700]),
+                line_height: pick(below, &[LineHeight::Auto, LineHeight::Pixels(v + 1.0), LineHeight::Percent(120.0)]),
+                align_horizontal: pick(below, TextAlign::ALL),
+                ..Default::default()
+            };
+            Edit::TextStyle { guid, style }
+        }
+    }
 }
