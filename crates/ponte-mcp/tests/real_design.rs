@@ -18,7 +18,7 @@ use std::time::Instant;
 use common::random_setting;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{
-    Color, CounterAlign, DesignNode, Guid, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    Color, CounterAlign, DesignNode, GeometryRef, Guid, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
     StrokeSettings, TextSettings,
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
@@ -288,6 +288,7 @@ fn the_checks_are_right_about_components_and_their_copies() {
     println!("{components} components with auto-layout have {all} copies, {storing} of them with settings of their own");
 
     let (mut done, mut refused, mut same, mut shown, mut tried) = (0, 0, 0, 0, 0);
+    let mut wrong = Vec::new();
     let step = (copies.len() / PICTURES).max(1);
     for (seed, (component, copies)) in copies.iter().step_by(step).enumerate() {
         tried += 1;
@@ -306,20 +307,22 @@ fn the_checks_are_right_about_components_and_their_copies() {
             let review = ponte_agent::review(&mut doc, &ws, std::slice::from_ref(&edit), &mut |_, _| None).unwrap();
             let result = doc.edit(&edit);
             let findings = review.edits.first().map(|e| e.findings.as_slice()).unwrap_or_default();
-            assert!(review.edits.iter().all(|e| e.error.is_none()), "{guid}, {}: no finding says why", kind(&edit));
             let is_wrong = findings.iter().any(|f| format!("{:?}", f.severity) == "Error");
-            assert_eq!(result.is_err(), is_wrong, "seed {seed}, {guid}, {}", kind(&edit));
             let is_noted = findings.iter().any(|f| f.message == "The layer already has this value.");
+            let is_right = review.edits.iter().all(|e| e.error.is_none())
+                && match result {
+                    Err(_) => is_wrong,
+                    Ok(true) => !is_wrong && !is_noted,
+                    Ok(false) => !is_wrong && !findings.is_empty(),
+                };
+            if !is_right {
+                let happened = result.as_ref().map_err(|_| "refused");
+                wrong.push(format!("seed {seed}, {guid}, {}: {happened:?}, error {is_wrong}, same {is_noted}", kind(&edit)));
+            }
             match result {
                 Err(_) => refused += 1,
-                Ok(true) => {
-                    assert!(!is_noted, "seed {seed}, {guid}, {}: it did change something", kind(&edit));
-                    done += 1;
-                }
-                Ok(false) => {
-                    assert!(!findings.is_empty(), "seed {seed}, {guid}, {}: it changed nothing", kind(&edit));
-                    same += 1;
-                }
+                Ok(true) => done += 1,
+                Ok(false) => same += 1,
             }
             for copy in copies.iter().take(3) {
                 let node = doc.get_node(copy).unwrap();
@@ -327,14 +330,17 @@ fn the_checks_are_right_about_components_and_their_copies() {
                 let own = doc.layout_of(node);
                 let [width, height] = [0, 1].map(|axis| Some(node.sizing(axis, parent, own.as_ref())));
                 let edit = Edit::Sizing { guid: *copy, sizing: SizeSettings { width, height } };
-                assert!(!doc.edit(&edit).unwrap_or(false), "seed {seed}: {copy} is not {width:?} by {height:?}");
+                if doc.edit(&edit).unwrap_or(false) {
+                    wrong.push(format!("seed {seed}: {copy} is not {width:?} by {height:?}"));
+                }
                 shown += 1;
             }
         }
         while doc.undo().is_some() {}
     }
     println!("{tried} components tried: {done} settings done, {refused} refused, {same} without effect");
-    println!("the sizing of copies was right {shown} times");
+    println!("looked {shown} times at the sizing of a copy");
+    assert!(wrong.is_empty(), "{} are wrong: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
 }
 
 /// A setting and the one that brings the old value back, for each kind that `node` has.
@@ -393,10 +399,15 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
         let nodes = pickable.iter().filter_map(|g| doc.get_node(g));
         nodes.map(|n| (n.guid, [n.transform.m02, n.transform.m12, n.width, n.height])).collect()
     };
+    let stroke = |doc: &Document, guid: &Guid| {
+        let node = doc.get_node(guid).unwrap();
+        format!("{:?}", (&node.strokes, node.stroke_weight, &node.stroke_align, &node.stroke_geometry))
+    };
     let before = boxes(&doc);
     let mut kinds: BTreeMap<String, (usize, usize, Vec<Guid>)> = BTreeMap::new();
     let step = (pickable.len() / 2000).max(1);
     for guid in pickable.iter().step_by(step) {
+        let old = stroke(&doc, guid);
         for [there, back] in there_and_back(&doc, doc.get_node(guid).unwrap()) {
             // Leaves out the values, which are of the design.
             let set: Vec<String> = match serde_json::to_value(&there).unwrap() {
@@ -413,7 +424,7 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
             }
             count.0 += 1;
             doc.edit(&back).unwrap();
-            assert!(!matches!(back, Edit::Stroke { .. }) || doc.edited_layers().is_empty(), "{guid}: another stroke");
+            assert_eq!(stroke(&doc, guid), old, "{guid}: another stroke");
             let after = boxes(&doc);
             let is_moved = |(g, a): (&Guid, &[f32; 4])| after[g].iter().zip(a).any(|(a, b)| (a - b).abs() > 0.5);
             if before.iter().any(is_moved) {
@@ -428,6 +439,17 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
         let which: Vec<String> = which.iter().take(6).map(Guid::to_string).collect();
         println!("{kind}: {tried} tried, {moved} did not come back to the same place {which:?}");
     }
+}
+
+/// How many closed lines an outline has. A plain stroke of a closed shape has two, a dashed one many.
+fn pieces(fig: &FigDocument, outline: &GeometryRef) -> usize {
+    let blob = fig.blobs.get(outline.blob_index as usize).map(|b| &b[..]).unwrap_or_default();
+    let (mut at, mut count) = (0, 0);
+    while let Some(op) = blob.get(at) {
+        count += usize::from(*op == 1);
+        at += 1 + [0, 8, 8, 16, 24].get(usize::from(*op)).copied().unwrap_or(blob.len());
+    }
+    count
 }
 
 /// After an edit, Ponte draws strokes by itself. They have to look like the outlines that Figma stored.
@@ -465,13 +487,14 @@ fn strokes_look_like_those_of_figma() {
             ponte_render::render_node_picture(fig, Some(&mut archive), images, glyphs, guid, 1.0, 2.0, 20.0).unwrap()
         };
         let figma: LivePicture = picture(&fig);
+        let pieces: usize = fig.nodes[idx].stroke_geometry.iter().map(|g| pieces(&fig, g)).sum();
         let stored = std::mem::take(&mut fig.nodes[idx].stroke_geometry);
         let share = figma.difference(&picture(&fig));
         fig.nodes[idx].stroke_geometry = stored;
         let count = sides.entry(align).or_default();
         count.0 += 1;
         if looks_different(share).is_some() {
-            count.1.push(format!("{guid} {:.0}%", share * 100.0));
+            count.1.push(format!("{guid} {:.0}%, {pieces} pieces", share * 100.0));
         }
     }
     for (align, (compared, differ)) in sides {

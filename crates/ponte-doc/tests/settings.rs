@@ -68,6 +68,23 @@ fn plain() -> Doc {
     d
 }
 
+/// Figma can keep that a layer hugs its content when it fills its parent instead.
+#[test]
+fn a_layer_that_fills_its_parent_already_is_left_as_it_is() {
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 20.0]).auto_layout = Some(row(0.0, 0.0));
+    d.add(2, Some(1), "FRAME", [0.0, 0.0, 200.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.at(2).layout_child.grow = 1.0;
+    d.add(3, Some(2), "RECTANGLE", [0.0, 0.0, 30.0, 20.0]);
+    let mut doc = d.open();
+    let to = |width| Edit::Sizing { guid: id(2), sizing: SizeSettings { width: Some(width), height: None } };
+    assert!(!doc.edit(&to(Sizing::Fill)).unwrap());
+    done(&mut doc, &to(Sizing::Hug));
+    assert_eq!(rect(&doc, 2)[2], 30.0);
+    done(&mut doc, &to(Sizing::Fill));
+    assert_eq!(rect(&doc, 2)[2], 200.0);
+}
+
 /// Component 10, a row of box 11 and text 12 that hugs them, and copy 20 of it on the page.
 fn component() -> Doc {
     let mut d = Doc::default();

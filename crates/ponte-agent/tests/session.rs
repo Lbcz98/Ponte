@@ -264,6 +264,11 @@ fn the_check_and_the_document_agree_about_settings() {
         let mut d = Doc::default();
         d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 100.0]).auto_layout = Some(hug(row(4.0, 2.0)));
         d.add(2, Some(1), "FRAME", [0.0, 0.0, 50.0, 40.0]);
+        if below(2) == 0 {
+            // Figma can keep that a layer hugs its content when it fills its parent instead.
+            d.at(2).auto_layout = Some(hug(row(0.0, 0.0)));
+            d.at(2).layout_child.grow = 1.0;
+        }
         d.add(3, Some(2), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
         d.text(4, 1, "Some words", "WIDTH_AND_HEIGHT", [0.0, 0.0, 100.0, 20.0]);
         d.add(5, None, "SYMBOL", [0.0, 200.0, 50.0, 40.0]).auto_layout = Some(hug(row(0.0, 5.0)));
