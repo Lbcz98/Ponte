@@ -457,7 +457,9 @@ impl Document {
         self.deleted_before = &saved.deleted - &self.orphan_deletions;
         // What went with a layer around it was not deleted itself, and has to come back with a design
         // where it is somewhere else.
-        let is_gone = |g: &Guid| self.fig.get_node(g).is_none() && !saved.deleted.contains(g);
+        let is_gone = |g: &Guid| {
+            (self.fig.get_node(g).is_none() || self.is_deleted(g)) && !saved.deleted.contains(g)
+        };
         let gone: Vec<Guid> = placed.keys().copied().filter(is_gone).collect();
         self.absent = self.orphan_places.iter().map(|p| p.guid).filter(is_gone).chain(gone.iter().copied()).collect();
         self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));

@@ -448,6 +448,7 @@ impl Document {
         let mut plan = Plan { shapes: boolean::shapes_around(&self.fig, guid), ..Plan::default() };
         let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
         let mut gone = children.remove(guid);
+        self.plan_deleted(gone.iter().copied().chain([guid]), &mut plan);
         gone.extend(subtree(&self.fig, guid));
         children.into_plan(&mut plan);
         let leaving = self.leaving(gone);
@@ -458,6 +459,11 @@ impl Document {
             plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Here(leaving.gone)) });
         }
         Ok(plan)
+    }
+
+    fn plan_deleted(&self, layers: impl Iterator<Item = Guid>, plan: &mut Plan) {
+        let of_the_fig = layers.filter(|g| !self.is_created(g));
+        plan.changes.extend(of_the_fig.map(|guid| Change { guid, prop: Prop::Deleted }));
     }
 
     /// What happens to layers that are deleted. As in Figma, a main component that a copy elsewhere
@@ -560,6 +566,7 @@ impl Document {
                 plan.changes.push(Change { guid, prop: Prop::Geometry([x, y, node.width, node.height]) });
             }
         }
+        self.plan_deleted(emptied.iter().copied(), &mut plan);
         if !emptied.is_empty() {
             plan.changes.push(Change { guid: emptied[0], prop: Prop::Layers(Layers::Here(emptied)) });
         }
@@ -576,16 +583,12 @@ impl Document {
         Some(format!("The boolean shape {shape} could not be drawn: {why}."))
     }
 
-    /// Add or remove layers, and leave behind what takes that back. The edit was for `guid`.
-    pub(crate) fn swap_layers(&mut self, guid: Guid, layers: &mut Layers) {
+    /// Add or remove layers, and leave behind what takes that back.
+    pub(crate) fn swap_layers(&mut self, layers: &mut Layers) {
         *layers = match std::mem::replace(layers, Layers::Here(Vec::new())) {
             Layers::Here(guids) => {
                 self.component_changes += u64::from(guids.iter().any(|g| self.is_symbol(g)));
-                let held = self.take_out(&guids);
-                if self.removed.contains_key(&guid) {
-                    self.deleted_themselves.insert(guid);
-                }
-                Layers::Gone(held)
+                Layers::Gone(self.take_out(&guids))
             }
             Layers::Gone(held) => {
                 self.component_changes += u64::from(held.iter().any(|h| h.node.node_type == "SYMBOL"));
@@ -624,7 +627,6 @@ impl Document {
             self.base.insert(guid, made_from);
         } else {
             self.removed.remove(&guid);
-            self.deleted_themselves.remove(&guid);
         }
         self.fig.put_node(held.slot, held.node);
     }
@@ -838,15 +840,14 @@ impl Document {
         (!is_same).then(|| node.children.clone())
     }
 
-    /// The deleted layers of the `.fig`, without those that are gone with one around them anyway.
+    /// The deleted layers of the `.fig`, without those that only went with one around them.
     pub(crate) fn deleted_layers(&self) -> BTreeSet<Guid> {
         let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
         let all = deleted.clone();
         let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
         deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)) && !self.absent.contains(g));
-        // Another design can have such a layer somewhere else, where it must not come back.
-        let elsewhere = self.orphan_places.iter().map(|p| p.guid);
-        deleted.extend(elsewhere.filter(|g| self.deleted_themselves.contains(g)));
+        // Another design can have one of these, or a layer around it, somewhere else.
+        deleted.extend(&self.deleted_themselves);
         // One of these can be inside a layer that is only absent.
         deleted.extend(&self.deleted_before);
         deleted
