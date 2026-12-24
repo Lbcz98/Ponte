@@ -261,13 +261,18 @@ impl Limiter<'_> {
         let is_spent = add(Expression::Binary { op: BinaryOperator::LessEqual, left, right: price });
         let rest = add(Expression::Binary { op: BinaryOperator::Subtract, left, right: price });
         let value = add(Expression::Select { condition: is_spent, accept: zero, reject: rest });
+        continuing.push(Statement::Emit(naga::Range::new_from_bounds(left, value)), span);
+        continuing.push(Statement::Store { pointer, value }, span);
+
+        // From what was stored: for Metal, naga reads the budget again where the loop ends.
+        let left = add(Expression::Load { pointer });
+        let is_spent = add(Expression::Binary { op: BinaryOperator::Equal, left, right: zero });
         let never = add(Expression::Load { pointer: never });
         let mut ends = add(Expression::Binary { op: BinaryOperator::LogicalOr, left: is_spent, right: never });
         if let Some(own) = *break_if {
             ends = add(Expression::Binary { op: BinaryOperator::LogicalOr, left: ends, right: own });
         }
         continuing.push(Statement::Emit(naga::Range::new_from_bounds(left, ends)), span);
-        continuing.push(Statement::Store { pointer, value }, span);
         *break_if = Some(ends);
     }
 }
