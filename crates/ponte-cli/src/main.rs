@@ -25,14 +25,14 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    check_evidence_output, check_png_output, check_svg_output, own_layout, Color, Edit, Guid, LayoutMode, PonteError,
-    Result, TokenCategory,
+    check_evidence_output, check_png_output, check_svg_output, own_layout, Color, DesignNode, Edit, Guid, LayoutMode,
+    PonteError, Result, TokenCategory,
 };
 use ponte_fig::{
     diff_documents, export_chroma_evidence, FigDocument, LibraryIndex,
 };
 use ponte_git::Checkpoints;
-use ponte_layout::{audit, auto_text_width, reflow, AuditReport, LayoutTree, TextMeasurer};
+use ponte_layout::{audit, auto_text_width, reflow, AuditMismatch, AuditReport, LayoutTree, TextMeasurer};
 use ponte_lint::{lint_edit, lint_geometry, Finding, GeometryOptions, Rule, Severity};
 use ponte_mcp::{call_tool, call_tool_unbounded, serve_http, serve_stdio, CodeOptions, McpOptions, McpState};
 use ponte_render::{export_svg, font_installed, render_node_to_png, text_fit, GlyphPathCache, ImageCache, SkiaTextMeasurer};
@@ -231,6 +231,9 @@ enum FigCommands {
         /// Number of mismatches to list, worst first
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Also list the children of each, where they are and where they should be
+        #[arg(long)]
+        children: bool,
         #[arg(long)]
         json: bool,
     },
@@ -582,7 +585,7 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
     Ok(())
 }
 
-fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: bool) -> Result<()> {
+fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, children: bool, json: bool) -> Result<()> {
     let mut report = AuditReport {
         tolerance,
         ..AuditReport::default()
@@ -593,6 +596,9 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
     }
     let total_mismatches = report.mismatches.len();
     report.mismatches.truncate(limit);
+    if !children {
+        report.mismatches.iter_mut().for_each(|m| m.children.clear());
+    }
 
     let [installed, stand_in] = check_text(doc);
 
@@ -644,6 +650,38 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, json: boo
             m.child_delta,
             ponte_core::printable_json(&serde_json::to_string(&layout)?)
         );
+        if children {
+            print_children(doc, m)?;
+        }
+    }
+    Ok(())
+}
+
+/// What decides the layout of a container and of the layers in it, without their names.
+fn print_children(doc: &FigDocument, mismatch: &AuditMismatch) -> Result<()> {
+    let about = |node: &DesignNode| -> Result<String> {
+        let inside = own_layout(node, |g| doc.get_node(g));
+        let is_copy = node.node_type == "INSTANCE";
+        let about = json!({
+            "type": node.node_type,
+            "visible": node.visible,
+            "in_parent": node.layout_child,
+            "own_layout": inside.filter(|_| is_copy || node.guid != mismatch.guid),
+            "text_sizing": (node.node_type == "TEXT").then(|| format!("{:?}", node.text_sizing())),
+            "stroke": node.stroke_inset(),
+            "turned": !node.axis_aligned(),
+        });
+        Ok(ponte_core::printable_json(&about.to_string()))
+    };
+    let Some(node) = doc.get_node(&mismatch.guid) else { return Ok(()) };
+    let [width, height] = mismatch.solved;
+    println!("        itself   {} x {}, solved {width} x {height}  {}", node.width, node.height, about(node)?);
+    for child in node.children.iter().filter_map(|c| doc.get_node(c)) {
+        let place = match mismatch.children.iter().find(|c| c.guid == child.guid) {
+            Some(c) => format!("{:?}, solved {:?}", c.stored, c.solved),
+            None => format!("{:?}, not in the flow", [child.transform.m02, child.transform.m12, child.width, child.height]),
+        };
+        println!("        {:<8} {place}  {}", child.guid.to_string(), about(child)?);
     }
     Ok(())
 }
@@ -914,6 +952,7 @@ async fn run() -> Result<()> {
                 file,
                 tolerance,
                 limit,
+                children,
                 json,
             } => {
                 if !tolerance.is_finite() || tolerance < 0.0 {
@@ -922,7 +961,7 @@ async fn run() -> Result<()> {
                     )));
                 }
                 let doc = FigDocument::open(&file)?;
-                print_layout_check(&doc, tolerance, limit, json)?;
+                print_layout_check(&doc, tolerance, limit, children, json)?;
             }
             FigCommands::Verify { args, ds } => verify::run(&args, &load_ds(&ds)?)?,
             FigCommands::Lint {
