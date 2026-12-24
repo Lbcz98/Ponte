@@ -282,7 +282,7 @@ pub(crate) fn values(
     own: Option<&AutoLayout>,
 ) -> Result<Vec<Prop>> {
     let why = why_invalid(edit).map(String::from);
-    if let Some(why) = why.or_else(|| why_not_set(edit, node, |g| fig.get_node(g))) {
+    if let Some(why) = why.or_else(|| why_not_set(edit, node, own, |g| fig.get_node(g))) {
         return Err(PonteError::InvalidArgument(format!("{}: {why}", node.guid)));
     }
     let mut props = Vec::new();

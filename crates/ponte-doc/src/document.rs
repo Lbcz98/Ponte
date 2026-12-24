@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ponte_core::{ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
+use ponte_core::{AutoLayout, ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
@@ -623,9 +623,15 @@ impl Document {
         self.settled_size(&base, size, hug)
     }
 
+    /// The auto-layout that counts for a layer of this document. That of a copy is mostly its
+    /// component's, as it is after the edits.
+    pub fn layout_of(&self, node: &DesignNode) -> Option<AutoLayout> {
+        Design::now(&self.fig, &self.base).layout_of(node)
+    }
+
     /// The axes on which an instance hugs its content, if there are any.
     fn hugged_axes(&self, inst: &DesignNode) -> Option<[bool; 2]> {
-        let layout = Design::now(&self.fig, &self.base).layout_of(inst)?;
+        let layout = self.layout_of(inst)?;
         let filled = filled_axes(&self.fig, inst);
         let hug = [0, 1].map(|a| layout.hugs(a) && !filled[a]);
         (hug != [false; 2]).then_some(hug)

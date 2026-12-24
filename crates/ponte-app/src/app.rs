@@ -12,7 +12,7 @@ use ponte_code::{
     NodeCodeSnippets,
 };
 use ponte_core::{
-    own_layout, why_not_set, AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CounterAlign,
+    why_not_set, AutoLayoutDirection, BooleanOperation, Color, ComponentMatch, CornerRadii, CounterAlign,
     CssBaseline, DesignNode, Guid, LayerKind, LayoutDirection, LayoutSettings, LineHeight, Matrix2D, Paint,
     PrimaryAlign, Rect, Result, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign, TextSettings,
     TextVerticalAlign, TokenMatchVerdict, MAX_LENGTH,
@@ -1908,7 +1908,10 @@ impl PonteApp {
 
         let guid = node.guid;
         let is_page = matches!(node.node_type.as_str(), "CANVAS" | "DOCUMENT");
-        let can = |doc: &Document, edit: &Edit| !is_page && why_not_set(edit, node, |g| doc.get_node(g)).is_none();
+        let own = self.doc.layout_of(node);
+        let can = |doc: &Document, edit: &Edit| {
+            !is_page && why_not_set(edit, node, own.as_ref(), |g| doc.get_node(g)).is_none()
+        };
         // What a click asks for, and what to say when it is done. A click can also end the typing in
         // another field.
         let mut chosen: Vec<(Edit, &str)> = Vec::new();
@@ -1983,7 +1986,6 @@ impl PonteApp {
         });
 
         let parent = node.parent.and_then(|p| self.doc.get_node(&p));
-        let own = own_layout(node, |g| self.doc.get_node(g));
         for (axis, label) in ["Width", "Height"].into_iter().enumerate() {
             let set = |to| {
                 let sizing = match axis {
@@ -1994,7 +1996,7 @@ impl PonteApp {
             };
             let options: Vec<Sizing> = Sizing::ALL.iter().copied().filter(|to| can(&self.doc, &set(*to))).collect();
             if options.len() > 1
-                && let Some(to) = choice(ui, label, Some(node.sizing(axis, parent, own)), &options, Sizing::label)
+                && let Some(to) = choice(ui, label, Some(node.sizing(axis, parent, own.as_ref())), &options, Sizing::label)
             {
                 chosen.push((set(to), "Updated size"));
             }

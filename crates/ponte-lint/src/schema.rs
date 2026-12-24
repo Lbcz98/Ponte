@@ -1,6 +1,6 @@
 use ponte_code::{match_color, match_dimension, parse_dimension_px, DesignSystemWorkspace};
 use ponte_core::{
-    filled_parent, own_layout, why_invalid, why_not_set, why_shape_is_fixed, Color, CornerRadii, DesignNode, Edit,
+    filled_parent, why_invalid, why_not_set, why_shape_is_fixed, AutoLayout, Color, CornerRadii, DesignNode, Edit,
     Guid, LayoutSettings, LineHeight, Paint, SizeSettings, Sizing, StrokeSettings, TextSettings,
     TokenCategory, TokenMatch, TokenMatchVerdict, MAX_LENGTH, MAX_SHADER_BYTES,
 };
@@ -11,10 +11,12 @@ use crate::{Finding, Rule, Severity};
 /// Check `edit` against the document as it is now, without applying it.
 ///
 /// An edit with an error would be rejected or would not do what it says. Token findings only
-/// appear when `ws` has tokens of that kind.
+/// appear when `ws` has tokens of that kind. `layout_of` tells which auto-layout counts for a layer:
+/// `Document::layout_of`, or [`ponte_core::own_layout`] for a design without edits.
 pub fn lint_edit<'a>(
     edit: &Edit,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+    layout_of: impl Fn(&'a DesignNode) -> Option<AutoLayout>,
     ws: &DesignSystemWorkspace,
 ) -> Vec<Finding> {
     let guid = edit.guid();
@@ -33,6 +35,7 @@ pub fn lint_edit<'a>(
     let parent = node.parent.and_then(|p| get(&p));
     let mut check = Check {
         node,
+        own: layout_of(node),
         parent,
         ws,
         findings: Vec::new(),
@@ -49,7 +52,7 @@ pub fn lint_edit<'a>(
         check.error(Rule::InvalidValue, why);
         return check.findings;
     }
-    if let Some(why) = why_not_set(edit, node, &get) {
+    if let Some(why) = why_not_set(edit, node, check.own.as_ref(), &get) {
         check.error(Rule::NotApplicable, why);
         return check.findings;
     }
@@ -109,6 +112,8 @@ fn corners(r: &CornerRadii) -> [f32; 4] {
 
 struct Check<'a, 'w> {
     node: &'a DesignNode,
+    /// The auto-layout that counts for it.
+    own: Option<AutoLayout>,
     parent: Option<&'a DesignNode>,
     ws: &'w DesignSystemWorkspace,
     findings: Vec<Finding>,
@@ -258,7 +263,7 @@ impl<'a> Check<'a, '_> {
                 }
             }
         }
-        let own = own_layout(node, get);
+        let own = self.own.as_ref();
         // A text can only follow its content in some ways, so one side can change the other.
         let is_text_new = node.node_type == "TEXT" && sizing.of_text(node.text_sizing()) != Some(node.text_sizing());
         is_text_new || (0..2).any(|a| sizing.on(a).is_some_and(|to| to != node.sizing(a, self.parent, own)))
@@ -349,7 +354,7 @@ impl<'a> Check<'a, '_> {
                 continue;
             }
             let axis = ["width", "height"][a];
-            let what = match node.sizing(a, self.parent, node.auto_layout.as_ref()) {
+            let what = match node.sizing(a, self.parent, self.own.as_ref()) {
                 Sizing::Fill => "fills the parent",
                 Sizing::Hug => "follows the content",
                 Sizing::Fixed => continue,

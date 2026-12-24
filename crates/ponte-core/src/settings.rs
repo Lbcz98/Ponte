@@ -387,7 +387,9 @@ fn is_frame(node: &DesignNode) -> bool {
     matches!(node.node_type.as_str(), "FRAME" | "SYMBOL") && !node.is_group()
 }
 
-/// The auto-layout that counts for `node`. An instance without its own has its component's.
+/// The auto-layout that counts for `node` in a design without edits. An instance without its own has
+/// its component's. With edits, one that has its own can still follow its component, which only the
+/// document knows: `Document::layout_of`.
 pub fn own_layout<'a>(node: &'a DesignNode, get: impl Fn(&Guid) -> Option<&'a DesignNode>) -> Option<&'a AutoLayout> {
     let component = node.overridden_symbol_id.or(node.symbol_id).filter(|_| node.node_type == "INSTANCE");
     node.auto_layout.as_ref().or_else(|| component.and_then(|c| get(&c))?.auto_layout.as_ref())
@@ -435,10 +437,12 @@ pub fn why_invalid(edit: &Edit) -> Option<&'static str> {
     }
 }
 
-/// Why the layer `node` cannot take `edit`, if so. Only for edits with settings.
+/// Why the layer `node` cannot take `edit`, if so. Only for edits with settings. `own` is the
+/// auto-layout that counts for `node`: see [`own_layout`].
 pub fn why_not_set<'a>(
     edit: &Edit,
-    node: &'a DesignNode,
+    node: &DesignNode,
+    own: Option<&AutoLayout>,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
 ) -> Option<String> {
     let why = match edit {
@@ -454,7 +458,7 @@ pub fn why_not_set<'a>(
         }
         Edit::AutoLayout { layout, .. } => why_no_layout(layout, node)?,
         Edit::Sizing { sizing, .. } => {
-            why_not_sized(sizing, node, node.parent.and_then(|p| get(&p)), own_layout(node, &get))?
+            why_not_sized(sizing, node, node.parent.and_then(|p| get(&p)), own)?
         }
         Edit::Stroke { stroke, .. } => {
             let (_, weight, align) = stroke.applied_to(node);

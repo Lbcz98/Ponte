@@ -25,7 +25,8 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    check_evidence_output, check_png_output, check_svg_output, Color, Edit, Guid, LayoutMode, PonteError, Result, TokenCategory,
+    check_evidence_output, check_png_output, check_svg_output, own_layout, Color, Edit, Guid, LayoutMode, PonteError,
+    Result, TokenCategory,
 };
 use ponte_fig::{
     diff_documents, export_chroma_evidence, FigDocument, LibraryIndex,
@@ -947,7 +948,7 @@ async fn run() -> Result<()> {
                         let ws = load_ds(&ds)?;
                         edits
                             .iter()
-                            .flat_map(|e| lint_edit(e, |g| doc.get_node(g), &ws))
+                            .flat_map(|e| lint_edit(e, |g| doc.get_node(g), |n| own_layout(n, |g| doc.get_node(g)).cloned(), &ws))
                             .collect()
                     }
                     None => lint_layers(&doc, node.as_deref(), css_native, backdrop)?,

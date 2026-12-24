@@ -4,8 +4,8 @@ mod common;
 use common::*;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{
-    Color, CornerRadii, DesignToken, Edit, LayoutDirection, LayoutSettings, LineHeight, Paint, SizeSettings, Sizing,
-    StrokeSettings, TextSettings, TokenCategory, TokenTier,
+    own_layout, Color, CornerRadii, DesignToken, Edit, Guid, LayoutDirection, LayoutSettings, LineHeight, Paint,
+    SizeSettings, Sizing, StrokeSettings, TextSettings, TokenCategory, TokenTier,
 };
 use ponte_lint::{lint_edit, Finding, Rule, Severity};
 
@@ -48,7 +48,12 @@ fn doc() -> Doc {
 }
 
 fn check(d: &Doc, edit: Edit) -> Vec<Finding> {
-    lint_edit(&edit, |g| d.nodes.get(g), &workspace())
+    check_with(d, &edit, &workspace())
+}
+
+fn check_with(d: &Doc, edit: &Edit, ws: &DesignSystemWorkspace) -> Vec<Finding> {
+    let get = |g: &Guid| d.nodes.get(g);
+    lint_edit(edit, get, |n| own_layout(n, get).cloned(), ws)
 }
 
 #[track_caller]
@@ -163,7 +168,7 @@ fn values_that_are_not_tokens() {
     // Without tokens there is nothing to compare with.
     let edit = Edit::Fills { guid, fills: fills("#ff0000") };
     let d = doc();
-    assert!(lint_edit(&edit, |g| d.nodes.get(g), &DesignSystemWorkspace::new()).is_empty());
+    assert!(check_with(&d, &edit, &DesignSystemWorkspace::new()).is_empty());
 }
 
 #[test]
@@ -243,7 +248,7 @@ fn strokes_and_text_styles_are_compared_with_tokens() {
     let mut d = doc();
     d.at(5).text_style.as_mut().unwrap().font_size = Some(20.0);
     let problems = |edit: Edit| -> Vec<String> {
-        lint_edit(&edit, |g| d.nodes.get(g), &ws).into_iter().map(|f| f.message).collect()
+        check_with(&d, &edit, &ws).into_iter().map(|f| f.message).collect()
     };
     let stroke = |weight, color| Edit::Stroke {
         guid: id(6),
