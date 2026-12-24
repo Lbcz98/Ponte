@@ -529,9 +529,11 @@ impl eframe::App for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::design::{write_fig, Node};
     use crate::live::LiveSettings;
     use crate::testing::Hand;
     use egui::{Event, Key, Modifiers, Pos2};
+    use ponte_core::{Edit, Guid};
 
     struct Screen {
         window: Window,
@@ -544,12 +546,15 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("ponte-window-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            // The folder for temporary files is a link on macOS.
+            let dir = dir.canonicalize().unwrap();
             let live = LiveSettings { from: String::new(), links: None, start: false };
             let (project, chroma, repo, storybook) = (None, None, None, None);
             let system = DesignSystem { project, libs: vec![], chroma, repo, storybook, live, send: Default::default() };
             let mut window = Window::new(None, system, Recent::default(), None);
             // The agents of this machine do not matter here.
             window.has_started = true;
+            window.agents.find_none();
             let mut screen = Self { window, hand: Hand::new(1440.0, 900.0), dir };
             screen.show(vec![]);
             screen
@@ -566,7 +571,10 @@ mod tests {
         }
 
         fn press(&mut self, key: Key) {
-            let modifiers = Modifiers::NONE;
+            self.press_with(key, Modifiers::NONE);
+        }
+
+        fn press_with(&mut self, key: Key, modifiers: Modifiers) {
             let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
             self.show(vec![event(true)]);
             self.show(vec![event(false)]);
@@ -689,5 +697,60 @@ mod tests {
         assert!(screen.window.design.is_none() && screen.hand.has("Which design?"));
         screen.click("cart.ponte");
         assert_eq!(screen.window.title, "Ponte — cart");
+    }
+
+    #[test]
+    fn an_agent_gets_the_file_that_the_window_shows() {
+        let mut screen = Screen::new("agent");
+        let (fig, file, ctx) = (screen.dir.join("shop.fig"), screen.dir.join("shop.ponte"), screen.hand.ctx.clone());
+        let frame = Node::new(2, Some(1), "FRAME").pair("size", 100.0, 40.0);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), frame]);
+        screen.window.start(Start::Path(fig), &ctx);
+        screen.show(vec![]);
+        // Without a file, nothing that an agent saves could be shown.
+        screen.click("Claude Code");
+        assert!(screen.hand.has("Save this design first") && !screen.hand.has("mcp add"), "{:?}", screen.hand.texts);
+        assert!(!file.exists());
+        screen.click("Save the design");
+        assert!(file.is_file());
+        assert!(screen.hand.has(&format!("mcp --edits {}", file.display())), "{:?}", screen.hand.texts);
+        screen.click("Close");
+
+        let open = |path: &Path| ponte_doc::Document::open(path, None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap().document;
+        let mut agent = open(&file);
+        let guid = Guid { session_id: 1, local_id: 2 };
+        agent.edit(&Edit::Name { guid, name: "Checkout".into() }).unwrap();
+        agent.save(&file).unwrap();
+        // It looks once a second.
+        (0..15).for_each(|_| screen.show(vec![]));
+        assert!(screen.hand.has("Checkout"), "{:?}", screen.hand.texts);
+        // What is done here afterwards goes into the same file.
+        screen.press(Key::R);
+        screen.drag(Pos2::new(400.0, 200.0), Pos2::new(500.0, 300.0));
+        screen.press_with(Key::S, Modifiers::COMMAND);
+        assert_eq!(open(&file).layer_count(), agent.layer_count() + 1);
+        assert!(!screen.dir.join("shop-2.ponte").exists());
+
+        // An agent that made the file again would take the place of what is only here.
+        std::fs::remove_file(&file).unwrap();
+        screen.drag(Pos2::new(700.0, 800.0), Pos2::new(700.0, 800.0));
+        screen.click("Claude Code");
+        assert!(screen.hand.has("Save this design first") && !screen.hand.has("mcp add"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn an_agent_gets_the_whole_path() {
+        let mut screen = Screen::new("whole-path");
+        let (folder, ctx) = (screen.dir.join("shop"), screen.hand.ctx.clone());
+        screen.window.new_project(&folder);
+        screen.show(vec![]);
+        screen.click("Home");
+        // As in a terminal. An agent starts in another folder.
+        let up: PathBuf = std::env::current_dir().unwrap().ancestors().skip(1).map(|_| "..").collect();
+        let file = up.join(folder.join("shop.ponte").strip_prefix("/").unwrap());
+        screen.window.start(Start::Path(file), &ctx);
+        screen.show(vec![]);
+        screen.click("Claude Code");
+        assert!(screen.hand.has("mcp --edits /"), "{:?}", screen.hand.texts);
     }
 }

@@ -404,7 +404,7 @@ impl Document {
         accept_new_export: bool,
         measurer: Box<dyn TextMeasurer + Send + Sync>,
     ) -> Result<Opened> {
-        if is_document(path) && follow_link(fig) == follow_link(path) {
+        if is_document(path) && is_same_file(fig, path) {
             let design = Self::design_of(path)?.filter(|_| accept_new_export);
             return Self::open_checked(path, design.as_deref(), !accept_new_export, measurer);
         }
@@ -654,6 +654,12 @@ pub fn follow_link(path: &Path) -> PathBuf {
         Some(Ok(target)) => target,
         _ => path.to_path_buf(),
     }
+}
+
+/// Whether two paths lead to the same place, however they are written.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let whole = |path: &Path| fs::canonicalize(path).or_else(|_| std::path::absolute(path)).ok();
+    whole(a).is_some_and(|a| whole(b) == Some(a))
 }
 
 const DESIGN_CHANGED: &str = "the design changed since the edits were saved";
