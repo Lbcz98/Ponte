@@ -127,8 +127,10 @@ enum Redrawn {
 
 /// A layer inside a copy, in one version of the component.
 struct Side<'a> {
-    /// The layer as the component has it.
+    /// The layer as the component has it, but as large as a component that the copy swapped in.
     node: &'a DesignNode,
+    /// Its size in a copy that stores none, whatever it swapped in.
+    size: Size,
     /// The text that the copy shows, if it has one of its own.
     own_text: Option<&'a String>,
     /// Where it is once it is laid out for the copy.
@@ -137,9 +139,10 @@ struct Side<'a> {
 }
 
 impl Side<'_> {
-    /// The layer with the text that the copy shows.
+    /// The layer as a copy shows it that only has its text.
     fn shown(&self) -> DesignNode {
         let mut node = self.node.clone();
+        [node.width, node.height] = self.size;
         if let Some(text) = self.own_text {
             node.text = Some(text.clone());
         }
@@ -403,11 +406,11 @@ fn follow_layer(
     after.height = (before.height + by[1]).max(0.0);
 
     if by[0] != 0.0 || width.is_none() {
-        let own = !near(after.width, new.node.width);
+        let own = !near(after.width, new.size[0]);
         entries.set(&mut out.inst, path, |o| &mut o.width, own.then_some(after.width));
     }
     if by[1] != 0.0 || height.is_none() {
-        let own = !near(after.height, new.node.height);
+        let own = !near(after.height, new.size[1]);
         entries.set(&mut out.inst, path, |o| &mut o.height, own.then_some(after.height));
     }
     let worked_out = [old.place[0] * scale, old.place[1] * scale];
@@ -633,9 +636,9 @@ impl Template {
 
     /// One side of a changed layer. `text` is the copy's own.
     fn side<'a>(&'a self, layer: &Changed, i: usize, text: Option<&'a String>) -> Side<'a> {
-        let Expanded { node, redrawn, .. } = &self.layers[layer.layers[i]];
+        let Expanded { node, size, redrawn, .. } = &self.layers[layer.layers[i]];
         let own_text = text.filter(|t| node.text.as_ref() != Some(*t));
-        Side { node, own_text, place: layer.places[i], redrawn: *redrawn }
+        Side { node, size: *size, own_text, place: layer.places[i], redrawn: *redrawn }
     }
 
     /// Lay the component out for `size`, with what the copy `inst` sets. Sizes and positions that

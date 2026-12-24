@@ -751,6 +751,48 @@ fn a_swapped_in_component_that_hugs_its_text_grows_in_the_copy() {
 }
 
 #[test]
+fn a_slot_keeps_the_size_that_the_component_swapped_in_has_too() {
+    // Without it, the slot would have the size of component 21's: 40 x 40.
+    let mut d = scaled_slot([80.0, 80.0], true);
+    d.at(22).children.clear();
+    d.nodes.remove(&id(6));
+    d.at(22).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.at(22).height = 20.0;
+    d.text(6, 22, "four", "WIDTH_AND_HEIGHT", [0.0, 0.0, 40.0, 20.0]);
+    d.at(61).derived_symbol_data = vec![stored(&[40], [0.0, 0.0, 40.0, 20.0])];
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&text(6, "longer")).unwrap();
+    assert_rect(rect(&doc, 22), [200.0, 0.0, 60.0, 20.0]);
+    assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 60.0, 20.0]);
+    doc.edit(&Edit::Padding { guid: id(22), padding: [5.0, 0.0, 0.0, 0.0] }).unwrap();
+    assert_rect(rect(&doc, 22), [200.0, 0.0, 60.0, 25.0]);
+    assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 60.0, 25.0]);
+    // As large as the slot of component 21, which may show through then.
+    doc.edit(&text(6, "four")).unwrap();
+    doc.edit(&Edit::Padding { guid: id(22), padding: [20.0, 0.0, 0.0, 0.0] }).unwrap();
+    assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 40.0, 40.0]);
+    undoes(&mut doc, 4, &before);
+}
+
+#[test]
+fn a_slot_without_a_stored_size_does_not_get_that_of_the_component_swapped_in() {
+    let mut d = scaled_slot([40.0, 40.0], true);
+    (d.at(22).width, d.at(22).height) = (24.0, 24.0);
+    d.at(61).derived_symbol_data.remove(0);
+    // Copy 62 stores only the width.
+    copy(&mut d, 62, 21, [40.0, 40.0], vec![SymbolOverride { height: None, ..stored(&[40], [0.0, 0.0, 30.0, 0.0]) }]);
+    d.at(62).symbol_overrides = d.at(61).symbol_overrides.clone();
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&resize(22, 32.0, 28.0)).unwrap();
+    assert_rect(drawn(&doc, 61, &[40]), [0.0, 0.0, 40.0, 40.0]);
+    assert_eq!((entry(&doc, 61, &[40]).width, entry(&doc, 61, &[40]).height), (None, None));
+    assert_rect(drawn(&doc, 62, &[40]), [0.0, 0.0, 30.0, 40.0]);
+    undoes(&mut doc, 1, &before);
+}
+
+#[test]
 fn a_slot_moves_in_a_group_as_far_as_the_copy_is_scaled() {
     // Slot 40 is the lower right quarter of a group. Layer 24 has the size of the group.
     let mut d = scaled_slot([80.0, 80.0], true);
