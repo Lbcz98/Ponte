@@ -576,12 +576,16 @@ impl Document {
         Some(format!("The boolean shape {shape} could not be drawn: {why}."))
     }
 
-    /// Add or remove layers, and leave behind what takes that back.
-    pub(crate) fn swap_layers(&mut self, layers: &mut Layers) {
+    /// Add or remove layers, and leave behind what takes that back. The edit was for `guid`.
+    pub(crate) fn swap_layers(&mut self, guid: Guid, layers: &mut Layers) {
         *layers = match std::mem::replace(layers, Layers::Here(Vec::new())) {
             Layers::Here(guids) => {
                 self.component_changes += u64::from(guids.iter().any(|g| self.is_symbol(g)));
-                Layers::Gone(self.take_out(&guids))
+                let held = self.take_out(&guids);
+                if self.removed.contains_key(&guid) {
+                    self.deleted_themselves.insert(guid);
+                }
+                Layers::Gone(held)
             }
             Layers::Gone(held) => {
                 self.component_changes += u64::from(held.iter().any(|h| h.node.node_type == "SYMBOL"));
@@ -620,6 +624,7 @@ impl Document {
             self.base.insert(guid, made_from);
         } else {
             self.removed.remove(&guid);
+            self.deleted_themselves.remove(&guid);
         }
         self.fig.put_node(held.slot, held.node);
     }
@@ -630,6 +635,7 @@ impl Document {
             self.fig.take_node(&guid);
             self.base.remove(&guid);
         }
+        self.deleted_themselves.clear();
         for (guid, slot) in std::mem::take(&mut self.removed) {
             if let Some(original) = self.base.remove(&guid) {
                 self.fig.put_node(slot, original);
@@ -832,12 +838,15 @@ impl Document {
         (!is_same).then(|| node.children.clone())
     }
 
-    /// The deleted layers of the `.fig`, without those that went with one around them.
+    /// The deleted layers of the `.fig`, without those that are gone with one around them anyway.
     pub(crate) fn deleted_layers(&self) -> BTreeSet<Guid> {
         let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
         let all = deleted.clone();
         let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
         deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)) && !self.absent.contains(g));
+        // Another design can have such a layer somewhere else, where it must not come back.
+        let elsewhere = self.orphan_places.iter().map(|p| p.guid);
+        deleted.extend(elsewhere.filter(|g| self.deleted_themselves.contains(g)));
         // One of these can be inside a layer that is only absent.
         deleted.extend(&self.deleted_before);
         deleted

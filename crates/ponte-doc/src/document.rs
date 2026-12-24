@@ -56,6 +56,8 @@ pub struct Document {
     pub(crate) created: HashSet<Guid>,
     /// Deleted layers of the `.fig`, with their slot in it. `base` has the layers.
     pub(crate) removed: BTreeMap<Guid, usize>,
+    /// Those of `removed` that an edit deleted, not only a layer around them.
+    pub(crate) deleted_themselves: BTreeSet<Guid>,
     pub(crate) guids: Guids,
     /// The instances that may show each component. Adding or removing layers changes them.
     pub(crate) shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
@@ -110,6 +112,7 @@ impl Document {
             component_edits: Vec::new(),
             created: HashSet::new(),
             removed: BTreeMap::new(),
+            deleted_themselves: BTreeSet::new(),
             guids: Guids::new(),
             shown_by: OnceLock::new(),
             copy_layouts: CopyLayouts::default(),
@@ -646,7 +649,7 @@ impl Document {
 
     fn swap_one(&mut self, change: &mut Change) {
         if let Prop::Layers(layers) = &mut change.prop {
-            self.swap_layers(layers);
+            self.swap_layers(change.guid, layers);
             return;
         }
         if let Some(node) = self.node_mut(change.guid) {

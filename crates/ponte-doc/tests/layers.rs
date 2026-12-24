@@ -440,6 +440,21 @@ fn several_edits_are_one_step_or_none() {
 }
 
 #[test]
+fn a_moved_copy_follows_its_component_as_its_new_parent_lets_it() {
+    // Row 1 decides how wide copy 20 is. Frame 8 does not, so there it grows with its content.
+    let mut d = component();
+    d.nodes.extend(layers().nodes);
+    d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 30.0]).auto_layout = Some(row(10.0, 5.0));
+    let copy = d.nodes.get_mut(&id(20)).unwrap();
+    (copy.parent, copy.width, copy.layout_child.grow) = (Some(id(1)), 190.0, 1.0);
+    d.nodes.get_mut(&id(1)).unwrap().children = vec![id(20)];
+    let mut doc = d.open();
+    doc.edit(&reparent(20, 8)).unwrap();
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello you".into() }).unwrap();
+    assert_eq!((rect(&doc, 10)[2], rect(&doc, 20)[2]), (120.0, 230.0));
+}
+
+#[test]
 fn an_attempt_leaves_no_layer_behind() {
     let mut doc = component().open();
     let copy = duplicate(&mut doc, id(20));
@@ -795,6 +810,56 @@ fn a_layer_that_goes_with_its_old_group_comes_back() {
     let old = through_another_export(&dir, &mut doc, &[16]);
     assert_eq!(old.missing, []);
     assert_eq!(unordered(&old.document), unordered(&doc));
+}
+
+#[test]
+fn what_is_deleted_in_another_export_stays_deleted() {
+    let dir = Folder::new("later");
+    let nodes = design().into_iter().take(15).collect();
+    write_fig(&dir.path("new.fig"), nodes);
+    // One layer of group 6 moves to frame 16, which the new export lacks. There it is in the group again.
+    let cases = [
+        (7, &[7][..], false),
+        (7, &[7, 6], false),
+        (7, &[7, 5], false),
+        // Then the group is empty, and goes too.
+        (8, &[7, 8], false),
+        // Nobody deleted the layer itself, and the group did not have it any more.
+        (7, &[6], true),
+    ];
+    for ((moved, deleted, comes_back), with_undo) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+        let path = dir.path("a.ponte");
+        let _ = fs::remove_file(&path);
+        let open = |fig| Document::open(&path, Some(&dir.path(fig)), Box::new(Mono)).unwrap().document;
+        let mut doc = dir.open("design.fig").document;
+        doc.edit(&reparent(moved, 16)).unwrap();
+        doc.save(&path).unwrap();
+        let mut new = open("new.fig");
+        new.keep_new_export();
+        new.save(&path).unwrap();
+
+        // A deletion that is taken back does not count.
+        new.edit(&delete(moved)).unwrap();
+        if with_undo {
+            new.undo();
+        } else {
+            fs::write(&path, fs::read_to_string(&path).unwrap() + "\n").unwrap();
+            new.reload().unwrap();
+        }
+        assert_eq!(new.get_node(&id(moved)).unwrap().parent, Some(id(6)));
+        for n in deleted {
+            new.edit(&delete(*n)).unwrap();
+        }
+        // The second time, the file already has them.
+        for _ in 0..2 {
+            new.save(&path).unwrap();
+            let old = open("design.fig");
+            let parent = old.get_node(&id(moved)).map(|n| n.parent);
+            assert_eq!(parent, comes_back.then_some(Some(id(16))), "{moved}, without {deleted:?}");
+            assert!(old.get_node(&id(6)).is_none() || deleted == [7]);
+            new = open("new.fig");
+        }
+    }
 }
 
 #[test]
