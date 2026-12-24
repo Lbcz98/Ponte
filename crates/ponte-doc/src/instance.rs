@@ -8,8 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ponte_core::{
-    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, LayoutConstraint, Matrix2D,
-    SymbolOverride,
+    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, Matrix2D, SymbolOverride,
 };
 use ponte_fig::{
     apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap, EffectiveProps,
@@ -137,8 +136,10 @@ enum Redrawn {
 
 /// A layer inside a copy, in one version of the component.
 struct Side<'a> {
-    /// The layer as the component has it.
+    /// The layer as the component has it, but as large as a component that the copy swapped in.
     node: &'a DesignNode,
+    /// Its size in a copy that stores none, whatever it swapped in.
+    size: Size,
     /// The text that the copy shows, if it has one of its own.
     own_text: Option<&'a String>,
     /// Where it is once it is laid out for the copy.
@@ -147,9 +148,10 @@ struct Side<'a> {
 }
 
 impl Side<'_> {
-    /// The layer with the text that the copy shows.
+    /// The layer as a copy shows it that only has its text.
     fn shown(&self) -> DesignNode {
         let mut node = self.node.clone();
+        [node.width, node.height] = self.size;
         if let Some(text) = self.own_text {
             node.text = Some(text.clone());
         }
@@ -413,11 +415,11 @@ fn follow_layer(
     after.height = (before.height + by[1]).max(0.0);
 
     if by[0] != 0.0 || width.is_none() {
-        let own = !near(after.width, new.node.width);
+        let own = !near(after.width, new.size[0]);
         entries.set(&mut out.inst, path, |o| &mut o.width, own.then_some(after.width));
     }
     if by[1] != 0.0 || height.is_none() {
-        let own = !near(after.height, new.node.height);
+        let own = !near(after.height, new.size[1]);
         entries.set(&mut out.inst, path, |o| &mut o.height, own.then_some(after.height));
     }
     let worked_out = [old.place[0] * scale, old.place[1] * scale];
@@ -651,9 +653,9 @@ impl Template {
 
     /// One side of a changed layer. `text` is the copy's own.
     fn side<'a>(&'a self, layer: &Changed, i: usize, text: Option<&'a String>) -> Side<'a> {
-        let Expanded { node, redrawn, .. } = &self.layers[layer.layers[i]];
+        let Expanded { node, size, redrawn, .. } = &self.layers[layer.layers[i]];
         let own_text = text.filter(|t| node.text.as_ref() != Some(*t));
-        Side { node, own_text, place: layer.places[i], redrawn: *redrawn }
+        Side { node, size: *size, own_text, place: layer.places[i], redrawn: *redrawn }
     }
 
     /// Lay the component out for `size`, with what the copy `inst` sets. Sizes and positions that
@@ -678,6 +680,7 @@ impl Template {
         // Only the layers that the copy changes are copied. They replace those of the template.
         let mut replaced = vec![(0, root)];
         let mut edits = Vec::new();
+        let mut sizes = Vec::new();
         let set = own.iter().filter_map(|(path, own)| Some((*self.index.get(path)?, own)));
         let mut set: Vec<(usize, &Own)> = set.collect();
         set.sort_unstable_by_key(|(i, _)| *i);
@@ -695,18 +698,19 @@ impl Template {
             }
             if let Some(stored) = own.size {
                 let [width, height] = [0, 1].map(|a| stored[a].unwrap_or(layer.size[a]) / scale(inst));
-                edits.push(LayoutEdit::Resize { guid: node.guid, width, height });
-                // This is the size for the copy as it is, so its parent must not stretch it again.
-                for rule in [&mut node.layout_child.horizontal, &mut node.layout_child.vertical] {
-                    if *rule == LayoutConstraint::Stretch {
-                        *rule = LayoutConstraint::Min;
-                    }
+                sizes.push(LayoutEdit::Resize { guid: node.guid, width, height });
+                // Constraints move it with its parent, but have to give it this size at once: one on
+                // the way could leave no room for the layers inside, which they do not get back.
+                let parent = node.parent.and_then(|p| self.layers.get(p.local_id as usize));
+                if node.node_type != "TEXT" && !parent.is_some_and(|p| node.is_placed_by(&p.node)) {
+                    fix_size(&mut node, [width, height]);
                 }
             }
             replaced.push((i, node));
         }
 
         let is_as_drawn = edits.is_empty()
+            && sizes.is_empty()
             && inst.auto_layout.is_none()
             && near(size[0], component.width)
             && near(size[1], component.height);
@@ -715,6 +719,8 @@ impl Template {
         }
         let [width, height] = size;
         edits.push(LayoutEdit::Resize { guid: root_guid, width, height });
+        // These are sizes in the copy as it is. Before it has its own size, it would scale them again.
+        edits.append(&mut sizes);
         let tree = LayoutTree::new(root_guid, |g| {
             let i = g.local_id as usize;
             match replaced.binary_search_by_key(&i, |(i, _)| *i) {
@@ -728,6 +734,18 @@ impl Template {
             places[c.guid.local_id as usize] = [c.x, c.y, c.width, c.height];
         }
         ([places[0][2], places[0][3]], places)
+    }
+}
+
+/// Let nothing around `node` give it another size, except on the axes where it hugs its content.
+fn fix_size(node: &mut DesignNode, [width, height]: Size) {
+    let hugs = [0, 1].map(|a| node.auto_layout.as_ref().is_some_and(|al| al.hugs(a)));
+    let limits = &mut node.layout_child;
+    if !hugs[0] {
+        (limits.min_width, limits.max_width) = (Some(width), Some(width));
+    }
+    if !hugs[1] {
+        (limits.min_height, limits.max_height) = (Some(height), Some(height));
     }
 }
 
