@@ -27,6 +27,11 @@ pub fn printable_json(json: &str) -> String {
     out
 }
 
+/// Whether a line of WGSL ends here, and with it a comment.
+pub fn starts_new_line(c: char) -> bool {
+    matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
 fn is_hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
