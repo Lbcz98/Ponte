@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ponte_core::{PonteError, Result};
 
 use crate::gpu::{open, Gpu, TOO_SLOW};
-use crate::{DRAW_TIME, STACK};
+use crate::{DRAW_TIME, NO_PLACE, STACK};
 
 /// How many shaders may be at work, with those left behind. They still take processor time, but the
 /// others have to wait when there are too many.
@@ -84,8 +84,7 @@ fn wait_for_turn(until: Instant) -> Result<Option<Turn>> {
         if let Some(began) = turns.last_began.filter(|_| !turns.is_taken) {
             let patience = (began + STUCK_AFTER).saturating_duration_since(now);
             if patience.is_zero() {
-                let why = "too many shaders are stuck on the GPU: restart Ponte to draw more";
-                return Err(PonteError::LimitExceeded(why.into()));
+                return Err(PonteError::LimitExceeded(NO_PLACE.into()));
             }
             left = left.min(patience);
         }
@@ -96,6 +95,11 @@ fn wait_for_turn(until: Instant) -> Result<Option<Turn>> {
     }
     turns.is_taken = true;
     Ok(Some(Turn))
+}
+
+/// See [`crate::has_place`].
+pub(crate) fn has_place() -> bool {
+    turns().at_work < MAX_AT_WORK
 }
 
 /// See [`crate::draw`].
@@ -261,9 +265,11 @@ mod tests {
         assert!(full(fine("last")) && start.elapsed() < STUCK_AFTER + Duration::from_secs(1));
         let start = Instant::now();
         assert!(full(fine("last")) && start.elapsed() < Duration::from_secs(1));
+        assert!(!has_place());
         while turns().at_work > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(has_place());
         assert_eq!(fine("last").unwrap(), Some(vec![1]));
     }
 }
