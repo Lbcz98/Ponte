@@ -1,4 +1,4 @@
-//! The designs opened last.
+//! The designs and projects opened last.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -27,7 +27,7 @@ impl Recent {
 
     /// Those that still exist, latest first.
     pub fn existing(&self) -> Vec<PathBuf> {
-        self.paths.iter().filter(|p| p.is_file()).cloned().collect()
+        self.paths.iter().filter(|p| p.exists()).cloned().collect()
     }
 
     pub fn add(&mut self, path: &Path) {

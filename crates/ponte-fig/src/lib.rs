@@ -19,7 +19,7 @@ pub use instance::{
     InstanceContents, InstanceOverrideMap, OverrideChain, MAX_INSTANCE_DEPTH,
 };
 pub use library::{LibraryIndex, LibrarySymbolEntry, ResolvedInstance};
-pub use scene::{sanitize_node, FigDocument, LoadTimings, MeasurementResult, OutlineItem};
+pub use scene::{sanitize_node, FigDocument, LoadTimings, MeasurementResult, OutlineItem, FIRST_PAGE};
 pub use svg::{decode_commands_blob, export_node_svg, export_node_svg_with, SvgShape};
 pub use variables::{VariableDef, VariableMode, VariableSet, VariableTable, VariableValue};
 pub use vector_network::{

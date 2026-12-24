@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use ponte_core::{DesignNode, Paint, PonteError, Result};
 use serde::{Deserialize, Serialize};
+use zip::read::ZipFile;
+use zip::result::{ZipError, ZipResult};
 use zip::ZipArchive;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +46,8 @@ fn missing_video(hash: &str) -> PonteError {
 /// Streaming `.fig` ZIP wrapper that NEVER buffers the full archive in memory.
 pub struct FigArchive {
     pub path: PathBuf,
-    archive: ZipArchive<File>,
+    /// `None` for a design that has no `.fig`.
+    archive: Option<ZipArchive<File>>,
     pub images: BTreeMap<String, MediaEntry>,
     pub videos: BTreeMap<String, MediaEntry>,
 }
@@ -57,6 +60,15 @@ fn is_unsafe_entry_path(rel: &str) -> bool {
 }
 
 impl FigArchive {
+    /// The archive of a design that has no `.fig`, and so no pictures either.
+    pub fn none() -> Self {
+        Self { path: PathBuf::new(), archive: None, images: BTreeMap::new(), videos: BTreeMap::new() }
+    }
+
+    fn entry(&mut self, name: &str) -> ZipResult<ZipFile<'_, File>> {
+        self.archive.as_mut().ok_or(ZipError::FileNotFound)?.by_name(name)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let file = File::open(&path_buf)?;
@@ -105,7 +117,7 @@ impl FigArchive {
 
         Ok(Self {
             path: path_buf,
-            archive,
+            archive: Some(archive),
             images,
             videos,
         })
@@ -114,7 +126,8 @@ impl FigArchive {
     pub fn read_meta(&mut self) -> Result<FigMeta> {
         const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_META_PREALLOC: usize = 256 * 1024;
-        match self.archive.by_name("meta.json") {
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        match self.entry("meta.json") {
             Ok(entry) => {
                 let cap = (entry.size() as usize).min(MAX_META_PREALLOC);
                 let mut buf = Vec::with_capacity(cap);
@@ -129,11 +142,8 @@ impl FigArchive {
                 })?;
                 Ok(serde_json::from_str(&text)?)
             }
-            Err(zip::result::ZipError::FileNotFound) => Ok(FigMeta {
-                file_name: self
-                    .path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned()),
+            Err(ZipError::FileNotFound) => Ok(FigMeta {
+                file_name: stem,
                 exported_at: None,
             }),
             Err(e) => Err(PonteError::FigArchive(format!("Failed reading meta.json: {e}"))),
@@ -144,8 +154,7 @@ impl FigArchive {
     /// without reading it.
     pub fn canvas_crc32(&mut self) -> Result<u32> {
         let entry = self
-            .archive
-            .by_name("canvas.fig")
+            .entry("canvas.fig")
             .map_err(|e| PonteError::FigArchive(format!("Missing canvas.fig: {e}")))?;
         Ok(entry.crc32())
     }
@@ -154,8 +163,7 @@ impl FigArchive {
         const MAX_CANVAS_FIG_BYTES: u64 = 512 * 1024 * 1024;
         const MAX_ZIP_PREALLOC: usize = 4 * 1024 * 1024;
         let entry = self
-            .archive
-            .by_name("canvas.fig")
+            .entry("canvas.fig")
             .map_err(|e| PonteError::FigArchive(format!("Missing canvas.fig: {e}")))?;
         let cap = (entry.size() as usize).min(MAX_ZIP_PREALLOC);
         let mut buf = Vec::with_capacity(cap);
@@ -186,8 +194,7 @@ impl FigArchive {
             )));
         };
         let entry = self
-            .archive
-            .by_name(&entry_path)
+            .entry(&entry_path)
             .map_err(|e| PonteError::AssetNotFound(format!("{entry_path}: {e}")))?;
         let cap = (entry.size() as usize).min(MAX_ZIP_PREALLOC);
         let mut bytes = Vec::with_capacity(cap);
@@ -209,7 +216,7 @@ impl FigArchive {
         if size > MAX_VIDEO_BYTES || padding {
             return Err(PonteError::LimitExceeded(format!("video '{hash}' is too large to unpack")));
         }
-        let entry = self.archive.by_name(&path).map_err(|_| missing_video(hash))?;
+        let entry = self.entry(&path).map_err(|_| missing_video(hash))?;
         let mut start = Vec::new();
         entry.take(16).read_to_end(&mut start)?;
         Ok(start)
@@ -218,7 +225,7 @@ impl FigArchive {
     /// Write an embedded video to `out` without holding it in memory.
     pub fn copy_video(&mut self, hash: &str, out: &mut impl std::io::Write) -> Result<()> {
         let (path, size, _) = self.video(hash)?;
-        let entry = self.archive.by_name(&path).map_err(|_| missing_video(hash))?;
+        let entry = self.entry(&path).map_err(|_| missing_video(hash))?;
         // The declared size was checked, so no more than that is written.
         let limit = size.min(MAX_VIDEO_BYTES);
         let copied = std::io::copy(&mut entry.take(limit + 1), out)?;

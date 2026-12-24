@@ -74,7 +74,10 @@ pub struct Document {
     pub(crate) absent: BTreeSet<Guid>,
     /// Layers that were already deleted in the file.
     pub(crate) deleted_before: BTreeSet<Guid>,
+    /// `None` if the design did not start from a `.fig`.
     pub(crate) source: Option<Source>,
+    /// Whether the design started from an empty page, and not from a `.fig`.
+    pub(crate) blank: bool,
     pub(crate) path: Option<PathBuf>,
     /// Fingerprint of the `.ponte` file as this document last read or wrote it.
     pub(crate) on_disk: Option<u64>,
@@ -123,6 +126,7 @@ impl Document {
             absent: BTreeSet::new(),
             deleted_before: BTreeSet::new(),
             source: None,
+            blank: false,
             path: None,
             on_disk: None,
             file_missing: false,

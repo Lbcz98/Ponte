@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 use ponte_agent::Session;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{PonteError, Result};
-use ponte_doc::Document;
+use ponte_doc::{Document, DOCUMENT_EXTENSION};
 use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
 use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::Value;
@@ -18,7 +18,7 @@ use crate::code::{CodeAccess, CodeOptions};
 pub struct McpState {
     /// Always locked before [`McpState::session`].
     doc: RwLock<Document>,
-    /// The design file as it was last seen, when edits are on.
+    /// The design file as it was last seen, when edits are on and there is one.
     fig: Option<Mutex<FigStamp>>,
     /// Present when the agent may edit the design.
     session: Option<Mutex<Session>>,
@@ -36,7 +36,7 @@ pub struct McpState {
 
 /// What `ponte mcp` serves.
 pub struct McpOptions {
-    /// A `.fig`, or a `.ponte` document.
+    /// A `.fig`, or a `.ponte` document. The same as `edits` if that file says which design it is for.
     pub fig: PathBuf,
     /// Where the agent's edits go. Without it, the design is read-only.
     pub edits: Option<PathBuf>,
@@ -56,6 +56,15 @@ struct FigStamp {
     path: PathBuf,
     modified: Option<(SystemTime, u64)>,
     crc32: u32,
+}
+
+impl FigStamp {
+    fn new(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let modified = modified(&path);
+        let crc32 = FigArchive::open(&path)?.canvas_crc32()?;
+        Ok(Self { path, modified, crc32 })
+    }
 }
 
 fn modified(path: &Path) -> Option<(SystemTime, u64)> {
@@ -95,10 +104,12 @@ impl McpState {
         }
         let fig = match session {
             Some(_) => {
-                let path = std::path::absolute(&options.fig)?;
-                let modified = modified(&path);
-                let crc32 = FigArchive::open(&path)?.canvas_crc32()?;
-                Some(Mutex::new(FigStamp { path, modified, crc32 }))
+                let is_document = options.fig.extension().is_some_and(|e| e.eq_ignore_ascii_case(DOCUMENT_EXTENSION));
+                let design = match is_document {
+                    true => Document::design_of(&options.fig)?,
+                    false => Some(options.fig.clone()),
+                };
+                design.map(|path| FigStamp::new(&path).map(Mutex::new)).transpose()?
             }
             None => None,
         };

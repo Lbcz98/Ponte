@@ -9,8 +9,11 @@ use std::sync::Arc;
 
 use fig::design::{write_fig, Node};
 use ponte_code::DesignSystemWorkspace;
-use ponte_fig::LibraryIndex;
+use ponte_core::{Edit, LayerKind, NewLayer};
+use ponte_doc::Document;
+use ponte_fig::{LibraryIndex, FIRST_PAGE};
 use ponte_mcp::{handle_jsonrpc, McpOptions, McpState};
+use ponte_render::SkiaTextMeasurer;
 use serde_json::{json, Value};
 
 struct Folder(PathBuf);
@@ -192,4 +195,22 @@ fn an_agent_changes_a_boolean_shape() {
 
     json_call(&state, "ponte_undo_edits", json!({}));
     assert_eq!((operation(), svg()), (json!("union"), before));
+}
+
+#[test]
+fn a_design_without_a_fig_is_edited_by_its_own_file() {
+    let folder = Folder::new("blank");
+    let path = folder.0.join("mine.ponte");
+    let mut doc = Document::blank(Some(&path), Box::new(SkiaTextMeasurer));
+    let guid = doc.new_guid();
+    let layer = NewLayer { width: Some(100.0), height: Some(40.0), ..NewLayer::new(LayerKind::Frame) };
+    doc.edit(&Edit::Create { guid, parent: FIRST_PAGE, index: None, layer }).unwrap();
+    doc.save(&path).unwrap();
+
+    let state = folder.serve("mine.ponte", Some("mine.ponte"));
+    let edits = json!([{ "op": "resize", "guid": guid.to_string(), "width": 120, "height": 40 }]);
+    let review = json_call(&state, "ponte_propose_edits", json!({ "edits": edits, "reason": "wider" }));
+    json_call(&state, "ponte_apply_edits", json!({ "proposal_id": review["proposal_id"] }));
+    doc.reload().unwrap();
+    assert_eq!(doc.get_node(&guid).unwrap().width, 120.0);
 }
