@@ -8,8 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ponte_core::{
-    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, LayoutConstraint, Matrix2D,
-    SymbolOverride,
+    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, Matrix2D, SymbolOverride,
 };
 use ponte_fig::{
     apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap, EffectiveProps,
@@ -680,12 +679,11 @@ impl Template {
             if let Some(stored) = own.size {
                 let [width, height] = [0, 1].map(|a| stored[a].unwrap_or(layer.size[a]) / scale(inst));
                 sizes.push(LayoutEdit::Resize { guid: node.guid, width, height });
-                // Its parent need not stretch it for that. In a smaller copy, this could leave no
-                // room for the layers inside, which they do not get back.
-                for rule in [&mut node.layout_child.horizontal, &mut node.layout_child.vertical] {
-                    if *rule == LayoutConstraint::Stretch {
-                        *rule = LayoutConstraint::Min;
-                    }
+                // Constraints move it with its parent, but have to give it this size at once: one on
+                // the way could leave no room for the layers inside, which they do not get back.
+                let parent = node.parent.and_then(|p| self.layers.get(p.local_id as usize));
+                if node.node_type != "TEXT" && !parent.is_some_and(|p| node.is_placed_by(&p.node)) {
+                    fix_size(&mut node, [width, height]);
                 }
             }
             replaced.push((i, node));
@@ -716,6 +714,18 @@ impl Template {
             places[c.guid.local_id as usize] = [c.x, c.y, c.width, c.height];
         }
         ([places[0][2], places[0][3]], places)
+    }
+}
+
+/// Let nothing around `node` give it another size, except on the axes where it hugs its content.
+fn fix_size(node: &mut DesignNode, [width, height]: Size) {
+    let hugs = [0, 1].map(|a| node.auto_layout.as_ref().is_some_and(|al| al.hugs(a)));
+    let limits = &mut node.layout_child;
+    if !hugs[0] {
+        (limits.min_width, limits.max_width) = (Some(width), Some(width));
+    }
+    if !hugs[1] {
+        (limits.min_height, limits.max_height) = (Some(height), Some(height));
     }
 }
 
