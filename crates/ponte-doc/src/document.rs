@@ -524,31 +524,40 @@ impl Document {
         let mut copies = BTreeMap::new();
         // Each round brings the size of a copy one component further out.
         for _ in 0..=MAX_INSTANCE_DEPTH {
-            let mut resized = HashSet::new();
+            let mut followed = HashSet::new();
+            let mut outgrown = BTreeSet::new();
             while let Some((guid, edits)) = pending.pop_front() {
                 let mut geometry = self.reflow(guid, edits);
                 for change in &mut geometry {
                     self.swap_one(change);
                 }
-                // Instances take over a new size of their component. Each component is followed once,
-                // which also ends any cycle.
+                // Instances take over a new size of their component. Each component is followed once per
+                // round, which also ends any cycle. If more of its content grows, the next round goes on.
                 for change in &geometry {
+                    asked.remove(&change.guid);
                     if let Prop::Geometry([_, _, width, height]) = change.prop
-                        && self.is_symbol(&change.guid)
-                        && resized.insert(change.guid)
+                        && let Some(symbol) = self.fig.get_node(&change.guid).filter(|n| n.node_type == "SYMBOL")
                     {
                         let old = [width, height];
-                        let copies = copies.entry(change.guid).or_insert_with(|| self.copies_of(&change.guid, old));
-                        pending.extend(self.follow_symbol_size(&change.guid, &copies.following));
+                        if followed.insert(symbol.guid) {
+                            let copies = copies.entry(symbol.guid).or_insert_with(|| self.copies_of(&symbol.guid, old));
+                            pending.extend(self.follow_symbol_size(&symbol.guid, &copies.following));
+                        } else if !same_size([symbol.width, symbol.height], old) {
+                            outgrown.insert(symbol.guid);
+                        }
                     }
                 }
                 step.changes.extend(geometry);
             }
-            // Copies of another size only grow or shrink with what they contain.
+            // Copies of another size only grow or shrink with what they contain. To ask for the same size
+            // again only helps if the copy was resized since.
             let mut unsettled = self.refresh(&step);
             unsettled.retain(|(guid, size)| asked.insert(*guid, *size) != Some(*size));
-            if unsettled.is_empty() {
+            if unsettled.is_empty() && outgrown.is_empty() {
                 break;
+            }
+            for symbol in &outgrown {
+                pending.extend(self.follow_symbol_size(symbol, &copies[symbol].following));
             }
             pending.extend(self.resizes(unsettled));
         }
