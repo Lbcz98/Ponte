@@ -19,7 +19,7 @@ use serde::Serialize;
 pub use figma::turned_growth;
 pub use audit::{audit, AuditChild, AuditMismatch, AuditReport, UnspecifiedAxes};
 pub use measure::{auto_text_width, TextMeasurer, TextMetrics};
-pub use tree::{LayoutTree, MAX_LAYOUT_DEPTH};
+pub use tree::{KnownText, LayoutTree, MAX_LAYOUT_DEPTH};
 
 /// Geometry differences at or below this many pixels are treated as unchanged.
 pub const EPSILON: f32 = 0.01;

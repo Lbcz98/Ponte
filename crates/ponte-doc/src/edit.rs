@@ -457,7 +457,10 @@ fn follow_up(edit: &Edit, node: &DesignNode, fig: &FigDocument, plan: &mut Plan)
                     }
                 }
             }
-            let is_measured = matches!(sizing.of_text(node.text_sizing()), Some(to) if to != node.text_sizing());
+            // It still has the size that its parent gave it.
+            let filled = filled_axes(fig, node);
+            let is_measured = (0..2).any(|a| sizing.on(a) == Some(Sizing::Hug) && filled[a])
+                || matches!(sizing.of_text(node.text_sizing()), Some(to) if to != node.text_sizing());
             plan.layout.push(match node.node_type == "TEXT" && is_measured && sizing_hugs(sizing) {
                 true => LayoutEdit::Text(guid),
                 false => LayoutEdit::Container(guid),
