@@ -147,6 +147,8 @@ fn resolve_font(style: &TextStyle) -> Option<Font> {
     // Figma does not snap letters to the pixel grid, so their widths grow evenly with the size.
     font.set_hinting(FontHinting::None);
     font.set_linear_metrics(true);
+    // Nor their height, so they fit their stroke, which is drawn exactly where it belongs.
+    font.set_baseline_snap(false);
     Some(font)
 }
 
