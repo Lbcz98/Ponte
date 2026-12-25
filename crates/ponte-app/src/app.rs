@@ -27,7 +27,7 @@ use ponte_render::{
 };
 
 use crate::agents::{Agents, Target};
-use crate::clipboard::{self, Clipboard};
+use crate::clipboard::Clipboard;
 use crate::drag::Drag;
 use crate::draw::{self, Frames, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
@@ -827,12 +827,12 @@ impl PonteApp {
             return;
         };
         self.keep_typed();
-        let Some(copied) = self.clipboard.as_ref().and_then(|c| c.layers(text?)) else {
+        let view = self.view();
+        let Some(clipboard) = self.clipboard.as_mut().filter(|c| text.is_some_and(|text| c.is_meant(text))) else {
             self.status_msg = Some("Can't paste: the clipboard has no layers that were copied in this design".into());
             return;
         };
-        let place = clipboard::place(&self.doc, page, &self.selected, copied, self.view());
-        let result = self.doc.paste(copied, place.parent, place.index, place.by);
+        let result = clipboard.paste(&mut self.doc, page, &self.selected, view);
         self.added(result, "Pasted");
     }
 
@@ -1123,8 +1123,9 @@ impl PonteApp {
         let events = if self.window_has_keys { Vec::new() } else { ctx.input(|i| i.events.clone()) };
         for event in &events {
             match event {
-                // Text that is marked in a panel is copied instead.
-                egui::Event::Copy if !ctx.plugin::<LabelSelectionState>().lock().has_selection() => self.copy_selected(ctx),
+                // Text that is marked in a panel is copied instead, also by cutting.
+                egui::Event::Copy | egui::Event::Cut if ctx.plugin::<LabelSelectionState>().lock().has_selection() => {}
+                egui::Event::Copy => self.copy_selected(ctx),
                 egui::Event::Cut => self.cut_selected(ctx),
                 egui::Event::Paste(text) => self.paste(Some(text)),
                 egui::Event::PasteImage(_) => self.paste(None),
