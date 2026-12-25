@@ -12,8 +12,6 @@ Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Mile
 
 | Where | What it assumes |
 |---|---|
-| `component_edits` (`ponte-doc/src/document.rs`) | Edits never move a layer into or out of a main component |
-| `child_override_id` (`ponte-fig/src/instance.rs`) | Copies find the layers of their component by `override_key`, which a duplicate does not have |
 | `LibraryIndex`, `ImageCache` | A library is only an index of names, and pictures come from one `.fig` |
 
 ## Phases
@@ -44,8 +42,7 @@ In `ponte-core`, `ponte-fig` and `ponte-doc`. Nothing in the app or for agents y
 - **Deleted components:** a main component that copies still show leaves the page, but stays in the
   document until the last copy is deleted. It cannot be edited or put back other than by undo.
 - **Refused, with the reason:** pages, anything inside a copy, a layer moved into itself, a boolean
-  shape that could not be drawn afterwards, and for now anything inside a main component (see 5.4) and
-  duplicates of one.
+  shape that could not be drawn afterwards, and duplicates of main components. Phase 5.4 opened the inside of local mains.
 - **Limits:** 50,000 created layers, nested 60 deep, because a `.ponte` file can come from anyone.
 
 Random sequences of all edits, undone completely, give exactly the original design, and saving and
@@ -101,9 +98,13 @@ arrow keys, and pasting from Figma or from other programs.
   the component as for imported copies. Send to code leaves out and counts the new layer.
 - **Components** (I) searches by name, variant, page or ID. Choose a result and click the canvas
   to place it at its natural size. Escape cancels.
-- Create, delete and move layers inside a main component. All copies follow, also those of another size
-  or with changes of their own. This is the riskiest part, so it comes with tests of its own on real
-  designs.
+- **Built in the document:** create, delete, duplicate, group and move layers inside local mains,
+  including variants. The set itself and embedded library originals stay protected. A layer keeps
+  overrides when moved within its main or returned to it. Overrides stay dormant while it is absent.
+  New children are laid out for each copy, including in nested components. Recursive placement is
+  refused. Structural changes inside a main also need version 6.
+- The real-design tests compare placements with their mains and exercise edits across copies with
+  different sizes, texts and swaps. They expose library originals in memory for the editing test.
 - Then components of attached libraries that the design does not use yet. This needs pictures from
   several `.fig` files, and can become a later milestone if it grows.
 

@@ -1495,3 +1495,87 @@ fn stored_copies_show_the_same_as_copies_resized_later() {
         }
     }
 }
+
+#[test]
+fn a_new_child_gets_constraints_in_each_copy_without_inheriting_the_sources_key() {
+    let mut d = constrained();
+    d.nodes.get_mut(&id(4)).unwrap().override_key = Some(id(40));
+    d.nodes.get_mut(&id(10)).unwrap().symbol_overrides.push(SymbolOverride {
+        guid_path: path(&[40]), visible: Some(false), ..Default::default()
+    });
+    let mut doc = d.open();
+    let before = state(&doc);
+    let guid = doc.new_guid();
+    doc.edit(&Edit::Duplicate { guid, of: id(4) }).unwrap();
+    let check = |doc: &Document, n: u32, x, y| {
+        let node = doc.get_node(&guid).unwrap();
+        assert_eq!(ponte_fig::child_override_id(node), guid);
+        let map = InstanceOverrideMap::from_instance(doc.get_node(&id(n)).unwrap());
+        let shown = ponte_fig::apply_overrides(node, &[guid], &map);
+        assert!(shown.visible);
+        assert_rect([shown.transform.m02, shown.transform.m12, shown.width, shown.height], [x, y, 20.0, 20.0]);
+    };
+    check(&doc, 10, 170.0, 70.0);
+    check(&doc, 11, 70.0, 170.0);
+    doc.edit(&Edit::Move { guid, x: 50.0, y: 40.0 }).unwrap();
+    check(&doc, 10, 150.0, 40.0);
+    check(&doc, 11, 50.0, 140.0);
+    doc.edit(&Edit::Delete { guid }).unwrap();
+    assert_same(&state(&doc), &before);
+    undoes(&mut doc, 3, &before);
+}
+
+#[test]
+fn moving_an_overridden_layer_out_and_back_restores_it_even_inside_another_copy() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 100.0, 50.0]);
+    d.add(2, Some(1), "FRAME", [0.0, 0.0, 100.0, 50.0]);
+    d.text(3, 1, "main", "WIDTH_AND_HEIGHT", [0.0, 0.0, 40.0, 20.0]).override_key = Some(id(99));
+    d.add(4, None, "SYMBOL", [0.0, 0.0, 100.0, 50.0]);
+    d.add(5, Some(4), "INSTANCE", [0.0, 0.0, 100.0, 50.0]).symbol_id = Some(id(1));
+    copy(&mut d, 6, 4, [100.0, 50.0], vec![]);
+    d.nodes.get_mut(&id(6)).unwrap().symbol_overrides.push(SymbolOverride {
+        guid_path: path(&[5, 99]), text: Some("custom".into()), ..Default::default()
+    });
+    let mut doc = d.open();
+    let before = state(&doc);
+    let labels = |doc: &Document| ponte_fig::instance_contents(doc, doc.get_node(&id(6)).unwrap()).texts;
+    let original = labels(&doc);
+    assert_eq!(original[0].1, "custom");
+    let to = |parent| Edit::Reparent { guid: id(3), parent: id(parent), index: None };
+    doc.edit(&to(2)).unwrap();
+    assert_eq!(labels(&doc), original);
+    doc.edit(&to(0)).unwrap();
+    assert!(labels(&doc).is_empty());
+    doc.edit(&to(1)).unwrap();
+    assert_eq!(labels(&doc), original);
+    doc.edit(&Edit::Delete { guid: id(3) }).unwrap();
+    assert!(labels(&doc).is_empty());
+    doc.undo().unwrap();
+    assert_eq!(labels(&doc), original);
+    undoes(&mut doc, 3, &before);
+}
+
+#[test]
+fn moving_between_variants_does_not_borrow_a_siblings_override_key() {
+    let mut d = Doc::default();
+    for (main, text, inst, own) in [(1, 2, 3, "first"), (4, 5, 6, "second")] {
+        d.add(main, None, "SYMBOL", [0.0, 0.0, 100.0, 50.0]);
+        d.text(text, main, "main", "WIDTH_AND_HEIGHT", [0.0, 0.0, 40.0, 20.0]).override_key = Some(id(2));
+        copy(&mut d, inst, main, [100.0, 50.0], vec![]);
+        d.nodes.get_mut(&id(inst)).unwrap().symbol_overrides.push(SymbolOverride {
+            guid_path: path(&[2]), text: Some(own.into()), ..Default::default()
+        });
+    }
+    let mut doc = d.open();
+    let before = state(&doc);
+    let labels = |doc: &Document, n| ponte_fig::instance_contents(doc, doc.get_node(&id(n)).unwrap()).texts
+        .into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+    let to = |parent| Edit::Reparent { guid: id(2), parent: id(parent), index: None };
+    doc.edit(&to(4)).unwrap();
+    assert_eq!(labels(&doc, 6), ["second", "main"]);
+    assert!(labels(&doc, 3).is_empty());
+    doc.edit(&to(1)).unwrap();
+    assert_eq!(labels(&doc, 3), ["first"]);
+    undoes(&mut doc, 2, &before);
+}

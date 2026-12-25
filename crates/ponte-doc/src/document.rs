@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ponte_core::{
-    AutoLayout, ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result, TextSizing,
+    AutoLayout, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result, TextSizing,
 };
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
 use ponte_layout::{reflow, KnownText, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
@@ -69,9 +69,8 @@ pub struct Document {
     measurer: Box<dyn TextMeasurer + Send + Sync>,
     /// Edited layers as they are in the `.fig`, and created ones as what they were made from.
     pub(crate) base: HashMap<Guid, DesignNode>,
-    /// The layers in `base` that belong to a component, so finding them does not mean a walk over
-    /// every edited layer.
-    component_edits: Vec<Guid>,
+    /// Layers edited inside a main, including those that have since moved elsewhere.
+    component_edits: HashSet<Guid>,
     /// Layers that the `.fig` does not have.
     pub(crate) created: HashSet<Guid>,
     /// Deleted layers of the `.fig`, with their slot in it. `base` has the layers.
@@ -93,6 +92,8 @@ pub struct Document {
     /// Saved layers that could not be created, moved or deleted in the current `.fig`.
     pub(crate) orphan_places: Vec<SavedPlace>,
     pub(crate) orphan_deletions: BTreeSet<Guid>,
+    /// Unresolved placements or deletions can still belong to a component in the original export.
+    pub(crate) missing_component_edits: bool,
     /// Those of `orphan_places` that are not here at all. Some went with a layer around them that the
     /// file deletes, but only because this design has no place for them outside of it.
     pub(crate) absent: BTreeSet<Guid>,
@@ -136,7 +137,7 @@ impl Document {
             fig,
             measurer,
             base: HashMap::new(),
-            component_edits: Vec::new(),
+            component_edits: HashSet::new(),
             created: HashSet::new(),
             removed: BTreeMap::new(),
             deleted_themselves: BTreeSet::new(),
@@ -148,6 +149,7 @@ impl Document {
             orphans: BTreeMap::new(),
             orphan_places: Vec::new(),
             orphan_deletions: BTreeSet::new(),
+            missing_component_edits: false,
             absent: BTreeSet::new(),
             deleted_before: BTreeSet::new(),
             source: None,
@@ -377,6 +379,7 @@ impl Document {
         self.orphans.clear();
         self.orphan_places.clear();
         self.orphan_deletions.clear();
+        self.missing_component_edits = false;
         self.absent.clear();
         self.deleted_before.clear();
         self.undo.clear();
@@ -930,6 +933,9 @@ impl Document {
                 if let Some(node) = self.node_mut(change.guid) {
                     prop.swap(node);
                 }
+                if matches!(prop, Prop::Parent(_)) {
+                    self.rebind(change.guid);
+                }
             }
         }
     }
@@ -939,10 +945,11 @@ impl Document {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
         if !self.base.contains_key(&guid) {
             self.base.insert(guid, self.fig.nodes[idx].clone());
-            // Edits never move a layer into or out of a component, so this stays true.
-            if self.component_around(guid).is_some() {
-                self.component_edits.push(guid);
-            }
+        }
+        // Both parents change on a move. Either may have been edited before entering a
+        // component. Keep candidates even after they leave, and resolve ownership at refresh.
+        if !self.component_edits.contains(&guid) && self.component_around(guid).is_some() {
+            self.component_edits.insert(guid);
         }
         Some(&mut self.fig.nodes[idx])
     }
@@ -1018,7 +1025,7 @@ impl Document {
         self.fig.get_node(guid).is_some_and(|n| n.node_type == "INSTANCE")
     }
 
-    fn component_around(&self, guid: Guid) -> Option<Guid> {
+    pub(crate) fn component_around(&self, guid: Guid) -> Option<Guid> {
         let mut cur = Some(guid);
         for _ in 0..256 {
             let node = cur.and_then(|g| self.fig.get_node(&g))?;
@@ -1188,16 +1195,5 @@ fn shown_by(fig: &FigDocument) -> HashMap<Guid, Vec<Guid>> {
 
 /// The components that an instance may show, some of which may not be in the design.
 pub(crate) fn components_of(fig: &FigDocument, inst: &DesignNode) -> BTreeSet<Guid> {
-    let own = inst.overridden_symbol_id.or(inst.symbol_id);
-    let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
-    let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
-    let sym = own.and_then(|s| fig.get_node(&s));
-    let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
-    let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
-    let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
-    let by_prop = props.filter_map(|p| match p.value {
-        ComponentPropVal::Guid(g) => Some(g),
-        _ => None,
-    });
-    own.into_iter().chain(swapped).chain(by_prop).collect()
+    ponte_core::component_references(inst, |g| fig.get_node(g))
 }

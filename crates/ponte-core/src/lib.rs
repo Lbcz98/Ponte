@@ -17,7 +17,7 @@ pub use edit::{Edit, LayerKind, NewLayer, MAX_LENGTH};
 pub use error::{PonteError, Result};
 pub use layout::TextSizing;
 pub use lock::lock_folder;
-pub use nesting::{why_not_place, why_not_a_parent, why_not_movable, INTERNAL_PAGE};
+pub use nesting::{component_references, why_not_a_parent, why_not_movable, why_not_place, why_recursive, INTERNAL_PAGE};
 pub use output::{check_evidence_output, check_media_output, check_output, check_png_output, check_svg_output};
 pub use settings::{
     filled_parent, is_sized_by_others, own_layout, why_invalid, why_not_set, CounterAlign, LayoutDirection,

@@ -118,6 +118,7 @@ fn some_guid_as_text<S: serde::Serializer>(
 /// What a file says about the layers.
 #[derive(Default)]
 struct SavedLayers {
+    components: bool,
     patches: Vec<(Guid, NodePatch)>,
     placed: Vec<SavedPlace>,
     deleted: BTreeSet<Guid>,
@@ -532,7 +533,14 @@ impl Document {
     fn apply_saved(&mut self, saved: SavedLayers, mut touched: BTreeSet<Guid>) -> Vec<Guid> {
         let mut missing = BTreeSet::new();
         let mut placed = BTreeMap::new();
-        let places = self.parents_first(saved.placed);
+        // Older files could only record moves outside components. An unresolved move in
+        // such a file must not silently start modifying a main in another export.
+        let (places, blocked): (Vec<_>, Vec<_>) = saved.placed.into_iter().partition(|p| {
+            saved.components || (self.component_around(p.parent).is_none() && !self.was_inside_main(p.guid))
+        });
+        missing.extend(blocked.iter().map(|p| p.guid));
+        self.orphan_places.extend(blocked);
+        let places = self.parents_first(places);
         let mut lifted = self.lift(&places);
         for place in places {
             if self.place(&place, &mut lifted, &saved.deleted).is_ok() {
@@ -544,18 +552,27 @@ impl Document {
             }
         }
         self.leave_old_parents(placed.keys());
+        for guid in placed.keys() {
+            if !self.is_created(guid) {
+                self.rebind(*guid);
+            }
+        }
         // A layer that the design does not have either is no loss, but it may come back.
-        self.orphan_deletions = self.delete_saved(saved.deleted.clone());
+        let (allowed, protected): (BTreeSet<_>, BTreeSet<_>) = saved.deleted.iter().copied()
+            .partition(|g| saved.components || !self.was_inside_main(*g));
+        self.orphan_deletions = self.delete_saved(allowed);
+        self.orphan_deletions.extend(protected);
         self.deleted_before = &saved.deleted - &self.orphan_deletions;
         // What went with a layer around it was not deleted itself, and has to come back with a design
         // where it is somewhere else.
         let is_gone = |g: &Guid| {
-            (self.fig.get_node(g).is_none() || self.is_deleted(g)) && !saved.deleted.contains(g)
+            (self.fig.get_node(g).is_none() || self.is_kept(g)) && !saved.deleted.contains(g)
         };
         let gone: Vec<Guid> = placed.keys().copied().filter(is_gone).collect();
         self.absent = self.orphan_places.iter().map(|p| p.guid).filter(is_gone).chain(gone.iter().copied()).collect();
         self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));
         missing.extend(gone);
+        self.missing_component_edits = saved.components && (!self.orphan_places.is_empty() || !self.orphan_deletions.is_empty());
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
         let own_sizes: Vec<Guid> = saved.patches.iter().filter(|(_, p)| p.own_size).map(|(g, _)| *g).collect();
         for (guid, mut patch) in saved.patches {
@@ -635,10 +652,12 @@ impl Document {
             }
         }
         let mut deleted = self.deleted_layers();
+        let edits_main = placed.iter().any(|p| self.component_around(p.parent).is_some() || self.was_inside_main(p.guid))
+            || deleted.iter().any(|g| self.was_inside_main(*g));
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
-        let version = if placed.iter().any(|p| p.component.is_some()) {
+        let version = if edits_main || self.missing_component_edits || placed.iter().any(|p| p.component.is_some()) {
             VERSION
         } else if placed.iter().any(SavedPlace::is_around_others) || layers.values().any(NodePatch::has_looks) {
             VERSION_WITH_GROUPS
@@ -781,6 +800,7 @@ fn read_if_there(path: &Path) -> Result<Option<String>> {
 
 fn parse_layers(saved: SavedDocument) -> Result<SavedLayers> {
     Ok(SavedLayers {
+        components: saved.version >= VERSION,
         patches: saved.layers.into_iter().map(|p| Ok((p.guid.parse()?, p))).collect::<Result<_>>()?,
         placed: saved.placed,
         deleted: saved.deleted.iter().map(|g| g.parse()).collect::<Result<_>>()?,

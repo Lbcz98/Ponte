@@ -64,9 +64,13 @@ pub fn why_not_place<'a>(
     if let Some(why) = why_not_a_parent(target, &get) {
         return Some(why);
     }
+    let mut owner = None;
     for (depth, node) in ancestors(target).enumerate() {
         if depth >= 60 {
             return Some("Layers can be nested 60 deep.".into());
+        }
+        if node.node_type == "SYMBOL" {
+            owner = Some(node.guid);
         }
         if node.is_boolean() {
             return Some("A boolean shape cannot contain a component.".into());
@@ -75,7 +79,7 @@ pub fn why_not_place<'a>(
             break;
         }
     }
-    None
+    owner.and_then(|main| why_recursive(main, [*component], &get))
 }
 
 /// What is wrong with `inner` or a layer around it.
@@ -84,15 +88,65 @@ fn why_around<'a>(
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
 ) -> Option<&'static str> {
     let mut cur = inner;
+    let mut in_main = false;
     for _ in 0..MAX_ANCESTORS {
         let Some(node) = cur else { break };
-        if node.node_type == "SYMBOL" || node.is_state_group {
-            return Some("the layers of main components can only be edited");
+        if node.node_type == "INSTANCE" {
+            return Some("it is inside a copy of a component");
         }
+        if node.is_state_group && !in_main {
+            return Some("the variants of a component set cannot be changed");
+        }
+        in_main |= node.node_type == "SYMBOL";
         if node.node_type == "CANVAS" {
             return (node.name == INTERNAL_PAGE).then_some("it belongs to a component of a library");
         }
         cur = node.parent.and_then(|p| get(&p));
     }
     Some("it is not on a page")
+}
+
+/// Components reached directly or through swaps and property defaults.
+pub fn component_references<'a>(
+    inst: &DesignNode,
+    get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+) -> std::collections::BTreeSet<Guid> {
+    use crate::ComponentPropVal;
+    let own = inst.overridden_symbol_id.or(inst.symbol_id);
+    let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
+    let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
+    let sym = own.and_then(|s| get(&s));
+    let set = sym.and_then(|s| s.parent).and_then(|p| get(&p));
+    let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
+    let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
+    let by_prop = props.filter_map(|p| match p.value {
+        ComponentPropVal::Guid(g) => Some(g),
+        _ => None,
+    });
+    own.into_iter().chain(swapped).chain(by_prop).collect()
+}
+
+/// Walk the actual component graph, including swaps. Imported cycles terminate at a seen layer.
+pub fn why_recursive<'a>(
+    main: Guid,
+    roots: impl IntoIterator<Item = Guid>,
+    get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+) -> Option<String> {
+    let mut pending: Vec<Guid> = roots.into_iter().collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(guid) = pending.pop() {
+        if guid == main {
+            return Some(format!("Component {main} cannot contain a copy of itself."));
+        }
+        if !seen.insert(guid) {
+            continue;
+        }
+        let Some(node) = get(&guid) else { continue };
+        if node.node_type == "INSTANCE" {
+            pending.extend(component_references(node, &get));
+        } else {
+            pending.extend(&node.children);
+        }
+    }
+    None
 }
