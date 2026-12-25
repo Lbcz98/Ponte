@@ -440,6 +440,24 @@ fn several_edits_are_one_step_or_none() {
 }
 
 #[test]
+fn a_step_names_every_layer_that_was_edited() {
+    let mut doc = layers().open();
+    doc.edit_all(&[delete(6), delete(9), Edit::Opacity { guid: id(2), opacity: 0.5 }]).unwrap();
+    assert_eq!(doc.done_layers(), [id(6), id(9), id(2)]);
+    assert_eq!(doc.undo(), Some(id(6)));
+    assert_eq!(doc.undone_layers(), [id(6), id(9), id(2)]);
+    assert!(doc.done_layers().is_empty());
+    assert_eq!(doc.redo(), Some(id(6)));
+    assert_eq!(doc.done_layers(), [id(6), id(9), id(2)]);
+    assert!(doc.undone_layers().is_empty());
+
+    // Each is named once, however often it is edited.
+    let twice = [0.2, 0.4].map(|opacity| Edit::Opacity { guid: id(3), opacity });
+    doc.edit_all(&twice).unwrap();
+    assert_eq!(doc.done_layers(), [id(3)]);
+}
+
+#[test]
 fn a_moved_copy_follows_its_component_as_its_new_parent_lets_it() {
     // Row 1 decides how wide copy 20 is. Frame 8 does not, so there it grows with its content.
     let mut d = component();

@@ -29,7 +29,7 @@ const MAX_ERROR_CHARS: usize = 500;
 pub struct Shown<'a> {
     pub doc: &'a mut Document,
     pub ws: &'a DesignSystemWorkspace,
-    pub selected: Option<Guid>,
+    pub selected: &'a [Guid],
     pub page: Option<Guid>,
     /// Changes with every edit.
     pub edits: (u64, u64),
@@ -107,10 +107,17 @@ impl Plugins {
             let field = egui::TextEdit::singleline(&mut self.options).hint_text("Only if the plugin asks for some");
             ui.add_enabled(is_idle, field).labelled_by(label.id);
         });
-        let target = shown.selected.or(shown.page).and_then(|guid| shown.doc.get_node(&guid));
+        // With several layers, the page is not what the user means.
+        let target = match shown.selected {
+            [] => shown.page,
+            [layer] => Some(*layer),
+            _ => None,
+        };
+        let target = target.and_then(|guid| shown.doc.get_node(&guid));
         ui.horizontal(|ui| {
-            let run = match target {
-                Some(node) if shown.selected.is_some() => format!("Run on {}", shorten(&node.name, MAX_SHOWN_CHARS)),
+            let run = match (shown.selected, target) {
+                ([_], Some(node)) => format!("Run on {}", shorten(&node.name, MAX_SHOWN_CHARS)),
+                ([_, _, ..], _) => "Select only one layer to run on".into(),
                 _ => "Run on the whole page".into(),
             };
             let can_run = is_idle && self.plugin.is_some() && target.is_some();
@@ -481,7 +488,7 @@ mod tests {
         doc: Document,
         ws: DesignSystemWorkspace,
         edits: u64,
-        selected: Option<Guid>,
+        selected: Vec<Guid>,
         plugins: Plugins,
         hand: Hand,
     }
@@ -501,13 +508,13 @@ mod tests {
             let doc = Document::new(FigDocument::open(&file).unwrap(), Box::new(SkiaTextMeasurer));
             let plugins = Plugins { is_open: true, plugin: Some(file.clone()), ..Default::default() };
             let ws = DesignSystemWorkspace::new();
-            Self { file, doc, ws, edits: 0, selected: None, plugins, hand: Hand::new(1200.0, 900.0) }
+            Self { file, doc, ws, edits: 0, selected: Vec::new(), plugins, hand: Hand::new(1200.0, 900.0) }
         }
 
         /// As the app does it.
         fn show(&mut self, events: Vec<egui::Event>) {
             let Self { doc, ws, plugins, .. } = self;
-            let (selected, edits, mut wanted) = (self.selected, (self.edits, 0), None);
+            let (selected, edits, mut wanted) = (&self.selected[..], (self.edits, 0), None);
             self.hand.frame(events, |ui| {
                 let shown = Shown { doc: &mut *doc, ws, selected, page: Some(Guid::new(1, 1)), edits };
                 wanted = plugins.window(ui.ctx(), shown).or(wanted.take());
@@ -706,7 +713,7 @@ mod tests {
         demo.run("{}");
         assert!(demo.hand.has("It changes nothing."));
         // It only gets what is selected.
-        demo.selected = Some(Guid::new(1, 3));
+        demo.selected = vec![Guid::new(1, 3)];
         demo.run(BOTH);
         assert!(demo.hand.has("not for a layer that it was given"), "{:?}", demo.hand.texts);
     }
