@@ -4,6 +4,8 @@ use ponte_core::{why_not_a_parent, Guid, Rect, Result};
 use ponte_doc::{Copied, Document};
 use ponte_fig::FigDocument;
 
+use crate::draw;
+
 /// How far out to look for a layer that others can be put into.
 const MAX_ANCESTORS: usize = 256;
 
@@ -67,9 +69,7 @@ fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], copied: &Copied)
     if !way.contains(&page) {
         return (page, None);
     }
-    let is_frame = |guid: &Guid| {
-        doc.get_node(guid).is_some_and(|n| matches!(n.node_type.as_str(), "FRAME" | "SECTION") && !n.resize_to_fit)
-    };
+    let is_frame = |guid: &Guid| doc.get_node(guid).is_some_and(draw::is_frame);
     // A frame that was just copied gets the new one next to it.
     if selected.len() == 1 && is_frame(&last) && can_hold(&last) && !copied.has(&last) {
         return (last, None);

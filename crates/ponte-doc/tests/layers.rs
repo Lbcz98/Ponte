@@ -4,7 +4,7 @@ mod common;
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod fig;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use common::{assert_same, glyph, hug, id, outline, random_setting, rect, row, st
 use fig::design::{write_fig, Node};
 use ponte_core::AutoLayoutDirection::{Grid, Horizontal, Vertical};
 use ponte_core::{BooleanOperation, Guid, Matrix2D, Paint};
-use ponte_doc::{Copied, Document, Edit, LayerKind, NewLayer, Opened};
+use ponte_doc::{Copied, Document, Dragged, Edit, LayerKind, NewLayer, Opened};
 
 /// Page 0 with stack 1 of 2 and 3, frame 4 with group 5 of 6 and 7, and frame 8 with 9.
 fn layers() -> Doc {
@@ -664,11 +664,21 @@ struct Hand {
     rng: Rng,
     copied: Option<Copied>,
     pasted: usize,
+    dragged: usize,
 }
 
 impl Hand {
     fn new(seed: u64) -> Self {
-        Self { rng: Rng(seed), copied: None, pasted: 0 }
+        Self { rng: Rng(seed), copied: None, pasted: 0, dragged: 0 }
+    }
+
+    /// Up to three layers that are not inside each other.
+    fn outermost(&mut self, doc: &Document) -> Vec<Guid> {
+        let rng = &mut self.rng;
+        let some: BTreeSet<Guid> = (0..=rng.below(3)).map(|_| rng.layer(doc)).collect();
+        let parent = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
+        let is_inside = |g: &Guid| std::iter::successors(parent(g), parent).any(|p| some.contains(&p));
+        some.iter().copied().filter(|g| !is_inside(g)).collect()
     }
 
     /// Returns whether the document changed, whether layers came, went or moved, and what was done.
@@ -676,10 +686,7 @@ impl Hand {
         let rng = &mut self.rng;
         match rng.below(10) {
             0 => {
-                let some: Vec<Guid> = (0..=rng.below(3)).map(|_| rng.layer(doc)).collect();
-                let parent = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
-                let is_inside = |g: &Guid| std::iter::successors(parent(g), parent).any(|p| some.contains(&p));
-                let tops: Vec<Guid> = some.iter().copied().filter(|g| !is_inside(g)).collect();
+                let tops = self.outermost(doc);
                 self.copied = doc.copy(&tops).ok().or(self.copied.take());
                 (false, false, format!("copy {tops:?}"))
             }
@@ -689,6 +696,23 @@ impl Hand {
                 let is_done = doc.paste(self.copied.as_ref().unwrap(), parent, index, by).is_ok();
                 self.pasted += usize::from(is_done);
                 (is_done, is_done, format!("paste into {parent} at {index:?}"))
+            }
+            3 => {
+                let parent = rng.layer(doc);
+                let some = self.outermost(doc);
+                let rng = &mut self.rng;
+                let mut last = false;
+                // The way there does not count.
+                for _ in 0..=rng.below(2) {
+                    let corner = (rng.below(90) as f32, rng.below(90) as f32);
+                    let layers: Vec<Dragged> =
+                        some.iter().map(|g| Dragged { guid: *g, corner, stays: false }).collect();
+                    let before = [rng.layer(doc), rng.layer(doc)];
+                    last = doc.drag_into_live(parent, &before, &layers).unwrap_or(false);
+                }
+                doc.end_gesture();
+                self.dragged += usize::from(last);
+                (last, last, format!("drag {some:?} into {parent}"))
             }
             _ => {
                 let edit = rng.edit(doc);
@@ -715,7 +739,7 @@ fn check_tree(doc: &Document) {
 
 #[test]
 fn any_sequence_can_be_undone_and_redone() {
-    let (mut structural, mut pasted) = (0, 0);
+    let (mut structural, mut pasted, mut dragged) = (0, 0, 0);
     for seed in 0..250 {
         let mut hand = Hand::new(seed);
         let mut d = component();
@@ -738,6 +762,7 @@ fn any_sequence_can_be_undone_and_redone() {
             check_tree(&doc);
         }
         pasted += hand.pasted;
+        dragged += hand.dragged;
         for s in states.iter().rev().skip(1) {
             doc.undo().unwrap();
             assert!(state(&doc) == *s, "seed {seed}: undo");
@@ -750,6 +775,7 @@ fn any_sequence_can_be_undone_and_redone() {
     }
     assert!(structural > 1_000, "only {structural} edits were not refused");
     assert!(pasted > 200, "only {pasted} pastes were not refused");
+    assert!(dragged > 80, "only {dragged} drags were not refused");
 }
 
 #[test]
@@ -769,6 +795,70 @@ fn a_layer_can_be_dragged_into_another_parent() {
     doc.undo().unwrap();
     assert_same(&state(&doc), &before);
     assert!(!doc.can_undo());
+}
+
+fn dragged(n: u32, x: f32, y: f32) -> Dragged {
+    Dragged { guid: id(n), corner: (x, y), stays: false }
+}
+
+/// Where the corner of a layer is on the page.
+fn corner(doc: &Document, n: u32) -> [f32; 2] {
+    let node = doc.get_node(&id(n)).unwrap();
+    let (x, y) = doc.parent_world_transform(&id(n)).transform_point(node.transform.m02, node.transform.m12);
+    [x, y]
+}
+
+#[test]
+fn layers_dragged_out_of_a_row_keep_their_distance() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    for d in 1..=20 {
+        let d = d as f32;
+        assert!(doc.drag_into_live(id(0), &[], &[dragged(2, 5.0 + d, 5.0), dragged(3, 45.0 + d, 5.0)]).unwrap());
+        assert_eq!((corner(&doc, 2), corner(&doc, 3)), ([5.0 + d, 5.0], [45.0 + d, 5.0]));
+    }
+    assert_eq!(children(&doc, id(0)), [1, 4, 8, 2, 3].map(id));
+    // On into a free frame, where 9 is already, and home again.
+    let nine = Dragged { stays: true, ..dragged(9, 420.0, 80.0) };
+    doc.drag_into_live(id(8), &[], &[nine, dragged(2, 430.0, 70.0), dragged(3, 470.0, 70.0)]).unwrap();
+    assert_eq!([2, 3, 9].map(|n| corner(&doc, n)), [[430.0, 70.0], [470.0, 70.0], [420.0, 80.0]]);
+    assert_eq!(children(&doc, id(8)), [9, 2, 3].map(id));
+    assert_eq!(doc.done_layers(), [2, 3, 9].map(id));
+    doc.drag_live(&[Edit::Reorder { guid: id(2), index: 1 }]).unwrap();
+    assert_eq!((children(&doc, id(1)), children(&doc, id(8))), (vec![id(3), id(2)], vec![id(9)]));
+    doc.end_gesture();
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+}
+
+#[test]
+fn layers_dragged_into_a_row_go_where_the_pointer_is() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let row = doc.flow_in(id(1), &[id(6), id(9)].into()).unwrap();
+    // 2 has its middle at 20, and 3 at 60.
+    assert_eq!([10.0, 30.0, 70.0].map(|x| row.after(x, 10.0)), [vec![id(2), id(3)], vec![id(3)], vec![]]);
+    doc.drag_into_live(id(1), &row.after(30.0, 10.0), &[dragged(6, 0.0, 0.0), dragged(9, 0.0, 0.0)]).unwrap();
+    assert_eq!(children(&doc, id(1)), [2, 6, 9, 3].map(id));
+    assert_eq!([2, 6, 9, 3].map(|n| corner(&doc, n)[0]), [5.0, 45.0, 75.0, 95.0]);
+    // Leaving it moves the rest back.
+    doc.drag_into_live(id(4), &[], &[dragged(6, 120.0, 130.0), dragged(9, 200.0, 130.0)]).unwrap();
+    assert_eq!([3, 6, 9].map(|n| corner(&doc, n)), [[45.0, 5.0], [120.0, 130.0], [200.0, 130.0]]);
+    doc.cancel_gesture();
+    assert_same(&state(&doc), &before);
+
+    // The group that 7 is alone in comes before it goes away.
+    doc.edit(&Edit::Reparent { guid: id(5), parent: id(1), index: Some(1) }).unwrap();
+    doc.edit(&delete(6)).unwrap();
+    let before = state(&doc);
+    doc.drag_into_live(id(1), &[id(5), id(3)], &[dragged(7, 0.0, 0.0)]).unwrap();
+    assert_eq!(children(&doc, id(1)), [2, 7, 3].map(id));
+    // Nothing is left of a drag that fails on the way.
+    assert!(doc.drag_into_live(id(8), &[], &[dragged(7, 0.0, 0.0), dragged(8, 0.0, 0.0)]).is_err());
+    assert_same(&state(&doc), &before);
+    // Neither a free frame nor a missing one has a row.
+    assert!(doc.flow_in(id(8), &Default::default()).is_none() && doc.flow_in(id(99), &Default::default()).is_none());
 }
 
 #[test]
@@ -847,7 +937,7 @@ fn layers_dragged_in_a_row_stay_together() {
         assert_eq!(doc.can_undo(), changed);
         if changed {
             doc.undo().unwrap();
-            let named = doc.undone_layers().iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let named = doc.undone_layers().iter().copied().collect::<BTreeSet<_>>();
             assert_eq!(named, selected.into_iter().collect());
         }
         assert_same(&state(&doc), &before);

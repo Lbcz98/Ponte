@@ -13,7 +13,7 @@ use crate::edit::{self, filled_axes, Change, Plan, Prop};
 use crate::file::{NodePatch, SavedPlace, Source};
 use crate::flow::FlowSiblings;
 use crate::instance::{self, CopyLayouts, Design, Followed};
-use crate::layers::Guids;
+use crate::layers::{Dragged, Guids};
 
 pub const MAX_UNDO_STEPS: usize = 500;
 
@@ -26,7 +26,7 @@ pub(crate) struct Step {
     id: u64,
     /// The layers that the edits named, each once and in that order.
     edited: Vec<Guid>,
-    changes: Vec<Change>,
+    pub(crate) changes: Vec<Change>,
 }
 
 impl Step {
@@ -35,11 +35,18 @@ impl Step {
     }
 }
 
+/// What tells a running gesture from the next one.
+#[derive(Debug, PartialEq)]
+enum GestureOf {
+    /// The layers and kinds of its edits.
+    Edits(Vec<(Guid, std::mem::Discriminant<Edit>)>),
+    Drag,
+}
+
 /// A continuous gesture, such as a drag, whose edits become one undo step.
 #[derive(Debug)]
 struct Gesture {
-    /// The layers and kinds of its edits.
-    of: Vec<(Guid, std::mem::Discriminant<Edit>)>,
+    of: GestureOf,
     /// Whether the newest undo step belongs to this gesture.
     has_step: bool,
 }
@@ -158,7 +165,7 @@ impl Document {
     /// Apply edits in order as one undo step, or none of them if one fails. Returns whether they
     /// changed anything.
     pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
-        why_too_many(edits)?;
+        why_too_many(edits.len())?;
         self.end_gesture();
         let step = self.perform_all(edits.chunks(1))?;
         Ok(self.record(step))
@@ -190,17 +197,39 @@ impl Document {
     /// in the parent as it was before all of them, also in a group that they make larger. They must
     /// be for different layers.
     pub fn edit_all_live(&mut self, edits: &[Edit]) -> Result<bool> {
-        why_too_many(edits)?;
-        let of: Vec<_> = edits.iter().map(|e| (e.guid(), std::mem::discriminant(e))).collect();
+        let of = edits.iter().map(|e| (e.guid(), std::mem::discriminant(e))).collect();
+        self.edits_live(GestureOf::Edits(of), edits)
+    }
+
+    /// Like [`Document::edit_all_live`] for a drag of layers, whose edits can change on the way: they
+    /// replace the previous ones of the drag whatever those were.
+    pub fn drag_live(&mut self, edits: &[Edit]) -> Result<bool> {
+        self.edits_live(GestureOf::Drag, edits)
+    }
+
+    /// Like [`Document::drag_live`], but the layers go into `parent`, above what is there or below the
+    /// first of `before` that is still in it. Each gets its corner where it says on the page, unless the
+    /// parent places it.
+    pub fn drag_into_live(&mut self, parent: Guid, before: &[Guid], layers: &[Dragged]) -> Result<bool> {
+        why_too_many(layers.len())?;
+        self.live(GestureOf::Drag, |doc| doc.move_into(parent, before, layers))
+    }
+
+    fn edits_live(&mut self, of: GestureOf, edits: &[Edit]) -> Result<bool> {
+        why_too_many(edits.len())?;
+        let is_move = |edit: &Edit| matches!(edit, Edit::Move { .. });
+        self.live(of, |doc| doc.perform_all(edits.chunk_by(|a, b| is_move(a) && is_move(b))))
+    }
+
+    /// Replace what the running gesture did, if `of` is the same, by what `perform` does.
+    fn live(&mut self, of: GestureOf, perform: impl FnOnce(&mut Self) -> Result<Option<Step>>) -> Result<bool> {
         if self.gesture.take().is_some_and(|g| g.has_step && g.of == of)
             && let Some(mut step) = self.undo.pop_back()
         {
             self.swap_values(&mut step, true);
             self.refresh_or_defer(step.guids(), true);
         }
-        let is_move = |edit: &Edit| matches!(edit, Edit::Move { .. });
-        let performed = self.perform_all(edits.chunk_by(|a, b| is_move(a) && is_move(b)));
-        let result = performed.map(|step| self.record(step));
+        let result = perform(self).map(|step| self.record(step));
         // Usually none, because the new edits reach the same copies as those they replace.
         let left = std::mem::take(&mut self.deferred);
         if !left.is_empty() {
@@ -348,6 +377,12 @@ impl Document {
         FlowSiblings::of(&self.fig, layers)
     }
 
+    /// The layers of the row or column `parent` that other layers can be put between, without those of
+    /// `dragged`. `None` if it is neither.
+    pub fn flow_in(&self, parent: Guid, dragged: &HashSet<Guid>) -> Option<FlowSiblings> {
+        FlowSiblings::inside(&self.fig, parent, dragged)
+    }
+
     /// Whether the layer's position is decided by its parent's auto-layout.
     pub fn is_placed_by_layout(&self, guid: &Guid) -> bool {
         self.fig
@@ -368,19 +403,32 @@ impl Document {
     /// Apply runs of edits one after the other, or none of them if one fails. Returns the step that
     /// undoes them, if they changed anything.
     fn perform_all<'a>(&mut self, runs: impl Iterator<Item = &'a [Edit]>) -> Result<Option<Step>> {
-        let mut seen = HashSet::new();
-        let mut all = Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() };
+        let mut all = self.empty_step();
         for run in runs {
-            match self.perform(run) {
-                Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
-                Err(error) => {
-                    self.swap(&mut all, true);
-                    return Err(error);
-                }
-            }
-            all.edited.extend(run.iter().map(Edit::guid).filter(|g| seen.insert(*g)));
+            self.perform_next(&mut all, run)?;
         }
         Ok((!all.changes.is_empty()).then_some(all))
+    }
+
+    pub(crate) fn empty_step(&self) -> Step {
+        Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() }
+    }
+
+    /// Make edits part of the step `all`, which is taken back if they fail.
+    pub(crate) fn perform_next(&mut self, all: &mut Step, edits: &[Edit]) -> Result<()> {
+        match self.perform(edits) {
+            Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
+            Err(error) => {
+                self.swap(all, true);
+                return Err(error);
+            }
+        }
+        for guid in edits.iter().map(Edit::guid) {
+            if !all.edited.contains(&guid) {
+                all.edited.push(guid);
+            }
+        }
+        Ok(())
     }
 
     /// Apply edits that are all planned for the design as it is now. Returns the step that undoes
@@ -924,8 +972,8 @@ impl Document {
     }
 }
 
-fn why_too_many(edits: &[Edit]) -> Result<()> {
-    if edits.len() <= MAX_UNDO_STEPS {
+fn why_too_many(edits: usize) -> Result<()> {
+    if edits <= MAX_UNDO_STEPS {
         return Ok(());
     }
     Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")))

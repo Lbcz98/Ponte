@@ -29,7 +29,7 @@ use ponte_render::{
 use crate::agents::{Agents, Target};
 use crate::clipboard::{self, Clipboard};
 use crate::drag::Drag;
-use crate::draw::{self, TOOLS};
+use crate::draw::{self, Frames, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
 use crate::select::{self, Marquee};
@@ -743,7 +743,7 @@ impl PonteApp {
         let Some(page) = self.current_page else {
             return;
         };
-        let parent = draw::parent_at(&self.doc, page, from.0, from.1);
+        let parent = Frames::of(&self.doc, page).at(from.0, from.1);
         let layer = draw::layer(&self.doc, parent, kind, from, to);
         let guid = self.doc.new_guid();
         let result = self.doc.edit(&Edit::Create { guid, parent, index: None, layer });
@@ -1543,9 +1543,9 @@ impl PonteApp {
                 }
                 self.doc.end_gesture();
                 let layers = select::outermost(&self.doc, &self.selected);
-                self.drag = Drag::new(&self.doc, &layers, pressed, (wx, wy));
+                self.drag = Drag::new(&self.doc, page, &layers, pressed, (wx, wy));
             } else {
-                let container = if cmd_held { draw::parent_at(&self.doc, page, wx, wy) } else { page };
+                let container = if cmd_held { Frames::of(&self.doc, page).at(wx, wy) } else { page };
                 let kept = if shift_held { self.selected.clone() } else { Vec::new() };
                 self.marquee = Some(Marquee { from: (wx, wy), container, kept });
             }
@@ -1566,18 +1566,8 @@ impl PonteApp {
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let (wx, wy) = to_page(self.camera, pos);
-                let edits = drag.edits_at(wx, wy);
-                if edits.is_empty() {
-                    self.doc.cancel_gesture();
-                    self.dirty = true;
-                } else {
-                    let result = self.doc.edit_all_live(&edits);
-                    let done = match edits.len() {
-                        1 => "Moved layer".into(),
-                        n => format!("Moved {n} layers"),
-                    };
-                    self.edited(result, Some(&done));
-                }
+                let (result, done) = drag.to(&mut self.doc, wx, wy);
+                self.edited(result, Some(&done));
             } else {
                 let d = response.drag_delta();
                 self.camera.pan_x += d.x;
@@ -1594,6 +1584,8 @@ impl PonteApp {
                 self.status_msg = Some("Nothing was moved".into());
             }
             self.doc.end_gesture();
+            // Shows them in the list, where they can be in another frame now.
+            self.select(self.selected.clone());
             self.history_gen = self.history_gen.wrapping_add(1);
         }
 
@@ -1667,6 +1659,19 @@ impl PonteApp {
         for node in self.selected.iter().filter_map(|g| self.doc.get_node(g)) {
             let sr = self.world_rect_to_screen(rect.min, node.abs_bounds);
             painter.rect_stroke(sr, CornerRadius::ZERO, Stroke::new(1.5, blue), StrokeKind::Outside);
+        }
+        // The frame that the dragged layers are in now, and where in its row.
+        if let Some(drag) = &self.drag
+            && let Some(pos) = response.interact_pointer_pos()
+            && let (x, y) = to_page(self.camera, pos)
+            && let Some(frame) = drag.target_at(x, y).and_then(|g| self.doc.get_node(&g)).filter(|n| !n.is_page())
+        {
+            let around = self.world_rect_to_screen(rect.min, frame.abs_bounds);
+            painter.rect_stroke(around, CornerRadius::ZERO, Stroke::new(2.0, blue), StrokeKind::Outside);
+            if let Some(line) = drag.line_in(&self.doc, frame.guid) {
+                let line = self.world_rect_to_screen(rect.min, line);
+                painter.line_segment([line.min, line.max], Stroke::new(4.0, blue));
+            }
         }
         if let Some(around) = select::bounds(&self.doc, &self.selected) {
             let sr = self.world_rect_to_screen(rect.min, around);
@@ -2733,7 +2738,7 @@ fn held_in_click(input: &egui::InputState) -> egui::Modifiers {
 }
 
 /// The name of a layer, or what it is if it has none.
-fn shown_name(node: &DesignNode) -> &str {
+pub(crate) fn shown_name(node: &DesignNode) -> &str {
     if node.name.is_empty() { &node.node_type } else { &node.name }
 }
 
