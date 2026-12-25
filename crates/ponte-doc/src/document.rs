@@ -24,7 +24,7 @@ const MAX_LAYOUT_PASSES: usize = 4;
 
 /// One undo step. Applying it swaps the stored values with the document's.
 #[derive(Debug)]
-struct Step {
+pub(crate) struct Step {
     id: u64,
     /// The layers that the edits named, each once and in that order.
     edited: Vec<Guid>,
@@ -407,14 +407,22 @@ impl Document {
                 }
             }
         }
+        let sized = edits.iter().filter(|e| matches!(e, Edit::Sizing { .. })).map(Edit::guid);
+        self.carry_out(plan, edits.iter().map(Edit::guid).collect(), sized)
+    }
+
+    /// Change what was planned, lay out what depends on it, and bring the rest up to date. `sized` are
+    /// layers that got another sizing. Returns the step that undoes it, if it changed anything.
+    pub(crate) fn carry_out(
+        &mut self,
+        mut plan: Plan,
+        edited: Vec<Guid>,
+        sized: impl Iterator<Item = Guid>,
+    ) -> Result<Option<Step>> {
         if plan.changes.is_empty() && plan.layout.is_empty() {
             return Ok(None);
         }
-        let mut step = Step {
-            id: self.next_step,
-            edited: edits.iter().map(Edit::guid).collect(),
-            changes: plan.changes,
-        };
+        let mut step = Step { id: self.next_step, edited, changes: plan.changes };
         for change in &mut step.changes {
             self.swap_one(change);
         }
@@ -422,10 +430,8 @@ impl Document {
             self.swap_values(&mut step, true);
             return Err(PonteError::InvalidArgument(why));
         }
-        for edit in edits {
-            if matches!(edit, Edit::Sizing { .. }) {
-                plan.layout.extend(self.hug_instance(edit.guid()));
-            }
+        for guid in sized {
+            plan.layout.extend(self.hug_instance(guid));
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
@@ -461,7 +467,7 @@ impl Document {
     }
 
     /// Note a step that was just made. Returns whether there was one.
-    fn record(&mut self, step: Option<Step>) -> bool {
+    pub(crate) fn record(&mut self, step: Option<Step>) -> bool {
         let Some(step) = step else { return false };
         self.push_step(Step { id: self.next_step, ..step });
         true
@@ -1000,21 +1006,25 @@ fn changes_copies(old: &DesignNode, new: &DesignNode) -> bool {
 fn shown_by(fig: &FigDocument) -> HashMap<Guid, Vec<Guid>> {
     let mut out: HashMap<Guid, Vec<Guid>> = HashMap::new();
     for inst in fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
-        let own = inst.overridden_symbol_id.or(inst.symbol_id);
-        let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
-        let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
-        let sym = own.and_then(|s| fig.get_node(&s));
-        let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
-        let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
-        let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
-        let by_prop = props.filter_map(|p| match p.value {
-            ComponentPropVal::Guid(g) => Some(g),
-            _ => None,
-        });
-        let shown: BTreeSet<Guid> = own.into_iter().chain(swapped).chain(by_prop).collect();
-        for component in shown {
+        for component in components_of(fig, inst) {
             out.entry(component).or_default().push(inst.guid);
         }
     }
     out
+}
+
+/// The components that an instance may show, some of which may not be in the design.
+pub(crate) fn components_of(fig: &FigDocument, inst: &DesignNode) -> BTreeSet<Guid> {
+    let own = inst.overridden_symbol_id.or(inst.symbol_id);
+    let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
+    let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
+    let sym = own.and_then(|s| fig.get_node(&s));
+    let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
+    let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
+    let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
+    let by_prop = props.filter_map(|p| match p.value {
+        ComponentPropVal::Guid(g) => Some(g),
+        _ => None,
+    });
+    own.into_iter().chain(swapped).chain(by_prop).collect()
 }

@@ -57,10 +57,7 @@ pub fn touched(doc: &FigDocument, container: Guid, a: (f32, f32), b: (f32, f32))
 /// The smallest box around layers.
 pub fn bounds(doc: &FigDocument, layers: &[Guid]) -> Option<Rect> {
     let boxes = layers.iter().filter_map(|g| doc.get_node(g)).map(|n| n.abs_bounds);
-    boxes.reduce(|a, b| {
-        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-        Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
-    })
+    boxes.reduce(Rect::union)
 }
 
 fn visible_children(doc: &FigDocument, parent: Guid) -> impl Iterator<Item = Guid> {

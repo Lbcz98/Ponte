@@ -12,7 +12,7 @@ use common::{assert_same, glyph, hug, id, outline, random_setting, rect, row, st
 use fig::design::{write_fig, Node};
 use ponte_core::AutoLayoutDirection::{Grid, Horizontal, Vertical};
 use ponte_core::{BooleanOperation, Guid, Matrix2D, Paint};
-use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
+use ponte_doc::{Copied, Document, Edit, LayerKind, NewLayer, Opened};
 
 /// Page 0 with stack 1 of 2 and 3, frame 4 with group 5 of 6 and 7, and frame 8 with 9.
 fn layers() -> Doc {
@@ -317,6 +317,129 @@ fn a_deleted_component_keeps_those_inside_it_and_its_variants() {
     assert_same(&state(&doc), &before);
 }
 
+/// What was pasted, without the GUIDs, and where it is on the page.
+fn look(doc: &Document, guid: Guid) -> String {
+    let node = doc.get_node(&guid).unwrap();
+    let inside: Vec<String> = node.children.iter().map(|c| look(doc, *c)).collect();
+    let b = node.abs_bounds;
+    format!("{} {:?} {:?} {:?} {:?} {inside:?}", node.node_type, b, node.fills, node.text, node.fill_geometry)
+}
+
+#[test]
+fn copied_layers_stay_as_they_were() {
+    let mut doc = layers().open();
+    let fill = |n: u32, v: f32| {
+        let color = ponte_core::Color::new(v, v, v, 1.0);
+        Edit::Fills { guid: id(n), fills: vec![Paint::Solid { color, opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }] }
+    };
+    doc.edit(&fill(6, 0.25)).unwrap();
+    // The order in which they were selected does not matter.
+    let copied = doc.copy(&[id(9), id(5)]).unwrap();
+    assert_eq!(copied.count(), 2);
+    assert!(copied.has(&id(9)) && copied.has(&id(6)) && !copied.has(&id(4)));
+    let b = copied.bounds();
+    assert_eq!([b.x, b.y, b.width, b.height], [110.0, 55.0, 305.0, 75.0]);
+    let old = [id(5), id(9)].map(|g| look(&doc, g));
+
+    // Changed, then deleted: it makes no difference.
+    doc.edit(&fill(6, 0.75)).unwrap();
+    doc.edit(&Edit::Move { guid: id(9), x: 50.0, y: 50.0 }).unwrap();
+    doc.edit_all(&[delete(5), delete(9)]).unwrap();
+    let before = state(&doc);
+    let new = doc.paste(&copied, id(0), Some(1), (0.0, 0.0)).unwrap();
+    assert_eq!(children(&doc, id(0)), [id(1), new[0], new[1], id(4), id(8)]);
+    assert_eq!([look(&doc, new[0]), look(&doc, new[1])], old.clone().map(|o| o));
+    assert_eq!(doc.done_layers(), new);
+    let after = state(&doc);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    doc.redo().unwrap();
+    assert_same(&state(&doc), &after);
+
+    // Again, into a frame, and further on. They are other layers.
+    let more = doc.paste(&copied, id(4), None, (7.0, -3.0)).unwrap();
+    assert!(new.iter().all(|g| !more.contains(g)));
+    assert_eq!(children(&doc, id(4)), more);
+    let corner = |g: Guid| doc.get_node(&g).map(|n| [n.abs_bounds.x, n.abs_bounds.y]).unwrap();
+    assert_eq!([corner(more[0]), corner(more[1])], [[117.0, 107.0], [412.0, 52.0]]);
+    check_tree(&doc);
+}
+
+#[test]
+fn layers_pasted_into_a_row_are_laid_out() {
+    let mut doc = layers().open();
+    let copied = doc.copy(&[id(6), id(9)]).unwrap();
+    let new = doc.paste(&copied, id(1), Some(1), (0.0, 0.0)).unwrap();
+    assert_eq!(children(&doc, id(1)), [id(2), new[0], new[1], id(3)]);
+    let x = |g: Guid| doc.get_node(&g).unwrap().transform.m02;
+    assert_eq!([id(2), new[0], new[1], id(3)].map(x), [5.0, 45.0, 75.0, 95.0]);
+    assert_eq!(rect(&doc, 1)[2], 130.0);
+}
+
+#[test]
+fn a_layer_of_a_component_can_be_pasted_elsewhere() {
+    let mut doc = component().open();
+    let copied = doc.copy(&[id(12)]).unwrap();
+    let error = doc.paste(&copied, id(10), None, (0.0, 0.0)).unwrap_err().to_string();
+    assert!(error.contains("Nothing can be added"), "{error}");
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    assert_eq!(doc.get_node(&new).unwrap().derived_glyphs.len(), 1);
+    // It is no part of the component.
+    doc.edit(&Edit::Text { guid: new, text: "Hi".into() }).unwrap();
+    assert_eq!(doc.get_node(&id(12)).unwrap().text.as_deref(), Some("Hello"));
+}
+
+#[test]
+fn some_layers_cannot_be_copied_or_pasted() {
+    let mut doc = component().open();
+    for (n, why) in [(0, "is a page"), (10, "main component"), (99, "not found")] {
+        let error = doc.copy(&[id(n)]).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let fails = |doc: &mut Document, copied, why: &str| {
+        let before = state(doc);
+        let error = doc.paste(copied, id(0), None, (0.0, 0.0)).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_same(&state(doc), &before);
+    };
+    let copied = doc.copy(&[id(20)]).unwrap();
+    fails(&mut component().open(), &copied, "loaded again");
+
+    // The last copy of a deleted component takes it along.
+    doc.edit(&delete(10)).unwrap();
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap();
+    doc.edit_all(&[delete(20), Edit::Delete { guid: new[0] }]).unwrap();
+    fails(&mut doc, &copied, "which was deleted since");
+    doc.undo().unwrap();
+    doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap();
+}
+
+#[test]
+fn a_pasted_copy_shows_its_component_as_it_is_now() {
+    let mut doc = component().open();
+    let copied = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello you".into() }).unwrap();
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    let shown = |doc: &Document, g: Guid| format!("{:?}", doc.get_node(&g).unwrap().derived_symbol_data);
+    assert_eq!(shown(&doc, new), shown(&doc, id(20)));
+}
+
+#[test]
+fn several_layers_are_duplicated_in_one_step() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let new = doc.duplicate(&[id(5), id(9)]).unwrap();
+    assert_eq!((children(&doc, id(4)), children(&doc, id(8))), (vec![id(5), new[0]], vec![id(9), new[1]]));
+    check_tree(&doc);
+    assert_eq!(doc.done_layers(), new);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+    // All or none.
+    assert!(doc.duplicate(&[id(5), id(0)]).is_err());
+    assert_same(&state(&doc), &before);
+}
+
 #[test]
 fn a_duplicated_copy_follows_its_component() {
     let mut doc = component().open();
@@ -536,6 +659,46 @@ impl Rng {
     }
 }
 
+/// Edits, copies and pastes at random.
+struct Hand {
+    rng: Rng,
+    copied: Option<Copied>,
+    pasted: usize,
+}
+
+impl Hand {
+    fn new(seed: u64) -> Self {
+        Self { rng: Rng(seed), copied: None, pasted: 0 }
+    }
+
+    /// Returns whether the document changed, whether layers came, went or moved, and what was done.
+    fn act(&mut self, doc: &mut Document) -> (bool, bool, String) {
+        let rng = &mut self.rng;
+        match rng.below(10) {
+            0 => {
+                let some: Vec<Guid> = (0..=rng.below(3)).map(|_| rng.layer(doc)).collect();
+                let parent = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
+                let is_inside = |g: &Guid| std::iter::successors(parent(g), parent).any(|p| some.contains(&p));
+                let tops: Vec<Guid> = some.iter().copied().filter(|g| !is_inside(g)).collect();
+                self.copied = doc.copy(&tops).ok().or(self.copied.take());
+                (false, false, format!("copy {tops:?}"))
+            }
+            1 | 2 if self.copied.is_some() => {
+                let (parent, index) = (rng.layer(doc), [None, Some(rng.below(3))][rng.below(2)]);
+                let by = (rng.below(50) as f32, 0.0);
+                let is_done = doc.paste(self.copied.as_ref().unwrap(), parent, index, by).is_ok();
+                self.pasted += usize::from(is_done);
+                (is_done, is_done, format!("paste into {parent} at {index:?}"))
+            }
+            _ => {
+                let edit = rng.edit(doc);
+                let changed = doc.edit(&edit).unwrap_or(false);
+                (changed, changed && edit.is_structural(), format!("{edit:?}"))
+            }
+        }
+    }
+}
+
 /// Every layer refers to its parent, which has it once, and nothing refers to a missing one.
 #[track_caller]
 fn check_tree(doc: &Document) {
@@ -552,9 +715,9 @@ fn check_tree(doc: &Document) {
 
 #[test]
 fn any_sequence_can_be_undone_and_redone() {
-    let mut structural = 0;
+    let (mut structural, mut pasted) = (0, 0);
     for seed in 0..250 {
-        let mut rng = Rng(seed);
+        let mut hand = Hand::new(seed);
         let mut d = component();
         d.nodes.extend(layers().nodes);
         d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation =
@@ -566,15 +729,15 @@ fn any_sequence_can_be_undone_and_redone() {
         let mut doc = d.open();
         let mut states = vec![state(&doc)];
         for _ in 0..25 {
-            let edit = rng.edit(&mut doc);
-            let changed = doc.edit(&edit).unwrap_or(false);
+            let (changed, is_structural, what) = hand.act(&mut doc);
             if changed {
-                structural += usize::from(edit.is_structural());
+                structural += usize::from(is_structural);
                 states.push(state(&doc));
             }
-            assert!(state(&doc) == *states.last().unwrap(), "seed {seed}: {edit:?}");
+            assert!(state(&doc) == *states.last().unwrap(), "seed {seed}: {what}");
             check_tree(&doc);
         }
+        pasted += hand.pasted;
         for s in states.iter().rev().skip(1) {
             doc.undo().unwrap();
             assert!(state(&doc) == *s, "seed {seed}: undo");
@@ -586,6 +749,7 @@ fn any_sequence_can_be_undone_and_redone() {
         }
     }
     assert!(structural > 1_000, "only {structural} edits were not refused");
+    assert!(pasted > 200, "only {pasted} pastes were not refused");
 }
 
 #[test]
@@ -770,14 +934,49 @@ fn by_guid(doc: &Document) -> String {
 }
 
 #[test]
+fn what_was_cut_and_pasted_opens_the_same() {
+    let dir = Folder::new("cut");
+    let mut doc = dir.open("design.fig").document;
+    let guid = |n| Guid::new(1, n);
+    let fig_text = doc.guid_to_idx.keys().copied().find(|g| doc.get_node(g).unwrap().text.as_deref() == Some("four"));
+    let (text, shape) = (fig_text.unwrap(), guid(9));
+    assert_eq!(doc.get_node(&shape).unwrap().node_type, "BOOLEAN_OPERATION");
+    // An edit before the cut goes along, and a copy of a copy is still one of the design.
+    doc.edit(&Edit::Name { guid: text, name: "Mine".into() }).unwrap();
+    let page = doc.get_node(&shape).unwrap().parent.unwrap();
+    let copied = doc.copy(&[text, shape]).unwrap();
+    doc.edit_all(&[Edit::Delete { guid: text }, Edit::Delete { guid: shape }]).unwrap();
+    let new = doc.paste(&copied, page, None, (5.0, 5.0)).unwrap();
+    let again = doc.copy(&new).unwrap();
+    doc.edit_all(&new.iter().map(|g| Edit::Delete { guid: *g }).collect::<Vec<_>>()).unwrap();
+    let new = doc.paste(&again, page, None, (0.0, 0.0)).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&opened.document), &by_guid(&doc));
+    assert!(new.iter().any(|g| opened.document.get_node(g).unwrap().name == "Mine"));
+}
+
+#[test]
+fn a_design_that_was_loaded_again_takes_no_old_copies() {
+    let dir = Folder::new("reloaded");
+    let mut doc = dir.open("design.fig").document;
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let copied = doc.copy(&[Guid::new(1, 5)]).unwrap();
+    doc.reload().unwrap();
+    let page = doc.get_node(&Guid::new(1, 5)).unwrap().parent.unwrap();
+    let error = doc.paste(&copied, page, None, (0.0, 0.0)).unwrap_err().to_string();
+    assert!(error.contains("loaded again"), "{error}");
+}
+
+#[test]
 fn any_sequence_opens_the_same_after_saving() {
     let dir = Folder::new("random");
     for seed in 0..150 {
-        let mut rng = Rng(seed);
+        let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..20 {
-            let edit = rng.edit(&mut doc);
-            let _ = doc.edit(&edit);
+            hand.act(&mut doc);
         }
         let path = dir.path(&format!("{seed}.ponte"));
         doc.save(&path).unwrap();
@@ -1057,11 +1256,10 @@ fn any_deletion_in_another_export_stays() {
 fn any_sequence_survives_another_export() {
     let dir = Folder::new("exports");
     for seed in 0..150 {
-        let mut rng = Rng(seed);
+        let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..12 {
-            let edit = rng.edit(&mut doc);
-            let _ = doc.edit(&edit);
+            hand.act(&mut doc);
         }
         let without: &[u32] = [&[16][..], &[5, 6, 7, 8], &[2, 3, 4], &[3, 16]][seed as usize % 4];
         let old = through_another_export(&dir, &mut doc, without);
