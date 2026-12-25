@@ -144,11 +144,11 @@ fn resolve_font(style: &TextStyle) -> Option<Font> {
     let typeface = FONT_CACHE.with(|cache| cache.borrow_mut().get(family, weight, style.is_italic()))?;
     let mut font = Font::from_typeface(typeface, font_size(style));
     font.set_subpixel(true);
+    // Strokes and stored outlines are drawn exactly where they are, and letters have to fit them.
+    font.set_baseline_snap(false);
     // Figma does not snap letters to the pixel grid, so their widths grow evenly with the size.
     font.set_hinting(FontHinting::None);
     font.set_linear_metrics(true);
-    // Nor their height, so they fit their stroke, which is drawn exactly where it belongs.
-    font.set_baseline_snap(false);
     Some(font)
 }
 
