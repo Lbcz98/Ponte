@@ -1,5 +1,7 @@
 //! Copied layers, and where they go when they are pasted.
 
+use std::collections::BTreeSet;
+
 use ponte_core::{why_not_a_parent, Guid, Rect, Result};
 use ponte_doc::{Copied, Document};
 use ponte_fig::FigDocument;
@@ -11,6 +13,8 @@ const MAX_ANCESTORS: usize = 256;
 
 pub struct Clipboard {
     copied: Copied,
+    /// The layers that were pasted from it, without those inside them.
+    pasted: BTreeSet<Guid>,
     /// What the clipboard of the system has meanwhile. It says nothing about the design, and tells
     /// whether something else was copied since.
     marker: String,
@@ -21,33 +25,40 @@ impl Clipboard {
     pub fn new(doc: &mut Document, layers: &[Guid]) -> Result<Self> {
         let copied = doc.copy(layers)?;
         // No other copy has that number, from this window or another one.
-        Ok(Self { copied, marker: format!("Ponte layers {}", doc.new_guid()) })
+        Ok(Self { copied, pasted: BTreeSet::new(), marker: format!("Ponte layers {}", doc.new_guid()) })
     }
 
     pub fn marker(&self) -> &str {
         &self.marker
     }
 
-    /// The copied layers, if `text` from the clipboard of the system stands for them.
-    pub fn layers(&self, text: &str) -> Option<&Copied> {
-        (self.marker == text).then_some(&self.copied)
+    /// Whether `text` from the clipboard of the system stands for the copied layers.
+    pub fn is_meant(&self, text: &str) -> bool {
+        self.marker == text
+    }
+
+    /// Add the copied layers where [`place`] says. Returns the new ones, without those inside them.
+    pub fn paste(&mut self, doc: &mut Document, page: Guid, selected: &[Guid], view: Rect) -> Result<Vec<Guid>> {
+        let Place { parent, index, by } = place(doc, page, selected, self, view);
+        let new = doc.paste(&self.copied, parent, index, by)?;
+        self.pasted.extend(&new);
+        Ok(new)
     }
 }
 
 /// Where layers are pasted.
-#[derive(Debug, PartialEq)]
-pub struct Place {
-    pub parent: Guid,
-    pub index: Option<usize>,
+struct Place {
+    parent: Guid,
+    index: Option<usize>,
     /// How far from their old place on the page.
-    pub by: (f32, f32),
+    by: (f32, f32),
 }
 
 /// Into the selected frame, or else right above the layer that was selected last, or else onto the
 /// page. `view` is the part of the page that can be seen.
-pub fn place(doc: &FigDocument, page: Guid, selected: &[Guid], copied: &Copied, view: Rect) -> Place {
-    let (parent, index) = parent_for(doc, page, selected, copied);
-    let bounds = copied.bounds();
+fn place(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clipboard, view: Rect) -> Place {
+    let (parent, index) = parent_for(doc, page, selected, clipboard);
+    let bounds = clipboard.copied.bounds();
     let inside = doc.get_node(&parent).filter(|n| !n.is_page()).map(|n| n.abs_bounds);
     let seen = match inside {
         Some(inside) => common(inside, view).unwrap_or(inside),
@@ -60,7 +71,7 @@ pub fn place(doc: &FigDocument, page: Guid, selected: &[Guid], copied: &Copied, 
     Place { parent, index, by }
 }
 
-fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], copied: &Copied) -> (Guid, Option<usize>) {
+fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clipboard) -> (Guid, Option<usize>) {
     let can_hold = |guid: &Guid| doc.get_node(guid).is_some_and(|n| why_not_a_parent(n, |g| doc.get_node(g)).is_none());
     let parent_of = |guid: &Guid| doc.get_node(guid).and_then(|n| n.parent);
     let Some(last) = selected.last().copied() else { return (page, None) };
@@ -70,8 +81,10 @@ fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], copied: &Copied)
         return (page, None);
     }
     let is_frame = |guid: &Guid| doc.get_node(guid).is_some_and(draw::is_frame);
-    // A frame that was just copied gets the new one next to it.
-    if selected.len() == 1 && is_frame(&last) && can_hold(&last) && !copied.has(&last) {
+    // A frame that was copied gets the new one next to it. So does one that was pasted, because it is
+    // selected then: pasting again would put each frame into the one before it.
+    let is_the_same = clipboard.copied.has(&last) || clipboard.pasted.contains(&last);
+    if selected.len() == 1 && is_frame(&last) && can_hold(&last) && !is_the_same {
         return (last, None);
     }
     let next_to = way.windows(2).find(|pair| can_hold(&pair[1]));
@@ -112,8 +125,9 @@ mod tests {
         let inner = add(&mut doc, frame, LayerKind::Rectangle, [10.0, 10.0, 20.0, 20.0]);
         add(&mut doc, frame, LayerKind::Rectangle, [40.0, 10.0, 20.0, 20.0]);
         let far = add(&mut doc, page, LayerKind::Frame, [2000.0, 0.0, 100.0, 100.0]);
-        let copied = doc.copy(&[inner]).unwrap();
-        let at = |selected: &[Guid], copied: &Copied, view| {
+        let copied = Clipboard::new(&mut doc, &[inner]).unwrap();
+        let copied_frame = Clipboard::new(&mut doc, &[frame]).unwrap();
+        let at = |selected: &[Guid], copied: &Clipboard, view| {
             let Place { parent, index, by } = place(&doc, page, selected, copied, view);
             (parent, index, by)
         };
@@ -127,9 +141,34 @@ mod tests {
         assert_eq!(at(&[far], &copied, VIEW), (far, None, (1930.0, -70.0)));
         assert_eq!(at(&[far], &copied, Rect::new(1900.0, 0.0, 120.0, 800.0)), (far, None, (1890.0, -70.0)));
         // A frame that was just copied is not put into itself.
-        let copied = doc.copy(&[frame]).unwrap();
-        assert_eq!(at(&[frame], &copied, VIEW), (page, Some(1), (0.0, 0.0)));
-        assert_eq!(at(&[inner], &copied, VIEW), (frame, Some(1), (0.0, 0.0)));
+        assert_eq!(at(&[frame], &copied_frame, VIEW), (page, Some(1), (0.0, 0.0)));
+        assert_eq!(at(&[inner], &copied_frame, VIEW), (frame, Some(1), (0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_pasted_frame_gets_the_next_one_next_to_it() {
+        let mut doc = Document::blank(None, Box::new(ponte_render::SkiaTextMeasurer));
+        let page = doc.visible_pages()[0].guid;
+        let frame = add(&mut doc, page, LayerKind::Frame, [100.0, 100.0, 300.0, 200.0]);
+        let layer = add(&mut doc, page, LayerKind::Rectangle, [500.0, 100.0, 20.0, 20.0]);
+        let mut frames = Clipboard::new(&mut doc, &[frame]).unwrap();
+        let paste = |doc: &mut Document, clipboard: &mut Clipboard, selected: &[Guid]| {
+            clipboard.paste(doc, page, selected, VIEW).unwrap()[0]
+        };
+        let first = paste(&mut doc, &mut frames, &[frame]);
+        let second = paste(&mut doc, &mut frames, &[first]);
+        // Also next to one that was pasted earlier.
+        let third = paste(&mut doc, &mut frames, &[first]);
+        let on_page = |doc: &Document| doc.get_node(&page).unwrap().children.clone();
+        assert_eq!(on_page(&doc), [frame, first, third, second, layer]);
+        // Other layers still go into it.
+        let mut layers = Clipboard::new(&mut doc, &[layer]).unwrap();
+        let inside = paste(&mut doc, &mut layers, &[first]);
+        assert_eq!(doc.get_node(&first).unwrap().children, [inside]);
+        // And frames into others.
+        let other = add(&mut doc, page, LayerKind::Frame, [600.0, 100.0, 300.0, 200.0]);
+        let inside = paste(&mut doc, &mut frames, &[other]);
+        assert_eq!(doc.get_node(&other).unwrap().children, [inside]);
     }
 
     #[test]
@@ -138,8 +177,8 @@ mod tests {
         let page = doc.visible_pages()[0].guid;
         let layer = add(&mut doc, page, LayerKind::Rectangle, [0.0, 0.0, 10.0, 10.0]);
         let [first, second] = [0, 1].map(|_| Clipboard::new(&mut doc, &[layer]).unwrap());
-        assert!(first.layers(first.marker()).is_some());
-        assert!(first.layers(second.marker()).is_none() && first.layers("").is_none());
+        assert!(first.is_meant(first.marker()));
+        assert!(!first.is_meant(second.marker()) && !first.is_meant(""));
         assert!(!first.marker().contains("Rectangle"));
     }
 }

@@ -1143,6 +1143,34 @@ mod tests {
         assert!(screen.hand.copied.is_some());
     }
 
+    /// A frame goes into the selected one, but not into one that was pasted before it.
+    #[test]
+    fn pasted_frames_go_next_to_each_other() {
+        for event in [Event::Copy, Event::Cut] {
+            let mut screen = Screen::new("paste-frames");
+            screen.click("New canvas");
+            screen.draw(Key::F, [600.0, 200.0], [900.0, 500.0]);
+            let was_cut = event == Event::Cut;
+            screen.show(vec![event]);
+            screen.show(vec![]);
+            let marker = screen.hand.copied.take().unwrap();
+            let paste = |screen: &mut Screen, expected: usize| {
+                screen.show(vec![Event::Paste(marker.clone())]);
+                screen.show(vec![]);
+                // The list moves a frame to the right that is inside another one.
+                let frames = screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[F]"));
+                let lefts: Vec<f32> = frames.map(|(_, at)| at.left()).collect();
+                assert_eq!(lefts, vec![lefts[0]; expected], "{:?}", screen.hand.texts);
+            };
+            let there = usize::from(!was_cut);
+            (1..=3).for_each(|n| paste(&mut screen, there + n));
+            // The one that was pasted before is selected again when the last one is taken back.
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            paste(&mut screen, there + 3);
+        }
+    }
+
     #[test]
     fn a_key_duplicates_the_selected_layers() {
         let mut screen = three_rectangles("duplicate");
@@ -1188,6 +1216,11 @@ mod tests {
         screen.show(vec![]);
         let marked = screen.hand.copied.take().unwrap();
         assert!(marked.contains("ext · "), "{marked}");
+        // Cutting copies it too, and leaves the layer alone.
+        screen.show(vec![Event::Cut]);
+        screen.show(vec![]);
+        assert_eq!(screen.hand.copied.take(), Some(marked));
+        assert_eq!(screen.count("[T]"), 1, "{:?}", screen.hand.texts);
         // Once the canvas or the list was clicked, it is the layer again.
         for at in [Pos2::new(455.0, 305.0), screen.hand.find("[T]").center()] {
             screen.click_with(at, Modifiers::NONE);
