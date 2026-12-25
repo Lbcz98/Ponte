@@ -4,6 +4,7 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::*;
 use ponte_core::{
@@ -296,6 +297,46 @@ fn a_copy_gets_the_size_of_its_content_again_after_it_got_another_one() {
     assert_eq!([1, 2, 3, 4].map(|n| rect(&doc, n)[2]), [30.0, 60.0, 90.0, 80.0]);
     assert_eq!([32, 41, 50].map(|n| rect(&doc, n)[2]), [60.0, 80.0, 100.0]);
     undoes(&mut doc, 1, &before);
+}
+
+/// The time that an edit of the text 3 in component 1 takes, with `count` copies of it that hug a text of
+/// their own. They are on the page, or each in another component.
+fn time_of_an_edit(count: u32, in_components: bool) -> Duration {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 40.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.text(2, 1, "aa", "WIDTH_AND_HEIGHT", [0.0, 0.0, 20.0, 20.0]);
+    d.text(3, 1, "bb", "WIDTH_AND_HEIGHT", [20.0, 0.0, 20.0, 20.0]);
+    for n in 10_000..10_000 + count {
+        let inside = vec![stored(&[2], [0.0, 0.0, 40.0, 20.0]), stored(&[3], [40.0, 0.0, 20.0, 20.0])];
+        copy(&mut d, n, 1, [60.0, 20.0], inside);
+        d.at(n).symbol_overrides =
+            vec![SymbolOverride { guid_path: path(&[2]), text: Some("cccc".into()), ..Default::default() }];
+        if in_components {
+            let around = n + 10_000;
+            d.add(around, None, "SYMBOL", [0.0, 0.0, 60.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+            d.at(around).children.push(id(n));
+            d.at(n).parent = Some(id(around));
+        }
+    }
+    let mut doc = d.open();
+    // The fastest of a few, so that other work on the machine counts for little.
+    let times = ["bbb", "bbbb", "bbbbb"].map(|letters| {
+        let start = Instant::now();
+        doc.edit(&text(3, letters)).unwrap();
+        start.elapsed()
+    });
+    let last = 10_000 + count - 1;
+    assert_eq!(rect(&doc, if in_components { last + 10_000 } else { last })[2], 90.0);
+    times.into_iter().min().unwrap()
+}
+
+#[test]
+fn an_edit_takes_about_as_much_longer_as_there_are_more_copies() {
+    for in_components in [false, true] {
+        let [few, many] = [100, 1600].map(|count| time_of_an_edit(count, in_components));
+        // It took about a hundred times as long when every resized copy looked at all others.
+        assert!(many < few * 48, "{many:?} for 1600 copies, {few:?} for 100, in components: {in_components}");
+    }
 }
 
 /// Not something that Figma makes, but a file can hold it.

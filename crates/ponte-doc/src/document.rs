@@ -613,7 +613,6 @@ impl Document {
         }
         let root = self.top_layer(guid);
         let mut result = Default::default();
-        let mut outdated = None;
         self.copy_layouts.design_changed();
         for _ in 0..MAX_LAYOUT_PASSES {
             let tree = LayoutTree::new(root, |g| self.fig.get_node(g))
@@ -625,7 +624,7 @@ impl Document {
             let mut settled = true;
             for change in &result.changes {
                 let size = [change.width, change.height];
-                let Some(wanted) = self.instance_size(&change.guid, size, &mut outdated) else {
+                let Some(wanted) = self.instance_size(&change.guid, size) else {
                     continue;
                 };
                 if (0..2).all(|a| (wanted[a] - size[a]).abs() <= EPSILON) {
@@ -662,7 +661,9 @@ impl Document {
     /// The copies of a component that had the `old` size until now.
     fn copies_of(&self, symbol: &Guid, old: [f32; 2]) -> Copies {
         let mut copies = Copies { old, following: Vec::new(), others: Vec::new() };
-        for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
+        let shown_by = self.shown_by().get(symbol).into_iter().flatten();
+        for inst in shown_by.filter_map(|g| self.fig.get_node(g)) {
+            // Others show it in place of a component inside them.
             if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol) {
                 continue;
             }
@@ -737,14 +738,14 @@ impl Document {
         by_root.into_iter().collect()
     }
 
-    /// The original of an instance, brought up to date with the edits to its component. `outdated`
-    /// are the instances that such edits reach.
-    fn instance_base(&mut self, guid: &Guid, outdated: &HashSet<Guid>) -> Option<Followed> {
+    /// The original of an instance, brought up to date with the edits to its component if it
+    /// `is_outdated`.
+    fn instance_base(&mut self, guid: &Guid, is_outdated: bool) -> Option<Followed> {
         let now = self.fig.get_node(guid)?;
         // It can be in another parent now, and what a created one was made from is another layer.
         let original = self.base.get(guid).unwrap_or(now).clone();
         let inst = &DesignNode { guid: now.guid, parent: now.parent, ..original };
-        if !outdated.contains(guid) {
+        if !is_outdated {
             return Some(Followed { inst: inst.clone(), outlines: Vec::new() });
         }
         let filled = filled_axes(&self.fig, inst);
@@ -754,10 +755,34 @@ impl Document {
 
     /// Instances whose content the edits of components change.
     fn outdated_copies(&self) -> HashSet<Guid> {
-        let edited = self.component_edits.iter().filter(|g| {
-            self.base.get(g).zip(self.fig.get_node(g)).is_some_and(|(old, new)| changes_copies(old, new))
-        });
-        self.copies_showing(edited).into_iter().collect()
+        self.copies_showing(self.component_edits.iter().filter(|g| self.is_changed_in_copies(g))).into_iter().collect()
+    }
+
+    /// Whether an instance is one of the [`Document::outdated_copies`]. To find all of them for every
+    /// instance that is resized would be slow, so this looks only at what the instance shows.
+    fn is_outdated(&self, inst: &DesignNode) -> bool {
+        if self.component_edits.is_empty() {
+            return false;
+        }
+        let mut seen = components_of(&self.fig, inst);
+        let mut layers: Vec<Guid> = seen.iter().copied().filter(|c| self.is_symbol(c)).collect();
+        while let Some(guid) = layers.pop() {
+            let Some(node) = self.fig.get_node(&guid) else { continue };
+            if self.is_changed_in_copies(&guid) {
+                return true;
+            }
+            layers.extend(&node.children);
+            if node.node_type == "INSTANCE" {
+                let shown = components_of(&self.fig, node).into_iter();
+                layers.extend(shown.filter(|c| self.is_symbol(c) && seen.insert(*c)));
+            }
+        }
+        false
+    }
+
+    /// Whether the edits of a layer in a component change the copies of it.
+    fn is_changed_in_copies(&self, guid: &Guid) -> bool {
+        self.base.get(guid).zip(self.fig.get_node(guid)).is_some_and(|(old, new)| changes_copies(old, new))
     }
 
     pub(crate) fn shown_by(&self) -> &HashMap<Guid, Vec<Guid>> {
@@ -813,19 +838,14 @@ impl Document {
     }
 
     /// The size a resized instance would take if its hugging axes followed the content.
-    fn instance_size(
-        &mut self,
-        guid: &Guid,
-        size: [f32; 2],
-        outdated: &mut Option<HashSet<Guid>>,
-    ) -> Option<[f32; 2]> {
+    fn instance_size(&mut self, guid: &Guid, size: [f32; 2]) -> Option<[f32; 2]> {
         let node = self.fig.get_node(guid)?;
         if node.node_type != "INSTANCE" || same_size([node.width, node.height], size) {
             return None;
         }
         let hug = self.hugged_axes(node)?;
-        let outdated = outdated.get_or_insert_with(|| self.outdated_copies());
-        let base = self.instance_base(guid, outdated)?.inst;
+        let is_outdated = self.is_outdated(node);
+        let base = self.instance_base(guid, is_outdated)?.inst;
         self.settled_size(&base, size, hug)
     }
 
@@ -854,8 +874,8 @@ impl Document {
         let node = self.fig.get_node(&guid).filter(|n| n.node_type == "INSTANCE")?;
         let size = [node.width, node.height];
         let hug = self.hugged_axes(node)?;
-        let outdated = self.outdated_copies();
-        let base = self.instance_base(&guid, &outdated)?.inst;
+        let is_outdated = self.is_outdated(node);
+        let base = self.instance_base(&guid, is_outdated)?.inst;
         let [width, height] = self.settled_size(&base, size, hug)?;
         Some(LayoutEdit::Resize { guid, width, height })
     }
@@ -988,7 +1008,7 @@ impl Document {
             }
             self.deferred.remove(&guid);
             self.refresh_outlines(guid);
-            let size = self.refresh_instance(guid, &outdated, known.contains(&guid));
+            let size = self.refresh_instance(guid, outdated.contains(&guid), known.contains(&guid));
             unsettled.extend(size.map(|s| (guid, s)));
         }
         unsettled
@@ -1048,9 +1068,9 @@ impl Document {
 
     /// Bring the content of an instance up to date with its component and its current size. Returns
     /// the size it needs, if an edit of the component gave it another one to hug its content.
-    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>, is_reached: bool) -> Option<[f32; 2]> {
+    fn refresh_instance(&mut self, guid: Guid, is_outdated: bool, is_reached: bool) -> Option<[f32; 2]> {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
-        let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated)?;
+        let Followed { inst: mut base, outlines } = self.instance_base(&guid, is_outdated)?;
         self.node_mut(guid);
         for o in outlines {
             let owner = owner(guid, &o.path);
@@ -1061,7 +1081,7 @@ impl Document {
         let node = &self.fig.nodes[idx];
         let size = [node.width, node.height];
         // An edit that brings the component back to what it was reaches a copy that is not outdated.
-        let hug = self.hugged_axes(node).filter(|_| is_reached || outdated.contains(&guid));
+        let hug = self.hugged_axes(node).filter(|_| is_reached || is_outdated);
         let wanted = hug.and_then(|hug| self.settled_size(&base, size, hug));
         let node = &self.fig.nodes[idx];
         if !derive::same_size(&base, node)
