@@ -902,6 +902,114 @@ mod tests {
     }
 
     #[test]
+    fn layers_are_copied_cut_and_pasted() {
+        let mut screen = three_rectangles("paste");
+        screen.show(vec![Event::Paste("something".into())]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("the clipboard has no layers"), "{:?}", screen.hand.texts);
+
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 320.0), Modifiers::SHIFT);
+        screen.show(vec![Event::Copy]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Copied 2 layers"), "{:?}", screen.hand.texts);
+        let marker = screen.hand.copied.take().unwrap();
+        // The third one is cut, which takes the place of the others on the clipboard.
+        screen.click_with(Pos2::new(620.0, 320.0), Modifiers::NONE);
+        screen.show(vec![Event::Cut]);
+        screen.show(vec![]);
+        assert!(screen.count("[R]") == 2 && screen.hand.has("Cut a layer"), "{:?}", screen.hand.texts);
+        let cut = screen.hand.copied.take().unwrap();
+        for text in [marker, format!("{cut} and more"), String::new()] {
+            screen.show(vec![Event::Paste(text)]);
+            screen.show(vec![]);
+            assert!(screen.count("[R]") == 2 && screen.hand.has("the clipboard has no layers"), "{:?}", screen.hand.texts);
+        }
+        for n in [3, 4] {
+            screen.show(vec![Event::Paste(cut.clone())]);
+            screen.show(vec![]);
+            assert!(screen.count("[R]") == n && screen.hand.has("Pasted a layer"), "{:?}", screen.hand.texts);
+            assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        }
+        // Each is a step of its own.
+        for n in [3, 2, 3] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[R]"), n, "{:?}", screen.hand.texts);
+        }
+
+        // Without a selection there is nothing to copy, and what was copied stays.
+        screen.click_with(Pos2::new(800.0, 700.0), Modifiers::NONE);
+        [Event::Copy, Event::Cut].into_iter().for_each(|event| screen.show(vec![event]));
+        assert_eq!(screen.hand.copied, None);
+        // Layers can be copied in Inspect, but nothing changes there.
+        screen.click("Inspect");
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        for event in [Event::Cut, Event::Paste(cut)] {
+            screen.show(vec![event]);
+        }
+        screen.press_with(Key::D, Modifiers::COMMAND);
+        assert!(screen.count("[R]") == 3 && screen.hand.copied.is_none(), "{:?}", screen.hand.texts);
+        screen.show(vec![Event::Copy]);
+        assert!(screen.hand.copied.is_some());
+    }
+
+    #[test]
+    fn a_key_duplicates_the_selected_layers() {
+        let mut screen = three_rectangles("duplicate");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.press_with(Key::D, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 6, "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Duplicated 3 layers") && screen.hand.has("240 × 40"), "{:?}", screen.hand.texts);
+        // The new ones are selected, so that they can be moved away from the originals.
+        screen.drag(Pos2::new(420.0, 320.0), Pos2::new(420.0, 520.0));
+        screen.press(Key::Delete);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 3, "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        for n in [6, 6, 3] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[R]"), n, "{:?}", screen.hand.texts);
+        }
+    }
+
+    #[test]
+    fn copying_is_for_the_text_that_is_typed_or_marked() {
+        let mut screen = Screen::new("copy-text");
+        screen.click("New canvas");
+        screen.draw(Key::T, [450.0, 300.0], [450.0, 300.0]);
+        screen.show(vec![Event::Text("Hello".into())]);
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.show(vec![Event::Cut]);
+        screen.show(vec![]);
+        assert_eq!(screen.hand.copied.take().as_deref(), Some("Hello"));
+        screen.show(vec![Event::Paste("Goodbye".into())]);
+        screen.show(vec![]);
+        assert!(screen.count("[T]") == 1 && screen.hand.has("Goodbye"), "{:?}", screen.hand.texts);
+        screen.press(Key::Escape);
+        screen.show(vec![]);
+
+        // A text of a panel, marked with the mouse.
+        let label = screen.hand.find("Text · ");
+        screen.drag(label.left_center() + egui::vec2(1.0, 0.0), label.right_center() - egui::vec2(1.0, 0.0));
+        screen.show(vec![Event::Copy]);
+        screen.show(vec![]);
+        let marked = screen.hand.copied.take().unwrap();
+        assert!(marked.contains("ext · "), "{marked}");
+        // Once the canvas or the list was clicked, it is the layer again.
+        for at in [Pos2::new(455.0, 305.0), screen.hand.find("[T]").center()] {
+            screen.click_with(at, Modifiers::NONE);
+            screen.show(vec![Event::Copy]);
+            screen.show(vec![]);
+            let copied = screen.hand.copied.take().unwrap();
+            assert!(copied.starts_with("Ponte layers "), "{copied}");
+        }
+    }
+
+    #[test]
     fn windows_for_one_layer_do_not_take_several_for_the_page() {
         let mut screen = three_rectangles("one-layer");
         screen.click("Plugins…");

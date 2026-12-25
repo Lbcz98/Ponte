@@ -8,11 +8,13 @@ pub struct Hand {
     time: f64,
     /// What the last frame wrote on the screen, and where.
     pub texts: Vec<(String, Rect)>,
+    /// What was put on the clipboard last.
+    pub copied: Option<String>,
 }
 
 impl Hand {
     pub fn new(width: f32, height: f32) -> Self {
-        Self { ctx: egui::Context::default(), size: egui::vec2(width, height), time: 0.0, texts: Vec::new() }
+        Self { ctx: egui::Context::default(), size: egui::vec2(width, height), time: 0.0, texts: Vec::new(), copied: None }
     }
 
     pub fn frame(&mut self, events: Vec<Event>, show: impl FnMut(&mut egui::Ui)) {
@@ -22,6 +24,11 @@ impl Hand {
         self.texts.clear();
         for clipped in &output.shapes {
             add_texts(&clipped.shape, &mut self.texts);
+        }
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
         }
         output.drop_without_applying_deltas();
     }

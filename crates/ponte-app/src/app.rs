@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use egui::text_selection::LabelSelectionState;
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Key, Painter, Pos2, Rect as EguiRect, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -26,6 +27,7 @@ use ponte_render::{
 };
 
 use crate::agents::{Agents, Target};
+use crate::clipboard::{self, Clipboard};
 use crate::drag::Drag;
 use crate::draw::{self, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
@@ -108,6 +110,7 @@ pub struct PonteApp {
     inspector_cache: Option<InspectorCache>,
     drag: Option<Drag>,
     marquee: Option<Marquee>,
+    clipboard: Option<Clipboard>,
     /// What a drag or click on the canvas draws. `None` selects and moves.
     tool: Option<LayerKind>,
     /// Where the layer that is being drawn started, on the page.
@@ -199,6 +202,7 @@ impl PonteApp {
             inspector_cache: None,
             drag: None,
             marquee: None,
+            clipboard: None,
             tool: None,
             drawn_from: None,
             type_text: false,
@@ -291,15 +295,13 @@ impl PonteApp {
 
     /// Follow the code behind the live components.
     fn follow_code(&mut self, ctx: &egui::Context) {
-        let [w, h] = self.canvas_size_px.map(|side| side as f32);
         let shown = self.current_page.map(|page| {
-            let (x0, y0) = self.camera.screen_to_world(0.0, 0.0);
-            let (x1, y1) = self.camera.screen_to_world(w, h);
+            let view = self.view();
             // Pictures just outside are ready when the canvas moves.
-            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
+            let (mx, my) = (view.width * 0.25, view.height * 0.25);
             Shown {
                 page,
-                view: Rect::new(x0 - mx, y0 - my, x1 - x0 + 2.0 * mx, y1 - y0 + 2.0 * my),
+                view: Rect::new(view.x - mx, view.y - my, view.width + 2.0 * mx, view.height + 2.0 * my),
                 scale: self.camera.zoom * ctx.pixels_per_point(),
                 edits: self.history_gen,
                 is_moving: self.drag.is_some(),
@@ -755,20 +757,111 @@ impl PonteApp {
     }
 
     fn delete_selected(&mut self) {
+        self.remove_selected("Deleted");
+    }
+
+    /// Returns whether the layers are gone.
+    fn remove_selected(&mut self, verb: &str) -> bool {
         if self.mode != AppMode::Edit || self.drag.is_some() {
-            return;
+            return false;
         }
         let layers = select::outermost(&self.doc, &self.selected);
         let edits: Vec<Edit> = layers.into_iter().map(|guid| Edit::Delete { guid }).collect();
         let (result, done) = match &edits[..] {
-            [] => return,
-            [edit] => (self.doc.edit(edit), "Deleted a layer".into()),
-            _ => (self.doc.edit_all(&edits), format!("Deleted {} layers", edits.len())),
+            [] => return false,
+            [edit] => (self.doc.edit(edit), format!("{verb} a layer")),
+            _ => (self.doc.edit_all(&edits), format!("{verb} {} layers", edits.len())),
         };
-        if result.is_ok() {
+        let is_done = result.is_ok();
+        if is_done {
             self.select_node(None);
         }
         self.edited(result, Some(&done));
+        is_done
+    }
+
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        if let Some(clipboard) = self.selected_for_clipboard() {
+            self.status_msg = Some(match select::outermost(&self.doc, &self.selected).len() {
+                1 => "Copied a layer".into(),
+                n => format!("Copied {n} layers"),
+            });
+            self.keep_copied(ctx, clipboard);
+        }
+    }
+
+    fn cut_selected(&mut self, ctx: &egui::Context) {
+        if self.mode == AppMode::Edit
+            && let Some(clipboard) = self.selected_for_clipboard()
+            // What was copied before stays if this is refused.
+            && self.remove_selected("Cut")
+        {
+            self.keep_copied(ctx, clipboard);
+        }
+    }
+
+    fn selected_for_clipboard(&mut self) -> Option<Clipboard> {
+        if self.drag.is_some() || self.selected.is_empty() {
+            return None;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        match Clipboard::new(&mut self.doc, &layers) {
+            Ok(clipboard) => Some(clipboard),
+            Err(e) => {
+                self.status_msg = Some(format!("Can't copy: {e}"));
+                None
+            }
+        }
+    }
+
+    fn keep_copied(&mut self, ctx: &egui::Context, clipboard: Clipboard) {
+        ctx.copy_text(clipboard.marker().into());
+        self.clipboard = Some(clipboard);
+    }
+
+    /// Paste what the clipboard of the system stands for. `None` if it has no text.
+    fn paste(&mut self, text: Option<&str>) {
+        let Some(page) = self.current_page.filter(|_| self.mode == AppMode::Edit && self.drag.is_none()) else {
+            return;
+        };
+        self.keep_typed();
+        let Some(copied) = self.clipboard.as_ref().and_then(|c| c.layers(text?)) else {
+            self.status_msg = Some("Can't paste: the clipboard has no layers that were copied in this design".into());
+            return;
+        };
+        let place = clipboard::place(&self.doc, page, &self.selected, copied, self.view());
+        let result = self.doc.paste(copied, place.parent, place.index, place.by);
+        self.added(result, "Pasted");
+    }
+
+    fn duplicate_selected(&mut self) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        let result = self.doc.duplicate(&layers);
+        self.added(result, "Duplicated");
+    }
+
+    /// Select layers that were just added, or say why they were not.
+    fn added(&mut self, result: Result<Vec<Guid>>, verb: &str) {
+        let done = match result.as_deref() {
+            Ok([_]) => format!("{verb} a layer"),
+            Ok(new) => format!("{verb} {} layers", new.len()),
+            Err(_) => String::new(),
+        };
+        let result = result.map(|new| self.select(new));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
+    /// The part of the page that the canvas shows.
+    fn view(&self) -> Rect {
+        let [w, h] = self.canvas_size_px.map(|side| side as f32);
+        let (x0, y0) = self.camera.screen_to_world(0.0, 0.0);
+        let (x1, y1) = self.camera.screen_to_world(w, h);
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
     fn select_all(&mut self) {
@@ -973,6 +1066,22 @@ impl PonteApp {
         let all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::A);
         if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&all)) {
             self.select_all();
+        }
+        let duplicate = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::D);
+        if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&duplicate)) {
+            self.duplicate_selected();
+        }
+        // These come as events of their own, and not as keys.
+        let events = if self.window_has_keys { Vec::new() } else { ctx.input(|i| i.events.clone()) };
+        for event in &events {
+            match event {
+                // Text that is marked in a panel is copied instead.
+                egui::Event::Copy if !ctx.plugin::<LabelSelectionState>().lock().has_selection() => self.copy_selected(ctx),
+                egui::Event::Cut => self.cut_selected(ctx),
+                egui::Event::Paste(text) => self.paste(Some(text)),
+                egui::Event::PasteImage(_) => self.paste(None),
+                _ => {}
+            }
         }
         let (zoom_in, zoom_out, zoom_fit) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
@@ -1629,7 +1738,7 @@ impl PonteApp {
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
             "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
-             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
+             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
              • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
         );
     }

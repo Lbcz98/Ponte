@@ -196,6 +196,12 @@ impl Rect {
     pub fn center_y(self) -> f32 {
         self.y + self.height * 0.5
     }
+
+    /// The smallest rectangle around both.
+    pub fn union(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self::new(x, y, self.right().max(other.right()) - x, self.bottom().max(other.bottom()) - y)
+    }
 }
 
 /// 2D affine matrix `[m00 m01 m02; m10 m11 m12]`.

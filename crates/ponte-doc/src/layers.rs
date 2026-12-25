@@ -11,13 +11,13 @@ use std::sync::OnceLock;
 
 use ponte_core::{
     filled_parent, why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, Color, DesignNode, Edit, Guid,
-    LayerKind, LayoutDirection, Matrix2D, NewLayer, Paint, PonteError, Result, SizeSettings, Sizing, TextStyle,
+    LayerKind, LayoutDirection, Matrix2D, NewLayer, Paint, PonteError, Rect, Result, SizeSettings, Sizing, TextStyle,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::LayoutEdit;
 
 use crate::boolean;
-use crate::document::Document;
+use crate::document::{components_of, Document};
 use crate::edit::{finite, values, Change, Plan, Prop};
 use crate::file::SavedPlace;
 
@@ -45,9 +45,10 @@ impl Guids {
         Self { session: random.min(u32::MAX - 1), next: 1 }
     }
 
-    fn take(&mut self) -> Guid {
+    /// The first of `count` GUIDs that follow each other.
+    fn take(&mut self, count: usize) -> Guid {
         let guid = Guid::new(self.session, self.next);
-        self.next = self.next.saturating_add(1);
+        self.next = self.next.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
         guid
     }
 
@@ -65,6 +66,48 @@ pub(crate) struct Held {
     node: DesignNode,
     /// What a created layer was made from. `None` for a layer of the `.fig`.
     made_from: Option<DesignNode>,
+}
+
+/// Layers as they were when they were copied, for [`Document::paste`]. They stay so, whatever happens
+/// to the originals.
+#[derive(Debug, Clone)]
+pub struct Copied {
+    /// The document they are from, and how often it had been replaced by then.
+    from: (u32, u64),
+    /// Each followed by what is inside it, the lowest one first.
+    layers: Vec<CopiedLayer>,
+    /// How many of them are not inside another one.
+    count: usize,
+    levels: usize,
+    /// The components of the design that copies among them show.
+    components: BTreeSet<Guid>,
+    bounds: Rect,
+}
+
+#[derive(Debug, Clone)]
+struct CopiedLayer {
+    node: DesignNode,
+    made_from: DesignNode,
+    is_blank: bool,
+    /// The space of the parent on the page. `None` if the parent was copied too.
+    space: Option<Matrix2D>,
+}
+
+impl Copied {
+    /// How many layers there are, without those inside another one.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The box around them on the page.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Whether `guid` was copied, by itself or with a layer around it.
+    pub fn has(&self, guid: &Guid) -> bool {
+        self.layers.iter().any(|layer| layer.node.guid == *guid)
+    }
 }
 
 struct Leaving {
@@ -308,7 +351,7 @@ impl Children<'_> {
 impl Document {
     /// A GUID for a layer to create. It is never given out again.
     pub fn new_guid(&mut self) -> Guid {
-        self.guids.take()
+        self.guids.take(1)
     }
 
     /// Whether the layer is not from the `.fig`.
@@ -426,35 +469,143 @@ impl Document {
     }
 
     fn plan_duplicate(&self, guid: Guid, of: Guid) -> Result<Plan> {
-        let original = self.known(of)?;
-        let layers = subtree(&self.fig, of);
-        let nodes: Vec<&DesignNode> = layers.iter().filter_map(|g| self.fig.get_node(g)).collect();
-        if let Some(why) = nodes.iter().find_map(|n| why_not_copied(n)) {
-            return Err(refused(why));
-        }
-        let new: HashMap<Guid, Guid> =
-            layers.iter().copied().zip(self.free_guids(guid, layers.len())?).collect();
-        let parent = original.parent.ok_or_else(|| refused(format!("{of} is not on a page")))?;
-        let siblings = &self.roomy_parent(parent, height(&self.fig, of, &BTreeSet::new()))?.children;
-        let index = siblings.iter().position(|c| *c == of).map(|i| i + 1);
+        let copied = self.copy(&[of])?;
+        let parent = self.known(of)?.parent.ok_or_else(|| refused(format!("{of} is not on a page")))?;
+        let held = self.new_layers(&copied, guid, parent)?;
+        let index = self.known(parent)?.children.iter().position(|c| *c == of).map(|i| i + 1);
+        Ok(self.plan_added(parent, index, held))
+    }
 
-        let first = self.fig.nodes.len();
-        let copy = |(i, old): (usize, &DesignNode)| {
+    /// Duplicate layers that are not inside each other, each right above the original, as one undo
+    /// step. Returns the new ones.
+    pub fn duplicate(&mut self, layers: &[Guid]) -> Result<Vec<Guid>> {
+        let copy = |of: &Guid| Edit::Duplicate { guid: self.guids.take(subtree(&self.fig, *of).len()), of: *of };
+        let edits: Vec<Edit> = layers.iter().map(copy).collect();
+        self.edit_all(&edits)?;
+        Ok(edits.iter().map(Edit::guid).collect())
+    }
+
+    /// Copy layers that are not inside each other, for [`Document::paste`].
+    pub fn copy(&self, layers: &[Guid]) -> Result<Copied> {
+        let mut tops: Vec<(Vec<usize>, Guid)> = layers.iter().map(|g| (self.way_to(*g), *g)).collect();
+        tops.sort();
+        tops.dedup();
+        let mut copied = Copied {
+            from: self.origin(),
+            layers: Vec::new(),
+            count: tops.len(),
+            levels: 0,
+            components: BTreeSet::new(),
+            bounds: Rect::default(),
+        };
+        for (_, top) in tops {
+            let node = self.known(top)?;
+            let bounds = node.abs_bounds;
+            copied.bounds = if copied.layers.is_empty() { bounds } else { copied.bounds.union(bounds) };
+            copied.levels = copied.levels.max(height(&self.fig, top, &BTreeSet::new()));
+            for guid in subtree(&self.fig, top) {
+                let node = self.known(guid)?;
+                if let Some(why) = why_not_copied(node) {
+                    return Err(refused(why));
+                }
+                if node.node_type == "INSTANCE" {
+                    let shown = components_of(&self.fig, node);
+                    copied.components.extend(shown.iter().filter(|c| self.fig.get_node(c).is_some()));
+                }
+                copied.layers.push(CopiedLayer {
+                    node: node.clone(),
+                    made_from: self.base.get(&guid).unwrap_or(node).clone(),
+                    is_blank: self.is_blank(&guid),
+                    space: (guid == top).then(|| self.fig.parent_world_transform(&top)),
+                });
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Add copied layers to `parent` as one undo step, moved `by` that much on the page. The lowest one
+    /// gets the `index` among the children, or else they go above all of them. Returns the new layers,
+    /// without those inside them.
+    pub fn paste(&mut self, copied: &Copied, parent: Guid, index: Option<usize>, by: (f32, f32)) -> Result<Vec<Guid>> {
+        if copied.from != self.origin() {
+            return Err(refused("the design was loaded again since these layers were copied"));
+        }
+        if let Some(gone) = copied.components.iter().find(|c| self.fig.get_node(c).is_none()) {
+            return Err(refused(format!("a copied layer shows the component {gone}, which was deleted since")));
+        }
+        self.end_gesture();
+        let first = self.guids.take(copied.layers.len());
+        let mut held = self.new_layers(copied, first, parent)?;
+        let into = self.space_in(self.known(parent)?);
+        let from_page = inverse(into);
+        for (layer, new) in copied.layers.iter().zip(&mut held) {
+            // Without a way there and back, the numbers stay exactly as they are.
+            if let (Some(space), Some(from_page)) = (layer.space, from_page)
+                && (space != into || by != (0.0, 0.0))
+            {
+                let place = &mut new.node.transform;
+                let (x, y) = space.transform_point(place.m02, place.m12);
+                let (x, y) = from_page.transform_point(x + by.0, y + by.1);
+                finite(&[x, y])?;
+                (place.m02, place.m12) = (x, y);
+            }
+        }
+        let tops = |held: &[Held]| held.iter().filter(|h| h.node.parent == Some(parent)).map(|h| h.node.guid).collect();
+        let new: Vec<Guid> = tops(&held);
+        let plan = self.plan_added(parent, index, held);
+        let step = self.carry_out(plan, new.clone(), std::iter::empty())?;
+        self.record(step);
+        Ok(new)
+    }
+
+    /// Tells this document, as it was loaded last, from others.
+    fn origin(&self) -> (u32, u64) {
+        (self.guids.session, self.times_replaced())
+    }
+
+    /// Where a layer is below its page: the index in each parent, from the outside in. Sorts layers as
+    /// they are drawn.
+    fn way_to(&self, guid: Guid) -> Vec<usize> {
+        let itself = self.fig.get_node(&guid);
+        let mut way: Vec<usize> = itself
+            .into_iter()
+            .chain(around(&self.fig, guid))
+            .filter_map(|n| self.fig.get_node(&n.parent?)?.children.iter().position(|c| *c == n.guid))
+            .collect();
+        way.reverse();
+        way
+    }
+
+    /// The space of the layers in `node`, on the page.
+    fn space_in(&self, node: &DesignNode) -> Matrix2D {
+        match node.is_page() {
+            true => Matrix2D::identity(),
+            false => self.fig.parent_world_transform(&node.guid).multiply(node.transform),
+        }
+    }
+
+    /// The layers that `copied` turns into, with GUIDs from `first` on. They keep their place in the
+    /// parent they had.
+    fn new_layers(&self, copied: &Copied, first: Guid, parent: Guid) -> Result<Vec<Held>> {
+        let guids = self.free_guids(first, copied.layers.len())?;
+        self.roomy_parent(parent, copied.levels)?;
+        let new: HashMap<Guid, Guid> = copied.layers.iter().map(|l| l.node.guid).zip(guids).collect();
+        let slot = self.fig.nodes.len();
+        let copy = |(i, CopiedLayer { node: old, made_from, is_blank, space }): (usize, &CopiedLayer)| {
             let guid = new[&old.guid];
             let mut node = as_copy(old, guid);
-            node.parent = match old.guid == of {
-                true => Some(parent),
-                false => old.parent.and_then(|p| new.get(&p).copied()),
+            node.parent = match space {
+                Some(_) => Some(parent),
+                None => old.parent.and_then(|p| new.get(&p).copied()),
             };
             node.children = old.children.iter().filter_map(|c| new.get(c).copied()).collect();
-            let mut made_from = self.base.get(&old.guid).unwrap_or(old).clone();
-            if self.is_blank(&old.guid) {
+            let mut made_from = made_from.clone();
+            if *is_blank {
                 made_from.guid = guid;
             }
-            Held { slot: first + i, node, made_from: Some(made_from) }
+            Held { slot: slot + i, node, made_from: Some(made_from) }
         };
-        let held = nodes.into_iter().enumerate().map(copy).collect();
-        Ok(self.plan_added(parent, index, held))
+        Ok(copied.layers.iter().enumerate().map(copy).collect())
     }
 
     /// Whether the layer was created without an original.
@@ -462,13 +613,16 @@ impl Document {
         self.is_created(guid) && self.base.get(guid).is_some_and(|b| b.guid == *guid)
     }
 
-    /// `held` are a layer and what is inside it.
+    /// `held` are layers for `parent`, each followed by what is inside it.
     fn plan_added(&self, parent: Guid, index: Option<usize>, held: Vec<Held>) -> Plan {
         let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
         let mut plan = Plan { shapes: self.shapes_from(parent), ..Plan::default() };
-        if let Some(top) = held.first() {
-            children.insert(parent, index, top.node.guid);
-            plan.changes.push(Change { guid: top.node.guid, prop: Prop::Layers(Layers::Gone(held)) });
+        let tops = held.iter().map(|h| &h.node).filter(|n| n.parent == Some(parent)).map(|n| n.guid);
+        for (i, top) in tops.enumerate() {
+            children.insert(parent, index.map(|index| index + i), top);
+        }
+        if let Some(first) = held.first() {
+            plan.changes.push(Change { guid: first.node.guid, prop: Prop::Layers(Layers::Gone(held)) });
         }
         children.into_plan(&mut plan);
         plan
@@ -593,11 +747,7 @@ impl Document {
         plan.changes.push(Change { guid, prop: Prop::Parent(Some(parent)) });
 
         // Its corner stays at the same place on the page.
-        let to_page = |n: &DesignNode| match n.is_page() {
-            true => Matrix2D::identity(),
-            false => self.fig.parent_world_transform(&n.guid).multiply(n.transform),
-        };
-        if let Some(from_page) = inverse(to_page(new_parent)) {
+        if let Some(from_page) = inverse(self.space_in(new_parent)) {
             let old = self.fig.parent_world_transform(&guid);
             let (x, y) = old.transform_point(node.transform.m02, node.transform.m12);
             let (x, y) = from_page.transform_point(x, y);
