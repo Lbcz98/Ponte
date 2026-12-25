@@ -679,11 +679,11 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             return bottom;
         }
         match item.kind {
-            Kind::Text => {
+            Kind::Text => item.baseline.unwrap_or_else(|| {
                 let auto_width = item.node.text_sizing() == TextSizing::AutoWidth;
                 let wrap_at = (!auto_width).then_some(size[0]);
                 measure_node(self.measurer, item.node, wrap_at).baseline
-            }
+            }),
             Kind::Flex => match self.arrange(i, size.map(Some), false).items.first() {
                 Some(&first) => first.pos[1] + self.baseline(first.idx, first.size),
                 None => bottom,

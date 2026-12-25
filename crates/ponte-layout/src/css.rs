@@ -103,11 +103,7 @@ fn solve(
         ids[i] = Some(id);
     }
 
-    // A container takes its baseline from its first child, so text anywhere may matter.
-    let uses_baselines = tree.items.iter().any(|item| {
-        let parent = item.parent.and_then(|p| tree.items[p].auto_layout());
-        parent.is_some_and(|al| item.node.cross_align(al) == "BASELINE")
-    });
+    let uses_baselines = tree.uses_baselines();
     let root = (*ids.first()?)?;
     flex.compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _, context, style| {
         let text = context.map(|idx| *idx);

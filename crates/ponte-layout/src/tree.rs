@@ -25,6 +25,8 @@ pub(crate) struct Item<'a> {
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     pub known: Option<KnownText>,
+    /// Where Figma has the first baseline of a text, from the top of its lines.
+    pub baseline: Option<f32>,
 }
 
 /// The box that Figma gave a text with the same letters and style. It counts instead of measuring
@@ -86,6 +88,7 @@ impl<'a> LayoutTree<'a> {
                 parent,
                 children: Vec::new(),
                 known: None,
+                baseline: None,
             });
             if let Some(p) = parent {
                 let siblings: &mut Vec<usize> = &mut tree.items[p].children;
@@ -104,6 +107,25 @@ impl<'a> LayoutTree<'a> {
             item.known = known(item.node);
         }
         self
+    }
+
+    /// Take the first baseline of these texts from Figma instead of measuring it.
+    pub fn with_known_baselines(mut self, known: impl Fn(&DesignNode) -> Option<f32>) -> Self {
+        if self.uses_baselines() {
+            for item in self.items.iter_mut().filter(|i| i.kind == Kind::Text) {
+                item.baseline = known(item.node);
+            }
+        }
+        self
+    }
+
+    /// Whether anything is aligned on a baseline. A container takes that of its first child, so then
+    /// text anywhere may matter.
+    pub(crate) fn uses_baselines(&self) -> bool {
+        self.items.iter().any(|item| {
+            let around = item.parent.and_then(|p| self.items[p].auto_layout());
+            around.is_some_and(|al| item.node.cross_align(al) == "BASELINE")
+        })
     }
 
     pub fn len(&self) -> usize {

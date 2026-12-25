@@ -23,6 +23,7 @@ use ponte_core::{
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
 use ponte_fig::{FigArchive, FigDocument};
+use ponte_layout::{audit, LayoutTree, TextMeasurer};
 use ponte_render::{font_installed, looks_different, GlyphPathCache, ImageCache, LivePicture, SkiaTextMeasurer};
 
 const SEQUENCES: u64 = 12;
@@ -451,6 +452,51 @@ fn settings_changed_and_changed_back_leave_the_design_as_it_was() {
             println!("    {edited} {}: {furthest} {} by {:.2} px, font missing: {}", m.edited, m.furthest, m.by, m.is_font_missing);
         }
     }
+}
+
+/// Compares the first baseline that Ponte measures with that of the letters that Figma drew, and the
+/// rows that are aligned on it with how Figma placed them.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn baselines_are_where_figma_has_them() {
+    let doc = open(&design()).document;
+    let (pickable, _) = on_pages(&doc);
+    let nodes = || pickable.iter().filter_map(|g| doc.get_node(g));
+    let (mut measured, mut font_sizes) = (Vec::new(), Vec::new());
+    for node in nodes().filter(|n| n.node_type == "TEXT" && !lacks_font(&doc, n.guid, 0)) {
+        let (Some(style), Some(figma)) = (&node.text_style, doc.baseline_of(node)) else { continue };
+        let own = SkiaTextMeasurer.measure(node.text.as_deref().unwrap_or(""), style, None).baseline;
+        measured.push(((own - figma).abs(), node.guid));
+        font_sizes.push(((style.font_size.unwrap_or(16.0) - figma).abs(), node.guid));
+    }
+    for (what, mut off) in [("measured", measured), ("the font size", font_sizes)] {
+        off.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let more_than = |by: f32| off.iter().filter(|(o, _)| *o > by).count();
+        println!(
+            "{} texts, baseline is {what}: off by more than 0.01 px: {}, 0.1 px: {}, 0.5 px: {}, 2 px: {}. Most: {:?}",
+            off.len(), more_than(0.01), more_than(0.1), more_than(0.5), more_than(2.0),
+            off.iter().take(3).map(|(by, guid)| format!("{guid} {by:.2}")).collect::<Vec<_>>(),
+        );
+    }
+
+    let is_aligned = |n: &&DesignNode| {
+        let layout = doc.layout_of(n);
+        let mut children = n.children.iter().filter_map(|c| doc.get_node(c));
+        layout.is_some_and(|al| al.main_axis() == 0 && children.any(|c| c.cross_align(&al) == "BASELINE"))
+    };
+    let rows: Vec<Guid> = nodes().filter(is_aligned).map(|n| n.guid).collect();
+    let mut off = [0, 0];
+    for page in doc.visible_pages() {
+        let tree = || LayoutTree::new(page.guid, |g| doc.get_node(g));
+        for (off, tree) in off.iter_mut().zip([tree().with_known_baselines(|n| doc.baseline_of(n)), tree()]) {
+            let report = audit(&tree, 0.01, &mut SkiaTextMeasurer);
+            *off += report.mismatches.iter().filter(|m| rows.contains(&m.guid)).count();
+        }
+    }
+    println!(
+        "{} rows are aligned on their baseline. Off by more than 0.01 px with those of Figma: {}, measured: {}",
+        rows.len(), off[0], off[1],
+    );
 }
 
 /// What is not where it was after a setting was changed and changed back.
