@@ -128,6 +128,13 @@ fn line_height(style: &TextStyle, font: &Font) -> f32 {
         })
 }
 
+/// Distance from the top of a line to its baseline. What the line height leaves over is above and
+/// below the letters in equal parts, as in Figma and browsers.
+fn baseline(style: &TextStyle, font: &Font) -> f32 {
+    let (_, m) = font.metrics();
+    (line_height(style, font) - (m.descent - m.ascent)) * 0.5 - m.ascent
+}
+
 fn resolve_font(style: &TextStyle) -> Option<Font> {
     let family = style.font_family.as_deref().unwrap_or("sans-serif");
     let weight = style
@@ -264,7 +271,7 @@ impl TextBox<'_> {
         let line_h = line_height(style, font);
         let TextLines { paragraphs, lines } = break_lines(text, font, style, wrap_at, style.line_limit(h, line_h));
         let free_height = (h - line_h * lines.len() as f32).max(0.0);
-        let mut y = font_size(style)
+        let mut y = baseline(style, font)
             + match style.align_vertical.as_deref() {
                 Some("CENTER") => free_height * 0.5,
                 Some("BOTTOM") => free_height,
@@ -306,7 +313,7 @@ impl TextMeasurer for SkiaTextMeasurer {
         TextMetrics {
             width: lines.iter().map(|l| l.width).fold(0.0, f32::max),
             height: line_h * lines.len() as f32,
-            baseline: font_size(style),
+            baseline: baseline(style, &font),
         }
     }
 }
@@ -491,7 +498,6 @@ mod tests {
         let natural = m.measure("wide words wrap", &style(), None);
         assert!(natural.width > 0.0, "the test host needs at least one font");
         assert_eq!(natural.height, 30.0);
-        assert_eq!(natural.baseline, 20.0);
 
         let exact = m.measure("wide words wrap", &style(), Some(natural.width + 0.5));
         assert_eq!(exact.height, 30.0);
@@ -508,6 +514,21 @@ mod tests {
         assert!((words.width - longest).abs() < 0.01);
         assert_eq!(m.measure("a\n\nb", &style(), None).height, 90.0);
         assert_eq!(m.measure("", &style(), None).height, 30.0);
+    }
+
+    #[test]
+    fn letters_are_in_the_middle_of_their_line() {
+        let baseline = |line_height: f32| {
+            let style = TextStyle { line_height_px: Some(line_height), ..style() };
+            SkiaTextMeasurer.measure("a\nb", &style, None).baseline
+        };
+        let (_, metrics) = resolve_font(&style()).unwrap().metrics();
+        let above = |line_height: f32| baseline(line_height) + metrics.ascent;
+        let below = |line_height: f32| line_height - baseline(line_height) - metrics.descent;
+        for line_height in [12.0, 30.0, 50.0] {
+            assert!((above(line_height) - below(line_height)).abs() < 0.01, "{line_height}");
+        }
+        assert!((baseline(50.0) - baseline(30.0) - 10.0).abs() < 0.01);
     }
 
     #[test]

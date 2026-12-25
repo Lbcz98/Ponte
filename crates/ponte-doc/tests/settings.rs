@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use common::*;
 use fig::design::{write_fig, Node};
 use ponte_core::{
-    AutoLayout, CounterAlign, Guid, LayoutDirection, LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    AutoLayout, CounterAlign, GlyphRun, Guid, LayoutDirection, LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
     StrokeSettings, SymbolOverride, TextAlign, TextSettings,
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer};
@@ -146,6 +146,139 @@ fn a_text_that_is_as_before_gets_the_size_from_figma_back() {
     }
 }
 
+/// Row 1 aligns box 2 and texts 3 and 4 on their baseline, which Figma has 2 px lower in the texts
+/// than the test measures it.
+fn caption() -> Doc {
+    let mut d = Doc::default();
+    let settings = AutoLayout { counter_align: Some("BASELINE".into()), ..hug(row(0.0, 0.0)) };
+    d.add(1, None, "FRAME", [0.0, 0.0, 90.0, 33.0]).auto_layout = Some(settings);
+    d.add(2, Some(1), "RECTANGLE", [0.0, 0.0, 10.0, 30.0]);
+    for (n, text, x, width) in [(3, "Title", 10.0, 50.0), (4, "Sub", 60.0, 30.0)] {
+        let node = d.text(n, 1, text, "WIDTH_AND_HEIGHT", [x, 13.0, width, 20.0]);
+        node.text_style.as_mut().unwrap().font_size = Some(16.0);
+        node.derived_glyphs = vec![GlyphRun { y: 17.0, ..glyph(0.0) }];
+    }
+    d
+}
+
+#[test]
+fn a_row_is_aligned_on_the_baselines_of_figma() {
+    let mut doc = caption().open();
+    let before = state(&doc);
+    let tops = |doc: &Document| [2, 3, 4].map(|n| rect(doc, n)[1]);
+    // Other letters have the same baseline.
+    done(&mut doc, &Edit::Text { guid: id(3), text: "Other words".into() });
+    assert_eq!(tops(&doc), [0.0, 13.0, 13.0]);
+    done(&mut doc, &Edit::Text { guid: id(3), text: "Title".into() });
+    assert_same(&state(&doc), &before);
+
+    // Another style is measured, and the text next to it stays where it is.
+    done(&mut doc, &font_size(3, 20.0));
+    assert_eq!(tops(&doc), [0.0, 15.0, 13.0]);
+    done(&mut doc, &font_size(3, 16.0));
+    assert_same(&state(&doc), &before);
+
+    // A new text has nothing from Figma.
+    let layer = NewLayer { text: Some("New".into()), ..NewLayer::new(LayerKind::Text) };
+    let guid = doc.new_guid();
+    doc.edit(&Edit::Create { guid, parent: id(1), index: None, layer }).unwrap();
+    assert_eq!(doc.get_node(&guid).unwrap().transform.m12, 15.0);
+    assert_eq!(tops(&doc), [0.0, 13.0, 13.0]);
+}
+
+#[test]
+fn a_glyph_that_is_not_on_the_first_line_at_the_top_does_not_tell_the_baseline() {
+    let top_of_3 = |set: &dyn Fn(&mut ponte_core::DesignNode)| {
+        let mut d = caption();
+        set(d.at(3));
+        let mut doc = d.open();
+        let spacing = LayoutSettings { spacing: Some(5.0), ..Default::default() };
+        doc.edit(&layout(1, spacing)).unwrap();
+        rect(&doc, 3)[1]
+    };
+    let align = |n: &mut ponte_core::DesignNode, to: &str| {
+        n.text_style.as_mut().unwrap().align_vertical = Some(to.into());
+    };
+    let fixed = |n: &mut ponte_core::DesignNode| n.text_style.as_mut().unwrap().auto_resize = None;
+    assert_eq!(top_of_3(&|_| {}), 13.0);
+    // Nothing in the first line has an outline, whether the second one was typed or wrapped.
+    let on_line_2 = |n: &mut ponte_core::DesignNode| n.derived_glyphs[0].y = 37.0;
+    for text in [" \nTitle", "\u{200b}\nTitle", "\u{200b} Title"] {
+        assert_eq!(top_of_3(&|n| { n.text = Some(text.into()); on_line_2(n) }), 15.0, "{text:?}");
+    }
+    let lines = |n: &mut ponte_core::DesignNode, height| n.text_style.as_mut().unwrap().line_height_px = Some(height);
+    assert_eq!(top_of_3(&|n| { lines(n, 20.0); on_line_2(n) }), 15.0);
+    // These are on the first one: in a high line, and next to letters that are larger than the style.
+    assert_eq!(top_of_3(&|n| { lines(n, 60.0); on_line_2(n) }), 0.0);
+    let price = |n: &mut ponte_core::DesignNode| {
+        on_line_2(n);
+        n.derived_glyphs.push(GlyphRun { font_size: 40.0, ..n.derived_glyphs[0] });
+    };
+    assert_eq!(top_of_3(&price), 0.0);
+    assert_eq!(top_of_3(&fixed), 13.0);
+    // The lines are in the middle of a box, which can be higher than they are.
+    assert_eq!(top_of_3(&|n| align(n, "CENTER")), 13.0);
+    assert_eq!(top_of_3(&|n| { fixed(n); align(n, "CENTER") }), 15.0);
+
+    // Frame 3 has the baseline of text 5, which is as high as the frame.
+    let mut d = caption();
+    (d.at(3).node_type, d.at(3).text, d.at(3).text_style) = ("FRAME".into(), None, None);
+    d.at(3).auto_layout = Some(row(0.0, 0.0));
+    let inside = d.text(5, 3, "Title", "HEIGHT", [0.0, 0.0, 50.0, 20.0]);
+    inside.layout_child.align_self = Some("STRETCH".into());
+    inside.text_style.as_mut().unwrap().align_vertical = Some("CENTER".into());
+    inside.derived_glyphs = vec![GlyphRun { y: 17.0, ..glyph(0.0) }];
+    let mut doc = d.open();
+    doc.edit(&layout(1, LayoutSettings { spacing: Some(5.0), ..Default::default() })).unwrap();
+    assert_eq!(rect(&doc, 3)[1], 15.0);
+}
+
+/// Copy 20 of component 10, where box 11 and text 12 are aligned on the baseline of Figma. Either the
+/// component or the copy has the glyphs that tell it.
+fn aligned_component(has_own_glyphs: bool) -> Doc {
+    let mut d = component();
+    for n in [10, 20] {
+        d.at(n).auto_layout.as_mut().unwrap().counter_align = Some("BASELINE".into());
+        d.at(n).height = 23.0;
+    }
+    d.at(12).transform.m12 = 3.0;
+    d.at(12).text_style.as_mut().unwrap().font_size = Some(16.0);
+    let glyphs = vec![GlyphRun { y: 17.0, ..glyph(0.0) }];
+    d.at(12).derived_glyphs = if has_own_glyphs { Vec::new() } else { glyphs.clone() };
+    d.at(20).derived_symbol_data[0].derived_glyphs = has_own_glyphs.then_some(glyphs);
+    d
+}
+
+/// How far text 12 is below the top of copy 20.
+fn top_in_copy(doc: &Document) -> f32 {
+    let copy = doc.get_node(&id(20)).unwrap();
+    let place = copy.derived_symbol_data.iter().filter(|o| o.guid_path == [id(12)]).find_map(|o| o.transform);
+    place.unwrap_or(doc.get_node(&id(12)).unwrap().transform).m12
+}
+
+#[test]
+fn a_resized_copy_is_aligned_on_the_baselines_of_figma() {
+    for has_own_glyphs in [false, true] {
+        let mut doc = aligned_component(has_own_glyphs).open();
+        done(&mut doc, &Edit::Resize { guid: id(20), width: 200.0, height: 40.0 });
+        assert_eq!(top_in_copy(&doc), 3.0, "{has_own_glyphs}");
+    }
+}
+
+#[test]
+fn a_copy_of_another_size_follows_the_baselines_of_its_component() {
+    let mut d = aligned_component(false);
+    d.at(20).width = 120.0;
+    d.at(20).auto_layout.as_mut().unwrap().primary_sizing = Some("FIXED".into());
+    let mut doc = d.open();
+    let before = state(&doc);
+    done(&mut doc, &font_size(12, 20.0));
+    assert_eq!((rect(&doc, 12)[1], top_in_copy(&doc)), (5.0, 5.0));
+    assert_eq!([10, 20].map(|n| rect(&doc, n)[3]), [25.0; 2]);
+    done(&mut doc, &font_size(12, 16.0));
+    assert_same(&state(&doc), &before);
+}
+
 #[test]
 fn a_size_that_figma_did_not_measure_is_not_that_of_the_text() {
     // A fixed box, and texts that fill their parent.
@@ -211,6 +344,21 @@ fn component() -> Doc {
         },
     ];
     d
+}
+
+/// It is wider than the component, and as high as what is in it.
+#[test]
+fn a_copy_of_another_width_gets_its_height_back_with_the_component() {
+    let mut d = component();
+    d.at(12).text_style.as_mut().unwrap().font_size = Some(20.0);
+    (d.at(12).width, d.at(10).width, d.at(20).width) = (100.0, 130.0, 200.0);
+    d.at(20).auto_layout.as_mut().unwrap().primary_sizing = Some("FIXED".into());
+    let mut doc = d.open_with(Box::new(Sized));
+    let before = state(&doc);
+    done(&mut doc, &font_size(12, 40.0));
+    assert_eq!([10, 20].map(|n| rect(&doc, n)[3]), [40.0; 2]);
+    done(&mut doc, &font_size(12, 20.0));
+    assert_same(&state(&doc), &before);
 }
 
 /// The text of the component is a bit smaller in Figma than the test measures it.
