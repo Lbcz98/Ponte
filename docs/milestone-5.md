@@ -15,7 +15,6 @@ Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Mile
 | `component_edits` (`ponte-doc/src/document.rs`) | Edits never move a layer into or out of a main component |
 | `child_override_id` (`ponte-fig/src/instance.rs`) | Copies find the layers of their component by `override_key`, which a duplicate does not have |
 | `LibraryIndex`, `ImageCache` | A library is only an index of names, and pictures come from one `.fig` |
-| `PonteApp::selected` | One layer at a time, so there is nothing to group |
 
 ## Phases
 
@@ -76,12 +75,13 @@ A card with a title, a text and a button, built only with edits, has the same bo
 
 ### 5.3 Creating in the app
 
-Already there, with the start screen: designs without a `.fig`, the four tools, and Delete.
+Already there: designs without a `.fig`, the four tools, Delete, and selecting and
+moving several layers.
 
 - Tools for frame (F), rectangle (R), ellipse (O) and text (T), drawn on the canvas into the frame
   under the pointer.
 - Copy, paste, duplicate and delete, and dragging into another frame.
-- Selecting several layers, then grouping them or making a boolean shape of them.
+- Grouping several layers, or making a boolean shape of them.
 - Shortcuts do nothing while a field is being typed in.
 
 Done when the window tests do each of these with clicks and keys, and a try with a real design on macOS

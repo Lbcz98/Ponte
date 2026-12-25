@@ -17,7 +17,7 @@ use ponte_core::{
     PrimaryAlign, Rect, Result, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign, TextSettings,
     TextVerticalAlign, TokenMatchVerdict, MAX_LENGTH,
 };
-use ponte_doc::{Document, Edit, FlowSiblings};
+use ponte_doc::{Document, Edit};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     check_shader, font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
@@ -26,9 +26,11 @@ use ponte_render::{
 };
 
 use crate::agents::{Agents, Target};
+use crate::drag::Drag;
 use crate::draw::{self, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
+use crate::select::{self, Marquee};
 use crate::plugin::{self, Plugins};
 use crate::send::{self, SendSettings, SendToCode};
 
@@ -57,25 +59,6 @@ struct Fields {
     shader: String,
 }
 
-struct DragState {
-    guid: Guid,
-    start_world: (f32, f32),
-    kind: DragKind,
-}
-
-enum DragKind {
-    Move {
-        x: f32,
-        y: f32,
-        parent_xf: Matrix2D,
-    },
-    /// The layer is placed by auto-layout, so dragging it changes its order.
-    Reorder {
-        siblings: FlowSiblings,
-        center: (f32, f32),
-    },
-}
-
 struct InspectorCache {
     guid: Guid,
     history_gen: u64,
@@ -100,7 +83,8 @@ pub struct PonteApp {
     current_page: Option<Guid>,
     selected_mode: Option<String>,
     available_modes: Vec<String>,
-    selected: Option<Guid>,
+    /// In the order in which they were selected.
+    selected: Vec<Guid>,
     hovered: Option<Guid>,
     expanded: HashSet<Guid>,
     layer_search: String,
@@ -122,7 +106,8 @@ pub struct PonteApp {
     render_error: Option<String>,
 
     inspector_cache: Option<InspectorCache>,
-    drag_move: Option<DragState>,
+    drag: Option<Drag>,
+    marquee: Option<Marquee>,
     /// What a drag or click on the canvas draws. `None` selects and moves.
     tool: Option<LayerKind>,
     /// Where the layer that is being drawn started, on the page.
@@ -195,7 +180,7 @@ impl PonteApp {
             current_page,
             selected_mode,
             available_modes,
-            selected: None,
+            selected: Vec::new(),
             hovered: None,
             expanded: HashSet::new(),
             layer_search: String::new(),
@@ -212,7 +197,8 @@ impl PonteApp {
             last_nodes_drawn: 0,
             render_error: None,
             inspector_cache: None,
-            drag_move: None,
+            drag: None,
+            marquee: None,
             tool: None,
             drawn_from: None,
             type_text: false,
@@ -316,7 +302,7 @@ impl PonteApp {
                 view: Rect::new(x0 - mx, y0 - my, x1 - x0 + 2.0 * mx, y1 - y0 + 2.0 * my),
                 scale: self.camera.zoom * ctx.pixels_per_point(),
                 edits: self.history_gen,
-                is_moving: self.drag_move.is_some(),
+                is_moving: self.drag.is_some(),
             }
         });
         let changes = self.live.update(
@@ -403,14 +389,48 @@ impl PonteApp {
         self.edited(result, Some(done));
     }
 
+    /// The selected layer, if it is the only one.
+    fn only_selected(&self) -> Option<Guid> {
+        match self.selected[..] {
+            [guid] => Some(guid),
+            _ => None,
+        }
+    }
+
     fn select_node(&mut self, guid: Option<Guid>) {
-        if guid != self.edit_node_guid {
+        self.select(guid.into_iter().collect());
+    }
+
+    /// Select a layer besides the others, or no longer.
+    fn toggle_node(&mut self, guid: Guid) {
+        let mut selected = self.selected.clone();
+        match selected.iter().position(|g| *g == guid) {
+            Some(i) => drop(selected.remove(i)),
+            None => selected.push(guid),
+        }
+        self.select(selected);
+    }
+
+    /// A click on a layer in the list. With Shift or Cmd it is for one more layer.
+    fn click_in_list(&mut self, ui: &egui::Ui, guid: Guid) {
+        let held = ui.input(held_in_click);
+        if held.shift || held.command {
+            self.toggle_node(guid);
+        } else {
+            self.select_node(Some(guid));
+        }
+    }
+
+    fn select(&mut self, guids: Vec<Guid>) {
+        self.selected = guids;
+        // The fields are for one layer.
+        let only = self.only_selected();
+        if only != self.edit_node_guid {
             self.keep_typed();
         }
-        self.selected = guid;
         self.doc.end_gesture();
-        self.sync_edit_buffers(guid);
-        if let Some(mut cur) = guid {
+        self.sync_edit_buffers(only);
+        for mut cur in self.selected.clone() {
             for _ in 0..256 {
                 let Some(node) = self.doc.get_node(&cur) else {
                     break;
@@ -427,11 +447,11 @@ impl PonteApp {
         }
     }
 
-    fn finish_history_step(&mut self, guid: Guid, verb: &str) {
+    fn finish_history_step(&mut self, layers: Vec<Guid>, verb: &str) {
         self.history_gen = self.history_gen.wrapping_add(1);
         self.dirty = true;
         self.edit_node_guid = None;
-        if let Some(page_name) = self.doc.page_of(&guid)
+        if let Some(page_name) = layers.iter().find_map(|g| self.doc.page_of(g))
             && let Some(target_page) = self
                 .doc
                 .visible_pages()
@@ -444,36 +464,30 @@ impl PonteApp {
             self.fitted_once = false;
         }
         // Undoing a new layer takes it away.
-        self.select_node(Some(guid).filter(|g| self.doc.get_node(g).is_some()));
-        let label = self
-            .doc
-            .get_node(&guid)
-            .map(|n| {
-                if n.name.is_empty() {
-                    n.node_type.as_str()
-                } else {
-                    n.name.as_str()
-                }
-            })
-            .unwrap_or("layer");
+        let there: Vec<Guid> = layers.iter().copied().filter(|g| self.doc.get_node(g).is_some()).collect();
+        self.select(there);
+        let label = match layers[..] {
+            [guid] => self.doc.get_node(&guid).map_or("layer".into(), |n| shown_name(n).to_string()),
+            _ => format!("{} layers", layers.len()),
+        };
         self.status_msg = Some(format!("{verb} {label} (0 tokens)"));
     }
 
     fn perform_undo(&mut self) {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return;
         }
-        if let Some(guid) = self.doc.undo() {
-            self.finish_history_step(guid, "Undid");
+        if self.doc.undo().is_some() {
+            self.finish_history_step(self.doc.undone_layers().to_vec(), "Undid");
         }
     }
 
     fn perform_redo(&mut self) {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return;
         }
-        if let Some(guid) = self.doc.redo() {
-            self.finish_history_step(guid, "Redid");
+        if self.doc.redo().is_some() {
+            self.finish_history_step(self.doc.done_layers().to_vec(), "Redid");
         }
     }
 
@@ -502,7 +516,7 @@ impl PonteApp {
         let shown = plugin::Shown {
             doc: &mut self.doc,
             ws: &self.ws,
-            selected: self.selected,
+            selected: &self.selected,
             page: self.current_page,
             edits,
         };
@@ -516,7 +530,7 @@ impl PonteApp {
     }
 
     fn save(&mut self) -> bool {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return false;
         }
         self.keep_typed();
@@ -572,6 +586,7 @@ impl PonteApp {
             Ok(_) => {
                 self.history_gen = self.history_gen.wrapping_add(1);
                 self.dirty = true;
+                self.selected.retain(|g| self.doc.get_node(g).is_some());
                 let replaced = self.reload_edit_buffers();
                 self.status_msg = Some(if replaced {
                     "Another program changed what you were typing over: the field shows its value".into()
@@ -620,7 +635,7 @@ impl PonteApp {
                 Ok(changed) => self.conflict = unsaved && changed,
                 Err(_) => self.conflict &= unsaved,
             }
-            let idle = self.drag_move.is_none() && !unsaved;
+            let idle = self.drag.is_none() && !unsaved;
             if idle && self.doc.changed_on_disk().unwrap_or(false) {
                 self.reload();
             }
@@ -740,14 +755,29 @@ impl PonteApp {
     }
 
     fn delete_selected(&mut self) {
-        let Some(guid) = self.selected.filter(|_| self.mode == AppMode::Edit && self.drag_move.is_none()) else {
+        if self.mode != AppMode::Edit || self.drag.is_some() {
             return;
+        }
+        let layers = select::outermost(&self.doc, &self.selected);
+        let edits: Vec<Edit> = layers.into_iter().map(|guid| Edit::Delete { guid }).collect();
+        let (result, done) = match &edits[..] {
+            [] => return,
+            [edit] => (self.doc.edit(edit), "Deleted a layer".into()),
+            _ => (self.doc.edit_all(&edits), format!("Deleted {} layers", edits.len())),
         };
-        let result = self.doc.edit(&Edit::Delete { guid });
         if result.is_ok() {
             self.select_node(None);
         }
-        self.edited(result, Some("Deleted a layer"));
+        self.edited(result, Some(&done));
+    }
+
+    fn select_all(&mut self) {
+        if let Some(page) = self.current_page
+            && self.drag.is_none()
+            && self.marquee.is_none()
+        {
+            self.select(select::siblings(&self.doc, page, &self.selected));
+        }
     }
 
     /// The tools, over the lower edge of the canvas.
@@ -940,6 +970,10 @@ impl PonteApp {
         );
         let redo_pressed = ctx.input_mut(|i| i.consume_shortcut(&redo));
         let undo_pressed = ctx.input_mut(|i| i.consume_shortcut(&undo));
+        let all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::A);
+        if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&all)) {
+            self.select_all();
+        }
         let (zoom_in, zoom_out, zoom_fit) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             (
@@ -1183,15 +1217,10 @@ impl PonteApp {
                         let Some(node) = self.doc.get_node(&g) else {
                             continue;
                         };
-                        let name = if node.name.is_empty() {
-                            node.node_type.as_str()
-                        } else {
-                            node.name.as_str()
-                        };
-                        let label = format!("{}  {}", short_type_tag(&node.node_type), name);
-                        let resp = ui.selectable_label(self.selected == Some(g), label);
+                        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+                        let resp = ui.selectable_label(self.selected.contains(&g), label);
                         if resp.clicked() {
-                            self.select_node(Some(g));
+                            self.click_in_list(ui, g);
                         }
                         if resp.double_clicked() {
                             self.select_node(Some(g));
@@ -1240,13 +1269,8 @@ impl PonteApp {
         let children = node.children.clone();
         let has_children = !children.is_empty();
         let is_expanded = self.expanded.contains(&guid);
-        let name = if node.name.is_empty() {
-            node.node_type.clone()
-        } else {
-            node.name.clone()
-        };
-        let label = format!("{}  {}", short_type_tag(&node.node_type), name);
-        let is_selected = self.selected == Some(guid);
+        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+        let is_selected = self.selected.contains(&guid);
         let mut fit_target = None;
 
         ui.horizontal(|ui| {
@@ -1265,7 +1289,7 @@ impl PonteApp {
             }
             let resp = ui.selectable_label(is_selected, label);
             if resp.clicked() {
-                self.select_node(Some(guid));
+                self.click_in_list(ui, guid);
             }
             if resp.double_clicked() {
                 self.select_node(Some(guid));
@@ -1362,93 +1386,88 @@ impl PonteApp {
         }
         let is_drawing = tool.is_some();
 
-        // Click selection (Cmd/Ctrl+Click deep-selects).
+        let held = ctx.input(held_in_click);
+        let (cmd_held, shift_held) = (held.command || held.ctrl, held.shift);
+
+        // Click selection (Cmd/Ctrl+Click deep-selects, Shift+Click selects one more).
         if response.clicked()
             && !is_drawing
             && let Some(pos) = response.interact_pointer_pos()
             && let Some(pg) = self.current_page
         {
             let (wx, wy) = self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-            let picked = hit_test_with_slop(&self.doc, pg, wx, wy, cmd_down, hit_slop);
-            self.select_node(picked);
-        }
-
-        // Drag: pan with middle/space or in Inspect mode; move selected node in Edit mode.
-        let middle_drag = response.dragged_by(egui::PointerButton::Middle);
-        if response.drag_started()
-            && !is_drawing
-            && self.mode == AppMode::Edit
-            && !space_down
-            && !middle_drag
-            && let Some(pos) = response.interact_pointer_pos()
-            && let Some(sel) = self.selected
-            && let Some(node) = self.doc.get_node(&sel)
-        {
-            let (wx, wy) = self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-            let b = node.abs_bounds;
-            if wx >= b.x - hit_slop
-                && wx <= b.right() + hit_slop
-                && wy >= b.y - hit_slop
-                && wy <= b.bottom() + hit_slop
-            {
-                let kind = match self.doc.flow_siblings(&sel) {
-                    Some(siblings) => Some(DragKind::Reorder {
-                        siblings,
-                        center: (b.center_x(), b.center_y()),
-                    }),
-                    // Grid containers cannot be reordered yet.
-                    None if self.doc.is_placed_by_layout(&sel) => None,
-                    None => Some(DragKind::Move {
-                        x: node.transform.m02,
-                        y: node.transform.m12,
-                        parent_xf: self.doc.parent_world_transform(&sel),
-                    }),
-                };
-                self.doc.end_gesture();
-                self.drag_move = kind.map(|kind| DragState {
-                    guid: sel,
-                    start_world: (wx, wy),
-                    kind,
-                });
+            let picked = hit_test_with_slop(&self.doc, pg, wx, wy, cmd_held, hit_slop);
+            match picked {
+                Some(guid) if shift_held => self.toggle_node(guid),
+                None if shift_held => {}
+                _ => self.select_node(picked),
             }
         }
 
-        if response.dragged() && !is_drawing {
-            if let Some(ref drag) = self.drag_move
+        // Drag: pan with middle/space or in Inspect mode. In Edit mode, move the layer under the
+        // pointer, or select with a rectangle: on the empty page, or anywhere with Cmd/Ctrl.
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !is_drawing
+            && self.mode == AppMode::Edit
+            && !space_down
+            // The pointer has moved a bit before it counts as a drag.
+            && let Some(pos) = ctx.input(|i| i.pointer.press_origin())
+            && let Some(page) = self.current_page
+        {
+            let (wx, wy) = to_page(self.camera, pos);
+            let is_at = |guid: &Guid| {
+                self.doc.get_node(guid).is_some_and(|node| {
+                    let b = node.abs_bounds;
+                    (b.x - hit_slop..=b.right() + hit_slop).contains(&wx)
+                        && (b.y - hit_slop..=b.bottom() + hit_slop).contains(&wy)
+                })
+            };
+            let pressed = match cmd_held || shift_held {
+                true => None,
+                // A selected layer moves even if another one is above it.
+                false => (self.selected.iter().rev().copied().find(is_at))
+                    .or_else(|| hit_test_with_slop(&self.doc, page, wx, wy, false, hit_slop)),
+            };
+            if let Some(pressed) = pressed {
+                if !self.selected.contains(&pressed) {
+                    self.select_node(Some(pressed));
+                }
+                self.doc.end_gesture();
+                let layers = select::outermost(&self.doc, &self.selected);
+                self.drag = Drag::new(&self.doc, &layers, pressed, (wx, wy));
+            } else {
+                let container = if cmd_held { draw::parent_at(&self.doc, page, wx, wy) } else { page };
+                let kept = if shift_held { self.selected.clone() } else { Vec::new() };
+                self.marquee = Some(Marquee { from: (wx, wy), container, kept });
+            }
+        }
+
+        if let Some(marquee) = &self.marquee {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let at = to_page(self.camera, pos);
+                let mut selected = marquee.kept.clone();
+                let touched = select::touched(&self.doc, marquee.container, marquee.from, at);
+                selected.extend(touched.into_iter().filter(|g| !marquee.kept.contains(g)));
+                if selected != self.selected {
+                    self.select(selected);
+                }
+            }
+        } else if response.dragged() && !is_drawing {
+            if let Some(drag) = &self.drag
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                let (wx, wy) =
-                    self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-                let (dx, dy) = (wx - drag.start_world.0, wy - drag.start_world.1);
-                let guid = drag.guid;
-                let edit = match drag.kind {
-                    // Ignore the tiny movements of a click.
-                    _ if dx.abs() <= 0.25 && dy.abs() <= 0.25 => None,
-                    DragKind::Move { x, y, parent_xf } => {
-                        let (dx, dy) = world_delta_to_parent_local(parent_xf, dx, dy);
-                        Some(Edit::Move {
-                            guid,
-                            x: x + dx,
-                            y: y + dy,
-                        })
-                    }
-                    DragKind::Reorder {
-                        ref siblings,
-                        center,
-                    } => Some(Edit::Reorder {
-                        guid,
-                        index: siblings.index_at(center.0 + dx, center.1 + dy),
-                    }),
-                };
-                match edit {
-                    Some(edit) => {
-                        let result = self.doc.edit_live(&edit);
-                        self.edited(result, Some("Moved layer"));
-                    }
-                    None => {
-                        self.doc.cancel_gesture();
-                        self.dirty = true;
-                    }
+                let (wx, wy) = to_page(self.camera, pos);
+                let edits = drag.edits_at(wx, wy);
+                if edits.is_empty() {
+                    self.doc.cancel_gesture();
+                    self.dirty = true;
+                } else {
+                    let result = self.doc.edit_all_live(&edits);
+                    let done = match edits.len() {
+                        1 => "Moved layer".into(),
+                        n => format!("Moved {n} layers"),
+                    };
+                    self.edited(result, Some(&done));
                 }
             } else {
                 let d = response.drag_delta();
@@ -1458,7 +1477,13 @@ impl PonteApp {
             }
         }
 
-        if response.drag_stopped() && self.drag_move.take().is_some() {
+        if response.drag_stopped() && self.drag.take().is_some() {
+            // Escape also ends a drag.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.doc.cancel_gesture();
+                self.dirty = true;
+                self.status_msg = Some("Nothing was moved".into());
+            }
             self.doc.end_gesture();
             self.history_gen = self.history_gen.wrapping_add(1);
         }
@@ -1491,7 +1516,7 @@ impl PonteApp {
         let painter = ui.painter().with_clip_rect(rect);
         self.live.paint_marks(&painter, &self.doc, |b| self.world_rect_to_screen(rect.min, b));
         if let Some(hov) = self.hovered
-            && Some(hov) != self.selected
+            && !self.selected.contains(&hov)
             && let Some(node) = self.doc.get_node(&hov)
         {
             let sr = self.world_rect_to_screen(rect.min, node.abs_bounds);
@@ -1518,18 +1543,29 @@ impl PonteApp {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, hint, FontId::proportional(15.0), color);
         }
 
-        if let Some(sel) = self.selected
-            && let Some(node) = self.doc.get_node(&sel)
+        if let Some(marquee) = &self.marquee
+            && let Some(pos) = response.interact_pointer_pos()
         {
+            let (x, y) = self.camera.world_to_screen(marquee.from.0, marquee.from.1);
+            let drawn = EguiRect::from_two_pos(rect.min + Vec2::new(x, y), pos);
+            let inside = Color32::from_rgba_unmultiplied(13, 153, 255, 30);
+            painter.rect(drawn, CornerRadius::ZERO, inside, Stroke::new(1.0, blue), StrokeKind::Inside);
+        }
+        if !response.dragged() {
+            self.marquee = None;
+        }
+
+        for node in self.selected.iter().filter_map(|g| self.doc.get_node(g)) {
             let sr = self.world_rect_to_screen(rect.min, node.abs_bounds);
+            painter.rect_stroke(sr, CornerRadius::ZERO, Stroke::new(1.5, blue), StrokeKind::Outside);
+        }
+        if let Some(around) = select::bounds(&self.doc, &self.selected) {
+            let sr = self.world_rect_to_screen(rect.min, around);
             let sel_blue = blue;
-            painter.rect_stroke(
-                sr,
-                CornerRadius::ZERO,
-                Stroke::new(1.5, sel_blue),
-                StrokeKind::Outside,
-            );
-            let size_label = format!("{:.0} × {:.0}", node.width, node.height);
+            // A turned layer is smaller than the box around it.
+            let only = self.only_selected().and_then(|g| self.doc.get_node(&g));
+            let [width, height] = only.map_or([around.width, around.height], |n| [n.width, n.height]);
+            let size_label = format!("{width:.0} × {height:.0}");
             let pill_x = sr
                 .center()
                 .x
@@ -1546,11 +1582,11 @@ impl PonteApp {
             // Alt/Option redlines to hovered target.
             if alt_down
                 && let Some(hov) = self.hovered
-                && hov != sel
+                && !self.selected.contains(&hov)
                 && let Some(target) = self.doc.get_node(&hov)
             {
                 let segs = compute_redlines(
-                    node.abs_bounds,
+                    around,
                     target.abs_bounds,
                     &self.ws.platform.dimension_unit,
                     self.ws.platform.root_font_size,
@@ -1593,9 +1629,30 @@ impl PonteApp {
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
             "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
-             • Cmd/Ctrl+Click: deep select\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
+             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
              • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
         );
+    }
+
+    /// What the right side shows while several layers are selected.
+    fn several_selected(&mut self, ui: &mut egui::Ui) {
+        const MAX_NAMES: usize = 12;
+        ui.heading(format!("{} layers", self.selected.len()));
+        if let Some(b) = select::bounds(&self.doc, &self.selected) {
+            ui.small(format!("{:.0} × {:.0} together", b.width, b.height));
+        }
+        ui.separator();
+        for node in self.selected.iter().take(MAX_NAMES).filter_map(|g| self.doc.get_node(g)) {
+            ui.add(egui::Label::new(format!("• {}", shown_name(node))).truncate());
+        }
+        if self.selected.len() > MAX_NAMES {
+            ui.small(format!("+ {} more", self.selected.len() - MAX_NAMES));
+        }
+        ui.separator();
+        if self.mode == AppMode::Edit && ui.button("Delete all").clicked() {
+            self.delete_selected();
+        }
+        ui.small("Shift+Click a layer to add it or leave it out. Select only one to see and change its values.");
     }
 
     fn world_rect_to_screen(&self, origin: Pos2, r: Rect) -> EguiRect {
@@ -1608,9 +1665,10 @@ impl PonteApp {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(sel) = self.selected else {
-            self.nothing_selected(ui);
-            return;
+        let sel = match self.selected[..] {
+            [] => return self.nothing_selected(ui),
+            [guid] => guid,
+            _ => return self.several_selected(ui),
         };
         let Some(node) = self.doc.get_node(&sel).cloned() else {
             return;
@@ -2483,7 +2541,7 @@ impl PonteApp {
 
         let shown = send::Shown {
             doc: &self.doc,
-            selected: self.selected,
+            selected: &self.selected,
             edits: self.edits_made(),
             links: self.live.links(),
         };
@@ -2553,6 +2611,21 @@ fn safe_write_export(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         ));
     }
     fs::write(path, bytes)
+}
+
+/// The keys held during a click. `modifiers` has those at the end of the frame, when they may be up
+/// again after a quick click.
+fn held_in_click(input: &egui::InputState) -> egui::Modifiers {
+    let of_button = input.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+        _ => None,
+    });
+    of_button.unwrap_or(input.modifiers)
+}
+
+/// The name of a layer, or what it is if it has none.
+fn shown_name(node: &DesignNode) -> &str {
+    if node.name.is_empty() { &node.node_type } else { &node.name }
 }
 
 fn short_type_tag(node_type: &str) -> &'static str {

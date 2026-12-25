@@ -440,6 +440,24 @@ fn several_edits_are_one_step_or_none() {
 }
 
 #[test]
+fn a_step_names_every_layer_that_was_edited() {
+    let mut doc = layers().open();
+    doc.edit_all(&[delete(6), delete(9), Edit::Opacity { guid: id(2), opacity: 0.5 }]).unwrap();
+    assert_eq!(doc.done_layers(), [id(6), id(9), id(2)]);
+    assert_eq!(doc.undo(), Some(id(6)));
+    assert_eq!(doc.undone_layers(), [id(6), id(9), id(2)]);
+    assert!(doc.done_layers().is_empty());
+    assert_eq!(doc.redo(), Some(id(6)));
+    assert_eq!(doc.done_layers(), [id(6), id(9), id(2)]);
+    assert!(doc.undone_layers().is_empty());
+
+    // Each is named once, however often it is edited.
+    let twice = [0.2, 0.4].map(|opacity| Edit::Opacity { guid: id(3), opacity });
+    doc.edit_all(&twice).unwrap();
+    assert_eq!(doc.done_layers(), [id(3)]);
+}
+
+#[test]
 fn a_moved_copy_follows_its_component_as_its_new_parent_lets_it() {
     // Row 1 decides how wide copy 20 is. Frame 8 does not, so there it grows with its content.
     let mut d = component();
@@ -587,6 +605,89 @@ fn a_layer_can_be_dragged_into_another_parent() {
     doc.undo().unwrap();
     assert_same(&state(&doc), &before);
     assert!(!doc.can_undo());
+}
+
+#[test]
+fn several_layers_are_dragged_as_one_step() {
+    let on_page = |doc: &Document| {
+        [6, 7, 9].map(|n| doc.get_node(&id(n)).unwrap().abs_bounds).map(|r| [r.x, r.y])
+    };
+    // 6 and 7 are all that group 5 has, so it goes along and their places in it change.
+    let by = |d: f32| {
+        [(6, 0.0, 0.0), (9, 5.0, 5.0), (7, 30.0, 0.0)].map(|(n, x, y)| Edit::Move { guid: id(n), x: x + d, y: y - d })
+    };
+    let mut doc = layers().open();
+    let (before, places) = (state(&doc), on_page(&doc));
+    for d in 1..=30 {
+        assert!(doc.edit_all_live(&by(d as f32)).unwrap());
+        assert_eq!(on_page(&doc), places.map(|[x, y]| [x + d as f32, y - d as f32]));
+    }
+    assert_eq!(doc.done_layers(), [id(6), id(9), id(7)]);
+    doc.end_gesture();
+    let after = state(&doc);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+    doc.redo().unwrap();
+    assert_same(&state(&doc), &after);
+    doc.undo().unwrap();
+
+    // The way back to the start, a cancelled drag and one that fails leave nothing.
+    doc.edit_all_live(&by(9.0)).unwrap();
+    assert!(!doc.edit_all_live(&by(0.0)).unwrap());
+    doc.edit_all_live(&by(9.0)).unwrap();
+    doc.cancel_gesture();
+    assert_same(&state(&doc), &before);
+    doc.edit_all_live(&by(9.0)).unwrap();
+    assert!(doc.edit_all_live(&by(f32::NAN)).is_err());
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo() && !doc.has_unsaved_changes());
+}
+
+#[test]
+fn layers_dragged_in_a_row_stay_together() {
+    let mut seed = 1_u64;
+    let mut below = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    for _ in 0..300 {
+        let mut d = Doc::default();
+        d.add(1, None, "FRAME", [0.0, 0.0, 80.0, 20.0]).auto_layout = Some(row(0.0, 0.0));
+        let all: Vec<u32> = (2..4 + below(6) as u32).collect();
+        for (i, n) in all.iter().enumerate() {
+            d.add(*n, Some(1), "FRAME", [i as f32 * 10.0, 0.0, 10.0, 20.0]).visible = below(5) > 0;
+        }
+        let mut doc = d.open();
+        let before = state(&doc);
+        // Hidden layers have no place in the row.
+        let shown = all.iter().copied().filter(|n| doc.get_node(&id(*n)).unwrap().visible);
+        let (dragged, others): (Vec<u32>, Vec<u32>) = shown.partition(|_| below(2) == 0);
+        if dragged.is_empty() {
+            continue;
+        }
+        // The order in which they were selected does not matter.
+        let selected: Vec<Guid> = dragged.iter().rev().map(|n| id(*n)).collect();
+        let siblings = doc.flow_siblings(&selected).unwrap();
+        let x = below(100) as f32 + 0.5;
+        let is_before = |n: &&u32| (*n - 2) as f32 * 10.0 + 5.0 < x;
+        let at = others.iter().filter(is_before).count();
+        let wanted = [&others[..at], &dragged, &others[at..]].concat();
+
+        // Another place first: the way does not count.
+        doc.edit_all_live(&siblings.edits_at(below(100) as f32, 10.0)).unwrap();
+        let changed = doc.edit_all_live(&siblings.edits_at(x, 10.0)).unwrap();
+        doc.end_gesture();
+        let order: Vec<Guid> = children(&doc, id(1)).into_iter().filter(|g| doc.get_node(g).unwrap().visible).collect();
+        assert_eq!(order, wanted.iter().map(|n| id(*n)).collect::<Vec<_>>(), "{dragged:?} of {all:?} to {x}");
+        assert_eq!(doc.can_undo(), changed);
+        if changed {
+            doc.undo().unwrap();
+            let named = doc.undone_layers().iter().copied().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(named, selected.into_iter().collect());
+        }
+        assert_same(&state(&doc), &before);
+    }
 }
 
 struct Folder(PathBuf);

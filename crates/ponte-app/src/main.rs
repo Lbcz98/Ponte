@@ -3,12 +3,14 @@ mod app;
 #[cfg(test)]
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod common;
+mod drag;
 mod draw;
 mod live;
 mod plugin;
 mod project;
 mod recent;
 mod redline;
+mod select;
 mod send;
 #[cfg(test)]
 mod testing;
