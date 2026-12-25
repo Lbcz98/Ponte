@@ -166,12 +166,12 @@ fn drop_position_follows_the_pointer() {
         d.add(n, Some(1), "RECTANGLE", [x, y, 50.0, 20.0]);
     }
     let doc = d.open();
-    let siblings = doc.flow_siblings(&id(2)).unwrap();
+    let siblings = doc.flow_siblings(&[id(2)]).unwrap();
     assert_eq!(siblings.index_at(10.0, 10.0), 0);
     assert_eq!(siblings.index_at(90.0, 10.0), 1);
     assert_eq!(siblings.index_at(10.0, 30.0), 1);
     assert_eq!(siblings.index_at(90.0, 30.0), 3);
-    assert_eq!(doc.flow_siblings(&id(1)), None);
+    assert_eq!(doc.flow_siblings(&[id(1)]), None);
 }
 
 #[test]

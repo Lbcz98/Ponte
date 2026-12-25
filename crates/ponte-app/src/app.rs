@@ -17,7 +17,7 @@ use ponte_core::{
     PrimaryAlign, Rect, Result, SizeSettings, Sizing, StrokeAlign, StrokeSettings, TextAlign, TextSettings,
     TextVerticalAlign, TokenMatchVerdict, MAX_LENGTH,
 };
-use ponte_doc::{Document, Edit, FlowSiblings};
+use ponte_doc::{Document, Edit};
 use ponte_fig::{FigArchive, LibraryIndex, ResolvedInstance, VariableValue};
 use ponte_render::{
     check_shader, font_installed, hit_test_with_slop, render_live_viewport_rgba, render_node_to_png,
@@ -26,6 +26,7 @@ use ponte_render::{
 };
 
 use crate::agents::{Agents, Target};
+use crate::drag::Drag;
 use crate::draw::{self, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
@@ -56,25 +57,6 @@ struct Fields {
     fill: String,
     stroke: String,
     shader: String,
-}
-
-struct DragState {
-    guid: Guid,
-    start_world: (f32, f32),
-    kind: DragKind,
-}
-
-enum DragKind {
-    Move {
-        x: f32,
-        y: f32,
-        parent_xf: Matrix2D,
-    },
-    /// The layer is placed by auto-layout, so dragging it changes its order.
-    Reorder {
-        siblings: FlowSiblings,
-        center: (f32, f32),
-    },
 }
 
 struct InspectorCache {
@@ -124,7 +106,7 @@ pub struct PonteApp {
     render_error: Option<String>,
 
     inspector_cache: Option<InspectorCache>,
-    drag_move: Option<DragState>,
+    drag: Option<Drag>,
     marquee: Option<Marquee>,
     /// What a drag or click on the canvas draws. `None` selects and moves.
     tool: Option<LayerKind>,
@@ -215,7 +197,7 @@ impl PonteApp {
             last_nodes_drawn: 0,
             render_error: None,
             inspector_cache: None,
-            drag_move: None,
+            drag: None,
             marquee: None,
             tool: None,
             drawn_from: None,
@@ -320,7 +302,7 @@ impl PonteApp {
                 view: Rect::new(x0 - mx, y0 - my, x1 - x0 + 2.0 * mx, y1 - y0 + 2.0 * my),
                 scale: self.camera.zoom * ctx.pixels_per_point(),
                 edits: self.history_gen,
-                is_moving: self.drag_move.is_some(),
+                is_moving: self.drag.is_some(),
             }
         });
         let changes = self.live.update(
@@ -492,7 +474,7 @@ impl PonteApp {
     }
 
     fn perform_undo(&mut self) {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return;
         }
         if self.doc.undo().is_some() {
@@ -501,7 +483,7 @@ impl PonteApp {
     }
 
     fn perform_redo(&mut self) {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return;
         }
         if self.doc.redo().is_some() {
@@ -548,7 +530,7 @@ impl PonteApp {
     }
 
     fn save(&mut self) -> bool {
-        if self.drag_move.is_some() {
+        if self.drag.is_some() {
             return false;
         }
         self.keep_typed();
@@ -653,7 +635,7 @@ impl PonteApp {
                 Ok(changed) => self.conflict = unsaved && changed,
                 Err(_) => self.conflict &= unsaved,
             }
-            let idle = self.drag_move.is_none() && !unsaved;
+            let idle = self.drag.is_none() && !unsaved;
             if idle && self.doc.changed_on_disk().unwrap_or(false) {
                 self.reload();
             }
@@ -773,7 +755,7 @@ impl PonteApp {
     }
 
     fn delete_selected(&mut self) {
-        if self.mode != AppMode::Edit || self.drag_move.is_some() {
+        if self.mode != AppMode::Edit || self.drag.is_some() {
             return;
         }
         let layers = select::outermost(&self.doc, &self.selected);
@@ -791,7 +773,7 @@ impl PonteApp {
 
     fn select_all(&mut self) {
         if let Some(page) = self.current_page
-            && self.drag_move.is_none()
+            && self.drag.is_none()
             && self.marquee.is_none()
         {
             self.select(select::siblings(&self.doc, page, &self.selected));
@@ -1446,36 +1428,17 @@ impl PonteApp {
                 false => (self.selected.iter().rev().copied().find(is_at))
                     .or_else(|| hit_test_with_slop(&self.doc, page, wx, wy, false, hit_slop)),
             };
-            if pressed.is_none() {
+            if let Some(pressed) = pressed {
+                if !self.selected.contains(&pressed) {
+                    self.select_node(Some(pressed));
+                }
+                self.doc.end_gesture();
+                let layers = select::outermost(&self.doc, &self.selected);
+                self.drag = Drag::new(&self.doc, &layers, pressed, (wx, wy));
+            } else {
                 let container = if cmd_held { draw::parent_at(&self.doc, page, wx, wy) } else { page };
                 let kept = if shift_held { self.selected.clone() } else { Vec::new() };
                 self.marquee = Some(Marquee { from: (wx, wy), container, kept });
-            } else if self.only_selected() != pressed {
-                self.select_node(pressed);
-            }
-            if let Some(sel) = pressed
-                && let Some(node) = self.doc.get_node(&sel)
-            {
-                let b = node.abs_bounds;
-                let kind = match self.doc.flow_siblings(&sel) {
-                    Some(siblings) => Some(DragKind::Reorder {
-                        siblings,
-                        center: (b.center_x(), b.center_y()),
-                    }),
-                    // Grid containers cannot be reordered yet.
-                    None if self.doc.is_placed_by_layout(&sel) => None,
-                    None => Some(DragKind::Move {
-                        x: node.transform.m02,
-                        y: node.transform.m12,
-                        parent_xf: self.doc.parent_world_transform(&sel),
-                    }),
-                };
-                self.doc.end_gesture();
-                self.drag_move = kind.map(|kind| DragState {
-                    guid: sel,
-                    start_world: (wx, wy),
-                    kind,
-                });
             }
         }
 
@@ -1490,41 +1453,21 @@ impl PonteApp {
                 }
             }
         } else if response.dragged() && !is_drawing {
-            if let Some(ref drag) = self.drag_move
+            if let Some(drag) = &self.drag
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                let (wx, wy) =
-                    self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-                let (dx, dy) = (wx - drag.start_world.0, wy - drag.start_world.1);
-                let guid = drag.guid;
-                let edit = match drag.kind {
-                    // Ignore the tiny movements of a click.
-                    _ if dx.abs() <= 0.25 && dy.abs() <= 0.25 => None,
-                    DragKind::Move { x, y, parent_xf } => {
-                        let (dx, dy) = world_delta_to_parent_local(parent_xf, dx, dy);
-                        Some(Edit::Move {
-                            guid,
-                            x: x + dx,
-                            y: y + dy,
-                        })
-                    }
-                    DragKind::Reorder {
-                        ref siblings,
-                        center,
-                    } => Some(Edit::Reorder {
-                        guid,
-                        index: siblings.index_at(center.0 + dx, center.1 + dy),
-                    }),
-                };
-                match edit {
-                    Some(edit) => {
-                        let result = self.doc.edit_live(&edit);
-                        self.edited(result, Some("Moved layer"));
-                    }
-                    None => {
-                        self.doc.cancel_gesture();
-                        self.dirty = true;
-                    }
+                let (wx, wy) = to_page(self.camera, pos);
+                let edits = drag.edits_at(wx, wy);
+                if edits.is_empty() {
+                    self.doc.cancel_gesture();
+                    self.dirty = true;
+                } else {
+                    let result = self.doc.edit_all_live(&edits);
+                    let done = match edits.len() {
+                        1 => "Moved layer".into(),
+                        n => format!("Moved {n} layers"),
+                    };
+                    self.edited(result, Some(&done));
                 }
             } else {
                 let d = response.drag_delta();
@@ -1534,7 +1477,13 @@ impl PonteApp {
             }
         }
 
-        if response.drag_stopped() && self.drag_move.take().is_some() {
+        if response.drag_stopped() && self.drag.take().is_some() {
+            // Escape also ends a drag.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.doc.cancel_gesture();
+                self.dirty = true;
+                self.status_msg = Some("Nothing was moved".into());
+            }
             self.doc.end_gesture();
             self.history_gen = self.history_gen.wrapping_add(1);
         }

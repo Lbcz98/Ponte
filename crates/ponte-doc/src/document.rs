@@ -9,7 +9,7 @@ use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::boolean;
 use crate::derive::{self, Outline, ScaledBlobs};
-use crate::edit::{filled_axes, plan, Change, Prop};
+use crate::edit::{self, filled_axes, Change, Plan, Prop};
 use crate::file::{NodePatch, SavedPlace, Source};
 use crate::flow::FlowSiblings;
 use crate::instance::{self, CopyLayouts, Design, Followed};
@@ -36,10 +36,10 @@ impl Step {
 }
 
 /// A continuous gesture, such as a drag, whose edits become one undo step.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug)]
 struct Gesture {
-    guid: Guid,
-    kind: std::mem::Discriminant<Edit>,
+    /// The layers and kinds of its edits.
+    of: Vec<(Guid, std::mem::Discriminant<Edit>)>,
     /// Whether the newest undo step belongs to this gesture.
     has_step: bool,
 }
@@ -152,37 +152,16 @@ impl Document {
 
     /// Apply an edit as its own undo step. Returns whether it changed anything.
     pub fn edit(&mut self, edit: &Edit) -> Result<bool> {
-        self.end_gesture();
-        let step = self.perform(edit)?;
-        Ok(self.record(step))
+        self.edit_all(std::slice::from_ref(edit))
     }
 
     /// Apply edits in order as one undo step, or none of them if one fails. Returns whether they
     /// changed anything.
     pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
-        if edits.len() > MAX_UNDO_STEPS {
-            return Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")));
-        }
+        why_too_many(edits)?;
         self.end_gesture();
-        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
-        let result = edits.iter().try_for_each(|edit| self.edit(edit).map(drop));
-        if result.is_err() {
-            while self.undo().is_some() {}
-        }
-        let made = std::mem::replace(&mut self.undo, undo);
-        self.redo = redo;
-        result?;
-        if made.is_empty() {
-            return Ok(false);
-        }
-        let mut seen = HashSet::new();
-        let (mut edited, mut changes) = (Vec::new(), Vec::new());
-        for step in made {
-            edited.extend(step.edited.into_iter().filter(|g| seen.insert(*g)));
-            changes.extend(step.changes);
-        }
-        self.push_step(Step { id: self.next_step, edited, changes });
-        Ok(true)
+        let step = self.perform_all(edits.chunks(1))?;
+        Ok(self.record(step))
     }
 
     /// Let `work` edit the document, and take everything back. What can be undone and redone stays
@@ -201,30 +180,35 @@ impl Document {
     /// Apply an edit that is part of a drag or slider movement. Consecutive edits of the same kind
     /// to the same layer replace each other until [`Document::end_gesture`].
     pub fn edit_live(&mut self, edit: &Edit) -> Result<bool> {
-        let kind = std::mem::discriminant(edit);
-        let same = self.gesture.filter(|g| g.guid == edit.guid() && g.kind == kind);
-        if same.is_some_and(|g| g.has_step)
+        self.edit_all_live(std::slice::from_ref(edit))
+    }
+
+    /// Like [`Document::edit_live`] for several edits, all of them or none if one fails. They replace
+    /// the previous ones if those were of the same kinds to the same layers, in the same order.
+    ///
+    /// Unlike in [`Document::edit_all`], moves that follow each other are made at once: each place is
+    /// in the parent as it was before all of them, also in a group that they make larger. They must
+    /// be for different layers.
+    pub fn edit_all_live(&mut self, edits: &[Edit]) -> Result<bool> {
+        why_too_many(edits)?;
+        let of: Vec<_> = edits.iter().map(|e| (e.guid(), std::mem::discriminant(e))).collect();
+        if self.gesture.take().is_some_and(|g| g.has_step && g.of == of)
             && let Some(mut step) = self.undo.pop_back()
         {
             self.swap_values(&mut step, true);
             self.refresh_or_defer(step.guids(), true);
         }
-        // The previous edit of the gesture is gone, even if this one fails.
-        let mut gesture = Gesture {
-            guid: edit.guid(),
-            kind,
-            has_step: false,
-        };
-        self.gesture = Some(gesture);
-        let performed = self.perform(edit).map(|step| self.record(step));
-        // Usually none, because the new edit reaches the same copies as the one it replaces.
+        let is_move = |edit: &Edit| matches!(edit, Edit::Move { .. });
+        let performed = self.perform_all(edits.chunk_by(|a, b| is_move(a) && is_move(b)));
+        let result = performed.map(|step| self.record(step));
+        // Usually none, because the new edits reach the same copies as those they replace.
         let left = std::mem::take(&mut self.deferred);
         if !left.is_empty() {
             self.refresh_layers(left.into_iter().collect());
         }
-        gesture.has_step = performed?;
-        self.gesture = Some(gesture);
-        Ok(gesture.has_step)
+        // The previous edits of the gesture are gone, even if these fail.
+        self.gesture = Some(Gesture { of, has_step: matches!(result, Ok(true)) });
+        result
     }
 
     pub fn end_gesture(&mut self) {
@@ -358,9 +342,10 @@ impl Document {
         edited
     }
 
-    /// Siblings that a layer can be reordered among, or `None` if auto-layout does not place it.
-    pub fn flow_siblings(&self, guid: &Guid) -> Option<FlowSiblings> {
-        FlowSiblings::of(&self.fig, guid)
+    /// Siblings that layers of the same parent can be reordered among, or `None` if no row or column
+    /// places them.
+    pub fn flow_siblings(&self, layers: &[Guid]) -> Option<FlowSiblings> {
+        FlowSiblings::of(&self.fig, layers)
     }
 
     /// Whether the layer's position is decided by its parent's auto-layout.
@@ -380,22 +365,52 @@ impl Document {
         }
     }
 
-    /// Apply an edit. Returns the step that undoes it, if it changed anything.
-    fn perform(&mut self, edit: &Edit) -> Result<Option<Step>> {
-        if self.is_deleted(&edit.guid()) {
-            return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
+    /// Apply runs of edits one after the other, or none of them if one fails. Returns the step that
+    /// undoes them, if they changed anything.
+    fn perform_all<'a>(&mut self, runs: impl Iterator<Item = &'a [Edit]>) -> Result<Option<Step>> {
+        let mut seen = HashSet::new();
+        let mut all = Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() };
+        for run in runs {
+            match self.perform(run) {
+                Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
+                Err(error) => {
+                    self.swap(&mut all, true);
+                    return Err(error);
+                }
+            }
+            all.edited.extend(run.iter().map(Edit::guid).filter(|g| seen.insert(*g)));
         }
-        let mut plan = if edit.is_structural() {
-            self.plan_layers(edit)?
-        } else {
-            plan(Design::now(&self.fig, &self.base), edit)?
-        };
+        Ok((!all.changes.is_empty()).then_some(all))
+    }
+
+    /// Apply edits that are all planned for the design as it is now. Returns the step that undoes
+    /// them, if they changed anything.
+    fn perform(&mut self, edits: &[Edit]) -> Result<Option<Step>> {
+        let mut plan = Plan::default();
+        for edit in edits {
+            if self.is_deleted(&edit.guid()) {
+                return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
+            }
+            let one = if edit.is_structural() {
+                self.plan_layers(edit)?
+            } else {
+                edit::plan(Design::now(&self.fig, &self.base), edit)?
+            };
+            plan.changes.extend(one.changes);
+            plan.shapes.extend(one.shapes);
+            // Many layers of a group ask for the same.
+            for layout in one.layout {
+                if !plan.layout.contains(&layout) {
+                    plan.layout.push(layout);
+                }
+            }
+        }
         if plan.changes.is_empty() && plan.layout.is_empty() {
             return Ok(None);
         }
         let mut step = Step {
             id: self.next_step,
-            edited: vec![edit.guid()],
+            edited: edits.iter().map(Edit::guid).collect(),
             changes: plan.changes,
         };
         for change in &mut step.changes {
@@ -405,8 +420,10 @@ impl Document {
             self.swap_values(&mut step, true);
             return Err(PonteError::InvalidArgument(why));
         }
-        if matches!(edit, Edit::Sizing { .. }) {
-            plan.layout.extend(self.hug_instance(edit.guid()));
+        for edit in edits {
+            if matches!(edit, Edit::Sizing { .. }) {
+                plan.layout.extend(self.hug_instance(edit.guid()));
+            }
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
@@ -899,6 +916,13 @@ impl Document {
         node.derived_symbol_data = base.derived_symbol_data;
         wanted.filter(|wanted| !same_size(*wanted, size))
     }
+}
+
+fn why_too_many(edits: &[Edit]) -> Result<()> {
+    if edits.len() <= MAX_UNDO_STEPS {
+        return Ok(());
+    }
+    Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")))
 }
 
 fn same_size(a: [f32; 2], b: [f32; 2]) -> bool {
