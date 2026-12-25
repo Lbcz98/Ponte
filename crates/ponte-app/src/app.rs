@@ -431,7 +431,8 @@ impl PonteApp {
 
     /// A click on a layer in the list. With Shift or Cmd it is for one more layer.
     fn click_in_list(&mut self, ui: &egui::Ui, guid: Guid) {
-        if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+        let held = ui.input(held_in_click);
+        if held.shift || held.command {
             self.toggle_node(guid);
         } else {
             self.select_node(Some(guid));
@@ -1337,11 +1338,10 @@ impl PonteApp {
             Sense::click_and_drag(),
         );
 
-        let (alt_down, cmd_down, shift_down, space_down, scroll_delta, zoom_delta) = ctx.input(|i| {
+        let (alt_down, cmd_down, space_down, scroll_delta, zoom_delta) = ctx.input(|i| {
             (
                 i.modifiers.alt,
                 i.modifiers.command || i.modifiers.ctrl,
-                i.modifiers.shift,
                 i.key_down(Key::Space),
                 i.smooth_scroll_delta,
                 i.zoom_delta(),
@@ -1404,6 +1404,9 @@ impl PonteApp {
         }
         let is_drawing = tool.is_some();
 
+        let held = ctx.input(held_in_click);
+        let (cmd_held, shift_held) = (held.command || held.ctrl, held.shift);
+
         // Click selection (Cmd/Ctrl+Click deep-selects, Shift+Click selects one more).
         if response.clicked()
             && !is_drawing
@@ -1411,10 +1414,10 @@ impl PonteApp {
             && let Some(pg) = self.current_page
         {
             let (wx, wy) = self.camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-            let picked = hit_test_with_slop(&self.doc, pg, wx, wy, cmd_down, hit_slop);
+            let picked = hit_test_with_slop(&self.doc, pg, wx, wy, cmd_held, hit_slop);
             match picked {
-                Some(guid) if shift_down => self.toggle_node(guid),
-                None if shift_down => {}
+                Some(guid) if shift_held => self.toggle_node(guid),
+                None if shift_held => {}
                 _ => self.select_node(picked),
             }
         }
@@ -1437,15 +1440,15 @@ impl PonteApp {
                         && (b.y - hit_slop..=b.bottom() + hit_slop).contains(&wy)
                 })
             };
-            let pressed = match cmd_down || shift_down {
+            let pressed = match cmd_held || shift_held {
                 true => None,
                 // A selected layer moves even if another one is above it.
                 false => (self.selected.iter().rev().copied().find(is_at))
                     .or_else(|| hit_test_with_slop(&self.doc, page, wx, wy, false, hit_slop)),
             };
             if pressed.is_none() {
-                let container = if cmd_down { draw::parent_at(&self.doc, page, wx, wy) } else { page };
-                let kept = if shift_down { self.selected.clone() } else { Vec::new() };
+                let container = if cmd_held { draw::parent_at(&self.doc, page, wx, wy) } else { page };
+                let kept = if shift_held { self.selected.clone() } else { Vec::new() };
                 self.marquee = Some(Marquee { from: (wx, wy), container, kept });
             } else if self.only_selected() != pressed {
                 self.select_node(pressed);
@@ -2659,6 +2662,16 @@ fn safe_write_export(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         ));
     }
     fs::write(path, bytes)
+}
+
+/// The keys held during a click. `modifiers` has those at the end of the frame, when they may be up
+/// again after a quick click.
+fn held_in_click(input: &egui::InputState) -> egui::Modifiers {
+    let of_button = input.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+        _ => None,
+    });
+    of_button.unwrap_or(input.modifiers)
 }
 
 /// The name of a layer, or what it is if it has none.

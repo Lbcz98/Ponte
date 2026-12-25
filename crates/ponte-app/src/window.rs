@@ -746,6 +746,26 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_click_counts_the_keys_that_were_held() {
+        let mut screen = three_rectangles("quick");
+        // The key is up again before the frame is drawn.
+        let quick = |at: Pos2, modifiers| {
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers };
+            let held = Event::ModifiersChanged(modifiers);
+            vec![held, Event::PointerMoved(at), button(true), button(false), Event::ModifiersChanged(Modifiers::NONE)]
+        };
+        screen.show(quick(Pos2::new(420.0, 320.0), Modifiers::NONE));
+        screen.show(quick(Pos2::new(520.0, 320.0), Modifiers::SHIFT));
+        screen.show(vec![]);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+
+        let in_list = screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[R]")).nth(2).unwrap().1.center();
+        screen.show(quick(in_list, Modifiers::COMMAND));
+        screen.show(vec![]);
+        assert!(screen.hand.has("3 layers"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
     fn a_rectangle_or_a_key_selects_several_layers() {
         let mut screen = three_rectangles("marquee");
         // It only has to touch them.
