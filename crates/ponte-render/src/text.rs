@@ -636,6 +636,63 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
+    /// The colours of a 60 x 40 picture that `draw` paints on black.
+    fn picture(draw: impl FnOnce(&Canvas)) -> Vec<[u8; 4]> {
+        let info = skia_safe::ImageInfo::new_n32_premul((60, 40), None);
+        let mut surface = skia_safe::surfaces::raster(&info, None, None).unwrap();
+        draw(surface.canvas().clear(skia_safe::Color::BLACK));
+        let mut bytes = vec![0; 60 * 40 * 4];
+        assert!(surface.read_pixels(&info, &mut bytes, 60 * 4, (0, 0)));
+        bytes.as_chunks().0.to_vec()
+    }
+
+    /// Systems draw letters heavier than their shape, and only at some heights.
+    #[test]
+    fn edited_letters_have_the_shape_that_is_stroked() {
+        let paint = skia_safe::Paint::new(skia_safe::Color4f::new(1.0, 1.0, 1.0, 1.0), None);
+        for (size, tenth) in [10.0, 13.0, 16.0].into_iter().flat_map(|size| (0..10).map(move |tenth| (size, tenth))) {
+            let style = TextStyle { font_size: Some(size), ..Default::default() };
+            let font = resolve_font(&style).expect("the test host needs at least one font");
+            let text_box = TextBox { text: "Hgo", font: &font, style: &style, size: (60.0, 40.0) };
+            let at = |canvas: &Canvas| {
+                canvas.translate((2.0, tenth as f32 / 10.0));
+            };
+            let letters = picture(|canvas| {
+                at(canvas);
+                text_box.draw(canvas, &paint);
+            });
+            let shapes = picture(|canvas| {
+                at(canvas);
+                text_box.each_line(|shaped, range, origin| {
+                    let mut paths = Vec::new();
+                    assert_eq!(shaped.outlines(range, origin, &mut paths), 0);
+                    paths.iter().for_each(|path| {
+                        canvas.draw_path(path, &paint);
+                    });
+                });
+            });
+            assert!(letters.iter().any(|p| p[0] > 200), "nothing was painted");
+            assert!(letters == shapes, "{size} px at 0.{tenth}");
+        }
+    }
+
+    /// They have no shape, so the system draws them. Every Mac has the first of these fonts.
+    #[test]
+    fn emoji_keep_their_colours() {
+        let in_font = |family: &str| TextStyle {
+            font_family: Some(family.into()),
+            font_size: Some(20.0),
+            ..Default::default()
+        };
+        let Some(style) = ["Apple Color Emoji", "Noto Color Emoji"].map(in_font).into_iter().find(font_installed) else {
+            return;
+        };
+        let font = resolve_font(&style).unwrap();
+        let text_box = TextBox { text: "\u{1f600}", font: &font, style: &style, size: (60.0, 40.0) };
+        let drawn = picture(|canvas| text_box.draw(canvas, &skia_safe::Paint::default()));
+        assert!(drawn.iter().any(|p| p[0].abs_diff(p[2]) > 60), "a face without its yellow");
+    }
+
     /// Columns and rows `[left, right, top, bottom]` that text without glyphs paints in a
     /// 200 x 100 box.
     fn painted(style: &TextStyle) -> [i32; 4] {

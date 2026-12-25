@@ -97,10 +97,18 @@ impl Shaped {
         });
     }
 
-    /// Draws part of the paragraph with its first baseline point at `origin`.
+    /// Draws part of the paragraph with its first baseline point at `origin`. The letters are drawn
+    /// from the shapes that [`Shaped::outlines`] gives, like those that Figma stored. Systems draw
+    /// them heavier than that and only at some heights, which does not fit their stroke.
     pub fn draw(&self, canvas: &Canvas, range: Range<usize>, origin: (f32, f32), paint: &Paint) {
         self.placed(range, |font, ids, points| {
-            canvas.draw_glyphs_at(ids, points, origin, font, paint);
+            for (id, point) in ids.iter().zip(points) {
+                if let Some(path) = outline(font, *id, *point, origin) {
+                    canvas.draw_path(&path, paint);
+                } else {
+                    canvas.draw_glyphs_at(&[*id], &[*point][..], origin, font, paint);
+                }
+            }
         });
     }
 
@@ -109,17 +117,21 @@ impl Shaped {
     pub fn outlines(&self, range: Range<usize>, origin: (f32, f32), out: &mut Vec<Path>) -> usize {
         let mut missing = 0;
         self.placed(range, |font, ids, points| {
-            for (&id, point) in ids.iter().zip(points) {
-                if let Some(path) = font.get_path(id) {
-                    let m = Matrix::translate((origin.0 + point.x, origin.1 + point.y));
-                    out.push(path.make_transform(&m));
-                } else {
-                    missing += 1;
+            for (id, point) in ids.iter().zip(points) {
+                match outline(font, *id, *point, origin) {
+                    Some(path) => out.push(path),
+                    None => missing += 1,
                 }
             }
         });
         missing
     }
+}
+
+/// The shape of a glyph at `point` of a line that starts at `origin`, if it has one.
+fn outline(font: &Font, glyph: GlyphId, point: Point, origin: (f32, f32)) -> Option<Path> {
+    let path = font.get_path(glyph)?;
+    Some(path.make_transform(&Matrix::translate((origin.0 + point.x, origin.1 + point.y))))
 }
 
 /// Copies what the shaper produces.
