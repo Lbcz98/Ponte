@@ -35,6 +35,8 @@ pub(crate) enum Prop {
     Layers(Layers),
     /// Whether the edit deletes this very layer, see `Document::deleted_themselves`.
     Deleted,
+    /// Whether the layer is in `Document::own_sizes`.
+    OwnSize,
 }
 
 impl Prop {
@@ -68,7 +70,7 @@ impl Prop {
             Prop::LayoutChild(v) => swap(v, &mut node.layout_child),
             Prop::Boolean(v) => swap(v, &mut node.boolean_operation),
             Prop::Parent(v) => swap(v, &mut node.parent),
-            Prop::Layers(_) | Prop::Deleted => {}
+            Prop::Layers(_) | Prop::Deleted | Prop::OwnSize => {}
         }
     }
 }
@@ -84,6 +86,7 @@ impl Change {
     pub fn guids(&self) -> Vec<Guid> {
         match &self.prop {
             Prop::Layers(layers) => layers.guids(),
+            Prop::OwnSize => Vec::new(),
             _ => vec![self.guid],
         }
     }

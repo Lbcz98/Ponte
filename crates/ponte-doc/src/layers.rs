@@ -454,7 +454,10 @@ impl Document {
             Held { slot: first + i, node, made_from: Some(made_from) }
         };
         let held = nodes.into_iter().enumerate().map(copy).collect();
-        Ok(self.plan_added(parent, index, held))
+        let mut plan = self.plan_added(parent, index, held);
+        let own_sizes = layers.iter().filter(|g| self.own_sizes.contains(g));
+        plan.changes.extend(own_sizes.map(|g| Change { guid: new[g], prop: Prop::OwnSize }));
+        Ok(plan)
     }
 
     /// Whether the layer was created without an original.

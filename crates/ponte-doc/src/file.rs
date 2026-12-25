@@ -29,7 +29,9 @@ const VERSION_WITH_LAYERS: u32 = 2;
 /// A design without a `.fig`.
 const VERSION_WITHOUT_FIG: u32 = 3;
 /// Any design with something that [`NodePatch::has_settings`] looks for.
-const VERSION: u32 = 4;
+const VERSION_WITH_SETTINGS: u32 = 4;
+/// Any design with an instance that has a size of its own, see [`NodePatch::own_size`].
+const VERSION: u32 = 5;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
@@ -166,6 +168,9 @@ pub(crate) struct NodePatch {
     children: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     boolean_operation: Option<ponte_core::BooleanOperation>,
+    /// The layer is in `Document::own_sizes`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_size: bool,
 }
 
 fn auto_resize(node: &DesignNode) -> Option<&String> {
@@ -203,6 +208,7 @@ impl NodePatch {
             layout_child: changed(&base.layout_child, &node.layout_child),
             children: order.map(|c| c.iter().map(Guid::to_string).collect()),
             boolean_operation: changed(&base.boolean_operation, &node.boolean_operation).flatten(),
+            own_size: false,
         }
     }
 
@@ -517,6 +523,7 @@ impl Document {
         self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));
         missing.extend(gone);
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
+        let own_sizes: Vec<Guid> = saved.patches.iter().filter(|(_, p)| p.own_size).map(|(g, _)| *g).collect();
         for (guid, mut patch) in saved.patches {
             if placed.contains_key(&guid) {
                 (patch.x, patch.y) = (None, None);
@@ -529,6 +536,8 @@ impl Document {
                 }
             }
         }
+        // Another export can have another size.
+        self.own_sizes = own_sizes.into_iter().filter(|g| self.has_symbol_size(g)).collect();
         // Those that lost a layer are among them.
         touched.extend(self.base.keys());
         self.refresh_layers(touched);
@@ -585,6 +594,7 @@ impl Document {
                 if named.contains(guid) {
                     patch.name = None;
                 }
+                patch.own_size = self.own_sizes.contains(guid);
                 if !patch.is_empty() {
                     layers.insert(*guid, patch);
                 }
@@ -594,8 +604,10 @@ impl Document {
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
-        let version = if layers.values().any(NodePatch::has_settings) {
+        let version = if layers.values().any(|p| p.own_size) {
             VERSION
+        } else if layers.values().any(NodePatch::has_settings) {
+            VERSION_WITH_SETTINGS
         } else if source.is_none() {
             VERSION_WITHOUT_FIG
         } else if !placed.is_empty() || !deleted.is_empty() {
@@ -762,12 +774,16 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     if header.version < VERSION_WITH_LAYERS && has_layers {
         return Err(invalid(path, format!("created and deleted layers need version {VERSION_WITH_LAYERS}")));
     }
-    if header.version < VERSION && saved.source.is_none() != (header.version == VERSION_WITHOUT_FIG) {
+    if header.version < VERSION_WITH_SETTINGS && saved.source.is_none() != (header.version == VERSION_WITHOUT_FIG) {
         let why = format!("version {VERSION_WITHOUT_FIG} is for designs without a .fig, and older ones need one");
         return Err(invalid(path, why));
     }
-    if header.version < VERSION && saved.layers.iter().any(NodePatch::has_settings) {
-        return Err(invalid(path, format!("names, strokes, clipping and text styles need version {VERSION}")));
+    if header.version < VERSION_WITH_SETTINGS && saved.layers.iter().any(NodePatch::has_settings) {
+        let why = format!("names, strokes, clipping and text styles need version {VERSION_WITH_SETTINGS}");
+        return Err(invalid(path, why));
+    }
+    if header.version < VERSION && saved.layers.iter().any(|p| p.own_size) {
+        return Err(invalid(path, format!("copies with a size of their own need version {VERSION}")));
     }
     if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {
         return Err(invalid(path, "a layer is both new and a copy"));

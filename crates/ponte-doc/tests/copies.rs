@@ -156,6 +156,80 @@ fn a_resized_layer_keeps_to_its_constraints_in_resized_copies() {
 }
 
 #[test]
+fn a_copy_keeps_a_size_of_its_own_that_its_component_comes_to_have() {
+    // Copy 10 has another size in the `.fig`, and copy 12 gets one here.
+    let mut doc = constrained().open();
+    doc.edit(&resize(12, 200.0, 100.0)).unwrap();
+    let before = state(&doc);
+    doc.edit(&resize(1, 200.0, 100.0)).unwrap();
+    let met = state(&doc);
+    assert!([10, 12].iter().all(|n| !doc.changed_layers(1).contains(&id(*n))));
+    doc.edit(&resize(1, 150.0, 100.0)).unwrap();
+    let widths = |doc: &Document| [10, 12].map(|n| rect(doc, n)[2]);
+    assert_eq!(widths(&doc), [200.0; 2]);
+    doc.undo();
+    assert_same(&state(&doc), &met);
+    // It is remembered through undo and redo too.
+    doc.undo();
+    assert_same(&state(&doc), &before);
+    for _ in 0..2 {
+        doc.redo();
+    }
+    doc.edit(&resize(1, 200.0, 100.0)).unwrap();
+    doc.edit(&resize(1, 120.0, 100.0)).unwrap();
+    assert_eq!(widths(&doc), [200.0; 2]);
+    // One that is given the size of its component by hand follows it again.
+    doc.edit(&resize(12, 120.0, 100.0)).unwrap();
+    doc.edit(&resize(1, 130.0, 100.0)).unwrap();
+    assert_eq!(widths(&doc), [200.0, 130.0]);
+    // So does one that had only one side in common with its component before.
+    doc.edit(&resize(1, 200.0, 130.0)).unwrap();
+    doc.edit(&resize(10, 200.0, 130.0)).unwrap();
+    doc.edit(&resize(1, 150.0, 150.0)).unwrap();
+    assert_eq!(widths(&doc), [150.0; 2]);
+    // Both sides can come to be the same at once.
+    doc.edit(&resize(12, 170.0, 170.0)).unwrap();
+    doc.edit(&resize(1, 170.0, 170.0)).unwrap();
+    doc.edit(&resize(1, 150.0, 150.0)).unwrap();
+    assert_eq!(widths(&doc), [150.0, 170.0]);
+}
+
+#[test]
+fn a_side_that_the_content_or_the_parent_decides_is_no_size_of_its_own() {
+    // Copy 11 is as wide as the card, and higher only because of its own text.
+    let mut d = card();
+    let long = "one two three four five";
+    let own = SymbolOverride { guid_path: path(&[2]), text: Some(long.into()), ..Default::default() };
+    copy(&mut d, 11, 1, [200.0, 60.0], vec![stored(&[2], [10.0, 10.0, 180.0, 40.0])]);
+    d.at(11).symbol_overrides = vec![own];
+    let own_text = Doc { nodes: d.nodes.clone() };
+    let mut doc = d.open();
+    doc.edit(&text(2, long)).unwrap();
+    assert_eq!(rect(&doc, 1)[2..], [200.0, 60.0]);
+    doc.edit(&resize(1, 260.0, 60.0)).unwrap();
+    assert_eq!((rect(&doc, 11)[2], rect(&doc, 10)[2]), (260.0, 100.0));
+    // Its width is its own once it is resized, also when the height of the card is no longer its content's.
+    let mut doc = own_text.open();
+    for (n, width, height) in [(11, 150.0, 60.0), (1, 150.0, 40.0), (1, 150.0, 60.0), (1, 170.0, 60.0)] {
+        doc.edit(&resize(n, width, height)).unwrap();
+    }
+    assert_eq!(rect(&doc, 11)[2], 150.0);
+
+    // Copy 13 fills the width of column 20.
+    let mut d = constrained();
+    d.add(20, None, "FRAME", [500.0, 0.0, 150.0, 300.0]).auto_layout = Some(column(0.0, 0.0));
+    copy(&mut d, 13, 1, [150.0, 100.0], Vec::new());
+    d.at(13).parent = Some(id(20));
+    d.at(13).transform.m12 = 0.0;
+    d.at(13).layout_child.align_self = Some("STRETCH".into());
+    d.at(20).children.push(id(13));
+    let mut doc = d.open();
+    doc.edit(&resize(1, 150.0, 100.0)).unwrap();
+    doc.edit(&resize(1, 120.0, 130.0)).unwrap();
+    assert_eq!(rect(&doc, 13)[2..], [150.0, 130.0]);
+}
+
+#[test]
 fn a_component_that_grows_leaves_copies_of_another_size_alone() {
     let mut d = constrained();
     // As wide as in the component, so the file need not say it.

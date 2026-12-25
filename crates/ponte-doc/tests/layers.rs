@@ -328,6 +328,20 @@ fn a_duplicated_copy_follows_its_component() {
 }
 
 #[test]
+fn a_duplicated_copy_keeps_a_size_of_its_own() {
+    let mut d = component();
+    d.at(10).auto_layout = None;
+    let mut doc = d.open();
+    let resize = |n, width| Edit::Resize { guid: id(n), width, height: 20.0 };
+    for n in [20, 10] {
+        doc.edit(&resize(n, 150.0)).unwrap();
+    }
+    let copy = duplicate(&mut doc, id(20));
+    doc.edit(&resize(10, 120.0)).unwrap();
+    assert_eq!([copy, id(20)].map(|g| doc.get_node(&g).unwrap().width), [150.0; 2]);
+}
+
+#[test]
 fn a_duplicate_is_not_the_layer_that_copies_of_a_component_change() {
     let mut d = layers();
     d.at(9).override_key = Some(id(77));
@@ -824,7 +838,7 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
 
     dir.write(1, "\"layers\": [], \"deleted\": [\"1:3\"]");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
-    dir.write(5, "\"layers\": []");
+    dir.write(6, "\"layers\": []");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
 }
 
