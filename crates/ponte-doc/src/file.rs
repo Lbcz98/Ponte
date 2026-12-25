@@ -183,6 +183,9 @@ pub(crate) struct NodePatch {
     children: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     boolean_operation: Option<ponte_core::BooleanOperation>,
+    /// The layer is in `Document::own_sizes`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_size: bool,
 }
 
 fn turn_of(node: &DesignNode) -> [f32; 4] {
@@ -226,6 +229,7 @@ impl NodePatch {
             layout_child: changed(&base.layout_child, &node.layout_child),
             children: order.map(|c| c.iter().map(Guid::to_string).collect()),
             boolean_operation: changed(&base.boolean_operation, &node.boolean_operation).flatten(),
+            own_size: false,
         }
     }
 
@@ -242,7 +246,7 @@ impl NodePatch {
 
     /// Whether it has something that Ponte could not change before version 5 of the file.
     fn has_looks(&self) -> bool {
-        self.turn.is_some() || self.effects.is_some()
+        self.turn.is_some() || self.effects.is_some() || self.own_size
     }
 
     fn is_empty(&self) -> bool {
@@ -549,6 +553,7 @@ impl Document {
         self.orphan_places.extend(gone.iter().filter_map(|g| placed.remove(g)));
         missing.extend(gone);
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
+        let own_sizes: Vec<Guid> = saved.patches.iter().filter(|(_, p)| p.own_size).map(|(g, _)| *g).collect();
         for (guid, mut patch) in saved.patches {
             if placed.contains_key(&guid) {
                 (patch.x, patch.y) = (None, None);
@@ -561,6 +566,8 @@ impl Document {
                 }
             }
         }
+        // Another export can have another size.
+        self.own_sizes = own_sizes.into_iter().filter(|g| self.may_have_own_size(g)).collect();
         // Those that lost a layer are among them.
         touched.extend(self.base.keys());
         self.refresh_layers(touched);
@@ -617,6 +624,7 @@ impl Document {
                 if named.contains(guid) {
                     patch.name = None;
                 }
+                patch.own_size = self.own_sizes.contains(guid);
                 if !patch.is_empty() {
                     layers.insert(*guid, patch);
                 }
@@ -806,7 +814,7 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
     }
     let is_new = saved.placed.iter().any(SavedPlace::is_around_others) || saved.layers.iter().any(NodePatch::has_looks);
     if header.version < VERSION && is_new {
-        let why = format!("new groups and boolean shapes, turns and effects need version {VERSION}");
+        let why = format!("new groups and boolean shapes, turns, effects and copies with a size of their own need version {VERSION}");
         return Err(invalid(path, why));
     }
     if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {

@@ -451,6 +451,31 @@ fn a_duplicated_copy_follows_its_component() {
 }
 
 #[test]
+fn duplicated_and_pasted_copies_keep_a_size_of_their_own() {
+    let mut d = component();
+    d.at(10).auto_layout = None;
+    let mut doc = d.open();
+    let resize = |n, width| Edit::Resize { guid: id(n), width, height: 20.0 };
+    let paste = |doc: &mut Document, copied| doc.paste(copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    let follows = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&resize(20, 150.0)).unwrap();
+    // It was copied before its component came to have its size.
+    let copied = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&resize(10, 150.0)).unwrap();
+    let own = [id(20), duplicate(&mut doc, id(20)), paste(&mut doc, &copied)];
+    doc.edit(&resize(10, 120.0)).unwrap();
+    let widths = |doc: &Document, layers: &[Guid]| -> Vec<f32> {
+        layers.iter().map(|g| doc.get_node(g).unwrap().width).collect()
+    };
+    assert_eq!(widths(&doc, &own), [150.0; 3]);
+    // One that followed still does.
+    doc.edit(&resize(10, 80.0)).unwrap();
+    let copy = paste(&mut doc, &follows);
+    doc.edit(&resize(10, 90.0)).unwrap();
+    assert_eq!(widths(&doc, &[copy]), [90.0]);
+}
+
+#[test]
 fn a_duplicate_is_not_the_layer_that_copies_of_a_component_change() {
     let mut d = layers();
     d.at(9).override_key = Some(id(77));

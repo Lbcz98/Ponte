@@ -523,6 +523,52 @@ fn a_conflict_and_a_new_export_can_be_told_apart() {
 }
 
 #[test]
+fn a_copy_with_a_size_of_its_own_is_told_apart_in_the_file() {
+    let dir = Folder::new("own-size");
+    let (fig, path) = (dir.path("design.fig"), dir.path("mine.ponte"));
+    let design = |width| {
+        vec![
+            Node::new(1, None, "CANVAS"),
+            Node::new(2, Some(1), "SYMBOL").pair("size", 100.0, 100.0),
+            Node::new(10, Some(1), "INSTANCE").pair("size", width, 100.0).copy_of(2, &[]),
+            Node::new(11, Some(1), "INSTANCE").pair("size", 100.0, 100.0).copy_of(2, &[]),
+        ]
+    };
+    write_fig(&fig, design(200.0));
+    let resize = |n, width| Edit::Resize { guid: id(n), width, height: 100.0 };
+    let widths = |doc: &Document| [10, 11].map(|n| rect(doc, n)[2]);
+    let mut doc = open(&fig).unwrap().document;
+    doc.edit(&resize(2, 150.0)).unwrap();
+    doc.save(&path).unwrap();
+    let saved = || fs::read_to_string(&path).unwrap();
+    assert!(saved().contains("\"version\": 1") && !saved().contains("own_size"), "{}", saved());
+    doc.edit(&resize(2, 200.0)).unwrap();
+    doc.save(&path).unwrap();
+    assert!(saved().contains("\"version\": 5") && saved().matches("own_size").count() == 1, "{}", saved());
+
+    let mut opened = open(&path).unwrap().document;
+    opened.edit(&resize(2, 150.0)).unwrap();
+    assert_eq!(widths(&opened), [200.0, 150.0]);
+    // Reloading reads it again, and takes the edits back with what they said about it.
+    opened.reload().unwrap();
+    opened.edit(&resize(2, 160.0)).unwrap();
+    assert_eq!(widths(&opened), [200.0, 160.0]);
+
+    let whole = saved();
+    fs::write(&path, whole.replace("\"version\": 5", "\"version\": 4")).unwrap();
+    let error = open(&path).err().unwrap().to_string();
+    assert!(error.contains("need version 5"), "{error}");
+
+    // In another export the copy has another size, so there is nothing to remember.
+    write_fig(&fig, design(300.0));
+    fs::write(&path, whole).unwrap();
+    let mut newer = Document::open(&path, Some(&fig), Box::new(Mono)).unwrap().document;
+    assert_eq!(widths(&newer), [300.0, 200.0]);
+    newer.save(&path).unwrap();
+    assert!(!saved().contains("own_size"), "{}", saved());
+}
+
+#[test]
 fn edits_reach_copies_of_another_size_and_are_saved_with_them() {
     let dir = Folder::new("resized-copies");
     let design = vec![

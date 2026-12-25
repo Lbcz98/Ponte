@@ -37,6 +37,16 @@ impl Step {
     }
 }
 
+/// The copies of a component that an edit resizes. An edit can do that more than once, and copies go
+/// along by the size that the component had before it, not by one that it only passes through.
+struct Copies {
+    old: [f32; 2],
+    /// Those that had the `old` size, and not as one of their own.
+    following: Vec<Guid>,
+    /// Those that had another size.
+    others: Vec<Guid>,
+}
+
 /// What tells a running gesture from the next one.
 #[derive(Debug, PartialEq)]
 enum GestureOf {
@@ -69,6 +79,9 @@ pub struct Document {
     /// The layers of the `.fig` that edits deleted, without those that only went with one around them.
     /// Main components that copies still show are among them.
     pub(crate) deleted_themselves: BTreeSet<Guid>,
+    /// The instances with a size of their own that happens to be the one of their component now. They
+    /// look like those that follow it, so this is the only thing that tells them apart.
+    pub(crate) own_sizes: BTreeSet<Guid>,
     pub(crate) guids: Guids,
     /// The instances that may show each component. Adding or removing layers changes them.
     pub(crate) shown_by: OnceLock<HashMap<Guid, Vec<Guid>>>,
@@ -127,6 +140,7 @@ impl Document {
             created: HashSet::new(),
             removed: BTreeMap::new(),
             deleted_themselves: BTreeSet::new(),
+            own_sizes: BTreeSet::new(),
             guids: Guids::new(),
             shown_by: OnceLock::new(),
             copy_layouts: CopyLayouts::default(),
@@ -359,6 +373,7 @@ impl Document {
             }
         }
         self.component_edits.clear();
+        self.own_sizes.clear();
         self.orphans.clear();
         self.orphan_places.clear();
         self.orphan_deletions.clear();
@@ -506,6 +521,7 @@ impl Document {
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
+        let mut copies = BTreeMap::new();
         // Each round brings the size of a copy one component further out.
         for _ in 0..=MAX_INSTANCE_DEPTH {
             let mut resized = HashSet::new();
@@ -521,7 +537,9 @@ impl Document {
                         && self.is_symbol(&change.guid)
                         && resized.insert(change.guid)
                     {
-                        pending.extend(self.follow_symbol_size(&change.guid, [width, height]));
+                        let old = [width, height];
+                        let copies = copies.entry(change.guid).or_insert_with(|| self.copies_of(&change.guid, old));
+                        pending.extend(self.follow_symbol_size(&change.guid, &copies.following));
                     }
                 }
                 step.changes.extend(geometry);
@@ -533,6 +551,15 @@ impl Document {
                 break;
             }
             pending.extend(self.resizes(unsettled));
+        }
+        let others = copies.values().flat_map(|c| c.others.iter().map(|g| (g, c.old)));
+        let met = others.filter(|(g, old)| !self.own_sizes.contains(g) && self.has_met_symbol(g, *old));
+        let left = self.own_sizes.iter().filter(|g| !self.may_have_own_size(g));
+        let own_sizes: Vec<Guid> = met.map(|(g, _)| g).chain(left).copied().collect();
+        for guid in own_sizes {
+            let mut change = Change { guid, prop: Prop::OwnSize };
+            self.swap_one(&mut change);
+            step.changes.push(change);
         }
         Ok((!step.changes.is_empty()).then_some(step))
     }
@@ -623,27 +650,68 @@ impl Document {
         self.fig.get_node(guid).is_some_and(|n| n.node_type == "SYMBOL")
     }
 
-    /// Layout edits, by top layer, for the instances that had the `old` size of their component.
-    fn follow_symbol_size(&self, symbol: &Guid, old: [f32; 2]) -> Vec<(Guid, Vec<LayoutEdit>)> {
+    /// The copies of a component that had the `old` size until now.
+    fn copies_of(&self, symbol: &Guid, old: [f32; 2]) -> Copies {
+        let mut copies = Copies { old, following: Vec::new(), others: Vec::new() };
+        for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
+            if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol) {
+                continue;
+            }
+            if !same_size([inst.width, inst.height], old) {
+                copies.others.push(inst.guid);
+            } else if !self.own_sizes.contains(&inst.guid) {
+                copies.following.push(inst.guid);
+            }
+        }
+        copies
+    }
+
+    /// Layout edits, by top layer, that give copies the size of their component.
+    fn follow_symbol_size(&self, symbol: &Guid, following: &[Guid]) -> Vec<(Guid, Vec<LayoutEdit>)> {
         let Some(sym) = self.fig.get_node(symbol) else {
             return Vec::new();
         };
-        let mut sizes = Vec::new();
-        for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
-            if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol)
-                || (inst.width - old[0]).abs() > EPSILON
-                || (inst.height - old[1]).abs() > EPSILON
-            {
-                continue;
-            }
+        let size = |inst: &DesignNode| {
             let filled = filled_axes(&self.fig, inst);
-            let size = [
-                if filled[0] { inst.width } else { sym.width },
-                if filled[1] { inst.height } else { sym.height },
-            ];
-            sizes.push((inst.guid, size));
-        }
-        self.resizes(sizes)
+            let width = if filled[0] { inst.width } else { sym.width };
+            let height = if filled[1] { inst.height } else { sym.height };
+            (inst.guid, [width, height])
+        };
+        self.resizes(following.iter().filter_map(|g| self.fig.get_node(g)).map(size).collect())
+    }
+
+    /// Whether an instance has `size` on each side that neither its content nor its parent decides.
+    fn is_given_size(&self, inst: &DesignNode, size: [f32; 2]) -> bool {
+        let own = [inst.width, inst.height];
+        let hug = self.hugged_axes(inst).unwrap_or_default();
+        let filled = filled_axes(&self.fig, inst);
+        (0..2).all(|a| hug[a] || filled[a] || (own[a] - size[a]).abs() <= EPSILON)
+    }
+
+    fn symbol_size(&self, inst: &DesignNode) -> Option<[f32; 2]> {
+        let symbol = inst.overridden_symbol_id.or(inst.symbol_id).filter(|_| inst.node_type == "INSTANCE")?;
+        self.fig.get_node(&symbol).map(|n| [n.width, n.height])
+    }
+
+    pub(crate) fn has_symbol_size(&self, inst: &DesignNode) -> bool {
+        self.symbol_size(inst).is_some_and(|now| self.is_given_size(inst, now))
+    }
+
+    /// Whether a layer can be in `own_sizes`.
+    pub(crate) fn may_have_own_size(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| self.has_symbol_size(n))
+    }
+
+    /// Whether the component of an instance, which had the `old` size, came to have the instance's.
+    fn has_met_symbol(&self, guid: &Guid, old: [f32; 2]) -> bool {
+        let inst = self.fig.get_node(guid);
+        inst.and_then(|n| Some((n, self.symbol_size(n)?))).is_some_and(|(inst, now)| {
+            let has = |size: [f32; 2], a: usize| ([inst.width, inst.height][a] - size[a]).abs() <= EPSILON;
+            // The numbers alone already rule out most instances.
+            (0..2).any(|a| has(now, a) && !has(old, a))
+                && self.is_given_size(inst, now)
+                && !self.is_given_size(inst, old)
+        })
     }
 
     /// Layout edits, by top layer, that give layers a new size.
@@ -822,6 +890,11 @@ impl Document {
             Prop::Deleted => {
                 if !self.deleted_themselves.remove(&change.guid) {
                     self.deleted_themselves.insert(change.guid);
+                }
+            }
+            Prop::OwnSize => {
+                if !self.own_sizes.remove(&change.guid) {
+                    self.own_sizes.insert(change.guid);
                 }
             }
             prop => {

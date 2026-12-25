@@ -101,6 +101,8 @@ struct CopiedLayer {
     node: DesignNode,
     made_from: DesignNode,
     is_blank: bool,
+    /// Whether it is an instance that did not follow the size of its component.
+    has_own_size: bool,
     /// The space of the parent on the page. `None` if the parent was copied too.
     space: Option<Matrix2D>,
 }
@@ -545,7 +547,19 @@ impl Document {
         let parent = self.known(of)?.parent.ok_or_else(|| refused(format!("{of} is not on a page")))?;
         let held = self.new_layers(&copied, guid, parent)?;
         let index = self.known(parent)?.children.iter().position(|c| *c == of).map(|i| i + 1);
-        Ok(self.plan_added(parent, index, held))
+        Ok(self.plan_copied(&copied, parent, index, held))
+    }
+
+    /// `held` are the layers that `copied` turned into.
+    fn plan_copied(&self, copied: &Copied, parent: Guid, index: Option<usize>, held: Vec<Held>) -> Plan {
+        let both = copied.layers.iter().zip(&held);
+        let own_sizes: Vec<Change> = both
+            .filter(|(old, _)| old.has_own_size && self.has_symbol_size(&old.node))
+            .map(|(_, new)| Change { guid: new.node.guid, prop: Prop::OwnSize })
+            .collect();
+        let mut plan = self.plan_added(parent, index, held);
+        plan.changes.extend(own_sizes);
+        plan
     }
 
     /// Duplicate layers that are not inside each other, each right above the original, as one undo
@@ -587,6 +601,7 @@ impl Document {
                     node: node.clone(),
                     made_from: self.base.get(&guid).unwrap_or(node).clone(),
                     is_blank: self.is_blank(&guid),
+                    has_own_size: self.own_sizes.contains(&guid) || !self.has_symbol_size(node),
                     space: (guid == top).then(|| self.fig.parent_world_transform(&top)),
                 });
             }
@@ -623,7 +638,7 @@ impl Document {
         }
         let tops = |held: &[Held]| held.iter().filter(|h| h.node.parent == Some(parent)).map(|h| h.node.guid).collect();
         let new: Vec<Guid> = tops(&held);
-        let plan = self.plan_added(parent, index, held);
+        let plan = self.plan_copied(copied, parent, index, held);
         let step = self.carry_out(plan, new.clone(), std::iter::empty())?;
         self.record(step);
         Ok(new)
@@ -695,7 +710,7 @@ impl Document {
         self.roomy_parent(parent, copied.levels)?;
         let new: HashMap<Guid, Guid> = copied.layers.iter().map(|l| l.node.guid).zip(guids).collect();
         let slot = self.fig.nodes.len();
-        let copy = |(i, CopiedLayer { node: old, made_from, is_blank, space }): (usize, &CopiedLayer)| {
+        let copy = |(i, CopiedLayer { node: old, made_from, is_blank, space, .. }): (usize, &CopiedLayer)| {
             let guid = new[&old.guid];
             let mut node = as_copy(old, guid);
             node.parent = match space {
