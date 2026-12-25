@@ -290,7 +290,8 @@ fn invalid(path: &Path, why: impl std::fmt::Display) -> PonteError {
     PonteError::Document(format!("{}: {why}", path.display()))
 }
 
-fn is_document(path: &Path) -> bool {
+/// Whether a path names a `.ponte` document, by its extension.
+pub fn is_document(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(DOCUMENT_EXTENSION))
 }
