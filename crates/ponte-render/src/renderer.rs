@@ -2640,9 +2640,10 @@ mod tests {
 
     #[test]
     fn edited_text_is_stroked_too() {
-        let painted = |align: Option<&str>| {
+        let painted = |align: Option<&str>, top: f32| {
             let mut text = shape(1, 0, "TEXT", 0.0, 40.0);
             text.text = Some("HH".into());
+            text.transform.m12 = top;
             if let Some(align) = align {
                 text.strokes = vec![WHITE];
                 text.stroke_weight = 1.0;
@@ -2653,12 +2654,15 @@ mod tests {
             let (pixels, _) = view(vec![text], Vec::new());
             pixels.chunks(4).map(|p| p[0] > 200).collect::<Vec<_>>()
         };
-        let (fill, outside, inside) = (painted(None), painted(Some("OUTSIDE")), painted(Some("INSIDE")));
         let count = |found: &[bool]| found.iter().filter(|p| **p).count();
-        assert!(count(&outside) > 10 && count(&inside) > 5);
-        assert!(!fill.iter().zip(&outside).any(|(f, o)| *f && *o), "an outside stroke covers letters");
-        let is_within = |i: usize| [i, i + 1, i - 1, i + 40, i - 40].iter().any(|i| fill[*i]);
-        assert!((0..1600).filter(|i| inside[*i]).all(is_within), "an inside stroke leaves the letters");
+        // Letters are not moved to whole pixels, because their strokes are not either.
+        for top in [5.0, 5.25, 5.5, 5.75] {
+            let [fill, outside, inside] = [None, Some("OUTSIDE"), Some("INSIDE")].map(|align| painted(align, top));
+            assert!(count(&outside) > 10 && count(&inside) > 5, "{top}");
+            assert!(!fill.iter().zip(&outside).any(|(f, o)| *f && *o), "an outside stroke covers letters at {top}");
+            let is_within = |i: usize| [i, i + 1, i - 1, i + 40, i - 40].iter().any(|i| fill[*i]);
+            assert!((0..1600).filter(|i| inside[*i]).all(is_within), "an inside stroke leaves the letters at {top}");
+        }
     }
 
     #[test]
