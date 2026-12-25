@@ -1171,6 +1171,28 @@ mod tests {
         }
     }
 
+    /// A duplicate is selected and lies exactly on the copied frame, so nobody would see one inside.
+    #[test]
+    fn frames_are_pasted_next_to_a_duplicate_of_them() {
+        let mut screen = Screen::new("paste-duplicate");
+        screen.click("New canvas");
+        screen.draw(Key::F, [600.0, 200.0], [900.0, 500.0]);
+        screen.show(vec![Event::Copy]);
+        screen.show(vec![]);
+        let marker = screen.hand.copied.take().unwrap();
+        // Of the copied frame, of the duplicate, and of one that was pasted.
+        for (n, step) in "DDVDV".chars().enumerate() {
+            match step {
+                'D' => screen.press_with(Key::D, Modifiers::COMMAND),
+                _ => screen.show(vec![Event::Paste(marker.clone())]),
+            }
+            screen.show(vec![]);
+            let frames = screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[F]"));
+            let lefts: Vec<f32> = frames.map(|(_, at)| at.left()).collect();
+            assert_eq!(lefts, vec![lefts[0]; n + 2], "{:?}", screen.hand.texts);
+        }
+    }
+
     #[test]
     fn a_key_duplicates_the_selected_layers() {
         let mut screen = three_rectangles("duplicate");

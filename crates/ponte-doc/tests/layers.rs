@@ -936,6 +936,38 @@ fn layers_of_a_row_are_grouped_where_they_are() {
     assert!(!doc.can_undo());
 }
 
+/// A group that can be seen takes room in a row, and makes a group around it larger.
+#[test]
+fn hidden_layers_stay_out_of_the_way_in_a_group() {
+    let open = || {
+        let mut d = layers();
+        for (n, parent) in [(30, 1), (31, 1), (32, 5), (33, 5)] {
+            d.add(n, Some(parent), "RECTANGLE", [200.0, 200.0, 40.0, 40.0]).visible = false;
+        }
+        d.open()
+    };
+    for operation in [None, Some(BooleanOperation::Union)] {
+        for hidden in [[30, 31], [32, 33]] {
+            let mut doc = open();
+            let before = state(&doc);
+            let places = |doc: &Document| [1, 2, 3, 4, 5, 6, 7].map(|n| rect(doc, n));
+            let seen = places(&doc);
+            let group = doc.group(&hidden.map(id), operation).unwrap();
+            assert_eq!(places(&doc), seen, "{hidden:?} {operation:?}");
+            assert!(!doc.get_node(&group).unwrap().visible);
+            // It has their size, for when it is shown.
+            assert_eq!(doc.get_node(&group).unwrap().width, 40.0);
+            doc.ungroup(&[group]).unwrap();
+            assert_same(&state(&doc), &before);
+        }
+        // One that can be seen is enough.
+        let mut doc = open();
+        let group = doc.group(&[id(7), id(32)], operation).unwrap();
+        assert!(doc.get_node(&group).unwrap().visible);
+        assert_eq!([4, 5, 6].map(|n| rect(&doc, n)), [4, 5, 6].map(|n| rect(&open(), n)));
+    }
+}
+
 #[test]
 fn layers_of_several_parents_are_grouped_in_that_of_the_topmost() {
     let mut d = layers();
@@ -1419,6 +1451,12 @@ fn only_files_with_a_new_group_or_shape_need_the_latest_version() {
         assert!(error.contains("need version 5"), "{error}");
         (0..3).for_each(|_| assert!(doc.undo().is_some()));
     }
+    // One of hidden layers only is hidden, and is so in the file.
+    doc.edit_all(&[7, 8].map(|n| Edit::Visible { guid: guid(n), visible: false })).unwrap();
+    let group = doc.group(&[guid(7), guid(8)], None).unwrap();
+    assert!(!doc.get_node(&group).unwrap().visible);
+    assert_eq!(version(&mut doc), 5);
+    (0..2).for_each(|_| assert!(doc.undo().is_some()));
     assert_eq!(version(&mut doc), 1);
 }
 

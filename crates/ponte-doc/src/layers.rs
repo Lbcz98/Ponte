@@ -951,6 +951,8 @@ impl Document {
         let mut node = DesignNode { parent: Some(parent), children: layers.clone(), ..made_from.clone() };
         (node.transform.m02, node.transform.m12) = (bounds.x, bounds.y);
         (node.width, node.height) = (bounds.width, bounds.height);
+        // It would take room in a row although nothing in it can be seen.
+        node.visible = is_any_visible;
         node.layout_child = LayoutChild {
             absolute: top.layout_child.absolute,
             horizontal: top.layout_child.horizontal,
