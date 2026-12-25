@@ -26,8 +26,8 @@ use ponte_code::{
     parse_color, parse_dimension_px, DesignSystemWorkspace,
 };
 use ponte_core::{
-    check_evidence_output, check_png_output, check_svg_output, own_layout, Color, DesignNode, Edit, Guid, LayoutMode,
-    PonteError, Result, TokenCategory,
+    check_evidence_output, check_png_output, check_svg_output, Color, DesignNode, Edit, Guid, LayoutMode, PonteError,
+    Result, TokenCategory,
 };
 use ponte_doc::Document;
 use ponte_fig::{
@@ -602,7 +602,7 @@ fn print_findings(mut findings: Vec<Finding>, limit: usize, json: bool) -> Resul
     Ok(())
 }
 
-fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, children: bool, json: bool) -> Result<()> {
+fn print_layout_check(doc: &Document, tolerance: f32, limit: usize, children: bool, json: bool) -> Result<()> {
     let mut report = AuditReport {
         tolerance,
         ..AuditReport::default()
@@ -675,9 +675,9 @@ fn print_layout_check(doc: &FigDocument, tolerance: f32, limit: usize, children:
 }
 
 /// What decides the layout of a container and of the layers in it, without their names.
-fn print_children(doc: &FigDocument, mismatch: &AuditMismatch) -> Result<()> {
+fn print_children(doc: &Document, mismatch: &AuditMismatch) -> Result<()> {
     let about = |node: &DesignNode| -> Result<String> {
-        let inside = own_layout(node, |g| doc.get_node(g));
+        let inside = doc.layout_of(node);
         let is_copy = node.node_type == "INSTANCE";
         let about = json!({
             "type": node.node_type,
@@ -999,7 +999,7 @@ async fn run() -> Result<()> {
                         let ws = load_ds(&ds)?;
                         edits
                             .iter()
-                            .flat_map(|e| lint_edit(e, |g| doc.get_node(g), |n| own_layout(n, |g| doc.get_node(g)).cloned(), &ws))
+                            .flat_map(|e| lint_edit(e, |g| doc.get_node(g), |n| doc.layout_of(n), &ws))
                             .collect()
                     }
                     None => lint_layers(&doc, node.as_deref(), css_native, backdrop)?,
