@@ -30,7 +30,7 @@ const NODE_CHANGE: i32 = PAINT + 7;
 
 const ENUMS: [(&str, &[&str]); 13] = [
     ("NodeType", &["NONE", "DOCUMENT", "CANVAS", "FRAME", "TEXT", "SYMBOL", "INSTANCE", "BOOLEAN_OPERATION", "RECTANGLE", "ELLIPSE"]),
-    ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL"]),
+    ("StackMode", &["NONE", "HORIZONTAL", "VERTICAL", "GRID"]),
     ("StackSize", &["FIXED", "RESIZE_TO_FIT", "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE", ODD_NAME]),
     ("StackCounterAlign", &["MIN", "CENTER", "MAX", "STRETCH", "AUTO", "BASELINE"]),
     ("StackPositioning", &["AUTO", "ABSOLUTE"]),

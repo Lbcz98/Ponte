@@ -17,7 +17,7 @@ use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::LayoutEdit;
 
 use crate::boolean;
-use crate::document::{components_of, Document};
+use crate::document::{components_of, Document, Step};
 use crate::edit::{finite, values, Change, Plan, Prop};
 use crate::file::SavedPlace;
 
@@ -82,6 +82,16 @@ pub struct Copied {
     /// The components of the design that copies among them show.
     components: BTreeSet<Guid>,
     bounds: Rect,
+}
+
+/// A layer that goes into another parent, for [`Document::drag_into_live`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dragged {
+    pub guid: Guid,
+    /// Where its corner goes on the page.
+    pub corner: (f32, f32),
+    /// Whether it keeps the parent it has, for one that is in the new parent already.
+    pub stays: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -487,8 +497,7 @@ impl Document {
 
     /// Copy layers that are not inside each other, for [`Document::paste`].
     pub fn copy(&self, layers: &[Guid]) -> Result<Copied> {
-        let mut tops: Vec<(Vec<usize>, Guid)> = layers.iter().map(|g| (self.way_to(*g), *g)).collect();
-        tops.sort();
+        let mut tops = self.as_drawn(layers);
         tops.dedup();
         let mut copied = Copied {
             from: self.origin(),
@@ -498,7 +507,7 @@ impl Document {
             components: BTreeSet::new(),
             bounds: Rect::default(),
         };
-        for (_, top) in tops {
+        for top in tops {
             let node = self.known(top)?;
             let bounds = node.abs_bounds;
             copied.bounds = if copied.layers.is_empty() { bounds } else { copied.bounds.union(bounds) };
@@ -561,6 +570,37 @@ impl Document {
     /// Tells this document, as it was loaded last, from others.
     fn origin(&self) -> (u32, u64) {
         (self.guids.session, self.times_replaced())
+    }
+
+    /// Layers in the order in which they are drawn, the lowest one first.
+    pub fn as_drawn(&self, layers: &[Guid]) -> Vec<Guid> {
+        let mut layers = layers.to_vec();
+        layers.sort_by_cached_key(|guid| self.way_to(*guid));
+        layers
+    }
+
+    /// Put `layers` into `parent`, for [`Document::drag_into_live`].
+    pub(crate) fn move_into(&mut self, parent: Guid, before: &[Guid], layers: &[Dragged]) -> Result<Option<Step>> {
+        let mut all = self.empty_step();
+        for Dragged { guid, .. } in layers.iter().filter(|l| !l.stays) {
+            let siblings = self.fig.get_node(&parent).map(|n| n.children.as_slice()).unwrap_or_default();
+            let others: HashMap<Guid, usize> =
+                siblings.iter().filter(|c| *c != guid).enumerate().map(|(i, c)| (*c, i)).collect();
+            // A group that these leave empty goes away.
+            let index = before.iter().find_map(|next| others.get(next).copied());
+            self.perform_next(&mut all, &[Edit::Reparent { guid: *guid, parent, index }])?;
+        }
+        // Only now is it known where everything is that made room or closed a gap.
+        let place = |Dragged { guid, corner, .. }: &Dragged| {
+            let from_page = inverse(self.fig.parent_world_transform(guid))?;
+            let (x, y) = from_page.transform_point(corner.0, corner.1);
+            (!self.is_placed_by_layout(guid)).then_some(Edit::Move { guid: *guid, x, y })
+        };
+        let moves: Vec<Edit> = layers.iter().filter_map(place).collect();
+        if !moves.is_empty() {
+            self.perform_next(&mut all, &moves)?;
+        }
+        Ok((!all.changes.is_empty()).then_some(all))
     }
 
     /// Where a layer is below its page: the index in each parent, from the outside in. Sorts layers as

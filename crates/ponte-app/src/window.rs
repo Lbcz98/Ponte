@@ -880,6 +880,130 @@ mod tests {
         assert!(screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
     }
 
+    /// The kinds of the layers in the list, those inside a frame in lower case.
+    fn listed(screen: &Screen) -> String {
+        let mut rows: Vec<_> = screen.hand.texts.iter().filter(|(t, _)| t.starts_with('[')).collect();
+        rows.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        let kind = |(text, at): &(String, egui::Rect)| {
+            let kind = text.chars().nth(1).unwrap();
+            // Those right on the page start at 33, but a button moves a frame that is not empty.
+            if kind != 'F' && at.left() > 40.0 { kind.to_ascii_lowercase() } else { kind }
+        };
+        rows.into_iter().map(kind).collect()
+    }
+
+    #[test]
+    fn a_layer_is_dragged_into_a_frame_and_out_again() {
+        let mut screen = Screen::new("into");
+        screen.click("New canvas");
+        screen.draw(Key::R, [420.0, 300.0], [460.0, 340.0]);
+        screen.draw(Key::F, [600.0, 200.0], [900.0, 500.0]);
+        assert_eq!(listed(&screen), "RF");
+        let (outside, inside) = (Pos2::new(440.0, 320.0), Pos2::new(740.0, 320.0));
+        screen.drag(outside, inside);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "Fr", "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Moved layer into Frame"), "{:?}", screen.hand.texts);
+        // It is where it was dropped, 120 from the corner of the frame.
+        assert_eq!(screen.hand.texts.iter().filter(|(t, _)| t == "120").count(), 1, "{:?}", screen.hand.texts);
+        screen.drag(inside, outside);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "FR", "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Moved layer onto the page"), "{:?}", screen.hand.texts);
+        for was in ["Fr", "RF"] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(listed(&screen), was, "{:?}", screen.hand.texts);
+        }
+        // A frame does not go into itself.
+        screen.drag(Pos2::new(700.0, 450.0), Pos2::new(720.0, 470.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "RF" && screen.hand.has("Moved layer (0"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_layer_leaves_a_grid_only_when_it_is_dragged_out() {
+        let mut screen = Screen::new("grid");
+        let (fig, ctx) = (screen.dir.join("grid.fig"), screen.hand.ctx.clone());
+        let grid = Node::new(2, Some(1), "FRAME").pair("size", 400.0, 300.0).name("stackMode", "GRID");
+        let inner = Node::new(3, Some(2), "RECTANGLE").pair("size", 100.0, 100.0);
+        // Without this, the grid would be as large as the view.
+        let far = Node::new(4, Some(1), "ELLIPSE").pair("size", 1200.0, 900.0);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), far, grid, inner]);
+        screen.window.start(Start::Path(fig), &ctx);
+        screen.show(vec![]);
+        screen.click("Edit (0");
+        // Its place on the screen depends on how the page was fitted.
+        screen.click("[F]");
+        let row = |screen: &Screen| screen.hand.texts.iter().any(|(t, _)| t.starts_with("[R]"));
+        if !row(&screen) {
+            let at = screen.hand.find("[F]");
+            screen.click_with(Pos2::new(18.0, at.center().y), Modifiers::NONE);
+            screen.show(vec![]);
+        }
+        assert!(row(&screen), "{:?}", screen.hand.texts);
+        screen.click("[R]");
+        assert_eq!(listed(&screen), "FrO", "{:?}", screen.hand.texts);
+        // The label of the selection is right below its middle.
+        let label = screen.hand.find("100 × 100").center();
+        let inside = label - egui::vec2(0.0, 30.0);
+        screen.drag(inside, inside + egui::vec2(20.0, 5.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FrO" && !screen.hand.has("Moved"), "{:?}", screen.hand.texts);
+        screen.drag(inside, Pos2::new(900.0, 780.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FOR" && screen.hand.has("onto the page"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn layers_are_dragged_into_a_row_together() {
+        let mut screen = Screen::new("into-row");
+        screen.click("New canvas");
+        screen.draw(Key::F, [600.0, 200.0], [1000.0, 300.0]);
+        for x in [620.0, 720.0] {
+            screen.draw(Key::O, [x, 220.0], [x + 60.0, 260.0]);
+        }
+        for x in [400.0, 500.0] {
+            screen.draw(Key::R, [x, 500.0], [x + 40.0, 540.0]);
+        }
+        screen.click_with(Pos2::new(950.0, 290.0), Modifiers::NONE);
+        screen.click("Row");
+        assert_eq!(listed(&screen), "FooRR", "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(420.0, 520.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 520.0), Modifiers::SHIFT);
+        // The ellipses are at the start of the row now, 60 wide each.
+        let between = Pos2::new(660.0, 220.0);
+        let button = |pos, pressed| {
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        };
+        let start = Pos2::new(520.0, 520.0);
+        screen.show(vec![Event::PointerMoved(start)]);
+        screen.show(vec![button(start, true)]);
+        // Over the end of the row first, and then back and forth.
+        for at in [Pos2::new(900.0, 220.0), between, Pos2::new(560.0, 400.0), between] {
+            screen.show(vec![Event::PointerMoved(at)]);
+        }
+        screen.show(vec![]);
+        assert!(listed(&screen) == "Forro" && screen.hand.has("Moved 2 layers into Frame"), "{:?}", screen.hand.texts);
+        screen.show(vec![button(between, false)]);
+        screen.show(vec![]);
+        assert!(listed(&screen) == "Forro" && screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+        // All of it was one step.
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "FooRR", "{:?}", screen.hand.texts);
+
+        screen.show(vec![Event::PointerMoved(start)]);
+        screen.show(vec![button(start, true)]);
+        screen.show(vec![Event::PointerMoved(between)]);
+        screen.show(vec![Event::PointerMoved(between)]);
+        assert_eq!(listed(&screen), "Forro", "{:?}", screen.hand.texts);
+        screen.press(Key::Escape);
+        screen.show(vec![button(between, false)]);
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FooRR" && screen.hand.has("Nothing was moved"), "{:?}", screen.hand.texts);
+    }
+
     #[test]
     fn layers_inside_a_frame_are_selected_with_cmd() {
         let mut screen = Screen::new("inside");
