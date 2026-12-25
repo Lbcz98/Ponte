@@ -38,7 +38,7 @@ pub struct SendSettings {
 /// The app, as far as this window has to know.
 pub struct Shown<'a> {
     pub doc: &'a Document,
-    pub selected: Option<Guid>,
+    pub selected: &'a [Guid],
     /// Changes with every edit.
     pub edits: (u64, u64),
     /// The links between components of the design and of the code.
@@ -186,7 +186,10 @@ impl SendToCode {
             };
         });
         let edited = Edited::of(shown.doc.edited_layers());
-        let layer = shown.selected.and_then(|guid| shown.doc.get_node(&guid));
+        let layer = match shown.selected {
+            [guid] => shown.doc.get_node(guid),
+            _ => None,
+        };
         ui.horizontal(|ui| {
             let is_this = |r: &&Review| r.asked.edits == shown.edits && Some(&r.asked.folder) == self.settings.folder.as_ref();
             let edits = self.review.as_ref().filter(is_this).and_then(|r| r.edits).unwrap_or(edited.values.len());
@@ -202,6 +205,7 @@ impl SendToCode {
             // Also without an edit: a value that was written can be set back.
             (false, _) => Ok(What::Edits),
             (true, Some(layer)) => Ok(What::Layer { guid: layer.guid, only: self.only }),
+            (true, None) if shown.selected.len() > 1 => Err("Select only one layer in the design."),
             (true, None) => Err("Select a layer in the design."),
         };
         let folder = self.settings.folder.clone();
@@ -483,7 +487,7 @@ export const Welcome = () => (
         dir: PathBuf,
         doc: Document,
         edits: u64,
-        selected: Option<Guid>,
+        selected: Vec<Guid>,
         send: SendToCode,
         hand: Hand,
     }
@@ -512,7 +516,7 @@ export const Welcome = () => (
                 SendSettings { folder: Some(dir.join("repo")), written: Vec::new(), store: Some(dir.join("store")) };
             let mut send = SendToCode::new(settings);
             send.is_open = true;
-            Self { dir, doc, edits: 0, selected: None, send, hand: Hand::new(1200.0, 900.0) }
+            Self { dir, doc, edits: 0, selected: Vec::new(), send, hand: Hand::new(1200.0, 900.0) }
         }
 
         fn edit(&mut self, edit: &Edit) {
@@ -526,7 +530,7 @@ export const Welcome = () => (
 
         fn show(&mut self, events: Vec<egui::Event>) {
             let shown =
-                Shown { doc: &self.doc, selected: self.selected, edits: (self.edits, 0), links: None };
+                Shown { doc: &self.doc, selected: &self.selected, edits: (self.edits, 0), links: None };
             let send = &mut self.send;
             self.hand.frame(events, |ui| send.window(ui.ctx(), &shown));
         }
@@ -693,7 +697,7 @@ export const Welcome = () => (
         demo.settle();
         demo.click("Selected layer");
         assert!(demo.hand.has("Select a layer in the design."));
-        demo.selected = Some(Guid::new(1, 3));
+        demo.selected = vec![Guid::new(1, 3)];
         demo.settle();
         assert!(demo.hand.has("Selected layer: Welcome card") && demo.hand.has("1 to change"), "{:?}", demo.hand.texts);
         demo.click("Write 1 value to 1 file");

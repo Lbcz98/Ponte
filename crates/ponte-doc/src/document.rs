@@ -24,7 +24,8 @@ const MAX_LAYOUT_PASSES: usize = 4;
 #[derive(Debug)]
 struct Step {
     id: u64,
-    guid: Guid,
+    /// The layers that the edits named, each once and in that order.
+    edited: Vec<Guid>,
     changes: Vec<Change>,
 }
 
@@ -171,11 +172,16 @@ impl Document {
         let made = std::mem::replace(&mut self.undo, undo);
         self.redo = redo;
         result?;
-        let Some(guid) = made.front().map(|step| step.guid) else {
+        if made.is_empty() {
             return Ok(false);
-        };
-        let changes = made.into_iter().flat_map(|step| step.changes).collect();
-        self.push_step(Step { id: self.next_step, guid, changes });
+        }
+        let mut seen = HashSet::new();
+        let (mut edited, mut changes) = (Vec::new(), Vec::new());
+        for step in made {
+            edited.extend(step.edited.into_iter().filter(|g| seen.insert(*g)));
+            changes.extend(step.changes);
+        }
+        self.push_step(Step { id: self.next_step, edited, changes });
         Ok(true)
     }
 
@@ -240,23 +246,33 @@ impl Document {
         !self.redo.is_empty()
     }
 
-    /// Undo one step and return the layer it edited.
+    /// Undo one step and return the layer it edited, or the first of [`Document::undone_layers`].
     pub fn undo(&mut self) -> Option<Guid> {
         self.end_gesture();
         let mut step = self.undo.pop_back()?;
         self.swap(&mut step, true);
-        let guid = step.guid;
+        let guid = step.edited.first().copied();
         self.redo.push(step);
-        Some(guid)
+        guid
     }
 
     pub fn redo(&mut self) -> Option<Guid> {
         self.end_gesture();
         let mut step = self.redo.pop()?;
         self.swap(&mut step, false);
-        let guid = step.guid;
+        let guid = step.edited.first().copied();
         self.undo.push_back(step);
-        Some(guid)
+        guid
+    }
+
+    /// The layers that the edits of the step undone last were for. Some may not be there now.
+    pub fn undone_layers(&self) -> &[Guid] {
+        self.redo.last().map_or(&[], |step| &step.edited)
+    }
+
+    /// The layers that the edits of the latest step were for. Some may not be there now.
+    pub fn done_layers(&self) -> &[Guid] {
+        self.undo.back().map_or(&[], |step| &step.edited)
     }
 
     /// Whether [`Document::save`] has something to write: edits, or all of them again because the
@@ -379,7 +395,7 @@ impl Document {
         }
         let mut step = Step {
             id: self.next_step,
-            guid: edit.guid(),
+            edited: vec![edit.guid()],
             changes: plan.changes,
         };
         for change in &mut step.changes {

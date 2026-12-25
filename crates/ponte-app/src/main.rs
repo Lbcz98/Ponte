@@ -9,6 +9,7 @@ mod plugin;
 mod project;
 mod recent;
 mod redline;
+mod select;
 mod send;
 #[cfg(test)]
 mod testing;

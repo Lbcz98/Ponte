@@ -593,16 +593,35 @@ mod tests {
         }
 
         fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.drag_with(from, to, Modifiers::NONE);
+        }
+
+        fn drag_with(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
             let button = |pos, pressed| {
                 let button = egui::PointerButton::Primary;
-                Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+                Event::PointerButton { pos, button, pressed, modifiers }
             };
+            self.show(vec![Event::ModifiersChanged(modifiers)]);
             self.show(vec![Event::PointerMoved(from)]);
             self.show(vec![button(from, true)]);
             self.show(vec![Event::PointerMoved(from + (to - from) * 0.5)]);
             self.show(vec![Event::PointerMoved(to)]);
             self.show(vec![button(to, false)]);
-            self.show(vec![]);
+            self.show(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+
+        fn click_with(&mut self, at: Pos2, modifiers: Modifiers) {
+            self.drag_with(at, at, modifiers);
+        }
+
+        fn draw(&mut self, tool: Key, from: [f32; 2], to: [f32; 2]) {
+            self.press(tool);
+            self.drag(from.into(), to.into());
+        }
+
+        /// How many layers of a kind the list has.
+        fn count(&self, tag: &str) -> usize {
+            self.hand.texts.iter().filter(|(t, _)| t.starts_with(tag)).count()
         }
 
         /// The folder that is suggested for the source code.
@@ -687,6 +706,116 @@ mod tests {
         assert!(screen.hand.has("[R]"));
         screen.click("Undo");
         assert!(!screen.hand.has("[R]"));
+    }
+
+    /// Three rectangles of 40 × 40 in a row on an empty page.
+    fn three_rectangles(name: &str) -> Screen {
+        let mut screen = Screen::new(name);
+        screen.click("New canvas");
+        for x in [400.0, 500.0, 600.0] {
+            screen.draw(Key::R, [x, 300.0], [x + 40.0, 340.0]);
+        }
+        assert_eq!(screen.count("[R]"), 3, "{:?}", screen.hand.texts);
+        screen
+    }
+
+    #[test]
+    fn several_layers_are_selected_deleted_and_come_back() {
+        let mut screen = three_rectangles("several");
+        let [first, second, third] = [420.0, 520.0, 620.0].map(|x| Pos2::new(x, 320.0));
+        screen.click_with(first, Modifiers::NONE);
+        screen.click_with(second, Modifiers::SHIFT);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        // Once more leaves it out, and a click next to all of them changes nothing.
+        screen.click_with(second, Modifiers::SHIFT);
+        assert!(!screen.hand.has("2 layers") && screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        screen.click_with(third, Modifiers::SHIFT);
+        screen.click_with(Pos2::new(800.0, 600.0), Modifiers::SHIFT);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("240 × 40"), "{:?}", screen.hand.texts);
+
+        screen.press(Key::Backspace);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 1, "{:?}", screen.hand.texts);
+        // Both come back at once, and are selected again.
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 3, "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("240 × 40"), "{:?}", screen.hand.texts);
+        screen.click("Delete all");
+        assert_eq!(screen.count("[R]"), 1, "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_rectangle_or_a_key_selects_several_layers() {
+        let mut screen = three_rectangles("marquee");
+        // It only has to touch them.
+        screen.drag(Pos2::new(380.0, 280.0), Pos2::new(510.0, 310.0));
+        assert!(screen.hand.has("2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        // The view did not move.
+        screen.drag_with(Pos2::new(660.0, 380.0), Pos2::new(610.0, 330.0), Modifiers::SHIFT);
+        assert!(screen.hand.has("3 layers") && screen.hand.has("240 × 40"), "{:?}", screen.hand.texts);
+        screen.drag(Pos2::new(700.0, 500.0), Pos2::new(800.0, 600.0));
+        assert!(screen.hand.has("Click any layer"), "{:?}", screen.hand.texts);
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.hand.has("3 layers"), "{:?}", screen.hand.texts);
+
+        // In a text field, the key is for the text.
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        screen.click("Search layers...");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(!screen.hand.has("3 layers"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_layer_moves_without_being_selected_first() {
+        let mut screen = three_rectangles("move");
+        screen.click_with(Pos2::new(800.0, 600.0), Modifiers::NONE);
+        screen.drag(Pos2::new(420.0, 320.0), Pos2::new(420.0, 420.0));
+        // It is where it was left, and the only one.
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        assert!(screen.hand.has("Click any layer"), "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(420.0, 420.0), Modifiers::NONE);
+        assert!(!screen.hand.has("Click any layer"), "{:?}", screen.hand.texts);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        assert!(!screen.hand.has("Click any layer"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn layers_inside_a_frame_are_selected_with_cmd() {
+        let mut screen = Screen::new("inside");
+        screen.click("New canvas");
+        screen.draw(Key::F, [400.0, 200.0], [800.0, 500.0]);
+        for x in [450.0, 550.0] {
+            screen.draw(Key::R, [x, 300.0], [x + 40.0, 340.0]);
+        }
+        screen.drag_with(Pos2::new(430.0, 280.0), Pos2::new(600.0, 350.0), Modifiers::COMMAND);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        // With the frame around them, only that is deleted, and all of it comes back.
+        screen.click_with(Pos2::new(780.0, 480.0), Modifiers::SHIFT);
+        assert!(screen.hand.has("3 layers") && screen.hand.has("400 × 300"), "{:?}", screen.hand.texts);
+        screen.press(Key::Delete);
+        screen.show(vec![]);
+        assert_eq!((screen.count("[F]"), screen.count("[R]")), (0, 0), "{:?}", screen.hand.texts);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!((screen.count("[F]"), screen.count("[R]")), (1, 2), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn windows_for_one_layer_do_not_take_several_for_the_page() {
+        let mut screen = three_rectangles("one-layer");
+        screen.click("Plugins…");
+        assert!(screen.hand.has("Run on Rectangle"), "{:?}", screen.hand.texts);
+        // From the list, because the window can be over the canvas.
+        let rows: Vec<Pos2> = screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[R]")).map(|(_, r)| r.center()).collect();
+        screen.click_with(rows[0], Modifiers::NONE);
+        screen.click_with(rows[1], Modifiers::COMMAND);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("Select only one layer to run on"), "{:?}", screen.hand.texts);
+        assert!(!screen.hand.has("Run on the whole page"));
     }
 
     #[test]
