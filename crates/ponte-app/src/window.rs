@@ -808,7 +808,11 @@ mod tests {
         (0..2).for_each(|_| screen.show(vec![]));
         assert!(screen.hand.has("Which design?"));
         screen.press(Key::Backspace);
+        screen.show(vec![]);
+        assert_eq!(layers(&screen), 2, "{:?}", screen.hand.texts);
+        // This would take the last layer back.
         screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
         assert_eq!(layers(&screen), 2, "{:?}", screen.hand.texts);
         screen.click("Cancel");
         screen.click("[R]");
