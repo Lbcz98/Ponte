@@ -23,6 +23,9 @@ use crate::scene::FigDocument;
 /// Layers looked at in one instance, and in a whole design.
 const MAX_LAYERS: usize = 20_000;
 const MAX_TOTAL_LAYERS: usize = 5_000_000;
+/// Sizes and positions that a whole design can keep for the layers in its copies, at about 300
+/// bytes each. A small file of many large resized copies took over a gigabyte.
+const MAX_TOTAL_FITTED: usize = 1_000_000;
 /// Nesting of layers between two instances.
 const MAX_DEPTH: usize = 64;
 const EPSILON: f32 = 0.01;
@@ -60,6 +63,7 @@ fn pass(doc: &FigDocument) -> Pass<'_> {
         room: Cell::new(2 * doc.nodes.len()),
         overrides: RefCell::default(),
         total: 0,
+        kept: 0,
     }
 }
 
@@ -77,6 +81,8 @@ struct Pass<'d> {
     /// What the instances inside components store, kept for all copies of those.
     overrides: RefCell<HashMap<Guid, Rc<InstanceOverrideMap>>>,
     total: usize,
+    /// How many sizes and positions are kept.
+    kept: usize,
 }
 
 /// Where the layers of a component are, without those of the instances inside.
@@ -318,6 +324,10 @@ impl Pass<'_> {
         let parent = Parent { node: sym, before: size(sym), after: size(inst), scale: scale(inst), component };
         self.layers(&mut visit, parent, &[], [&before, &after], &props, 0);
         self.total += visit.layers.min(MAX_LAYERS + 1);
+        if visit.found.len() > MAX_TOTAL_FITTED - self.kept {
+            return Vec::new();
+        }
+        self.kept += visit.found.len();
         visit.found
     }
 
