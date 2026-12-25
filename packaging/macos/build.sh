@@ -15,17 +15,24 @@ if [ -n "$profile" ] && [ -z "$identity" ]; then
     exit 1
 fi
 
-cargo build --release --locked -p ponte-app -p ponte-cli
+# Ask the build where it put the programs. A setting in a variable or in a config file of Cargo can
+# move them, and an older build may be left where they usually are.
+messages=$(mktemp)
+trap 'rm -f "$messages"' EXIT
+cargo build --release --locked -p ponte-app -p ponte-cli --message-format=json-render-diagnostics > "$messages"
+program() {
+    sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "$messages" | grep "/$1\$"
+}
+cli=$(program ponte)
+window=$(program ponte-app)
 
-# Cargo may be set to build elsewhere than in target/.
 target=$(cargo metadata --format-version 1 --no-deps --locked |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-built=$target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release
 out=$target/macos
 app=$out/Ponte.app
 
 # Ask the program that goes into the app. macOS takes numbers only, so 1.2.0-beta.1 is 1.2.0.
-full=$("$built/ponte" --version | sed -n 's/^ponte //p')
+full=$("$cli" --version | sed -n 's/^ponte //p')
 version=${full%%[-+]*}
 if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+(\.[0-9]+){0,2}'; then
     echo "no usable version in: $full" >&2
@@ -34,7 +41,7 @@ fi
 
 rm -rf "$app" "$out/Ponte.iconset" "$out/Ponte.zip"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/Ponte.iconset"
-cp "$built/ponte-app" "$built/ponte" "$app/Contents/MacOS/"
+cp "$window" "$cli" "$app/Contents/MacOS/"
 sed "s/@VERSION@/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
 

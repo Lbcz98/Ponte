@@ -142,3 +142,15 @@ fn what_is_left_out_counts_for_the_limits() {
     assert_eq!(design(500), 20_000);
     assert_eq!(design(501), 0);
 }
+
+#[test]
+fn what_resized_copies_keep_is_limited() {
+    // Each layer of a resized copy is kept with its new place, which takes memory.
+    let mut nodes = component(2_000);
+    nodes.extend((0..600).map(|i| layer(FIRST_COPY + i, PAGE, "INSTANCE", 150.0).copy_of(COMPONENT, &[])));
+    let (doc, _) = open("kept", nodes);
+    let kept: usize = (0..600).map(|i| derived(&doc, FIRST_COPY + i).len()).sum();
+    assert_eq!(kept, 1_000_000);
+    // A copy has all of its layers or none.
+    assert!((0..600).all(|i| [0, 2_000].contains(&derived(&doc, FIRST_COPY + i).len())));
+}

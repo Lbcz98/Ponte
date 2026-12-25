@@ -138,6 +138,16 @@ pub(crate) fn masked_extent(
     }
 }
 
+/// Where a layer paints with all that is inside it, in the space of its parent.
+pub(crate) fn painted_extent(
+    ctx: &mut DrawCtx<'_>,
+    node: &DesignNode,
+    ov_path: &[Guid],
+    scope: Scope<'_>,
+) -> Extent {
+    measure(ctx, node, ov_path, scope)
+}
+
 /// Everything a layer paints with all that is inside it, in the space of its parent. This follows
 /// what `draw_node_recursive` does.
 fn measure(ctx: &mut DrawCtx<'_>, node: &DesignNode, ov_path: &[Guid], scope: Scope<'_>) -> Extent {
