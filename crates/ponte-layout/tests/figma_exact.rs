@@ -28,6 +28,20 @@ fn consistent_document_is_left_alone() {
 }
 
 #[test]
+fn an_audit_tells_where_the_children_should_be() {
+    let mut d = toolbar();
+    d.at(5).transform.m02 = 90.0;
+    let report = audit(&d.tree(1), 0.5, &mut Mono);
+    let [ref wrong] = report.mismatches[..] else { panic!("{report:?}") };
+    assert_eq!((wrong.guid, wrong.size_delta, wrong.child_delta), (id(2), 0.0, 6.0));
+    let node = d.at(2);
+    assert_eq!(wrong.solved, [node.width, node.height]);
+    assert_eq!(wrong.children.iter().map(|c| c.guid).collect::<Vec<_>>(), [id(3), id(5)]);
+    assert_eq!(wrong.children[1].stored, [90.0, 8.0, 40.0, 24.0]);
+    assert_eq!(wrong.children[1].solved, [96.0, 8.0, 40.0, 24.0]);
+}
+
+#[test]
 fn text_edit_grows_hugging_ancestors_and_moves_only_following_siblings() {
     let mut d = toolbar();
     d.at(4).text = Some("Save changes".into());

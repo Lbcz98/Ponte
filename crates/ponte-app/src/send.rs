@@ -502,7 +502,7 @@ export const Welcome = () => (
             let nodes = vec![
                 Node::new(1, None, "DOCUMENT"),
                 Node::new(2, Some(1), "CANVAS"),
-                card.float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0),
+                card.padding(16.0, 16.0, 16.0, 16.0),
                 text(4, "Welcome to the demo"),
                 text(5, "Old words here"),
             ];

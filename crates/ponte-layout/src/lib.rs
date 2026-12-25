@@ -17,7 +17,7 @@ use ponte_core::{Guid, LayoutMode};
 use serde::Serialize;
 
 pub use figma::turned_growth;
-pub use audit::{audit, AuditMismatch, AuditReport, UnspecifiedAxes};
+pub use audit::{audit, AuditChild, AuditMismatch, AuditReport, UnspecifiedAxes};
 pub use measure::{auto_text_width, TextMeasurer, TextMetrics};
 pub use tree::{LayoutTree, MAX_LAYOUT_DEPTH};
 

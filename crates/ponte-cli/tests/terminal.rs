@@ -93,6 +93,7 @@ fn names_cannot_give_commands_to_the_terminal() {
         ("fig export-evidence design.fig --id a", "textStyles"),
         ("fig diff design.fig named.fig", "\\u009b"),
         ("fig layout-check design.fig", "ODD\\u009b31m"),
+        ("fig layout-check design.fig --children", "itself"),
         ("fig inspect design.fig 1:8", "Hello\\u001b[2J\\u001b]0;owned\\u0007\\u009b31m"),
         ("code places design.fig --repo repo", "Screen\u{fffd}"),
         ("code places design.fig --repo repo --node 1:6", "Label\u{fffd}"),

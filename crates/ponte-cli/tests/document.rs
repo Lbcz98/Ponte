@@ -98,6 +98,31 @@ fn a_document_is_read_with_its_edits() {
 }
 
 #[test]
+fn a_copy_is_judged_by_the_auto_layout_its_component_has_after_the_edits() {
+    let (folder, _) = Folder::new("copy");
+    let row = |id, parent, kind| Node::new(id, Some(parent), kind).pair("size", 100.0, 40.0).name("stackMode", "HORIZONTAL");
+    write_fig(&folder.0.join("copy.fig"), vec![
+        Node::new(1, None, "CANVAS"),
+        row(2, 1, "SYMBOL"),
+        Node::new(3, Some(2), "FRAME").pair("size", 50.0, 20.0),
+        // The copy is not where this puts it, so that the layout check lists it.
+        row(4, 1, "FRAME").padding(5.0, 0.0, 0.0, 5.0),
+        row(5, 4, "INSTANCE").copy_of(2, &[]),
+    ]);
+    let mut doc = Document::open(&folder.0.join("copy.fig"), None, Box::new(SkiaTextMeasurer)).unwrap().document;
+    let off: Edit = serde_json::from_str(r#"{"op":"auto_layout","guid":"1:2","layout":{"direction":"none"}}"#).unwrap();
+    doc.edit(&off).unwrap();
+    doc.save(&folder.0.join("off.ponte")).unwrap();
+
+    let lint = |file: &str| folder.run(&format!(r#"fig lint {file} --edit {{"op":"sizing","guid":"1:5","sizing":{{"width":"hug"}}}}"#)).1;
+    assert!(!lint("copy.fig").contains("auto-layout") && lint("off.ponte").contains("auto-layout"), "{}", lint("off.ponte"));
+    let shown = |file: &str| folder.run(&format!("fig layout-check {file} --children --tolerance 0")).1;
+    let copy = |file: &str| shown(file).lines().find(|l| l.contains("1:5 ")).unwrap_or_else(|| panic!("{}", shown(file))).to_string();
+    assert!(copy("copy.fig").contains(r#""own_layout":{"#), "{}", copy("copy.fig"));
+    assert!(copy("off.ponte").contains(r#""own_layout":null"#), "{}", copy("off.ponte"));
+}
+
+#[test]
 fn the_code_gets_the_edits_of_a_document() {
     let (folder, _) = Folder::new("code");
     let (is_ok, text) = folder.run("code change edited.ponte --repo repo --node 1:2");

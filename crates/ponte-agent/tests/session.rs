@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use fig::design::{write_fig, Node};
 use doc::{hug, id, random_setting, row, Doc, Mono};
-use ponte_agent::{manifest, parse_edits, Review, Session, MAX_EDITS};
+use ponte_agent::{manifest, parse_edits, review, Review, Session, MAX_EDITS};
 use ponte_code::DesignSystemWorkspace;
-use ponte_core::{DesignToken, Edit, Paint, PonteError, TokenCategory, TokenTier};
+use ponte_core::{DesignToken, Edit, Paint, PonteError, SizeSettings, Sizing, TokenCategory, TokenTier};
 use ponte_doc::Document;
 use ponte_lint::{lint_edit, Rule, Severity};
 use serde_json::json;
@@ -264,6 +264,11 @@ fn the_check_and_the_document_agree_about_settings() {
         let mut d = Doc::default();
         d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 100.0]).auto_layout = Some(hug(row(4.0, 2.0)));
         d.add(2, Some(1), "FRAME", [0.0, 0.0, 50.0, 40.0]);
+        if below(2) == 0 {
+            // Figma can keep that a layer hugs its content when it fills its parent instead.
+            d.at(2).auto_layout = Some(hug(row(0.0, 0.0)));
+            d.at(2).layout_child.grow = 1.0;
+        }
         d.add(3, Some(2), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
         d.text(4, 1, "Some words", "WIDTH_AND_HEIGHT", [0.0, 0.0, 100.0, 20.0]);
         d.add(5, None, "SYMBOL", [0.0, 200.0, 50.0, 40.0]).auto_layout = Some(hug(row(0.0, 5.0)));
@@ -293,6 +298,26 @@ fn the_check_and_the_document_agree_about_settings() {
         }
     }
     assert!(refused > 100 && same > 100 && done > 100, "{refused} {same} {done}");
+}
+
+#[test]
+fn a_review_knows_how_a_copy_is_sized_after_its_component_changed() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 50.0, 40.0]).auto_layout = Some(hug(row(0.0, 5.0)));
+    d.add(2, Some(1), "ELLIPSE", [5.0, 5.0, 40.0, 30.0]);
+    d.add(3, None, "INSTANCE", [0.0, 100.0, 50.0, 40.0]).symbol_id = Some(id(1));
+    // As a file stores it, which no longer counts when the component gets another sizing.
+    d.at(3).auto_layout = d.at(1).auto_layout.clone();
+    let mut doc = d.open();
+    let sizing = |n, to| Edit::Sizing { guid: id(n), sizing: SizeSettings { width: Some(to), height: Some(to) } };
+    doc.edit(&sizing(1, Sizing::Fixed)).unwrap();
+
+    let mut says = |to| {
+        let review = review(&mut doc, &DesignSystemWorkspace::new(), &[sizing(3, to)], &mut |_, _| None).unwrap();
+        review.edits.iter().flat_map(|e| &e.findings).map(|f| f.message.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(says(Sizing::Fixed), ["The layer already has this value."]);
+    assert_eq!(says(Sizing::Hug), [""; 0]);
 }
 
 #[test]

@@ -381,7 +381,9 @@ fn sized(
     let around = parent.and_then(DesignNode::editable_layout).filter(|_| !node.layout_child.absolute);
     let mut child = node.layout_child.clone();
     let mut layout = own.cloned();
-    for (axis, to) in [0, 1].into_iter().filter_map(|a| Some((a, sizing.on(a)?))) {
+    // Figma can keep that a layer hugs its content when it fills its parent, which has to stay.
+    let is_new = |(axis, to): &(usize, Sizing)| node.sizing(*axis, parent, own) != *to;
+    for (axis, to) in [0, 1].into_iter().filter_map(|a| Some((a, sizing.on(a)?))).filter(is_new) {
         if let Some(around) = around.filter(|al| node.fills(al, axis) != (to == Sizing::Fill)) {
             child.set_fills(around, axis, to == Sizing::Fill);
         }

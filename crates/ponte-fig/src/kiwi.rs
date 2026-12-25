@@ -2096,10 +2096,8 @@ fn decode_node_change(
     let mut stack_mode: Option<String> = None;
     let mut stack_spacing = 0.0f32;
     let mut stack_counter_spacing = 0.0f32;
-    let mut pad_h = 0.0f32;
-    let mut pad_v = 0.0f32;
-    let mut pad_r: Option<f32> = None;
-    let mut pad_b: Option<f32> = None;
+    // Figma leaves out a side without padding. The names are those of when opposite sides were equal.
+    let [mut pad_top, mut pad_right, mut pad_bottom, mut pad_left] = [0.0f32; 4];
     let mut stack_primary_align = None;
     let mut stack_counter_align = None;
     let mut stack_primary_sizing = None;
@@ -2258,10 +2256,10 @@ fn decode_node_change(
             }
             "stackSpacing" => stack_spacing = r.read_varfloat()?,
             "stackCounterSpacing" => stack_counter_spacing = r.read_varfloat()?,
-            "stackHorizontalPadding" => pad_h = r.read_varfloat()?,
-            "stackVerticalPadding" => pad_v = r.read_varfloat()?,
-            "stackPaddingRight" => pad_r = Some(r.read_varfloat()?),
-            "stackPaddingBottom" => pad_b = Some(r.read_varfloat()?),
+            "stackHorizontalPadding" => pad_left = r.read_varfloat()?,
+            "stackVerticalPadding" => pad_top = r.read_varfloat()?,
+            "stackPaddingRight" => pad_right = r.read_varfloat()?,
+            "stackPaddingBottom" => pad_bottom = r.read_varfloat()?,
             "stackPrimaryAlignItems" if field.type_id >= 0 => {
                 stack_primary_align = Some(schema.enum_name(field.type_id as usize, r.read_varuint()?));
             }
@@ -2583,12 +2581,7 @@ fn decode_node_change(
             direction,
             spacing: stack_spacing,
             counter_spacing: stack_counter_spacing,
-            padding: [
-                pad_v,
-                pad_r.unwrap_or(pad_h),
-                pad_b.unwrap_or(pad_v),
-                pad_h,
-            ],
+            padding: [pad_top, pad_right, pad_bottom, pad_left],
             primary_align: stack_primary_align,
             counter_align: stack_counter_align,
             primary_sizing: stack_primary_sizing,

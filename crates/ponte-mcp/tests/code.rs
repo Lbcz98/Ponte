@@ -53,7 +53,7 @@ impl Project {
             text.raw("name", |o| fig::cstr("Words", o)).text(words)
         };
         let card = Node::new(3, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL").grey(0.0);
-        let card = card.float("cornerRadius", 8.0).float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
+        let card = card.float("cornerRadius", 8.0).padding(16.0, 16.0, 16.0, 16.0);
         let mut nodes = vec![
             Node::new(1, None, "DOCUMENT"),
             Node::new(2, Some(1), "CANVAS").raw("name", |o| fig::cstr(page, o)),
@@ -417,7 +417,7 @@ fn a_component_that_already_has_the_new_look_is_not_taken_for_the_edited_one() {
 /// Another card with one text, below the first.
 fn second_card(edit: impl Fn(Node) -> Node) -> Vec<Node> {
     let card = Node::new(6, Some(2), "FRAME").pair("size", 300.0, 60.0).name("stackMode", "VERTICAL").grey(0.0);
-    let card = card.float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
+    let card = card.padding(16.0, 16.0, 16.0, 16.0);
     vec![edit(card), Node::new(7, Some(6), "TEXT").pair("size", 150.0, 20.0).text("See you soon")]
 }
 
@@ -596,7 +596,7 @@ fn a_write_counts_only_for_its_own_design() {
 fn a_write_also_counts_for_other_layers_with_the_same_code() {
     let copy = Node::new(6, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL").grey(0.0);
     let text = |id, words: &str| Node::new(id, Some(6), "TEXT").pair("size", 150.0, 20.0).text(words);
-    let copy = copy.float("cornerRadius", 8.0).float("stackHorizontalPadding", 16.0).float("stackVerticalPadding", 16.0);
+    let copy = copy.float("cornerRadius", 8.0).padding(16.0, 16.0, 16.0, 16.0);
     let more = vec![copy, text(7, "Welcome to the demo"), text(8, "Old words here")];
     let project = Project::with("copies", "Page", more);
     let alike = look_alikes("copies-code");

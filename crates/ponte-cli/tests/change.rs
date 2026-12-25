@@ -90,7 +90,7 @@ impl Demo {
             }).text(words)
         };
         let card = Node::new(3, Some(2), "FRAME").pair("size", 300.0, 120.0).name("stackMode", "VERTICAL");
-        let card = card.grey(0.0).float("cornerRadius", 16.0).float("stackHorizontalPadding", 32.0).float("stackVerticalPadding", 24.0);
+        let card = card.grey(0.0).float("cornerRadius", 16.0).padding(24.0, 32.0, 24.0, 32.0);
         let nodes = vec![
             Node::new(1, None, "DOCUMENT"),
             Node::new(2, Some(1), "CANVAS"),

@@ -67,6 +67,19 @@ pub struct AuditMismatch {
     pub size_delta: f32,
     /// Largest difference in a child's position or size, in pixels.
     pub child_delta: f32,
+    /// The size the solver gives it.
+    pub solved: [f32; 2],
+    /// Where the solver puts the children in its flow.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<AuditChild>,
+}
+
+/// `[x, y, width, height]` of a child in the document, and as solved.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuditChild {
+    pub guid: Guid,
+    pub stored: [f32; 4],
+    pub solved: [f32; 4],
 }
 
 /// Solve every visible container in `tree` from its stored inputs and compare the results with
@@ -136,18 +149,21 @@ pub fn audit(
         let size_delta = (0..2)
             .map(|a| (solved.size[a] - stored[a]).abs())
             .fold(0.0, f32::max);
-        let child_delta = solved
+        let children: Vec<AuditChild> = solved
             .items
             .iter()
             .map(|p| {
                 let node = tree.items[p.idx].node;
-                let t = node.transform;
-                (p.pos[0] - t.m02)
-                    .abs()
-                    .max((p.pos[1] - t.m12).abs())
-                    .max((p.size[0] - node.width).abs())
-                    .max((p.size[1] - node.height).abs())
+                AuditChild {
+                    guid: node.guid,
+                    stored: [node.transform.m02, node.transform.m12, node.width, node.height],
+                    solved: [p.pos[0], p.pos[1], p.size[0], p.size[1]],
+                }
             })
+            .collect();
+        let child_delta = children
+            .iter()
+            .flat_map(|c| c.stored.iter().zip(c.solved).map(|(a, b)| (a - b).abs()))
             .fold(0.0, f32::max);
         report.containers += 1;
         if size_delta.max(child_delta) <= tolerance {
@@ -157,6 +173,8 @@ pub fn audit(
                 guid: item.node.guid,
                 size_delta,
                 child_delta,
+                solved: solved.size,
+                children,
             });
         }
     }

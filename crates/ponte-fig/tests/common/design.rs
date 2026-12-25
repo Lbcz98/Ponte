@@ -50,7 +50,7 @@ pub const ODD_NAME: &str = "ODD\u{9b}31m";
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 35] = [
+const FIELDS: [(&str, i32); 37] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -86,6 +86,8 @@ const FIELDS: [(&str, i32); 35] = [
     ("stackVerticalPadding", FLOAT),
     ("booleanOperation", FIRST_ENUM + 12),
     ("derivedSymbolData", OVERRIDE),
+    ("stackPaddingRight", FLOAT),
+    ("stackPaddingBottom", FLOAT),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
@@ -304,6 +306,17 @@ impl Node {
             float(scale, o);
             o.push(0);
         })
+    }
+
+    /// The padding of an auto-layout. Like Figma, leave out the sides without any.
+    pub fn padding(self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        let sides = [
+            ("stackVerticalPadding", top),
+            ("stackPaddingRight", right),
+            ("stackPaddingBottom", bottom),
+            ("stackHorizontalPadding", left),
+        ];
+        sides.into_iter().filter(|side| side.1 != 0.0).fold(self, |node, (field, v)| node.float(field, v))
     }
 
     pub fn float(self, field: &str, v: f32) -> Self {

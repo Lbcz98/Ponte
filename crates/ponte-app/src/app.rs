@@ -2789,7 +2789,7 @@ mod tests {
         assert!(parse_number("inf").is_none() && parse_number("NaN").is_none());
 
         let list = Node::new(2, Some(1), "FRAME").name("stackMode", "VERTICAL").float("stackSpacing", 11.0);
-        let list = list.float("stackHorizontalPadding", 13.0).float("stackVerticalPadding", 17.0);
+        let list = list.padding(17.0, 13.0, 17.0, 13.0);
         let mut screen = Screen::new("whole-spacing", list);
         for field in ["11", "17", "13"] {
             screen.enter(field, "3,5");
