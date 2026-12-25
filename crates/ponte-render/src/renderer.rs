@@ -16,7 +16,7 @@ use skia_safe::{
     Paint, PaintJoin, PaintStyle, PathBuilder, QuickReject, Rect as SkRect,
 };
 
-use crate::extent::{masked_extent, node_extent, stroke_reach, Extent, Extents};
+use crate::extent::{masked_extent, node_extent, painted_extent, stroke_reach, Extent, Extents};
 use crate::image_cache::ImageCache;
 use crate::live::{LivePicture, LivePictures};
 use crate::paint::{
@@ -811,7 +811,7 @@ fn draw_children_with_masks(
             if eff.visible && has_finite_box(&eff) {
                 if !is_clip(child, &eff) {
                     let masked = masked_extent(ctx, child, &child_path, &children[i + 1..], scope);
-                    if let Some(layer_pixels) = open_mask_layers(canvas, ctx, child, &eff, masked) {
+                    if let Some(layer_pixels) = open_mask_layers(canvas, ctx, child, &child_path, scope, masked) {
                         masks.push(ActiveMask::Layer { child, path: child_path, layer_pixels });
                         continue;
                     }
@@ -912,18 +912,13 @@ fn open_mask_layers(
     canvas: &Canvas,
     ctx: &mut DrawCtx<'_>,
     mask: &DesignNode,
-    eff: &EffectiveProps<'_>,
+    mask_path: &[Guid],
+    scope: Scope<'_>,
     masked: Extent,
 ) -> Option<u64> {
     canvas.save();
-    // Nothing outside a simple mask can show, which keeps the pictures small.
-    let is_simple = mask.children.is_empty()
-        && !matches!(mask.node_type.as_str(), "TEXT" | "INSTANCE")
-        && mask.effects.is_empty()
-        && mask.stroke_weight <= 0.0;
-    if is_simple {
-        let bounds = SkRect::from_wh(eff.width, eff.height).with_outset((1.0, 1.0));
-        let (bounds, _) = to_sk_matrix(eff.transform).map_rect(bounds);
+    // Nothing outside of what the mask paints can show, which keeps the pictures small.
+    if let Some(bounds) = painted_extent(ctx, mask, mask_path, scope).layer_bounds(canvas) {
         canvas.clip_rect(bounds, None, false);
     }
     // One picture for the masked layers and one for the mask.
@@ -2935,6 +2930,30 @@ mod tests {
             let live = LivePictures { pictures: pictures.clone(), right_of };
             let nodes = vec![see_through_group(), white(2, 1, "FRAME", 20.0)];
             assert_nothing_is_cut("live picture", nodes, Some(&live));
+        }
+    }
+
+    #[test]
+    fn a_mask_gets_pictures_of_the_area_it_paints_only() {
+        // Figma stores a stroke weight of 1 also for shapes that have no strokes.
+        let mut outlined = white(1, 0, "RECTANGLE", 24.0);
+        outlined.stroke_weight = 1.0;
+        let frame = white(1, 0, "FRAME", 24.0);
+        for mut mask in [outlined, frame] {
+            mask.is_mask = true;
+            let doc = page_of(vec![mask.clone()], Vec::new());
+            let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+            let mut ctx = DrawCtx::new(&doc, None, &mut images, &mut glyphs);
+            let mut surface = surfaces::raster_n32_premul((1000, 1000)).unwrap();
+            let canvas = surface.canvas();
+            let (overrides, props) = Default::default();
+            let eff = apply_override_chain_with_props(&mask, &[mask.guid], &overrides, &props);
+            assert!(!is_clip(&mask, &eff) || mask.node_type == "RECTANGLE");
+            let everywhere = Extent::Within(SkRect::from_wh(1000.0, 1000.0));
+            let scope = Scope::page(&overrides, &props);
+            let pixels = open_mask_layers(canvas, &mut ctx, &mask, &[mask.guid], scope, everywhere);
+            let pixels = pixels.unwrap();
+            assert!(pixels < 2 * 40 * 40, "{}: {pixels} pixels", mask.node_type);
         }
     }
 

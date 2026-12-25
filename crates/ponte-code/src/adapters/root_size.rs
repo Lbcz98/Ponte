@@ -97,7 +97,15 @@ fn min_width(query: &str) -> Option<f32> {
         .find_map(|media| query.strip_prefix(media))
         .unwrap_or(query);
     let feature = query.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let width = feature.trim().strip_prefix("min-width")?.trim_start().strip_prefix(':')?;
+    let feature = feature.trim();
+    // `min-width: 1px`, `width >= 1px` or `1px <= width`
+    let width = match feature.strip_prefix("min-width") {
+        Some(rest) => rest.trim_start().strip_prefix(':')?,
+        None => match feature.strip_prefix("width") {
+            Some(rest) => rest.trim_start().strip_prefix(">=")?,
+            None => feature.strip_suffix("width")?.trim_end().strip_suffix("<=")?,
+        },
+    };
     root_px(width).filter(|_| !width.contains('%'))
 }
 
