@@ -926,15 +926,20 @@ fn a_drag_ends_like_a_single_edit() {
         let mut dragged = changed_copies().open();
         let mut direct = changed_copies().open();
         for _ in 0..5 {
-            let guid = id(LAYERS[rng.below(12) as usize]);
-            let is_resize = rng.below(2) == 0;
-            let edit = |v: f32| match is_resize {
-                true => Edit::Resize { guid, width: v, height: v + 5.0 },
-                false => Edit::Move { guid, x: v, y: 7.0 },
+            let first = rng.below(12);
+            let guid = id(LAYERS[first as usize]);
+            // Most of the time one layer, or up to three that move together.
+            let kind = rng.below(5);
+            let edit = |v: f32| match kind {
+                0 | 1 => vec![Edit::Resize { guid, width: v, height: v + 5.0 }],
+                2 | 3 => vec![Edit::Move { guid, x: v, y: 7.0 }],
+                _ => (0..3)
+                    .map(|i| Edit::Move { guid: id(LAYERS[(first + i * 5) as usize % 12]), x: v + i as f32, y: 7.0 })
+                    .collect(),
             };
             let before = state(&dragged);
             for _ in 0..4 {
-                let _ = dragged.edit_live(&edit(rng.below(150) as f32));
+                let _ = dragged.edit_all_live(&edit(rng.below(150) as f32));
             }
             match rng.below(4) {
                 0 => {
@@ -942,13 +947,17 @@ fn a_drag_ends_like_a_single_edit() {
                     assert_same(&state(&dragged), &before);
                 }
                 1 => {
-                    assert!(dragged.edit_live(&edit(f32::NAN)).is_err());
+                    assert!(dragged.edit_all_live(&edit(f32::NAN)).is_err());
                     assert_same(&state(&dragged), &before);
                 }
                 _ => {
                     let last = edit(rng.below(150) as f32);
-                    let _ = dragged.edit_live(&last);
-                    let _ = direct.edit(&last);
+                    let _ = dragged.edit_all_live(&last);
+                    let _ = match &last[..] {
+                        [edit] => direct.edit(edit),
+                        _ => direct.edit_all_live(&last),
+                    };
+                    direct.end_gesture();
                 }
             }
             dragged.end_gesture();

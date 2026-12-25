@@ -805,6 +805,82 @@ mod tests {
     }
 
     #[test]
+    fn selected_layers_move_together_and_escape_takes_it_back() {
+        let mut screen = three_rectangles("together");
+        let [first, second, third] = [420.0, 520.0, 620.0].map(|x| Pos2::new(x, 320.0));
+        let down = egui::vec2(0.0, 100.0);
+        let is_at = |screen: &mut Screen, at: Pos2| {
+            screen.click_with(Pos2::new(900.0, 700.0), Modifiers::NONE);
+            screen.click_with(at, Modifiers::NONE);
+            screen.show(vec![]);
+            !screen.hand.has("Click any layer")
+        };
+        screen.click_with(first, Modifiers::NONE);
+        screen.click_with(second, Modifiers::SHIFT);
+        screen.drag(second, second + down);
+        screen.show(vec![]);
+        // Both are still selected, and one undo brings both back.
+        assert!(screen.hand.has("2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Moved 2 layers (0 tokens)"), "{:?}", screen.hand.texts);
+        let after = [first + down, second + down, third, first, second].map(|at| is_at(&mut screen, at));
+        assert_eq!(after, [true, true, true, false, false]);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+
+        let button = |pos, pressed| {
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        };
+        screen.show(vec![Event::PointerMoved(first)]);
+        screen.show(vec![button(first, true)]);
+        screen.show(vec![Event::PointerMoved(first + down)]);
+        screen.show(vec![Event::PointerMoved(first + down * 2.0)]);
+        assert!(screen.hand.has("Moved 2 layers (0 tokens)"), "{:?}", screen.hand.texts);
+        screen.press(Key::Escape);
+        // The rest of the drag moves neither the layers nor the view.
+        screen.show(vec![Event::PointerMoved(first + down * 3.0)]);
+        screen.show(vec![button(first + down * 3.0, false)]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("2 layers") && screen.hand.has("Nothing was moved"), "{:?}", screen.hand.texts);
+        let after = [first, second, third, first + down * 2.0].map(|at| is_at(&mut screen, at));
+        assert_eq!(after, [true, true, true, false]);
+    }
+
+    #[test]
+    fn selected_layers_of_a_row_move_together_in_it() {
+        let mut screen = Screen::new("row");
+        screen.click("New canvas");
+        screen.draw(Key::F, [400.0, 200.0], [800.0, 500.0]);
+        for (tool, x) in [(Key::R, 450.0), (Key::O, 550.0), (Key::R, 650.0), (Key::O, 750.0)] {
+            screen.draw(tool, [x, 300.0], [x + 40.0, 340.0]);
+        }
+        screen.click_with(Pos2::new(600.0, 480.0), Modifiers::NONE);
+        screen.click("Row");
+        // The list has the layers in their order: [R], [O], [R], [O].
+        let order = |screen: &Screen| -> String {
+            let tags = screen.hand.texts.iter().filter_map(|(t, _)| t.strip_prefix('[')?.chars().next());
+            tags.filter(|t| "RO".contains(*t)).collect()
+        };
+        assert_eq!(order(&screen), "RORO");
+        let in_list = |screen: &Screen, nth: usize| {
+            let layers = screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[R]") || t.starts_with("[O]"));
+            layers.map(|(_, at)| at.center()).nth(nth).unwrap()
+        };
+        let [first, third] = [0, 2].map(|nth| in_list(&screen, nth));
+        screen.click_with(first, Modifiers::NONE);
+        screen.click_with(third, Modifiers::SHIFT);
+        assert!(screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+        // The row starts at the edge of the frame.
+        screen.drag(Pos2::new(420.0, 220.0), Pos2::new(780.0, 220.0));
+        screen.show(vec![]);
+        assert_eq!(order(&screen), "OORR", "{:?}", screen.hand.texts);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(order(&screen), "RORO");
+        assert!(screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
     fn layers_inside_a_frame_are_selected_with_cmd() {
         let mut screen = Screen::new("inside");
         screen.click("New canvas");

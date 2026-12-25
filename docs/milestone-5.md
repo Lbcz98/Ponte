@@ -75,12 +75,13 @@ A card with a title, a text and a button, built only with edits, has the same bo
 
 ### 5.3 Creating in the app
 
-Already there: designs without a `.fig`, the four tools, Delete, and selecting several layers.
+Already there: designs without a `.fig`, the four tools, Delete, and selecting and
+moving several layers.
 
 - Tools for frame (F), rectangle (R), ellipse (O) and text (T), drawn on the canvas into the frame
   under the pointer.
 - Copy, paste, duplicate and delete, and dragging into another frame.
-- Moving several layers at once, grouping them, or making a boolean shape of them.
+- Grouping several layers, or making a boolean shape of them.
 - Shortcuts do nothing while a field is being typed in.
 
 Done when the window tests do each of these with clicks and keys, and a try with a real design on macOS
