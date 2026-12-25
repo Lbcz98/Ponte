@@ -36,6 +36,20 @@ pub(crate) fn same_lines(a: &DesignNode, b: &DesignNode) -> bool {
     a.text_style == b.text_style || style(a) == style(b)
 }
 
+/// The baseline of the first line of a text at the top of its box. None if the first glyph is of a
+/// later line, because nothing in the first one has an outline. A space has none, for example.
+pub(crate) fn first_baseline(glyphs: &[GlyphRun], style: &TextStyle) -> Option<f32> {
+    let first = glyphs.first()?;
+    let line = glyphs.iter().take_while(|g| (g.y - first.y).abs() <= EPSILON);
+    let largest = line.map(|g| g.font_size).fold(0.0, f32::max);
+    let size = style.font_size.filter(|s| *s > 0.0).unwrap_or(16.0);
+    let line_height = style.resolved_line_height_px().unwrap_or(size * 1.2);
+    // A baseline is about a third of the font size below the middle of its line. This is halfway
+    // between the first two of them, and further down for letters that are larger than the style.
+    let limit = (line_height + size * 0.36) * (largest / size).max(1.0);
+    (first.y < limit).then_some(first.y)
+}
+
 /// Whether the outline that Figma made of a stroke no longer fits it.
 pub(crate) fn is_stroke_new(base: &DesignNode, node: &DesignNode) -> bool {
     (base.stroke_weight, &base.stroke_align) != (node.stroke_weight, &node.stroke_align)

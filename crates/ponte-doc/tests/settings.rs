@@ -201,7 +201,20 @@ fn a_glyph_that_is_not_on_the_first_line_at_the_top_does_not_tell_the_baseline()
     };
     let fixed = |n: &mut ponte_core::DesignNode| n.text_style.as_mut().unwrap().auto_resize = None;
     assert_eq!(top_of_3(&|_| {}), 13.0);
-    assert_eq!(top_of_3(&|n| n.text = Some(" \nTitle".into())), 15.0);
+    // Nothing in the first line has an outline, whether the second one was typed or wrapped.
+    let on_line_2 = |n: &mut ponte_core::DesignNode| n.derived_glyphs[0].y = 37.0;
+    for text in [" \nTitle", "\u{200b}\nTitle", "\u{200b} Title"] {
+        assert_eq!(top_of_3(&|n| { n.text = Some(text.into()); on_line_2(n) }), 15.0, "{text:?}");
+    }
+    let lines = |n: &mut ponte_core::DesignNode, height| n.text_style.as_mut().unwrap().line_height_px = Some(height);
+    assert_eq!(top_of_3(&|n| { lines(n, 20.0); on_line_2(n) }), 15.0);
+    // These are on the first one: in a high line, and next to letters that are larger than the style.
+    assert_eq!(top_of_3(&|n| { lines(n, 60.0); on_line_2(n) }), 0.0);
+    let price = |n: &mut ponte_core::DesignNode| {
+        on_line_2(n);
+        n.derived_glyphs.push(GlyphRun { font_size: 40.0, ..n.derived_glyphs[0] });
+    };
+    assert_eq!(top_of_3(&price), 0.0);
     assert_eq!(top_of_3(&fixed), 13.0);
     // The lines are in the middle of a box, which can be higher than they are.
     assert_eq!(top_of_3(&|n| align(n, "CENTER")), 13.0);

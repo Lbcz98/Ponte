@@ -101,21 +101,18 @@ impl<'a> Design<'a> {
     }
 
     /// Where Figma has the first baseline of a text, from the top of its lines. It stays there with
-    /// other letters, but not in another style. `drawn` is the text of a copy with its glyphs.
-    pub fn baseline(self, node: &DesignNode, drawn: Option<(&str, &[GlyphRun])>) -> Option<f32> {
+    /// other letters, but not in another style. `drawn` are the glyphs of a copy, if it has any.
+    pub fn baseline(self, node: &DesignNode, drawn: &[GlyphRun]) -> Option<f32> {
         let original = self.originals.get(&node.guid).unwrap_or(node);
         if !std::ptr::eq(original, node) && !derive::same_lines(original, node) {
             return None;
         }
-        let own = || Some((original.text.as_deref()?, original.derived_glyphs.as_slice()));
-        let (text, glyphs) = drawn.filter(|(_, glyphs)| !glyphs.is_empty()).or_else(own)?;
-        // The first glyph is of a later line if there is nothing to see in the first one.
-        let first_line = text.split(['\n', '\u{2028}']).next()?;
+        let glyphs = if drawn.is_empty() { &original.derived_glyphs } else { drawn };
         let align = original.text_style.as_ref().and_then(|s| s.align_vertical.as_deref());
         // Its lines are not at the top of a box that is higher than they are.
         let is_at_top = !matches!(align, Some("CENTER" | "BOTTOM"))
             || original.text_sizing() != TextSizing::Fixed && !self.was_filled(original)[1];
-        glyphs.first().filter(|_| is_at_top && !first_line.trim().is_empty()).map(|g| g.y)
+        derive::first_baseline(glyphs, original.text_style.as_ref()?).filter(|_| is_at_top)
     }
 
     /// The component an instance shows, taking a swap on the instance itself into account.
@@ -1067,7 +1064,7 @@ impl<'a> Expansion<'a> {
             layer.size = [drawn.width, drawn.height];
             layer.redrawn = design.redrawn(child);
             if child.node_type == "TEXT" {
-                layer.baseline = design.baseline(child, drawn.text.map(|text| (text, drawn.derived_glyphs)));
+                layer.baseline = design.baseline(child, drawn.derived_glyphs);
             }
             if let (Some(component), Some(own)) = (component, &own) {
                 let shown = |e: &EffectiveProps<'_>| e.overridden_symbol_id.or(child.symbol_id);

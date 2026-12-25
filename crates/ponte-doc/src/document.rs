@@ -684,7 +684,7 @@ impl Document {
     /// Where Figma has the first baseline of a text, from the top of its lines, if the text still has
     /// the style it had there.
     pub fn baseline_of(&self, node: &DesignNode) -> Option<f32> {
-        Design::now(&self.fig, &self.base).baseline(node, None)
+        Design::now(&self.fig, &self.base).baseline(node, &[])
     }
 
     /// The axes on which an instance hugs its content, if there are any.
