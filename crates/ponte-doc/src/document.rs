@@ -534,6 +534,7 @@ impl Document {
                 // Instances take over a new size of their component. Each component is followed once per
                 // round, which also ends any cycle. If more of its content grows, the next round goes on.
                 for change in &geometry {
+                    asked.remove(&change.guid);
                     if let Prop::Geometry([_, _, width, height]) = change.prop
                         && let Some(symbol) = self.fig.get_node(&change.guid).filter(|n| n.node_type == "SYMBOL")
                     {
@@ -548,7 +549,8 @@ impl Document {
                 }
                 step.changes.extend(geometry);
             }
-            // Copies of another size only grow or shrink with what they contain.
+            // Copies of another size only grow or shrink with what they contain. To ask for the same size
+            // again only helps if the copy was resized since.
             let mut unsettled = self.refresh(&step);
             unsettled.retain(|(guid, size)| asked.insert(*guid, *size) != Some(*size));
             if unsettled.is_empty() && outgrown.is_empty() {

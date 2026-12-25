@@ -258,6 +258,46 @@ fn a_copy_follows_a_component_that_grows_for_two_copies_inside_it() {
     undoes(&mut doc, 3, &before);
 }
 
+/// Component 1 is the text 9. 2 holds copies 21 and 22 of it, 3 a copy of 1 and one of 2, 4 a copy of 3,
+/// and 50 is a copy of 4. Three of the copies have a text of their own in a copy inside.
+#[test]
+fn a_copy_gets_the_size_of_its_content_again_after_it_got_another_one() {
+    let mut d = Doc::default();
+    for (n, width) in [(1, 20.0), (2, 40.0), (3, 70.0), (4, 60.0)] {
+        d.add(n, None, "SYMBOL", [0.0, 100.0 * n as f32, width, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    }
+    d.text(9, 1, "aa", "WIDTH_AND_HEIGHT", [0.0, 0.0, 20.0, 20.0]);
+    let at = |layer: &[u32], x: f32, width: f32| stored(layer, [x, 0.0, width, 20.0]);
+    let inside_32 = vec![at(&[21], 0.0, 30.0), at(&[21, 9], 0.0, 30.0), at(&[22], 30.0, 20.0)];
+    let inside_41 =
+        vec![at(&[32], 20.0, 40.0), at(&[32, 21], 0.0, 20.0), at(&[32, 21, 9], 0.0, 20.0), at(&[32, 22], 20.0, 20.0)];
+    let inside_50 =
+        vec![at(&[41], 0.0, 90.0), at(&[41, 31], 0.0, 50.0), at(&[41, 31, 9], 0.0, 50.0), at(&[41, 32], 50.0, 40.0)];
+    for (n, of, into, x, width, inside) in [
+        (21, 1, 2, 0.0, 20.0, vec![]),
+        (22, 1, 2, 20.0, 20.0, vec![]),
+        (31, 1, 3, 0.0, 20.0, vec![]),
+        (32, 2, 3, 20.0, 50.0, inside_32),
+        (41, 3, 4, 0.0, 60.0, inside_41),
+    ] {
+        copy(&mut d, n, of, [width, 20.0], inside);
+        d.at(n).parent = Some(id(into));
+        (d.at(n).transform.m02, d.at(n).transform.m12) = (x, 0.0);
+        d.at(into).children.push(id(n));
+    }
+    copy(&mut d, 50, 4, [90.0, 20.0], inside_50);
+    for (n, layer, letters) in [(32, vec![21, 9], "bbb"), (41, vec![32, 21, 9], "cc"), (50, vec![41, 31, 9], "ddddd")] {
+        d.at(n).symbol_overrides =
+            vec![SymbolOverride { guid_path: path(&layer), text: Some(letters.into()), ..Default::default() }];
+    }
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&text(9, "aaa")).unwrap();
+    assert_eq!([1, 2, 3, 4].map(|n| rect(&doc, n)[2]), [30.0, 60.0, 90.0, 80.0]);
+    assert_eq!([32, 41, 50].map(|n| rect(&doc, n)[2]), [60.0, 80.0, 100.0]);
+    undoes(&mut doc, 1, &before);
+}
+
 /// Not something that Figma makes, but a file can hold it.
 #[test]
 fn a_component_that_contains_a_copy_of_itself_is_edited_in_the_end() {
