@@ -208,7 +208,7 @@ fn extract_tw_entries(
 /// What all Tailwind configurations of a repository say together.
 #[derive(Default)]
 struct TailwindConfigs {
-    /// The lowest major version in a `package.json`.
+    /// The lowest major version in the `package.json`s closest to the root.
     version: Option<u32>,
     /// For each configuration with settings of its own: JIT mode, and options that only exist
     /// in Tailwind 2.
@@ -400,17 +400,22 @@ impl TailwindConfigs {
         if self.all.is_empty() && self.version.is_none() {
             return None;
         }
-        let old = |v2: bool| self.version.map_or(v2, |v| v < 3);
+        // A configuration says more than a package elsewhere in the repository, such as an example.
+        let depth = |config: &TailwindConfig| config.path.matches('/').count();
+        let versioned = self.all.iter().filter(|c| c.version.is_some());
+        let top = versioned.clone().map(depth).min();
+        let version = versioned.filter(|c| Some(depth(c)) == top).filter_map(|c| c.version).min();
+        let version = version.or(self.version);
+        let old = |v2: bool| version.map_or(v2, |v| v < 3);
         let arbitrary_values = if self.modes.is_empty() {
             !old(false)
         } else {
             self.modes.iter().all(|&(jit, v2)| jit || !old(v2))
         };
-        let versions = self.version.into_iter().chain(self.all.iter().filter_map(|c| c.version));
         Some(TailwindRules {
             arbitrary_values,
             replaced: self.replaced,
-            version: versions.min(),
+            version,
             configs: self.all,
             packages: Vec::new(),
             css_configs: self.css_configs,
@@ -960,7 +965,9 @@ pub fn load_generic_repo(root: impl AsRef<Path>, workspace: &mut DesignSystemWor
         let end = import.match_indices('/').nth(usize::from(import.starts_with('@'))).map_or(import.len(), |(at, _)| at);
         import.starts_with("tailwindcss") || own_packages.contains(&import[..end]) || !others.contains(&import[..end])
     });
-    configs.version = versions.iter().filter_map(|(_, version)| *version).min();
+    let depth = |folder: &str| if folder.is_empty() { 0 } else { 1 + folder.matches('/').count() };
+    let known = versions.iter().filter_map(|(folder, version)| Some((depth(folder), (*version)?)));
+    configs.version = known.min().map(|(_, version)| version);
     for config in &mut configs.all {
         // The package that the configuration is in, or the only version there is.
         let holds = |folder: &str| folder.is_empty() || config.path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
@@ -1136,6 +1143,48 @@ export default config;
             let found = of(by_name, theme);
             assert_eq!(found, (["h-[40px]", "h-gutter", "h-[16px]"].map(String::from), replaced.to_string()), "{theme}");
         }
+    }
+
+    #[test]
+    fn an_older_package_elsewhere_does_not_take_brackets_away() {
+        let package = |version: &str| format!(r#"{{ "dependencies": {{ "tailwindcss": "{version}" }} }}"#);
+        let (new, old) = (package("^3.4.1"), package("^1.9.0"));
+        let files = [
+            ("tailwind.config.js", "export default { content: [] }"),
+            ("package.json", new.as_str()),
+            ("examples/old/package.json", old.as_str()),
+        ];
+        let tailwind = repo("examples", &files).platform.tailwind.unwrap();
+        assert_eq!((tailwind.version, tailwind.arbitrary_values), (Some(3), true));
+        // Without a configuration, as with Tailwind 4, the package closest to the root counts.
+        let tailwind = repo("css-only", &files[1..]).platform.tailwind.unwrap();
+        assert_eq!((tailwind.version, tailwind.arbitrary_values), (Some(3), true));
+    }
+
+    #[test]
+    fn tailwind_4_counts_steps_in_its_own_spacing() {
+        let package = r#"{ "dependencies": { "tailwindcss": "^4.0.0" } }"#;
+        let classes = |name: &str, css: &str| {
+            let ws = repo(name, &[("package.json", package), ("app.css", css)]);
+            [("h", 40.0), ("p", 4.0)].map(|(prefix, px)| crate::tailwind::tw_space(prefix, px, &ws))
+        };
+        assert_eq!(classes("unit", "@theme { --spacing: 1px }"), ["h-40", "p-4"]);
+        assert_eq!(classes("rem", "@theme { --spacing: 0.5rem }"), ["h-5", "p-0.5"]);
+        // A unit that cannot be read leaves no step to name.
+        assert_eq!(classes("calc", "@theme { --spacing: calc(1px * var(--x)) }"), ["h-[40px]", "p-[4px]"]);
+        assert_eq!(classes("var", "@theme { --spacing: var(--unit) }"), ["h-[40px]", "p-[4px]"]);
+        assert_eq!(classes("own", ":root { --spacing: 1px }"), ["h-10", "p-1"]);
+    }
+
+    #[test]
+    fn a_root_size_can_come_with_a_range_of_widths() {
+        let css = "html { font-size: 16px }
+            @media (width >= 1920px) { html { font-size: 24px } }
+            @media screen and (3840px <= width) { :root { font-size: 48px } }
+            @media (width <= 300px) { html { font-size: 2px } }
+            @media (1000px <= width <= 1200px) { html { font-size: 3px } }";
+        let ws = repo("ranges", &[("a.css", css)]);
+        assert_eq!(ws.platform.root_scale, [(1920, 24.0), (3840, 48.0)]);
     }
 
     #[test]

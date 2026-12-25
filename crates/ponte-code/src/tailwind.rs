@@ -44,8 +44,15 @@ pub(crate) fn tw_space(prefix: &str, px: f32, ws: &DesignSystemWorkspace) -> Str
         ws.platform.tailwind.as_ref().is_some_and(|t| t.replaced.contains(section))
     };
     let inherits = inherits && !replaced(own);
-    if inherits && !replaced("spacing") {
-        let step = px.abs() / root * 4.0;
+    // Tailwind 4 counts in the `--spacing` of its theme, and only there.
+    let unit = if ws.platform.tailwind.as_ref().is_some_and(|t| t.theme_names.contains("--spacing")) {
+        let token = ws.tokens.iter().find(|t| t.path == "css.spacing");
+        token.and_then(|t| parse_dimension_px(&t.value, root)).filter(|unit| *unit > 0.0)
+    } else {
+        Some(root / 4.0)
+    };
+    if inherits && !replaced("spacing") && let Some(unit) = unit {
+        let step = px.abs() / unit;
         // The project may have another value for it.
         let is_default = |step: &f32| {
             let paths = [own, "spacing"].map(|section| format!("tailwind.{section}.{step}"));
