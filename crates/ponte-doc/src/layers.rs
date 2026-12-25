@@ -419,6 +419,11 @@ impl Document {
         self.guids.take(1)
     }
 
+    /// The layers that are not from the `.fig`.
+    pub fn created_layers(&self) -> &HashSet<Guid> {
+        &self.created
+    }
+
     /// Whether the layer is not from the `.fig`.
     pub fn is_created(&self, guid: &Guid) -> bool {
         self.created.contains(guid)
@@ -476,7 +481,7 @@ impl Document {
             Edit::Create { guid, parent, index, layer } => self.plan_create(*guid, *parent, *index, layer),
             Edit::Duplicate { guid, of } => self.plan_duplicate(*guid, *of),
             Edit::Delete { guid } => self.plan_delete(*guid),
-            Edit::Reparent { guid, parent, index } => self.plan_reparent(*guid, *parent, *index),
+            Edit::Reparent { guid, parent, index } => self.plan_reparent(&[*guid], *parent, |_| *index),
             Edit::Group { guid, layers, operation } => self.plan_group(*guid, layers, *operation),
             Edit::Ungroup { guid } => self.plan_ungroup(*guid),
             _ => Err(refused("this edit does not add, move or remove a layer")),
@@ -639,13 +644,15 @@ impl Document {
     /// Put `layers` into `parent`, for [`Document::drag_into_live`].
     pub(crate) fn move_into(&mut self, parent: Guid, before: &[Guid], layers: &[Dragged]) -> Result<Option<Step>> {
         let mut all = self.empty_step();
-        for Dragged { guid, .. } in layers.iter().filter(|l| !l.stays) {
-            let siblings = self.fig.get_node(&parent).map(|n| n.children.as_slice()).unwrap_or_default();
-            let others: HashMap<Guid, usize> =
-                siblings.iter().filter(|c| *c != guid).enumerate().map(|(i, c)| (*c, i)).collect();
+        let leaving: Vec<Guid> = layers.iter().filter(|l| !l.stays).map(|l| l.guid).collect();
+        if !leaving.is_empty() {
+            leaving.iter().try_for_each(|guid| self.why_deleted(*guid))?;
             // A group that these leave empty goes away.
-            let index = before.iter().find_map(|next| others.get(next).copied());
-            self.perform_next(&mut all, &[Edit::Reparent { guid: *guid, parent, index }])?;
+            let index = |siblings: &[Guid]| before.iter().find_map(|next| siblings.iter().position(|c| c == next));
+            let plan = self.plan_reparent(&leaving, parent, index)?;
+            let step = self.carry_out(plan, leaving.clone(), std::iter::empty())?;
+            all.changes.extend(step.into_iter().flat_map(|step| step.changes));
+            all.edited = leaving;
         }
         // Only now is it known where everything is that made room or closed a gap.
         let place = |Dragged { guid, corner, .. }: &Dragged| {
@@ -822,37 +829,47 @@ impl Document {
         self.is_kept(&self.top_layer(*guid))
     }
 
-    fn plan_reparent(&self, guid: Guid, parent: Guid, index: Option<usize>) -> Result<Plan> {
-        let node = self.movable(guid)?;
-        if guid == parent || around(&self.fig, parent).any(|n| n.guid == guid) {
-            return Err(refused(format!("{guid} cannot be moved into itself")));
-        }
-        let new_parent = self.roomy_parent(parent, height(&self.fig, guid, &BTreeSet::new()))?;
+    /// Move layers that are not inside each other into `parent`, one after the other, so that the layout
+    /// only has to follow once. `index` gets what is in `parent` by then, without the next layer.
+    fn plan_reparent(&self, layers: &[Guid], parent: Guid, index: impl Fn(&[Guid]) -> Option<usize>) -> Result<Plan> {
         let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
-        let mut plan = Plan { shapes: self.shapes_from(parent), ..Plan::default() };
-        if node.parent == Some(parent) {
+        let mut plan = Plan::default();
+        let mut shapes: BTreeSet<Guid> = self.shapes_from(parent).into_iter().collect();
+        let mut emptied = Vec::new();
+        let from_page = self.fig.get_node(&parent).and_then(|p| inverse(self.space_in(p)));
+        for &guid in layers {
+            if let Some(why) = why_shape_is_fixed(&Edit::Reparent { guid, parent, index: None }, |g| self.fig.get_node(g)) {
+                return Err(refused(why));
+            }
+            let node = self.movable(guid)?;
+            if guid == parent || around(&self.fig, parent).any(|n| n.guid == guid) {
+                return Err(refused(format!("{guid} cannot be moved into itself")));
+            }
+            self.roomy_parent(parent, height(&self.fig, guid, &BTreeSet::new()))?;
             children.of(parent).retain(|c| *c != guid);
+            let index = index(children.of(parent));
             children.insert(parent, index, guid);
-            children.into_plan(&mut plan);
-            return Ok(plan);
-        }
-        plan.shapes.extend(boolean::shapes_around(&self.fig, guid));
-        // In this order, a group is not taken for empty when the layer moves into it from one inside.
-        children.insert(parent, index, guid);
-        let emptied = children.remove(guid);
-        children.into_plan(&mut plan);
-        plan.changes.push(Change { guid, prop: Prop::Parent(Some(parent)) });
+            if node.parent == Some(parent) {
+                continue;
+            }
+            shapes.extend(boolean::shapes_around(&self.fig, guid));
+            // In this order, a group is not taken for empty when the layer moves into it from one inside.
+            emptied.extend(children.remove(guid));
+            plan.changes.push(Change { guid, prop: Prop::Parent(Some(parent)) });
 
-        // Its corner stays at the same place on the page.
-        if let Some(from_page) = inverse(self.space_in(new_parent)) {
-            let old = self.fig.parent_world_transform(&guid);
-            let (x, y) = old.transform_point(node.transform.m02, node.transform.m12);
-            let (x, y) = from_page.transform_point(x, y);
-            finite(&[x, y])?;
-            if (x, y) != (node.transform.m02, node.transform.m12) {
-                plan.changes.push(Change { guid, prop: Prop::Geometry([x, y, node.width, node.height]) });
+            // Its corner stays at the same place on the page.
+            if let Some(from_page) = from_page {
+                let old = self.fig.parent_world_transform(&guid);
+                let (x, y) = old.transform_point(node.transform.m02, node.transform.m12);
+                let (x, y) = from_page.transform_point(x, y);
+                finite(&[x, y])?;
+                if (x, y) != (node.transform.m02, node.transform.m12) {
+                    plan.changes.push(Change { guid, prop: Prop::Geometry([x, y, node.width, node.height]) });
+                }
             }
         }
+        plan.shapes = shapes.into_iter().collect();
+        children.into_plan(&mut plan);
         self.plan_deleted(emptied.iter().copied(), &mut plan);
         if !emptied.is_empty() {
             plan.changes.push(Change { guid: emptied[0], prop: Prop::Layers(Layers::Here(emptied)) });

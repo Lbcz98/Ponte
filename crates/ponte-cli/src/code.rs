@@ -10,7 +10,7 @@ use ponte_code::source::{Answer, How, NewFile, Placed, Places, Plan, Refusal, Sp
 use ponte_core::{check_png_output, Color, DesignNode, Guid, PonteError, Rect, Result};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_render::{mark_boxes, render_node_to_png, GlyphPathCache, ImageCache};
-use ponte_sync::{all_uses, count, named, told, Design, DesignId, Folder, Planned, Scope, CHECK_IT};
+use ponte_sync::{all_uses, count, left_out, named, told, Design, DesignId, Folder, Planned, Scope, CHECK_IT};
 use serde_json::json;
 
 use crate::live::{Check, Seen};
@@ -159,12 +159,16 @@ fn change(args: ChangeArgs) -> Result<()> {
     let values = if args.values.is_empty() { &Writable::ALL[..] } else { &args.values };
     let values = values.iter().map(|v| v.value()).collect();
     let id = design_id(&doc);
-    let design = Design { id: &id, pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() };
-    let planned = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
+    let (get, created) = (|guid: &Guid| doc.get_node(guid), doc.created_layers());
+    let design = Design { id: &id, pages: &pages(&doc), get: &get, edited: &doc.edited_layers(), created };
+    let scope = Scope::Layers { nodes, only: args.only, values };
+    let planned = folder.plan(design, &scope)?;
     let plan = &planned.plan;
+    let left_out = left_out(&get, created, Some(&scope));
 
     if !args.json {
         print_plan(plan, args.write);
+        left_out.iter().for_each(|told| say!("{told}"));
     }
     let mut done = Done::default();
     let result = if !plan.files.is_empty() && args.write {
@@ -181,6 +185,7 @@ fn change(args: ChangeArgs) -> Result<()> {
         let Done { written, taken_back, story } = done;
         let answer = json!({
             "note": CHECK_IT, "plan": plan, "diffs": diffs, "written": written, "taken_back": taken_back, "story": story,
+            "left_out": left_out,
         });
         crate::print_json(&answer)?;
     }
@@ -301,7 +306,7 @@ fn print_places(
     let get = |guid: &Guid| doc.get_node(guid);
     let (id, pages) = (design_id(&doc), pages(&doc));
     let edited = doc.edited_layers();
-    let design = Design { id: &id, pages: &pages, get: &get, edited: &edited };
+    let design = Design { id: &id, pages: &pages, get: &get, edited: &edited, created: doc.created_layers() };
     let (frames, components) = if chosen.is_empty() { design.roots() } else { (chosen.clone(), Vec::new()) };
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
     let places = ponte_sync::places(&source, design, &roots)?;

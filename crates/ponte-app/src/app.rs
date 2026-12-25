@@ -1791,8 +1791,9 @@ impl PonteApp {
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
             "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
-             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Cmd/Ctrl+G: group, with Shift: ungroup\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
-             • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
+             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Cmd/Ctrl+G: group, with Shift: ungroup\n• Alt/Option+Hover: redline gaps\n\
+             • Space+Drag or Scroll: move the view\n• Cmd/Ctrl+Scroll: zoom\n• Esc: take a drag back\n\
+             • Cmd/Ctrl+Z: undo, with Shift: redo\n• Cmd/Ctrl+S: save edits",
         );
     }
 

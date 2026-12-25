@@ -278,6 +278,32 @@ fn edits_of_hidden_layers_are_not_sent() {
     assert!(proposal["not_sent"].as_str().unwrap().starts_with("1 edited"), "{proposal}");
 }
 
+/// They come from the app, which saves them in the same file.
+#[test]
+fn new_layers_have_no_place_in_the_code() {
+    let project = Project::new("new-layers");
+    let measurer = Box::new(ponte_render::SkiaTextMeasurer);
+    let mut doc = ponte_doc::Document::open(&project.0.join("design.fig"), None, measurer).unwrap().document;
+    let copy = doc.duplicate(&[ponte_core::Guid::new(1, 3)]).unwrap()[0];
+    let words = doc.get_node(&copy).unwrap().children[1];
+    doc.edit(&ponte_core::Edit::Text { guid: words, text: "New sentence".into() }).unwrap();
+    doc.save(&project.0.join("design.ponte")).unwrap();
+    let state = project.serve(true, true);
+    let refused = call(&state, PROPOSE, json!({})).unwrap_err();
+    assert!(refused.contains("no value of the design was edited") && refused.contains("3 new layers are not sent"), "{refused}");
+    for new in [copy, words] {
+        let refused = call(&state, PROPOSE, json!({ "node_ids": [new.to_string()] })).unwrap_err();
+        assert!(refused.contains("is a new layer"), "{refused}");
+    }
+    // The original is found as before, and only its own value is written.
+    edit(&state, json!([{ "op": "text", "guid": "1:5", "text": "Other words" }]));
+    let proposal = call(&state, PROPOSE, json!({})).unwrap();
+    assert!(proposal["left_out"].as_str().unwrap().starts_with("3 new layers"), "{proposal}");
+    let diff = proposal["diff"].as_str().unwrap();
+    assert!(diff.contains("+    <p>Other words</p>") && !diff.contains("New sentence"), "{proposal}");
+    assert!(!proposal["no_longer_same"].to_string().contains(&words.to_string()), "{proposal}");
+}
+
 #[test]
 fn wrong_arguments_are_told() {
     let project = Project::new("arguments");
@@ -585,7 +611,7 @@ fn a_write_counts_only_for_its_own_design() {
         let doc = ponte_fig::FigDocument::open(project.0.join(name)).unwrap();
         let pages: Vec<_> = doc.visible_pages().iter().map(|page| page.guid).collect();
         let id = id(name);
-        let design = ponte_sync::Design { id: &id, pages: &pages, get: &|guid| doc.get_node(guid), edited: &[] };
+        let design = ponte_sync::Design { id: &id, pages: &pages, get: &|guid| doc.get_node(guid), edited: &[], created: &Default::default() };
         // The design was never edited here, so all that differs is what was written.
         assert_eq!(folder.edited(design).unwrap().len(), if is_known { 2 } else { 0 }, "{name}");
     }

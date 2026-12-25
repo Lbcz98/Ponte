@@ -760,21 +760,72 @@ fn check_tree(doc: &Document) {
     }
 }
 
+/// Everything that layers can be in: rows, columns, groups, components and shapes.
+fn everything(seed: u64) -> Document {
+    let mut d = component();
+    d.nodes.extend(layers().nodes);
+    d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation = Some(BooleanOperation::Subtract);
+    d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
+    d.at(30).fill_geometry = vec![outline(1)];
+    turn(d.at(5));
+    d.at(1).auto_layout.as_mut().unwrap().direction = [Horizontal, Vertical][seed as usize % 2];
+    d.open()
+}
+
+/// They are planned together, which has to give the same as one after the other.
+#[test]
+fn layers_that_are_dragged_together_end_like_those_dragged_one_by_one() {
+    let (mut into, mut refused, mut ordered) = (0, 0, 0);
+    for seed in 0..600 {
+        let (mut hand, mut doc, mut other) = (Hand::new(seed), everything(seed), everything(seed));
+        let some = hand.outermost(&doc);
+        let parent = hand.rng.layer(&doc);
+        let before = [hand.rng.layer(&doc), hand.rng.layer(&doc)];
+        let mut corner = || (hand.rng.below(90) as f32, hand.rng.below(90) as f32);
+        let layers: Vec<Dragged> = some.iter().map(|g| Dragged { guid: *g, corner: corner(), stays: false }).collect();
+        let one_by_one = some.iter().try_for_each(|guid| {
+            let siblings: Vec<Guid> = children(&other, parent).into_iter().filter(|c| c != guid).collect();
+            let index = before.iter().find_map(|next| siblings.iter().position(|c| c == next));
+            other.edit(&Edit::Reparent { guid: *guid, parent, index }).map(|_| ())
+        });
+        let together = doc.drag_into_live(parent, &before, &layers);
+        assert_eq!(together.is_ok(), one_by_one.is_ok(), "seed {seed}: {some:?} into {parent}: {together:?}");
+        if one_by_one.is_err() {
+            refused += 1;
+            continue;
+        }
+        into += 1;
+        let there: Vec<Dragged> = layers.iter().map(|layer| Dragged { stays: true, ..*layer }).collect();
+        other.drag_into_live(parent, &[], &there).unwrap();
+        assert_same(&state(&doc), &state(&other));
+    }
+    let row_of_many = || {
+        let mut d = Doc::default();
+        d.add(1, None, "FRAME", [0.0, 0.0, 80.0, 30.0]).auto_layout = Some(hug(row(10.0, 5.0)));
+        for n in 2..10 {
+            d.add(n, Some(1), "FRAME", [0.0, 5.0, 10.0 * n as f32, 20.0]).visible = n % 4 != 0;
+        }
+        d.open()
+    };
+    for seed in 0..60 {
+        let mut rng = Rng(seed);
+        let (mut doc, mut other) = (row_of_many(), row_of_many());
+        let edits: Vec<Edit> =
+            (0..3).map(|_| Edit::Reorder { guid: id([2, 3, 5, 6, 7, 9][rng.below(6)]), index: rng.below(7) }).collect();
+        ordered += usize::from(doc.drag_live(&edits).unwrap());
+        other.edit_all(&edits).unwrap();
+        assert_same(&state(&doc), &state(&other));
+    }
+    assert!(into > 100 && refused > 100 && ordered > 40, "{into} drags, {refused} refused, {ordered} in a row");
+}
+
 #[test]
 fn any_sequence_can_be_undone_and_redone() {
     let (mut structural, mut pasted, mut dragged, mut grouped) = (0, 0, 0, [0; 3]);
     for seed in 0..250 {
         let mut hand = Hand::new(seed);
-        let mut d = component();
-        d.nodes.extend(layers().nodes);
-        d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation =
-            Some(BooleanOperation::Subtract);
-        d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
-        d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
-        d.at(30).fill_geometry = vec![outline(1)];
-        turn(d.at(5));
-        d.at(1).auto_layout.as_mut().unwrap().direction = [Horizontal, Vertical][seed as usize % 2];
-        let mut doc = d.open();
+        let mut doc = everything(seed);
         let mut states = vec![state(&doc)];
         for _ in 0..25 {
             let (changed, is_structural, what) = hand.act(&mut doc);

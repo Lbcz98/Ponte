@@ -25,7 +25,7 @@ const MAX_LAYOUT_PASSES: usize = 4;
 pub(crate) struct Step {
     id: u64,
     /// The layers that the edits named, each once and in that order.
-    edited: Vec<Guid>,
+    pub(crate) edited: Vec<Guid>,
     pub(crate) changes: Vec<Change>,
 }
 
@@ -217,8 +217,10 @@ impl Document {
 
     fn edits_live(&mut self, of: GestureOf, edits: &[Edit]) -> Result<bool> {
         why_too_many(edits.len())?;
-        let is_move = |edit: &Edit| matches!(edit, Edit::Move { .. });
-        self.live(of, |doc| doc.perform_all(edits.chunk_by(|a, b| is_move(a) && is_move(b))))
+        let is_run = |a: &Edit, b: &Edit| {
+            matches!((a, b), (Edit::Move { .. }, Edit::Move { .. }) | (Edit::Reorder { .. }, Edit::Reorder { .. }))
+        };
+        self.live(of, |doc| doc.perform_all(edits.chunk_by(is_run)))
     }
 
     /// Replace what the running gesture did, if `of` is the same, by what `perform` does.
@@ -443,14 +445,16 @@ impl Document {
         Ok(())
     }
 
-    /// Apply edits that are all planned for the design as it is now. Returns the step that undoes
-    /// them, if they changed anything.
+    /// Apply edits that are all planned for the design as it is now, or several [`Edit::Reorder`]
+    /// that follow each other. Returns the step that undoes them, if they changed anything.
     fn perform(&mut self, edits: &[Edit]) -> Result<Option<Step>> {
+        edits.iter().try_for_each(|edit| self.why_deleted(edit.guid()))?;
+        if let [Edit::Reorder { .. }, _, ..] = edits {
+            let plan = edit::plan_order(&self.fig, edits)?;
+            return self.carry_out(plan, edits.iter().map(Edit::guid).collect(), std::iter::empty());
+        }
         let mut plan = Plan::default();
         for edit in edits {
-            if self.is_deleted(&edit.guid()) {
-                return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
-            }
             let one = if edit.is_structural() {
                 self.plan_layers(edit)?
             } else {
@@ -467,6 +471,13 @@ impl Document {
         }
         let sized = edits.iter().filter(|e| matches!(e, Edit::Sizing { .. })).map(Edit::guid);
         self.carry_out(plan, edits.iter().map(Edit::guid).collect(), sized)
+    }
+
+    pub(crate) fn why_deleted(&self, guid: Guid) -> Result<()> {
+        match self.is_deleted(&guid) {
+            true => Err(PonteError::InvalidArgument(format!("{guid} was deleted"))),
+            false => Ok(()),
+        }
     }
 
     /// Change what was planned, lay out what depends on it, and bring the rest up to date. `sized` are
