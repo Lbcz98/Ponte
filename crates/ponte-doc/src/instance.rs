@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ponte_core::{
-    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, Matrix2D, SymbolOverride,
+    AutoLayout, ComponentPropAssignment, DesignNode, GeometryRef, GlyphRun, Guid, Matrix2D, SymbolOverride, TextSizing,
 };
 use ponte_fig::{
     apply_override_chain_with_props, child_override_id, layer_component_props, ComponentPropMap, EffectiveProps,
@@ -91,6 +91,28 @@ impl<'a> Design<'a> {
             return self.layout(node.guid, node);
         }
         node.auto_layout.clone()
+    }
+
+    /// The axes on which the parent of `original`, a layer as it was before the edits, sized it.
+    pub fn was_filled(self, original: &DesignNode) -> [bool; 2] {
+        let parent = original.parent.and_then(|p| Design { is_now: false, ..self }.node(&p));
+        let around = parent.and_then(|p| p.auto_layout.as_ref()).filter(|_| original.in_flow());
+        [0, 1].map(|a| around.is_some_and(|al| original.fills(al, a)))
+    }
+
+    /// Where Figma has the first baseline of a text, from the top of its lines. It stays there with
+    /// other letters, but not in another style. `drawn` are the glyphs of a copy, if it has any.
+    pub fn baseline(self, node: &DesignNode, drawn: &[GlyphRun]) -> Option<f32> {
+        let original = self.originals.get(&node.guid).unwrap_or(node);
+        if !std::ptr::eq(original, node) && !derive::same_lines(original, node) {
+            return None;
+        }
+        let glyphs = if drawn.is_empty() { &original.derived_glyphs } else { drawn };
+        let align = original.text_style.as_ref().and_then(|s| s.align_vertical.as_deref());
+        // Its lines are not at the top of a box that is higher than they are.
+        let is_at_top = !matches!(align, Some("CENTER" | "BOTTOM"))
+            || original.text_sizing() != TextSizing::Fixed && !self.was_filled(original)[1];
+        derive::first_baseline(glyphs, original.text_style.as_ref()?).filter(|_| is_at_top)
     }
 
     /// The component an instance shows, taking a swap on the instance itself into account.
@@ -728,6 +750,7 @@ impl Template {
                 Err(_) => self.layers.get(i).map(|l| &l.node),
             }
         });
+        let tree = tree.with_known_baselines(|n| self.layers.get(n.guid.local_id as usize)?.baseline);
         let result = reflow(&tree, ponte_core::LayoutMode::FigmaExact, &edits, measurer);
         let mut places = self.places.clone();
         for c in &result.changes {
@@ -864,6 +887,8 @@ struct Expanded {
     /// Its size as an instance inside the component stores it, also when something else is shown.
     size: Size,
     redrawn: Redrawn,
+    /// See [`Design::baseline`].
+    baseline: Option<f32>,
 }
 
 struct Expansion<'a> {
@@ -896,7 +921,8 @@ impl<'a> Expansion<'a> {
     /// Make room for a layer, before those inside it.
     fn reserve(&mut self, path: Vec<Guid>) -> Guid {
         let guid = Guid::new(u32::MAX, self.layers.len() as u32);
-        self.layers.push(Expanded { node: DesignNode::empty(guid, "NONE"), path, size: [0.0; 2], redrawn: Redrawn::No });
+        let node = DesignNode::empty(guid, "NONE");
+        self.layers.push(Expanded { node, path, size: [0.0; 2], redrawn: Redrawn::No, baseline: None });
         guid
     }
 
@@ -1037,6 +1063,9 @@ impl<'a> Expansion<'a> {
             let layer = &mut self.layers[guid.local_id as usize];
             layer.size = [drawn.width, drawn.height];
             layer.redrawn = design.redrawn(child);
+            if child.node_type == "TEXT" {
+                layer.baseline = design.baseline(child, drawn.derived_glyphs);
+            }
             if let (Some(component), Some(own)) = (component, &own) {
                 let shown = |e: &EffectiveProps<'_>| e.overridden_symbol_id.or(child.symbol_id);
                 let swapped_to = shown(&eff).filter(|s| child.node_type == "INSTANCE" && shown(own) != Some(*s));
@@ -1081,7 +1110,8 @@ pub(crate) fn fit(
     let root_guid = expansion.root(layout_part(base), &Scope::copy(design, base), None)?;
     as_root(&mut expansion.layers[0].node, |_, axis| hug[axis]);
 
-    let tree = LayoutTree::new(root_guid, |g| expansion.get(g));
+    let tree = LayoutTree::new(root_guid, |g| expansion.get(g))
+        .with_known_baselines(|n| expansion.layers.get(n.guid.local_id as usize)?.baseline);
     let edit = LayoutEdit::Resize {
         guid: root_guid,
         width: size[0],

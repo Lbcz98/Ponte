@@ -485,10 +485,8 @@ impl Document {
         if original.text_sizing() == TextSizing::Fixed || !derive::same_room(original, node) {
             return None;
         }
-        let parent = original.parent.and_then(|p| self.base.get(&p).or_else(|| self.fig.get_node(&p)));
-        let around = parent.and_then(|p| p.auto_layout.as_ref()).filter(|_| original.in_flow());
         // A side that filled the parent says nothing about the text.
-        let filled = [0, 1].map(|a| around.is_some_and(|al| original.fills(al, a)));
+        let filled = Design::now(&self.fig, &self.base).was_filled(original);
         (!filled[1]).then(|| KnownText {
             size: [original.width, original.height],
             is_natural: original.text_sizing() == TextSizing::AutoWidth && !filled[0],
@@ -505,7 +503,9 @@ impl Document {
         let mut outdated = None;
         self.copy_layouts.design_changed();
         for _ in 0..MAX_LAYOUT_PASSES {
-            let tree = LayoutTree::new(root, |g| self.fig.get_node(g)).with_known_texts(|n| self.known_text(n));
+            let tree = LayoutTree::new(root, |g| self.fig.get_node(g))
+                .with_known_texts(|n| self.known_text(n))
+                .with_known_baselines(|n| self.baseline_of(n));
             result = reflow(&tree, LayoutMode::FigmaExact, &edits, self.measurer.as_mut());
             // Instances are solved as plain boxes. Ask those that hug their content how large they
             // want to be at the size they were given.
@@ -679,6 +679,12 @@ impl Document {
     /// component's, as it is after the edits.
     pub fn layout_of(&self, node: &DesignNode) -> Option<AutoLayout> {
         Design::now(&self.fig, &self.base).layout_of(node)
+    }
+
+    /// Where Figma has the first baseline of a text, from the top of its lines, if the text still has
+    /// the style it had there.
+    pub fn baseline_of(&self, node: &DesignNode) -> Option<f32> {
+        Design::now(&self.fig, &self.base).baseline(node, &[])
     }
 
     /// The axes on which an instance hugs its content, if there are any.
@@ -882,10 +888,8 @@ impl Document {
     }
 
     /// Bring the content of an instance up to date with its component and its current size. Returns
-    /// the size it needs, if an edit of the component gave it another one to hug its content. The
-    /// latest edit is one with `shows_edit`. It may have made the component as in the `.fig` again:
-    /// then the instance is not `outdated`, but still has the size from before.
-    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>, shows_edit: bool) -> Option<[f32; 2]> {
+    /// the size it needs, if an edit of the component gave it another one to hug its content.
+    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>, is_reached: bool) -> Option<[f32; 2]> {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
         let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated)?;
         self.node_mut(guid);
@@ -897,7 +901,8 @@ impl Document {
         }
         let node = &self.fig.nodes[idx];
         let size = [node.width, node.height];
-        let hug = self.hugged_axes(node).filter(|_| shows_edit || outdated.contains(&guid));
+        // An edit that brings the component back to what it was reaches a copy that is not outdated.
+        let hug = self.hugged_axes(node).filter(|_| is_reached || outdated.contains(&guid));
         let wanted = hug.and_then(|hug| self.settled_size(&base, size, hug));
         let node = &self.fig.nodes[idx];
         if !derive::same_size(&base, node)

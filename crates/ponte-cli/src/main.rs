@@ -608,7 +608,7 @@ fn print_layout_check(doc: &Document, tolerance: f32, limit: usize, children: bo
         ..AuditReport::default()
     };
     for page in doc.visible_pages() {
-        let tree = LayoutTree::new(page.guid, |g| doc.get_node(g));
+        let tree = LayoutTree::new(page.guid, |g| doc.get_node(g)).with_known_baselines(|n| doc.baseline_of(n));
         report.merge(audit(&tree, tolerance, &mut SkiaTextMeasurer));
     }
     let total_mismatches = report.mismatches.len();
