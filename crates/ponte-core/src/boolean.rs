@@ -126,7 +126,7 @@ pub fn why_shape_is_fixed<'a>(
         | Edit::Reparent { .. }
         | Edit::Ungroup { .. } => boolean_shapes_around(node, &get),
         // The layer is new, so it is not in a shape yet.
-        Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Group { .. } => return None,
+        Edit::Create { .. } | Edit::Place { .. } | Edit::Duplicate { .. } | Edit::Group { .. } => return None,
         Edit::Opacity { .. }
         | Edit::Fills { .. }
         | Edit::Spacing { .. }

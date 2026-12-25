@@ -1410,7 +1410,7 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
 
     dir.write(1, "\"layers\": [], \"deleted\": [\"1:3\"]");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
-    dir.write(6, "\"layers\": []");
+    dir.write(7, "\"layers\": []");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
 }
 
@@ -1824,4 +1824,65 @@ fn odd_files_do_no_harm() {
         dir.write(2, &fields);
         assert!(Document::open(&dir.path("a.ponte"), None, Box::new(Mono)).is_err(), "{fields}");
     }
+}
+
+fn place(doc: &mut Document, component: Guid, parent: Guid) -> Guid {
+    let guid = doc.new_guid();
+    let edit = Edit::Place { guid, component, parent, index: Some(0), x: 15.0, y: 20.0 };
+    doc.edit(&edit).unwrap();
+    guid
+}
+
+#[test]
+fn placed_instances_follow_the_main_and_keep_their_own_box() {
+    let mut doc = component().open();
+    let before = state(&doc);
+    doc.edit(&Edit::Text { guid: id(12), text: "a".into() }).unwrap();
+    doc.edit(&Edit::Clip { guid: id(10), clips: true }).unwrap();
+    let guid = place(&mut doc, id(10), id(0));
+    assert_eq!(children(&doc, id(0))[0], guid);
+    let node = doc.get_node(&guid).unwrap();
+    assert_eq!((node.node_type.as_str(), node.symbol_id, node.width), ("INSTANCE", Some(id(10)), 40.0));
+    assert_eq!((node.transform.m02, node.transform.m12), (15.0, 20.0));
+    assert!(node.children.is_empty() && doc.is_created(&guid));
+    doc.edit(&Edit::Clip { guid: id(10), clips: false }).unwrap();
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello".into() }).unwrap();
+    let node = doc.get_node(&guid).unwrap();
+    assert!(node.clips_content);
+    assert_eq!(node.width, 80.0);
+    for _ in 0..5 {
+        doc.undo().unwrap();
+    }
+    assert_same(&state(&doc), &before);
+}
+
+#[test]
+fn placed_instances_survive_duplication_save_and_a_missing_main() {
+    let dir = Folder::new("place");
+    let mut doc = dir.open("design.fig").document;
+    let guid = place(&mut doc, id(12), id(5));
+    let copy = duplicate(&mut doc, guid);
+    doc.edit(&Edit::Resize { guid: copy, width: 140.0, height: 42.0 }).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let text = fs::read_to_string(dir.path("a.ponte")).unwrap();
+    assert!(text.contains("\"version\": 6"));
+    let opened = dir.open("a.ponte");
+    assert!(opened.missing.is_empty());
+    assert_same(&by_guid(&opened.document), &by_guid(&doc));
+    for bad in [text.replace("\"version\": 6", "\"version\": 5"),
+        text.replace("\"component\":", "\"kind\": \"frame\", \"component\":")] {
+        fs::write(dir.path("bad.ponte"), bad).unwrap();
+        assert!(Document::open(&dir.path("bad.ponte"), None, Box::new(Mono)).is_err());
+    }
+    let opened = through_another_export(&dir, &mut doc, &[12, 13]);
+    assert_same(&by_guid(&opened.document), &by_guid(&doc));
+    doc.edit(&delete(12)).unwrap();
+    doc.edit(&delete(14)).unwrap();
+    assert!(doc.is_deleted(&id(12)));
+    let fresh = doc.new_guid();
+    let edit = |component| Edit::Place { guid: fresh, component, parent: id(1), index: None, x: 0.0, y: 0.0 };
+    refused(&mut doc, &edit(id(12)), "not on a page");
+    refused(&mut doc, &edit(id(5)), "not a main component");
+    doc.save(&dir.path("deleted.ponte")).unwrap();
+    assert_same(&by_guid(&dir.open("deleted.ponte").document), &by_guid(&doc));
 }

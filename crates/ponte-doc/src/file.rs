@@ -33,7 +33,8 @@ const VERSION_WITHOUT_FIG: u32 = 3;
 const VERSION_WITH_SETTINGS: u32 = 4;
 /// Any design with a new group or boolean shape, or with something that [`NodePatch::has_looks`]
 /// looks for.
-const VERSION: u32 = 5;
+const VERSION_WITH_GROUPS: u32 = 5;
+const VERSION: u32 = 6;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
 const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
@@ -91,6 +92,9 @@ pub(crate) struct SavedPlace {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
     pub copy_of: Option<Guid>,
+    /// An instance made from the component itself, without a source instance.
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
+    pub component: Option<Guid>,
 }
 
 impl SavedPlace {
@@ -634,8 +638,10 @@ impl Document {
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
-        let version = if placed.iter().any(SavedPlace::is_around_others) || layers.values().any(NodePatch::has_looks) {
+        let version = if placed.iter().any(|p| p.component.is_some()) {
             VERSION
+        } else if placed.iter().any(SavedPlace::is_around_others) || layers.values().any(NodePatch::has_looks) {
+            VERSION_WITH_GROUPS
         } else if layers.values().any(NodePatch::has_settings) {
             VERSION_WITH_SETTINGS
         } else if source.is_none() {
@@ -813,9 +819,20 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
         return Err(invalid(path, why));
     }
     let is_new = saved.placed.iter().any(SavedPlace::is_around_others) || saved.layers.iter().any(NodePatch::has_looks);
-    if header.version < VERSION && is_new {
-        let why = format!("new groups and boolean shapes, turns, effects and copies with a size of their own need version {VERSION}");
+    if header.version < VERSION_WITH_GROUPS && is_new {
+        let why = format!("new groups and boolean shapes, turns, effects and copies with a size of their own need version {VERSION_WITH_GROUPS}");
         return Err(invalid(path, why));
+    }
+    if saved.placed.iter().any(|p| p.component.is_some()) {
+        if header.version < VERSION || saved.source.is_none() {
+            return Err(invalid(path, "placed components need version 6 and a source design"));
+        }
+        for p in saved.placed.iter().filter(|p| p.component.is_some()) {
+            if p.kind.is_some() || p.copy_of.is_some() || p.name.is_some()
+                || ![p.x, p.y].iter().all(|v| v.is_some_and(|v| v.abs() <= ponte_core::MAX_LENGTH)) {
+                return Err(invalid(path, "invalid component placement"));
+            }
+        }
     }
     if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {
         return Err(invalid(path, "a layer is both new and a copy"));
