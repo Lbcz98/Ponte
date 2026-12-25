@@ -174,7 +174,7 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 // The window can ask which design to use.
-                blocked = window::Blocked::from(file, &err).filter(|_| args.fig.is_none());
+                blocked = window::Blocked::from(file, None, &err).filter(|_| args.fig.is_none());
                 if blocked.is_none() {
                     eprintln!("error [{}]: {}", err.code(), err);
                     if let Some(hint) = err.hint() {

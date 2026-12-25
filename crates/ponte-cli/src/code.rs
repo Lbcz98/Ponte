@@ -153,13 +153,13 @@ fn pages(doc: &FigDocument) -> Vec<Guid> {
 fn change(args: ChangeArgs) -> Result<()> {
     check_picture(args.out.as_deref(), &args.file, args.code_connect.as_deref())?;
     let folder = Folder::open(&args.repo, args.code_connect.as_deref(), None)?;
-    let (doc, mut archive) = FigDocument::open_with_archive(&args.file)?;
+    let (doc, mut archive) = crate::open_design(&args.file)?;
     let nodes = parse_nodes(&doc, &args.nodes)?;
     let first = nodes[0];
     let values = if args.values.is_empty() { &Writable::ALL[..] } else { &args.values };
     let values = values.iter().map(|v| v.value()).collect();
     let id = design_id(&doc);
-    let design = Design { id: &id, pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &[] };
+    let design = Design { id: &id, pages: &pages(&doc), get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() };
     let planned = folder.plan(design, &Scope::Layers { nodes, only: args.only, values })?;
     let plan = &planned.plan;
 
@@ -296,14 +296,15 @@ fn print_places(
     json: bool,
 ) -> Result<()> {
     let source = ponte_sync::read(&repo, code_connect.as_deref())?;
-    let (doc, mut archive) = FigDocument::open_with_archive(&file)?;
+    let (doc, mut archive) = crate::open_design(&file)?;
     let chosen = parse_nodes(&doc, &nodes)?;
     let get = |guid: &Guid| doc.get_node(guid);
     let (id, pages) = (design_id(&doc), pages(&doc));
-    let design = Design { id: &id, pages: &pages, get: &get, edited: &[] };
+    let edited = doc.edited_layers();
+    let design = Design { id: &id, pages: &pages, get: &get, edited: &edited };
     let (frames, components) = if chosen.is_empty() { design.roots() } else { (chosen.clone(), Vec::new()) };
     let roots: Vec<Guid> = frames.iter().chain(&components).copied().collect();
-    let places = source.places(&roots, &get)?;
+    let places = ponte_sync::places(&source, design, &roots)?;
 
     if let Some(out) = &out {
         let root = doc.get_node(&chosen[0]).ok_or_else(|| PonteError::NodeNotFound(chosen[0].to_string()))?;

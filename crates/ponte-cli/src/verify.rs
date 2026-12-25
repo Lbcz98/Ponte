@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use clap::Args;
 use ponte_code::{preview_page, DesignSystemWorkspace};
 use ponte_core::{DesignNode, Guid, LayoutMode, PonteError, Result};
-use ponte_fig::FigDocument;
 use ponte_layout::{reflow, LayoutTree};
 use ponte_render::{font_installed, SkiaTextMeasurer};
 use ponte_verify::{
@@ -68,7 +67,7 @@ pub fn run(args: &VerifyArgs, ws: &DesignSystemWorkspace) -> Result<()> {
             args.tolerance
         )));
     }
-    let doc = FigDocument::open(&args.file)?;
+    let (doc, _) = crate::open_design(&args.file)?;
     let get = |g: &Guid| doc.get_node(g);
     let roots = match &args.node {
         Some(node) => {

@@ -112,6 +112,10 @@ pub struct PonteApp {
     dirty: bool,
     /// When to look next whether another program changed the `.ponte` file.
     next_file_check: f64,
+    /// How many windows were on top of the design in the last frame.
+    windows: usize,
+    /// Whether one of them was opened or clicked after the design was.
+    window_has_keys: bool,
     fitted_once: bool,
     last_draw_ms: u64,
     last_nodes_drawn: usize,
@@ -201,6 +205,8 @@ impl PonteApp {
             canvas_tex: None,
             dirty: true,
             next_file_check: 0.0,
+            windows: 0,
+            window_has_keys: false,
             fitted_once: false,
             last_draw_ms: 0,
             last_nodes_drawn: 0,
@@ -744,7 +750,7 @@ impl PonteApp {
 
     /// The tools, over the lower edge of the canvas.
     fn tool_bar(&mut self, ctx: &egui::Context, canvas: EguiRect) {
-        let area = egui::Area::new(egui::Id::unique("ponte_tools"))
+        let area = egui::Area::new(tool_bar_id())
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(canvas.center_bottom() - Vec2::new(0.0, 16.0))
             .order(egui::Order::Middle);
@@ -894,7 +900,25 @@ impl PonteApp {
         lost.contains(&true)
     }
 
+    /// Notes whether keys are for a window on top of the design, such as the one for plugins, or for
+    /// the design itself: for what was opened or clicked last.
+    fn follow_keys(&mut self, ctx: &egui::Context) {
+        let is_window = |layer: &egui::LayerId| layer.order == egui::Order::Middle && layer.id != tool_bar_id();
+        let windows = ctx.memory(|m| m.areas().visible_layer_ids().iter().filter(|layer| is_window(layer)).count());
+        let clicked = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_pressed()));
+        if windows != self.windows {
+            self.window_has_keys = windows > 0;
+        } else if let Some(layer) = clicked.and_then(|at| ctx.layer_id_at(at))
+            // A menu may belong to either.
+            && layer.order <= egui::Order::Middle
+        {
+            self.window_has_keys = is_window(&layer);
+        }
+        self.windows = windows;
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.follow_keys(ctx);
         let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::S);
         if ctx.input_mut(|i| i.consume_shortcut(&save)) {
             self.save();
@@ -902,7 +926,8 @@ impl PonteApp {
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
             self.open_requested = true;
         }
-        if ctx.egui_wants_keyboard_input() {
+        // Nothing changes behind a question.
+        if ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
         // Unlike `modifiers`, these match a quick key press that ends within one slow frame.
@@ -922,7 +947,8 @@ impl PonteApp {
             )
         });
         // Only without Cmd or Ctrl, which make other shortcuts of these keys.
-        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let is_for_window = self.window_has_keys;
+        let pressed = |key| !is_for_window && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if let Some((kind, ..)) = TOOLS.into_iter().find(|(_, _, key)| pressed(*key)) {
             self.take_tool(Some(kind));
         } else if pressed(Key::V) || self.tool.is_some() && pressed(Key::Escape) {
@@ -2396,6 +2422,10 @@ fn color_field(ui: &mut egui::Ui, button: &str, typed: &mut String) -> bool {
 /// Which fill the color field shows and changes: the topmost color that is seen.
 fn top_color(fills: &[Paint]) -> Option<usize> {
     fills.iter().rposition(|p| matches!(p, Paint::Solid { visible: true, .. }))
+}
+
+fn tool_bar_id() -> egui::Id {
+    egui::Id::unique("ponte_tools")
 }
 
 /// Reads numbers as egui does.
