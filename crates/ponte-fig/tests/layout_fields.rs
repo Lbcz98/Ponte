@@ -75,6 +75,17 @@ fn auto_layout_child_fields_decode() {
 }
 
 #[test]
+fn a_side_without_a_stored_padding_has_none() {
+    let all = [[96.0, 80.0, 0.0, 80.0], [8.0, 0.0, 4.0, 16.0], [0.0, 12.0, 6.0, 0.0], [5.0; 4], [0.0; 4]];
+    let frames = (2..).zip(all).map(|(id, [top, right, bottom, left])| {
+        Node::new(id, Some(1), "FRAME").name("stackMode", "VERTICAL").padding(top, right, bottom, left)
+    });
+    let doc = open("padding", std::iter::once(Node::new(1, None, "CANVAS")).chain(frames).collect());
+    let read = (2..).zip(all).map(|(id, _)| doc.get_node(&Guid::new(1, id)).unwrap().auto_layout.as_ref().unwrap().padding);
+    assert_eq!(read.collect::<Vec<_>>(), all);
+}
+
+#[test]
 fn mask_kinds_decode() {
     let mask = |id: u32| Node::new(id, Some(1), "FRAME").raw("mask", |o| o.push(1));
     let doc = open(

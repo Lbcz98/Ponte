@@ -277,6 +277,23 @@ fn edits_start_in_a_file_that_does_not_exist_yet() {
 }
 
 #[test]
+fn a_frame_keeps_its_height_when_the_file_has_no_padding_below() {
+    let dir = Folder::new("no-padding-below");
+    let fig = dir.path("list.fig");
+    let row = |id, height| Node::new(id, Some(2), "FRAME").pair("size", 968.0, height).name("stackChildAlignSelf", "STRETCH");
+    let list = Node::new(2, Some(1), "FRAME").pair("size", 1128.0, 222.0).name("stackMode", "VERTICAL");
+    let list = list.float("stackSpacing", 64.0).padding(96.0, 80.0, 0.0, 80.0);
+    write_fig(&fig, vec![Node::new(1, None, "CANVAS"), list, row(3, 60.0), row(4, 2.0)]);
+    let mut doc = open(&fig).unwrap().document;
+    for (spacing, height) in [(70.0, 228.0), (64.0, 222.0)] {
+        doc.edit(&Edit::Spacing { guid: id(2), spacing }).unwrap();
+        let list = doc.get_node(&id(2)).unwrap();
+        assert_eq!([list.width, list.height], [1128.0, height]);
+    }
+    assert_eq!(rect(&doc, 4), [80.0, 220.0, 968.0, 2.0]);
+}
+
+#[test]
 fn reloading_tells_when_a_component_changed() {
     let dir = Folder::new("reload-component");
     let (fig, path) = (dir.path("component.fig"), dir.path("edits/component.ponte"));
