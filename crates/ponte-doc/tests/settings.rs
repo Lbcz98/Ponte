@@ -213,6 +213,21 @@ fn component() -> Doc {
     d
 }
 
+/// It is wider than the component, and as high as what is in it.
+#[test]
+fn a_copy_of_another_width_gets_its_height_back_with_the_component() {
+    let mut d = component();
+    d.at(12).text_style.as_mut().unwrap().font_size = Some(20.0);
+    (d.at(12).width, d.at(10).width, d.at(20).width) = (100.0, 130.0, 200.0);
+    d.at(20).auto_layout.as_mut().unwrap().primary_sizing = Some("FIXED".into());
+    let mut doc = d.open_with(Box::new(Sized));
+    let before = state(&doc);
+    done(&mut doc, &font_size(12, 40.0));
+    assert_eq!([10, 20].map(|n| rect(&doc, n)[3]), [40.0; 2]);
+    done(&mut doc, &font_size(12, 20.0));
+    assert_same(&state(&doc), &before);
+}
+
 /// The text of the component is a bit smaller in Figma than the test measures it.
 #[test]
 fn copies_get_the_size_from_figma_back_with_their_component() {
