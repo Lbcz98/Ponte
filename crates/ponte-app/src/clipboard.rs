@@ -13,8 +13,9 @@ const MAX_ANCESTORS: usize = 256;
 
 pub struct Clipboard {
     copied: Copied,
-    /// The layers that were pasted from it, without those inside them.
-    pasted: BTreeSet<Guid>,
+    /// Other layers that show the same: those that were pasted, and duplicates of them or of the copied
+    /// ones. Without those inside them.
+    same: BTreeSet<Guid>,
     /// What the clipboard of the system has meanwhile. It says nothing about the design, and tells
     /// whether something else was copied since.
     marker: String,
@@ -25,7 +26,7 @@ impl Clipboard {
     pub fn new(doc: &mut Document, layers: &[Guid]) -> Result<Self> {
         let copied = doc.copy(layers)?;
         // No other copy has that number, from this window or another one.
-        Ok(Self { copied, pasted: BTreeSet::new(), marker: format!("Ponte layers {}", doc.new_guid()) })
+        Ok(Self { copied, same: BTreeSet::new(), marker: format!("Ponte layers {}", doc.new_guid()) })
     }
 
     pub fn marker(&self) -> &str {
@@ -41,8 +42,19 @@ impl Clipboard {
     pub fn paste(&mut self, doc: &mut Document, page: Guid, selected: &[Guid], view: Rect) -> Result<Vec<Guid>> {
         let Place { parent, index, by } = place(doc, page, selected, self, view);
         let new = doc.paste(&self.copied, parent, index, by)?;
-        self.pasted.extend(&new);
+        self.same.extend(&new);
         Ok(new)
+    }
+
+    /// `layers` were duplicated, and the `new` ones are in the same order.
+    pub fn duplicated(&mut self, layers: &[Guid], new: &[Guid]) {
+        let same: Vec<Guid> = layers.iter().zip(new).filter(|(of, _)| self.shows(of)).map(|(_, new)| *new).collect();
+        self.same.extend(same);
+    }
+
+    /// Whether `guid` was copied, or shows the same as a copied layer.
+    fn shows(&self, guid: &Guid) -> bool {
+        self.copied.has(guid) || self.same.contains(guid)
     }
 }
 
@@ -81,10 +93,9 @@ fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clip
         return (page, None);
     }
     let is_frame = |guid: &Guid| doc.get_node(guid).is_some_and(draw::is_frame);
-    // A frame that was copied gets the new one next to it. So does one that was pasted, because it is
-    // selected then: pasting again would put each frame into the one before it.
-    let is_the_same = clipboard.copied.has(&last) || clipboard.pasted.contains(&last);
-    if selected.len() == 1 && is_frame(&last) && can_hold(&last) && !is_the_same {
+    // A frame that was copied gets the new one next to it. So does one that was pasted or duplicated,
+    // because it is selected then: pasting again would put each frame into the one before it.
+    if selected.len() == 1 && is_frame(&last) && can_hold(&last) && !clipboard.shows(&last) {
         return (last, None);
     }
     let next_to = way.windows(2).find(|pair| can_hold(&pair[1]));
@@ -169,6 +180,13 @@ mod tests {
         let other = add(&mut doc, page, LayerKind::Frame, [600.0, 100.0, 300.0, 200.0]);
         let inside = paste(&mut doc, &mut frames, &[other]);
         assert_eq!(doc.get_node(&other).unwrap().children, [inside]);
+        // Also into duplicates, unless they are of the same frame.
+        let both = [other, third];
+        let new = doc.duplicate(&both).unwrap();
+        frames.duplicated(&both, &new);
+        let [inside, next_to] = [new[0], new[1]].map(|guid| paste(&mut doc, &mut frames, &[guid]));
+        assert_eq!(doc.get_node(&new[0]).unwrap().children.last(), Some(&inside));
+        assert!(doc.get_node(&new[1]).unwrap().children.is_empty() && on_page(&doc).contains(&next_to));
     }
 
     #[test]

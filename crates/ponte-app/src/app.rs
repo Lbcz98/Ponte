@@ -843,6 +843,9 @@ impl PonteApp {
         self.keep_typed();
         let layers = select::outermost(&self.doc, &self.selected);
         let result = self.doc.duplicate(&layers);
+        if let (Some(clipboard), Ok(new)) = (&mut self.clipboard, &result) {
+            clipboard.duplicated(&layers, new);
+        }
         self.added(result, "Duplicated");
     }
 
