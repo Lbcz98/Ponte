@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ponte_agent::{parse_edits, MAX_EDITS};
 use ponte_code::{
@@ -501,10 +502,61 @@ pub fn call_tool_content(state: &McpState, name: &str, args: &Value) -> Result<V
     Ok(content)
 }
 
+/// How long a render waits for videos before it shows stand-ins for them.
+const VIDEO_WAIT: Duration = Duration::from_secs(10);
+
+/// Draw a layer. The videos of the design are read in the background, and nothing is locked while
+/// ffmpeg works on them, so the design can be read and edited meanwhile. Also whether ffmpeg is missing.
+fn render_image(state: &McpState, guid: Guid, scale: f32, bg: ponte_core::Color) -> Result<(Vec<u8>, ponte_render::RenderStats, bool)> {
+    let lock_images = || state.image_cache.lock().map_err(|_| PonteError::Internal("Image cache lock poisoned".into()));
+    let lock_archive = || {
+        let locked = state.archive.as_ref().map(|a| a.lock());
+        locked.transpose().map_err(|_| PonteError::Internal("Archive lock poisoned".into()))
+    };
+    let has_videos = lock_archive()?.is_some_and(|archive| !archive.videos.is_empty());
+    let deadline = Instant::now() + VIDEO_WAIT;
+    let mut images_decoded = 0;
+    loop {
+        {
+            let doc = state.doc()?;
+            let mut cache = lock_images()?;
+            let mut glyph_cache = state
+                .glyph_cache
+                .lock()
+                .map_err(|_| PonteError::Internal("Glyph cache lock poisoned".into()))?;
+            let mut archive = lock_archive()?;
+            cache.set_videos_in_background(has_videos);
+            cache.new_frames();
+            let (png, mut stats) = ponte_render::render_node_to_png(
+                &doc,
+                archive.as_deref_mut(),
+                &mut cache,
+                &mut glyph_cache,
+                guid,
+                scale,
+                bg,
+            )?;
+            images_decoded += stats.images_decoded;
+            let is_waiting = cache.is_reading_videos() || cache.is_drawing_shaders() || cache.shaders_lack_a_place();
+            if !has_videos || !is_waiting || Instant::now() >= deadline {
+                stats.images_decoded = images_decoded;
+                return Ok((png, stats, cache.needs_ffmpeg()));
+            }
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut cache = lock_images()?;
+            let has_new = cache.new_frames();
+            let is_busy = cache.is_reading_videos() || cache.is_drawing_shaders();
+            if has_new || !is_busy || Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+}
+
 fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
     if name == "ponte_render_image" {
-        let doc = state.doc()?;
-        let doc: &FigDocument = &doc;
         let guid: Guid = args
             .get("node_id")
             .and_then(Value::as_str)
@@ -544,52 +596,19 @@ fn tool_content(state: &McpState, name: &str, args: &Value) -> Result<Value> {
         } else {
             Some(resolve_safe_export_path(
                 &state.export_dir,
-                Path::new(&doc.path),
+                Path::new(&state.doc()?.path),
                 |out, inputs| check_png_output(out, inputs),
                 out_path,
                 &format!("ponte-render-{}-{}.png", guid.session_id, guid.local_id),
             )?)
         };
 
-        let mut cache = state
-            .image_cache
-            .lock()
-            .map_err(|_| PonteError::Internal("Image cache lock poisoned".into()))?;
-        let mut glyph_cache = state
-            .glyph_cache
-            .lock()
-            .map_err(|_| PonteError::Internal("Glyph cache lock poisoned".into()))?;
-        let (png, stats) = if let Some(ref arch_mtx) = state.archive {
-            let mut arch = arch_mtx
-                .lock()
-                .map_err(|_| PonteError::Internal("Archive lock poisoned".into()))?;
-            ponte_render::render_node_to_png(
-                doc,
-                Some(&mut *arch),
-                &mut cache,
-                &mut glyph_cache,
-                guid,
-                scale,
-                bg,
-            )?
-        } else {
-            ponte_render::render_node_to_png(
-                doc,
-                None,
-                &mut cache,
-                &mut glyph_cache,
-                guid,
-                scale,
-                bg,
-            )?
-        };
+        let (png, stats, needs_ffmpeg) = render_image(state, guid, scale, bg)?;
         let video_hint = match stats.video_stand_ins {
             0 => None,
-            _ if cache.needs_ffmpeg() => Some("ffmpeg was not found: install it, or name it in PONTE_FFMPEG"),
+            _ if needs_ffmpeg => Some("ffmpeg was not found: install it, or name it in PONTE_FFMPEG"),
             _ => Some("these videos could not be read in time, or at all"),
         };
-        drop(glyph_cache);
-        drop(cache);
 
         if return_base64 {
             let b64 = encode_base64(&png);
