@@ -1,7 +1,9 @@
 //! Tools that draw new layers on the canvas.
 
+use std::collections::HashSet;
+
 use egui::Key;
-use ponte_core::{why_not_a_parent, Color, Guid, LayerKind, Matrix2D, NewLayer, Paint};
+use ponte_core::{why_not_a_parent, Color, DesignNode, Guid, LayerKind, Matrix2D, NewLayer, Paint, Rect};
 use ponte_fig::FigDocument;
 
 pub const TOOLS: [(LayerKind, &str, Key); 4] = [
@@ -13,26 +15,79 @@ pub const TOOLS: [(LayerKind, &str, Key); 4] = [
 
 const MAX_DEPTH: usize = 60;
 
-/// The innermost frame at a point of the page that a layer can be put into, or the page.
-pub fn parent_at(doc: &FigDocument, page: Guid, x: f32, y: f32) -> Guid {
-    let mut parent = page;
-    for _ in 0..MAX_DEPTH {
-        let children = doc.get_node(&parent).map(|n| n.children.as_slice()).unwrap_or_default();
-        let inner = children.iter().rev().filter_map(|c| doc.get_node(c)).find(|n| {
-            let b = n.abs_bounds;
-            n.visible
-                && matches!(n.node_type.as_str(), "FRAME" | "SECTION")
-                && !n.resize_to_fit
-                && (b.x..=b.right()).contains(&x)
-                && (b.y..=b.bottom()).contains(&y)
-                && why_not_a_parent(n, |g| doc.get_node(g)).is_none()
-        });
-        match inner {
-            Some(inner) => parent = inner.guid,
-            None => break,
+/// Whether a layer is a frame that others are put into, and not a group.
+pub fn is_frame(node: &DesignNode) -> bool {
+    matches!(node.node_type.as_str(), "FRAME" | "SECTION") && !node.resize_to_fit
+}
+
+/// The frames of a page as they are now, to look up which one is under the pointer.
+pub struct Frames {
+    page: Guid,
+    /// The topmost one first.
+    inner: Vec<Area>,
+}
+
+struct Area {
+    guid: Guid,
+    bounds: Rect,
+    /// Whether a layer can be put into it. Grids are not supported, but the frames in them are.
+    is_open: bool,
+    inner: Vec<Area>,
+}
+
+impl Frames {
+    pub fn of(doc: &FigDocument, page: Guid) -> Self {
+        Self::around(doc, page, &HashSet::new(), page)
+    }
+
+    /// Those that `dragged` layers can go into, which are not in themselves. `home` is the frame that
+    /// they are in, and counts even if nothing else can be put into it.
+    pub fn around(doc: &FigDocument, page: Guid, dragged: &HashSet<Guid>, home: Guid) -> Self {
+        Self { page, inner: areas(doc, page, dragged, home, MAX_DEPTH) }
+    }
+
+    /// The innermost frame at a point of the page that a layer can be put into, or the page.
+    pub fn at(&self, x: f32, y: f32) -> Guid {
+        let (mut found, mut areas) = (self.page, &self.inner);
+        let is_at = |b: Rect| (b.x..=b.right()).contains(&x) && (b.y..=b.bottom()).contains(&y);
+        while let Some(area) = areas.iter().find(|area| is_at(area.bounds)) {
+            if area.is_open {
+                found = area.guid;
+            }
+            areas = &area.inner;
+        }
+        found
+    }
+
+    /// The page and all frames that layers can be put into.
+    pub fn open(&self) -> Vec<Guid> {
+        let mut open = vec![self.page];
+        let mut areas: Vec<&Area> = self.inner.iter().collect();
+        while let Some(area) = areas.pop() {
+            open.extend(area.is_open.then_some(area.guid));
+            areas.extend(&area.inner);
+        }
+        open
+    }
+}
+
+fn areas(doc: &FigDocument, parent: Guid, dragged: &HashSet<Guid>, home: Guid, depth: usize) -> Vec<Area> {
+    let children = doc.get_node(&parent).map(|n| n.children.as_slice()).unwrap_or_default();
+    let mut found = Vec::new();
+    for node in children.iter().rev().filter_map(|c| doc.get_node(c)) {
+        if depth == 0 || !node.visible || dragged.contains(&node.guid) {
+            continue;
+        }
+        if is_frame(node) {
+            let is_open = node.guid == home || why_not_a_parent(node, |g| doc.get_node(g)).is_none();
+            let inner = areas(doc, node.guid, dragged, home, depth - 1);
+            found.push(Area { guid: node.guid, bounds: node.abs_bounds, is_open, inner });
+        } else if node.is_group() {
+            // What is next to its frames belongs to what is below the group.
+            found.extend(areas(doc, node.guid, dragged, home, depth - 1));
         }
     }
-    parent
+    found
 }
 
 /// The layer between two points of the page. If they are the same, it was only a click.
@@ -69,4 +124,38 @@ pub fn layer(doc: &FigDocument, parent: Guid, kind: LayerKind, from: (f32, f32),
 /// A point of the page in the space that `space` leads out of.
 fn inside(space: Matrix2D, (x, y): (f32, f32)) -> (f32, f32) {
     crate::app::world_delta_to_parent_local(space, x - space.m02, y - space.m12)
+}
+
+#[cfg(test)]
+mod tests {
+    use ponte_doc::{Document, Edit};
+    use ponte_core::{LayoutDirection, LayoutSettings};
+
+    use super::*;
+
+    #[test]
+    fn the_innermost_open_frame_is_found() {
+        let mut doc = Document::blank(None, Box::new(ponte_render::SkiaTextMeasurer));
+        let page = doc.visible_pages()[0].guid;
+        let mut frame = |parent, [x, y, w, h]: [f32; 4]| {
+            let guid = doc.new_guid();
+            let layer = NewLayer { x, y, width: Some(w), height: Some(h), ..NewLayer::new(LayerKind::Frame) };
+            doc.edit(&Edit::Create { guid, parent, index: None, layer }).unwrap();
+            guid
+        };
+        let outer = frame(page, [0.0, 0.0, 400.0, 400.0]);
+        let inner = frame(outer, [100.0, 100.0, 200.0, 200.0]);
+        let innermost = frame(inner, [50.0, 50.0, 50.0, 50.0]);
+        let above = frame(outer, [250.0, 250.0, 100.0, 100.0]);
+        let at = |dragged: &[Guid], x, y| Frames::around(&doc, page, &dragged.iter().copied().collect(), page).at(x, y);
+        assert_eq!([500.0, 20.0, 120.0, 160.0, 270.0].map(|v| at(&[], v, v)), [page, outer, inner, innermost, above]);
+        // A dragged frame is no target, and neither is what is in it.
+        assert_eq!([160.0, 270.0].map(|v| at(&[inner, above], v, v)), [outer, outer]);
+        assert_eq!(Frames::around(&doc, page, &[inner].into(), page).open().len(), 3);
+        doc.edit(&Edit::Visible { guid: above, visible: false }).unwrap();
+        assert_eq!(Frames::of(&doc, page).at(270.0, 270.0), inner);
+        let layout = LayoutSettings { direction: Some(LayoutDirection::Horizontal), ..Default::default() };
+        doc.edit(&Edit::AutoLayout { guid: inner, layout }).unwrap();
+        assert!(Frames::of(&doc, page).open().contains(&inner));
+    }
 }

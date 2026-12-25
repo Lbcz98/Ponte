@@ -113,12 +113,14 @@ impl CodeAccess {
         let fig: &FigDocument = doc;
         let id = DesignId::new(fig.origin_file_key.as_deref(), &fig.path);
         let pages: Vec<Guid> = doc.visible_pages().iter().map(|page| page.guid).collect();
-        let design = Design { id: &id, pages: &pages, get: &|guid| doc.get_node(guid), edited: &doc.edited_layers() };
+        let (get, created) = (|guid: &Guid| doc.get_node(guid), doc.created_layers());
+        let design = Design { id: &id, pages: &pages, get: &get, edited: &doc.edited_layers(), created };
         let scope = scope.map_or_else(|| self.folder.edited(design).map(Scope::Values), Ok)?;
         if matches!(&scope, Scope::Values(values) if values.is_empty()) {
-            return Err(PonteError::InvalidArgument(
-                "no value of the design was edited. Name layers with 'node_ids' to compare them with the code".into(),
-            ));
+            let new = ponte_sync::left_out(&get, created, None).map_or(String::new(), |told| format!(". {told}"));
+            return Err(PonteError::InvalidArgument(format!(
+                "no value of the design was edited. Name layers with 'node_ids' to compare them with the code{new}"
+            )));
         }
         Ok((self.folder.plan(design, &scope)?, scope))
     }
@@ -143,6 +145,9 @@ impl CodeAccess {
         if not_sent > 0 {
             answer["not_sent"] =
                 json!(format!("{not_sent} edited layers changed in {}, which is not sent to code", ponte_sync::NOT_SENT));
+        }
+        if let Some(told) = ponte_sync::left_out(&|guid| doc.get_node(guid), doc.created_layers(), Some(&scope)) {
+            answer["left_out"] = json!(told);
         }
         if let (Some(edited), Scope::Values(all)) = (edited, &scope)
             && let Some(told) = ponte_sync::written_earlier(all.len(), edited.values.len())

@@ -15,7 +15,7 @@ use crate::edit::{self, filled_axes, Change, Plan, Prop};
 use crate::file::{NodePatch, SavedPlace, Source};
 use crate::flow::FlowSiblings;
 use crate::instance::{self, CopyLayouts, Design, Followed};
-use crate::layers::Guids;
+use crate::layers::{Dragged, Guids};
 
 pub const MAX_UNDO_STEPS: usize = 500;
 
@@ -24,11 +24,11 @@ const MAX_LAYOUT_PASSES: usize = 4;
 
 /// One undo step. Applying it swaps the stored values with the document's.
 #[derive(Debug)]
-struct Step {
+pub(crate) struct Step {
     id: u64,
     /// The layers that the edits named, each once and in that order.
-    edited: Vec<Guid>,
-    changes: Vec<Change>,
+    pub(crate) edited: Vec<Guid>,
+    pub(crate) changes: Vec<Change>,
 }
 
 impl Step {
@@ -37,11 +37,18 @@ impl Step {
     }
 }
 
+/// What tells a running gesture from the next one.
+#[derive(Debug, PartialEq)]
+enum GestureOf {
+    /// The layers and kinds of its edits.
+    Edits(Vec<(Guid, std::mem::Discriminant<Edit>)>),
+    Drag,
+}
+
 /// A continuous gesture, such as a drag, whose edits become one undo step.
 #[derive(Debug)]
 struct Gesture {
-    /// The layers and kinds of its edits.
-    of: Vec<(Guid, std::mem::Discriminant<Edit>)>,
+    of: GestureOf,
     /// Whether the newest undo step belongs to this gesture.
     has_step: bool,
 }
@@ -164,7 +171,7 @@ impl Document {
     /// Apply edits in order as one undo step, or none of them if one fails. Returns whether they
     /// changed anything.
     pub fn edit_all(&mut self, edits: &[Edit]) -> Result<bool> {
-        why_too_many(edits)?;
+        why_too_many(edits.len())?;
         self.end_gesture();
         let step = self.perform_all(edits.chunks(1))?;
         Ok(self.record(step))
@@ -196,17 +203,41 @@ impl Document {
     /// in the parent as it was before all of them, also in a group that they make larger. They must
     /// be for different layers.
     pub fn edit_all_live(&mut self, edits: &[Edit]) -> Result<bool> {
-        why_too_many(edits)?;
-        let of: Vec<_> = edits.iter().map(|e| (e.guid(), std::mem::discriminant(e))).collect();
+        let of = edits.iter().map(|e| (e.guid(), std::mem::discriminant(e))).collect();
+        self.edits_live(GestureOf::Edits(of), edits)
+    }
+
+    /// Like [`Document::edit_all_live`] for a drag of layers, whose edits can change on the way: they
+    /// replace the previous ones of the drag whatever those were.
+    pub fn drag_live(&mut self, edits: &[Edit]) -> Result<bool> {
+        self.edits_live(GestureOf::Drag, edits)
+    }
+
+    /// Like [`Document::drag_live`], but the layers go into `parent`, above what is there or below the
+    /// first of `before` that is still in it. Each gets its corner where it says on the page, unless the
+    /// parent places it.
+    pub fn drag_into_live(&mut self, parent: Guid, before: &[Guid], layers: &[Dragged]) -> Result<bool> {
+        why_too_many(layers.len())?;
+        self.live(GestureOf::Drag, |doc| doc.move_into(parent, before, layers))
+    }
+
+    fn edits_live(&mut self, of: GestureOf, edits: &[Edit]) -> Result<bool> {
+        why_too_many(edits.len())?;
+        let is_run = |a: &Edit, b: &Edit| {
+            matches!((a, b), (Edit::Move { .. }, Edit::Move { .. }) | (Edit::Reorder { .. }, Edit::Reorder { .. }))
+        };
+        self.live(of, |doc| doc.perform_all(edits.chunk_by(is_run)))
+    }
+
+    /// Replace what the running gesture did, if `of` is the same, by what `perform` does.
+    fn live(&mut self, of: GestureOf, perform: impl FnOnce(&mut Self) -> Result<Option<Step>>) -> Result<bool> {
         if self.gesture.take().is_some_and(|g| g.has_step && g.of == of)
             && let Some(mut step) = self.undo.pop_back()
         {
             self.swap_values(&mut step, true);
             self.refresh_or_defer(step.guids(), true);
         }
-        let is_move = |edit: &Edit| matches!(edit, Edit::Move { .. });
-        let performed = self.perform_all(edits.chunk_by(|a, b| is_move(a) && is_move(b)));
-        let result = performed.map(|step| self.record(step));
+        let result = perform(self).map(|step| self.record(step));
         // Usually none, because the new edits reach the same copies as those they replace.
         let left = std::mem::take(&mut self.deferred);
         if !left.is_empty() {
@@ -355,6 +386,12 @@ impl Document {
         FlowSiblings::of(&self.fig, layers)
     }
 
+    /// The layers of the row or column `parent` that other layers can be put between, without those of
+    /// `dragged`. `None` if it is neither.
+    pub fn flow_in(&self, parent: Guid, dragged: &HashSet<Guid>) -> Option<FlowSiblings> {
+        FlowSiblings::inside(&self.fig, parent, dragged)
+    }
+
     /// Whether the layer's position is decided by its parent's auto-layout.
     pub fn is_placed_by_layout(&self, guid: &Guid) -> bool {
         self.fig
@@ -375,29 +412,56 @@ impl Document {
     /// Apply runs of edits one after the other, or none of them if one fails. Returns the step that
     /// undoes them, if they changed anything.
     fn perform_all<'a>(&mut self, runs: impl Iterator<Item = &'a [Edit]>) -> Result<Option<Step>> {
-        let mut seen = HashSet::new();
-        let mut all = Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() };
+        let mut all = self.empty_step();
         for run in runs {
-            match self.perform(run) {
-                Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
-                Err(error) => {
-                    self.swap(&mut all, true);
-                    return Err(error);
-                }
-            }
-            all.edited.extend(run.iter().map(Edit::guid).filter(|g| seen.insert(*g)));
+            self.perform_next(&mut all, run)?;
         }
         Ok((!all.changes.is_empty()).then_some(all))
     }
 
-    /// Apply edits that are all planned for the design as it is now. Returns the step that undoes
-    /// them, if they changed anything.
+    pub(crate) fn empty_step(&self) -> Step {
+        Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() }
+    }
+
+    /// The layers that `edit` is for. Those of a group are there without it too.
+    fn edited_by(&self, edit: &Edit) -> Vec<Guid> {
+        let guid = edit.guid();
+        let inside = match edit {
+            Edit::Group { layers, .. } => layers.as_slice(),
+            Edit::Ungroup { .. } => self.fig.get_node(&guid).map(|n| n.children.as_slice()).unwrap_or_default(),
+            _ => &[],
+        };
+        std::iter::once(guid).chain(inside.iter().copied()).collect()
+    }
+
+    /// Make edits part of the step `all`, which is taken back if they fail.
+    pub(crate) fn perform_next(&mut self, all: &mut Step, edits: &[Edit]) -> Result<()> {
+        let edited: Vec<Guid> = edits.iter().flat_map(|edit| self.edited_by(edit)).collect();
+        match self.perform(edits) {
+            Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
+            Err(error) => {
+                self.swap(all, true);
+                return Err(error);
+            }
+        }
+        for guid in edited {
+            if !all.edited.contains(&guid) {
+                all.edited.push(guid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply edits that are all planned for the design as it is now, or several [`Edit::Reorder`]
+    /// that follow each other. Returns the step that undoes them, if they changed anything.
     fn perform(&mut self, edits: &[Edit]) -> Result<Option<Step>> {
+        edits.iter().try_for_each(|edit| self.why_deleted(edit.guid()))?;
+        if let [Edit::Reorder { .. }, _, ..] = edits {
+            let plan = edit::plan_order(&self.fig, edits)?;
+            return self.carry_out(plan, edits.iter().map(Edit::guid).collect(), std::iter::empty());
+        }
         let mut plan = Plan::default();
         for edit in edits {
-            if self.is_deleted(&edit.guid()) {
-                return Err(PonteError::InvalidArgument(format!("{} was deleted", edit.guid())));
-            }
             let one = if edit.is_structural() {
                 self.plan_layers(edit)?
             } else {
@@ -412,14 +476,29 @@ impl Document {
                 }
             }
         }
+        let sized = edits.iter().filter(|e| matches!(e, Edit::Sizing { .. })).map(Edit::guid);
+        self.carry_out(plan, edits.iter().map(Edit::guid).collect(), sized)
+    }
+
+    pub(crate) fn why_deleted(&self, guid: Guid) -> Result<()> {
+        match self.is_deleted(&guid) {
+            true => Err(PonteError::InvalidArgument(format!("{guid} was deleted"))),
+            false => Ok(()),
+        }
+    }
+
+    /// Change what was planned, lay out what depends on it, and bring the rest up to date. `sized` are
+    /// layers that got another sizing. Returns the step that undoes it, if it changed anything.
+    pub(crate) fn carry_out(
+        &mut self,
+        mut plan: Plan,
+        edited: Vec<Guid>,
+        sized: impl Iterator<Item = Guid>,
+    ) -> Result<Option<Step>> {
         if plan.changes.is_empty() && plan.layout.is_empty() {
             return Ok(None);
         }
-        let mut step = Step {
-            id: self.next_step,
-            edited: edits.iter().map(Edit::guid).collect(),
-            changes: plan.changes,
-        };
+        let mut step = Step { id: self.next_step, edited, changes: plan.changes };
         for change in &mut step.changes {
             self.swap_one(change);
         }
@@ -427,10 +506,8 @@ impl Document {
             self.swap_values(&mut step, true);
             return Err(PonteError::InvalidArgument(why));
         }
-        for edit in edits {
-            if matches!(edit, Edit::Sizing { .. }) {
-                plan.layout.extend(self.hug_instance(edit.guid()));
-            }
+        for guid in sized {
+            plan.layout.extend(self.hug_instance(guid));
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
@@ -464,7 +541,7 @@ impl Document {
             pending.extend(self.resizes(unsettled));
         }
         let met = others.iter().filter(|(g, old)| !self.own_sizes.contains(g) && self.has_met_symbol(g, *old));
-        let left = self.own_sizes.iter().filter(|g| !self.has_symbol_size(g));
+        let left = self.own_sizes.iter().filter(|g| !self.may_have_own_size(g));
         let own_sizes: Vec<Guid> = met.map(|(g, _)| *g).chain(left.copied()).collect();
         for guid in own_sizes {
             let mut change = Change { guid, prop: Prop::OwnSize };
@@ -475,7 +552,7 @@ impl Document {
     }
 
     /// Note a step that was just made. Returns whether there was one.
-    fn record(&mut self, step: Option<Step>) -> bool {
+    pub(crate) fn record(&mut self, step: Option<Step>) -> bool {
         let Some(step) = step else { return false };
         self.push_step(Step { id: self.next_step, ..step });
         true
@@ -601,20 +678,24 @@ impl Document {
         (0..2).all(|a| hug[a] || filled[a] || (own[a] - size[a]).abs() <= EPSILON)
     }
 
-    /// An instance, and the size of its component.
-    fn beside_symbol(&self, guid: &Guid) -> Option<(&DesignNode, [f32; 2])> {
-        let inst = self.fig.get_node(guid).filter(|n| n.node_type == "INSTANCE")?;
-        let symbol = self.fig.get_node(&inst.overridden_symbol_id.or(inst.symbol_id)?)?;
-        Some((inst, [symbol.width, symbol.height]))
+    fn symbol_size(&self, inst: &DesignNode) -> Option<[f32; 2]> {
+        let symbol = inst.overridden_symbol_id.or(inst.symbol_id).filter(|_| inst.node_type == "INSTANCE")?;
+        self.fig.get_node(&symbol).map(|n| [n.width, n.height])
     }
 
-    pub(crate) fn has_symbol_size(&self, guid: &Guid) -> bool {
-        self.beside_symbol(guid).is_some_and(|(inst, now)| self.is_given_size(inst, now))
+    pub(crate) fn has_symbol_size(&self, inst: &DesignNode) -> bool {
+        self.symbol_size(inst).is_some_and(|now| self.is_given_size(inst, now))
+    }
+
+    /// Whether a layer can be in `own_sizes`.
+    pub(crate) fn may_have_own_size(&self, guid: &Guid) -> bool {
+        self.fig.get_node(guid).is_some_and(|n| self.has_symbol_size(n))
     }
 
     /// Whether the component of an instance, which had the `old` size, came to have the instance's.
     fn has_met_symbol(&self, guid: &Guid, old: [f32; 2]) -> bool {
-        self.beside_symbol(guid).is_some_and(|(inst, now)| {
+        let inst = self.fig.get_node(guid);
+        inst.and_then(|n| Some((n, self.symbol_size(n)?))).is_some_and(|(inst, now)| {
             let has = |size: [f32; 2], a: usize| ([inst.width, inst.height][a] - size[a]).abs() <= EPSILON;
             // The numbers alone already rule out most instances.
             (0..2).any(|a| has(now, a) && !has(old, a))
@@ -1003,8 +1084,8 @@ impl Document {
     }
 }
 
-fn why_too_many(edits: &[Edit]) -> Result<()> {
-    if edits.len() <= MAX_UNDO_STEPS {
+fn why_too_many(edits: usize) -> Result<()> {
+    if edits <= MAX_UNDO_STEPS {
         return Ok(());
     }
     Err(PonteError::LimitExceeded(format!("at most {MAX_UNDO_STEPS} edits at once")))
@@ -1059,21 +1140,25 @@ fn changes_copies(old: &DesignNode, new: &DesignNode) -> bool {
 fn shown_by(fig: &FigDocument) -> HashMap<Guid, Vec<Guid>> {
     let mut out: HashMap<Guid, Vec<Guid>> = HashMap::new();
     for inst in fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
-        let own = inst.overridden_symbol_id.or(inst.symbol_id);
-        let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
-        let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
-        let sym = own.and_then(|s| fig.get_node(&s));
-        let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
-        let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
-        let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
-        let by_prop = props.filter_map(|p| match p.value {
-            ComponentPropVal::Guid(g) => Some(g),
-            _ => None,
-        });
-        let shown: BTreeSet<Guid> = own.into_iter().chain(swapped).chain(by_prop).collect();
-        for component in shown {
+        for component in components_of(fig, inst) {
             out.entry(component).or_default().push(inst.guid);
         }
     }
     out
+}
+
+/// The components that an instance may show, some of which may not be in the design.
+pub(crate) fn components_of(fig: &FigDocument, inst: &DesignNode) -> BTreeSet<Guid> {
+    let own = inst.overridden_symbol_id.or(inst.symbol_id);
+    let swapped = inst.symbol_overrides.iter().filter_map(|o| o.overridden_symbol_id);
+    let nested = inst.symbol_overrides.iter().flat_map(|o| &o.component_prop_assignments);
+    let sym = own.and_then(|s| fig.get_node(&s));
+    let set = sym.and_then(|s| s.parent).and_then(|p| fig.get_node(&p));
+    let defaults = [sym, set].into_iter().flatten().flat_map(|n| &n.component_prop_defs);
+    let props = nested.chain(&inst.component_prop_assignments).chain(defaults);
+    let by_prop = props.filter_map(|p| match p.value {
+        ComponentPropVal::Guid(g) => Some(g),
+        _ => None,
+    });
+    own.into_iter().chain(swapped).chain(by_prop).collect()
 }

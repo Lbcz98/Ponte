@@ -1,7 +1,7 @@
 //! The window that takes values of the design to source code: it shows what would change, and writes
 //! it when the user says so. The code is read and written in the background.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread::JoinHandle;
@@ -11,7 +11,7 @@ use ponte_code::source::{NewFile, Plan};
 use ponte_core::{DesignNode, Guid, Result};
 use ponte_doc::Document;
 use ponte_fig::FigDocument;
-use ponte_sync::{count, is_same, named, told, written_earlier, Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
+use ponte_sync::{count, is_same, left_out, named, told, written_earlier, Design, DesignId, Edited, Folder, Planned, Scope, CHECK_IT, WRITABLE};
 
 /// How long the design has to stay the same before it is compared with the code.
 const WAIT: f64 = 0.4;
@@ -112,6 +112,7 @@ struct Layers {
     pages: Vec<Guid>,
     /// The edited ones as they were.
     before: Vec<DesignNode>,
+    created: HashSet<Guid>,
 }
 
 impl Layers {
@@ -120,14 +121,14 @@ impl Layers {
         let before = doc.edited_layers().into_iter().map(|(before, _)| before.clone()).collect();
         let fig: &FigDocument = doc;
         let id = DesignId::new(fig.origin_file_key.as_deref(), &fig.path);
-        Self { id, nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages, before }
+        Self { id, nodes: doc.nodes.clone(), at: doc.guid_to_idx.clone(), pages, before, created: doc.created_layers().clone() }
     }
 
     /// Also returns how many values were edited, if it is about those.
     fn plan(&self, folder: &Folder, what: What) -> Result<(Planned, Option<usize>)> {
         let get = |guid: &Guid| self.at.get(guid).map(|at| &self.nodes[*at]);
         let edited: Vec<_> = self.before.iter().filter_map(|before| Some((before, get(&before.guid)?))).collect();
-        let design = Design { id: &self.id, pages: &self.pages, get: &get, edited: &edited };
+        let design = Design { id: &self.id, pages: &self.pages, get: &get, edited: &edited, created: &self.created };
         let (scope, edits) = match what {
             What::Layer { guid, only } => (Scope::Layers { nodes: vec![guid], only, values: WRITABLE.to_vec() }, None),
             What::Edits => {
@@ -204,10 +205,18 @@ impl SendToCode {
         let what = match (self.is_layer, layer) {
             // Also without an edit: a value that was written can be set back.
             (false, _) => Ok(What::Edits),
+            (true, Some(layer)) if shown.doc.is_created(&layer.guid) => {
+                Err("This layer is new, so the code has no place for it.")
+            }
             (true, Some(layer)) => Ok(What::Layer { guid: layer.guid, only: self.only }),
             (true, None) if shown.selected.len() > 1 => Err("Select only one layer in the design."),
             (true, None) => Err("Select a layer in the design."),
         };
+        let scope = match what {
+            Ok(What::Layer { guid, only }) => Some(Scope::Layers { nodes: vec![guid], only, values: Vec::new() }),
+            _ => None,
+        };
+        let new = left_out(&|guid| shown.doc.get_node(guid), shown.doc.created_layers(), scope.as_ref()).filter(|_| what.is_ok());
         let folder = self.settings.folder.clone();
         let asked = folder.zip(what.ok()).map(|(folder, what)| {
             Asked { folder, links: shown.links.map(Path::to_path_buf), what, edits: shown.edits }
@@ -255,6 +264,9 @@ impl SendToCode {
         if edited.not_sent > 0 && !self.is_layer {
             let layers = count(edited.not_sent, "edited layer");
             ui.small(format!("{layers} changed in {}, which is not sent to code.", ponte_sync::NOT_SENT));
+        }
+        if let Some(told) = new {
+            ui.small(told);
         }
         let all = self.review.as_ref().filter(|r| r.asked.edits == shown.edits && !self.is_layer).and_then(|r| r.edits);
         if let Some(told) = all.and_then(|all| written_earlier(all, edited.values.len())) {
@@ -565,6 +577,57 @@ export const Welcome = () => (
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn new_layers_are_left_out_and_never_taken_for_those_they_look_like() {
+        let mut demo = Demo::new("new");
+        let before = demo.code();
+        let [card, title, old] = [3, 4, 5].map(|n| Guid::new(1, n));
+        // The copy of a card is not in the code, although it looks like the one that is.
+        let copy = demo.doc.duplicate(&[card]).unwrap()[0];
+        let words = demo.doc.get_node(&copy).unwrap().children[1];
+        demo.edit(&Edit::Text { guid: words, text: "New sentence".into() });
+        demo.settle();
+        assert!(demo.hand.has("My edits (0 values)"), "{:?}", demo.hand.texts);
+        assert!(demo.hand.has("3 new layers are not sent"), "{:?}", demo.hand.texts);
+        demo.selected = vec![copy];
+        demo.settle();
+        demo.click("Selected layer: ");
+        assert!(demo.hand.has("This layer is new") && !demo.hand.has("New sentence"), "{:?}", demo.hand.texts);
+        assert!(demo.send.review.as_ref().is_none_or(|r| r.plan.files.is_empty()));
+
+        // What was there before keeps its place, also in a new group and next to a new layer.
+        demo.edit(&Edit::Delete { guid: copy });
+        demo.doc.duplicate(&[title]).unwrap();
+        demo.doc.group(&[title, old], None).unwrap();
+        demo.edit(&Edit::Text { guid: old, text: "New sentence".into() });
+        demo.selected = vec![card];
+        demo.settle();
+        assert!(demo.hand.has("2 new layers are not sent"), "{:?}", demo.hand.texts);
+        for button in ["Selected layer: ", "My edits"] {
+            demo.click(button);
+            let files = &demo.send.review.as_ref().unwrap().plan.files;
+            assert_eq!(files.len(), 1, "{button}: {:?}", demo.hand.texts);
+            assert_eq!(files[0].after, before[1].replace("Old words here", "New sentence"), "{button}");
+        }
+        // Also if the whole frame is in a new group now.
+        let group = demo.doc.group(&[card], None).unwrap();
+        demo.edit(&Edit::Text { guid: old, text: "Newer sentence".into() });
+        demo.settle();
+        for button in ["Selected layer: ", "My edits"] {
+            demo.click(button);
+            let files = &demo.send.review.as_ref().unwrap().plan.files;
+            assert_eq!(files.len(), 1, "{button}: {:?}", demo.hand.texts);
+            assert_eq!(files[0].after, before[1].replace("Old words here", "Newer sentence"), "{button}");
+        }
+        // And if a text was taken out of the frame, into that group.
+        demo.edit(&Edit::Reparent { guid: old, parent: group, index: None });
+        demo.edit(&Edit::Text { guid: old, text: "Moved sentence".into() });
+        demo.click("My edits");
+        let files = &demo.send.review.as_ref().unwrap().plan.files;
+        assert_eq!(files.len(), 1, "{:?}", demo.hand.texts);
+        assert_eq!(files[0].after, before[1].replace("Old words here", "Moved sentence"));
     }
 
     #[test]

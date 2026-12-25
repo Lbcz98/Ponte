@@ -4,15 +4,15 @@ mod common;
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod fig;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
 use common::{assert_same, glyph, hug, id, outline, random_setting, rect, row, stack, state, Doc, Mono};
 use fig::design::{write_fig, Node};
 use ponte_core::AutoLayoutDirection::{Grid, Horizontal, Vertical};
-use ponte_core::{BooleanOperation, Guid, Matrix2D, Paint};
-use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
+use ponte_core::{BooleanOperation, DesignNode, Effect, Guid, Matrix2D, Paint};
+use ponte_doc::{Copied, Document, Dragged, Edit, LayerKind, NewLayer, Opened};
 
 /// Page 0 with stack 1 of 2 and 3, frame 4 with group 5 of 6 and 7, and frame 8 with 9.
 fn layers() -> Doc {
@@ -317,6 +317,129 @@ fn a_deleted_component_keeps_those_inside_it_and_its_variants() {
     assert_same(&state(&doc), &before);
 }
 
+/// What was pasted, without the GUIDs, and where it is on the page.
+fn look(doc: &Document, guid: Guid) -> String {
+    let node = doc.get_node(&guid).unwrap();
+    let inside: Vec<String> = node.children.iter().map(|c| look(doc, *c)).collect();
+    let b = node.abs_bounds;
+    format!("{} {:?} {:?} {:?} {:?} {inside:?}", node.node_type, b, node.fills, node.text, node.fill_geometry)
+}
+
+#[test]
+fn copied_layers_stay_as_they_were() {
+    let mut doc = layers().open();
+    let fill = |n: u32, v: f32| {
+        let color = ponte_core::Color::new(v, v, v, 1.0);
+        Edit::Fills { guid: id(n), fills: vec![Paint::Solid { color, opacity: 1.0, visible: true, blend_mode: None, variable_ref: None }] }
+    };
+    doc.edit(&fill(6, 0.25)).unwrap();
+    // The order in which they were selected does not matter.
+    let copied = doc.copy(&[id(9), id(5)]).unwrap();
+    assert_eq!(copied.count(), 2);
+    assert!(copied.has(&id(9)) && copied.has(&id(6)) && !copied.has(&id(4)));
+    let b = copied.bounds();
+    assert_eq!([b.x, b.y, b.width, b.height], [110.0, 55.0, 305.0, 75.0]);
+    let old = [id(5), id(9)].map(|g| look(&doc, g));
+
+    // Changed, then deleted: it makes no difference.
+    doc.edit(&fill(6, 0.75)).unwrap();
+    doc.edit(&Edit::Move { guid: id(9), x: 50.0, y: 50.0 }).unwrap();
+    doc.edit_all(&[delete(5), delete(9)]).unwrap();
+    let before = state(&doc);
+    let new = doc.paste(&copied, id(0), Some(1), (0.0, 0.0)).unwrap();
+    assert_eq!(children(&doc, id(0)), [id(1), new[0], new[1], id(4), id(8)]);
+    assert_eq!([look(&doc, new[0]), look(&doc, new[1])], old.clone().map(|o| o));
+    assert_eq!(doc.done_layers(), new);
+    let after = state(&doc);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    doc.redo().unwrap();
+    assert_same(&state(&doc), &after);
+
+    // Again, into a frame, and further on. They are other layers.
+    let more = doc.paste(&copied, id(4), None, (7.0, -3.0)).unwrap();
+    assert!(new.iter().all(|g| !more.contains(g)));
+    assert_eq!(children(&doc, id(4)), more);
+    let corner = |g: Guid| doc.get_node(&g).map(|n| [n.abs_bounds.x, n.abs_bounds.y]).unwrap();
+    assert_eq!([corner(more[0]), corner(more[1])], [[117.0, 107.0], [412.0, 52.0]]);
+    check_tree(&doc);
+}
+
+#[test]
+fn layers_pasted_into_a_row_are_laid_out() {
+    let mut doc = layers().open();
+    let copied = doc.copy(&[id(6), id(9)]).unwrap();
+    let new = doc.paste(&copied, id(1), Some(1), (0.0, 0.0)).unwrap();
+    assert_eq!(children(&doc, id(1)), [id(2), new[0], new[1], id(3)]);
+    let x = |g: Guid| doc.get_node(&g).unwrap().transform.m02;
+    assert_eq!([id(2), new[0], new[1], id(3)].map(x), [5.0, 45.0, 75.0, 95.0]);
+    assert_eq!(rect(&doc, 1)[2], 130.0);
+}
+
+#[test]
+fn a_layer_of_a_component_can_be_pasted_elsewhere() {
+    let mut doc = component().open();
+    let copied = doc.copy(&[id(12)]).unwrap();
+    let error = doc.paste(&copied, id(10), None, (0.0, 0.0)).unwrap_err().to_string();
+    assert!(error.contains("Nothing can be added"), "{error}");
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    assert_eq!(doc.get_node(&new).unwrap().derived_glyphs.len(), 1);
+    // It is no part of the component.
+    doc.edit(&Edit::Text { guid: new, text: "Hi".into() }).unwrap();
+    assert_eq!(doc.get_node(&id(12)).unwrap().text.as_deref(), Some("Hello"));
+}
+
+#[test]
+fn some_layers_cannot_be_copied_or_pasted() {
+    let mut doc = component().open();
+    for (n, why) in [(0, "is a page"), (10, "main component"), (99, "not found")] {
+        let error = doc.copy(&[id(n)]).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let fails = |doc: &mut Document, copied, why: &str| {
+        let before = state(doc);
+        let error = doc.paste(copied, id(0), None, (0.0, 0.0)).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_same(&state(doc), &before);
+    };
+    let copied = doc.copy(&[id(20)]).unwrap();
+    fails(&mut component().open(), &copied, "loaded again");
+
+    // The last copy of a deleted component takes it along.
+    doc.edit(&delete(10)).unwrap();
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap();
+    doc.edit_all(&[delete(20), Edit::Delete { guid: new[0] }]).unwrap();
+    fails(&mut doc, &copied, "which was deleted since");
+    doc.undo().unwrap();
+    doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap();
+}
+
+#[test]
+fn a_pasted_copy_shows_its_component_as_it_is_now() {
+    let mut doc = component().open();
+    let copied = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&Edit::Text { guid: id(12), text: "Hello you".into() }).unwrap();
+    let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    let shown = |doc: &Document, g: Guid| format!("{:?}", doc.get_node(&g).unwrap().derived_symbol_data);
+    assert_eq!(shown(&doc, new), shown(&doc, id(20)));
+}
+
+#[test]
+fn several_layers_are_duplicated_in_one_step() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let new = doc.duplicate(&[id(5), id(9)]).unwrap();
+    assert_eq!((children(&doc, id(4)), children(&doc, id(8))), (vec![id(5), new[0]], vec![id(9), new[1]]));
+    check_tree(&doc);
+    assert_eq!(doc.done_layers(), new);
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+    // All or none.
+    assert!(doc.duplicate(&[id(5), id(0)]).is_err());
+    assert_same(&state(&doc), &before);
+}
+
 #[test]
 fn a_duplicated_copy_follows_its_component() {
     let mut doc = component().open();
@@ -328,17 +451,28 @@ fn a_duplicated_copy_follows_its_component() {
 }
 
 #[test]
-fn a_duplicated_copy_keeps_a_size_of_its_own() {
+fn duplicated_and_pasted_copies_keep_a_size_of_their_own() {
     let mut d = component();
     d.at(10).auto_layout = None;
     let mut doc = d.open();
     let resize = |n, width| Edit::Resize { guid: id(n), width, height: 20.0 };
-    for n in [20, 10] {
-        doc.edit(&resize(n, 150.0)).unwrap();
-    }
-    let copy = duplicate(&mut doc, id(20));
+    let paste = |doc: &mut Document, copied| doc.paste(copied, id(0), None, (0.0, 0.0)).unwrap()[0];
+    let follows = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&resize(20, 150.0)).unwrap();
+    // It was copied before its component came to have its size.
+    let copied = doc.copy(&[id(20)]).unwrap();
+    doc.edit(&resize(10, 150.0)).unwrap();
+    let own = [id(20), duplicate(&mut doc, id(20)), paste(&mut doc, &copied)];
     doc.edit(&resize(10, 120.0)).unwrap();
-    assert_eq!([copy, id(20)].map(|g| doc.get_node(&g).unwrap().width), [150.0; 2]);
+    let widths = |doc: &Document, layers: &[Guid]| -> Vec<f32> {
+        layers.iter().map(|g| doc.get_node(g).unwrap().width).collect()
+    };
+    assert_eq!(widths(&doc, &own), [150.0; 3]);
+    // One that followed still does.
+    doc.edit(&resize(10, 80.0)).unwrap();
+    let copy = paste(&mut doc, &follows);
+    doc.edit(&resize(10, 90.0)).unwrap();
+    assert_eq!(widths(&doc, &[copy]), [90.0]);
 }
 
 #[test]
@@ -550,6 +684,93 @@ impl Rng {
     }
 }
 
+/// Edits, copies and pastes at random.
+struct Hand {
+    rng: Rng,
+    copied: Option<Copied>,
+    pasted: usize,
+    dragged: usize,
+    grouped: usize,
+    combined: usize,
+    ungrouped: usize,
+}
+
+impl Hand {
+    fn new(seed: u64) -> Self {
+        Self { rng: Rng(seed), copied: None, pasted: 0, dragged: 0, grouped: 0, combined: 0, ungrouped: 0 }
+    }
+
+    /// Up to three layers that are not inside each other.
+    fn outermost(&mut self, doc: &Document) -> Vec<Guid> {
+        let rng = &mut self.rng;
+        let some: BTreeSet<Guid> = (0..=rng.below(3)).map(|_| rng.layer(doc)).collect();
+        let parent = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
+        let is_inside = |g: &Guid| std::iter::successors(parent(g), parent).any(|p| some.contains(&p));
+        some.iter().copied().filter(|g| !is_inside(g)).collect()
+    }
+
+    /// Returns whether the document changed, whether layers came, went or moved, and what was done.
+    fn act(&mut self, doc: &mut Document) -> (bool, bool, String) {
+        let rng = &mut self.rng;
+        match rng.below(12) {
+            10 => {
+                let operation = [None, None].into_iter().chain(BooleanOperation::ALL.map(Some)).nth(rng.below(6)).flatten();
+                let some = self.outermost(doc);
+                let is_done = doc.group(&some, operation).is_ok();
+                self.grouped += usize::from(is_done);
+                self.combined += usize::from(is_done && operation.is_some());
+                (is_done, is_done, format!("group {some:?} as {operation:?}"))
+            }
+            11 => {
+                let mut groups: Vec<Guid> = doc.guid_to_idx.keys().copied().collect();
+                groups.retain(|g| doc.get_node(g).is_some_and(|n| n.is_group() || n.is_boolean()));
+                groups.sort();
+                if groups.is_empty() {
+                    return (false, false, "nothing to ungroup".into());
+                }
+                let group = groups[rng.below(groups.len())];
+                let is_done = doc.ungroup(&[group]).is_ok();
+                self.ungrouped += usize::from(is_done);
+                (is_done, is_done, format!("ungroup {group}"))
+            }
+            0 => {
+                let tops = self.outermost(doc);
+                self.copied = doc.copy(&tops).ok().or(self.copied.take());
+                (false, false, format!("copy {tops:?}"))
+            }
+            1 | 2 if self.copied.is_some() => {
+                let (parent, index) = (rng.layer(doc), [None, Some(rng.below(3))][rng.below(2)]);
+                let by = (rng.below(50) as f32, 0.0);
+                let is_done = doc.paste(self.copied.as_ref().unwrap(), parent, index, by).is_ok();
+                self.pasted += usize::from(is_done);
+                (is_done, is_done, format!("paste into {parent} at {index:?}"))
+            }
+            3 => {
+                let parent = rng.layer(doc);
+                let some = self.outermost(doc);
+                let rng = &mut self.rng;
+                let mut last = false;
+                // The way there does not count.
+                for _ in 0..=rng.below(2) {
+                    let corner = (rng.below(90) as f32, rng.below(90) as f32);
+                    let layers: Vec<Dragged> =
+                        some.iter().map(|g| Dragged { guid: *g, corner, stays: false }).collect();
+                    let before = [rng.layer(doc), rng.layer(doc)];
+                    last = doc.drag_into_live(parent, &before, &layers).unwrap_or(false);
+                }
+                doc.end_gesture();
+                self.dragged += usize::from(last);
+                (last, last, format!("drag {some:?} into {parent}"))
+            }
+            _ => {
+                let edit = rng.edit(doc);
+                let changed = doc.edit(&edit).unwrap_or(false);
+                (changed, changed && edit.is_structural(), format!("{edit:?}"))
+            }
+        }
+    }
+}
+
 /// Every layer refers to its parent, which has it once, and nothing refers to a missing one.
 #[track_caller]
 fn check_tree(doc: &Document) {
@@ -564,30 +785,86 @@ fn check_tree(doc: &Document) {
     }
 }
 
+/// Everything that layers can be in: rows, columns, groups, components and shapes.
+fn everything(seed: u64) -> Document {
+    let mut d = component();
+    d.nodes.extend(layers().nodes);
+    d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation = Some(BooleanOperation::Subtract);
+    d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
+    d.at(30).fill_geometry = vec![outline(1)];
+    turn(d.at(5));
+    d.at(1).auto_layout.as_mut().unwrap().direction = [Horizontal, Vertical][seed as usize % 2];
+    d.open()
+}
+
+/// They are planned together, which has to give the same as one after the other.
+#[test]
+fn layers_that_are_dragged_together_end_like_those_dragged_one_by_one() {
+    let (mut into, mut refused, mut ordered) = (0, 0, 0);
+    for seed in 0..600 {
+        let (mut hand, mut doc, mut other) = (Hand::new(seed), everything(seed), everything(seed));
+        let some = hand.outermost(&doc);
+        let parent = hand.rng.layer(&doc);
+        let before = [hand.rng.layer(&doc), hand.rng.layer(&doc)];
+        let mut corner = || (hand.rng.below(90) as f32, hand.rng.below(90) as f32);
+        let layers: Vec<Dragged> = some.iter().map(|g| Dragged { guid: *g, corner: corner(), stays: false }).collect();
+        let one_by_one = some.iter().try_for_each(|guid| {
+            let siblings: Vec<Guid> = children(&other, parent).into_iter().filter(|c| c != guid).collect();
+            let index = before.iter().find_map(|next| siblings.iter().position(|c| c == next));
+            other.edit(&Edit::Reparent { guid: *guid, parent, index }).map(|_| ())
+        });
+        let together = doc.drag_into_live(parent, &before, &layers);
+        assert_eq!(together.is_ok(), one_by_one.is_ok(), "seed {seed}: {some:?} into {parent}: {together:?}");
+        if one_by_one.is_err() {
+            refused += 1;
+            continue;
+        }
+        into += 1;
+        let there: Vec<Dragged> = layers.iter().map(|layer| Dragged { stays: true, ..*layer }).collect();
+        other.drag_into_live(parent, &[], &there).unwrap();
+        assert_same(&state(&doc), &state(&other));
+    }
+    let row_of_many = || {
+        let mut d = Doc::default();
+        d.add(1, None, "FRAME", [0.0, 0.0, 80.0, 30.0]).auto_layout = Some(hug(row(10.0, 5.0)));
+        for n in 2..10 {
+            d.add(n, Some(1), "FRAME", [0.0, 5.0, 10.0 * n as f32, 20.0]).visible = n % 4 != 0;
+        }
+        d.open()
+    };
+    for seed in 0..60 {
+        let mut rng = Rng(seed);
+        let (mut doc, mut other) = (row_of_many(), row_of_many());
+        let edits: Vec<Edit> =
+            (0..3).map(|_| Edit::Reorder { guid: id([2, 3, 5, 6, 7, 9][rng.below(6)]), index: rng.below(7) }).collect();
+        ordered += usize::from(doc.drag_live(&edits).unwrap());
+        other.edit_all(&edits).unwrap();
+        assert_same(&state(&doc), &state(&other));
+    }
+    assert!(into > 100 && refused > 100 && ordered > 40, "{into} drags, {refused} refused, {ordered} in a row");
+}
+
 #[test]
 fn any_sequence_can_be_undone_and_redone() {
-    let mut structural = 0;
+    let (mut structural, mut pasted, mut dragged, mut grouped) = (0, 0, 0, [0; 3]);
     for seed in 0..250 {
-        let mut rng = Rng(seed);
-        let mut d = component();
-        d.nodes.extend(layers().nodes);
-        d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation =
-            Some(BooleanOperation::Subtract);
-        d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
-        d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
-        d.at(30).fill_geometry = vec![outline(1)];
-        d.at(1).auto_layout.as_mut().unwrap().direction = [Horizontal, Vertical][seed as usize % 2];
-        let mut doc = d.open();
+        let mut hand = Hand::new(seed);
+        let mut doc = everything(seed);
         let mut states = vec![state(&doc)];
         for _ in 0..25 {
-            let edit = rng.edit(&mut doc);
-            let changed = doc.edit(&edit).unwrap_or(false);
+            let (changed, is_structural, what) = hand.act(&mut doc);
             if changed {
-                structural += usize::from(edit.is_structural());
+                structural += usize::from(is_structural);
                 states.push(state(&doc));
             }
-            assert!(state(&doc) == *states.last().unwrap(), "seed {seed}: {edit:?}");
+            assert!(state(&doc) == *states.last().unwrap(), "seed {seed}: {what}");
             check_tree(&doc);
+        }
+        pasted += hand.pasted;
+        dragged += hand.dragged;
+        for (all, new) in grouped.iter_mut().zip([hand.grouped, hand.combined, hand.ungrouped]) {
+            *all += new;
         }
         for s in states.iter().rev().skip(1) {
             doc.undo().unwrap();
@@ -600,6 +877,9 @@ fn any_sequence_can_be_undone_and_redone() {
         }
     }
     assert!(structural > 1_000, "only {structural} edits were not refused");
+    assert!(pasted > 200, "only {pasted} pastes were not refused");
+    assert!(dragged > 80, "only {dragged} drags were not refused");
+    assert!(grouped.iter().all(|n| *n > 50), "only {grouped:?} groups, shapes and ungrouped ones");
 }
 
 #[test]
@@ -619,6 +899,231 @@ fn a_layer_can_be_dragged_into_another_parent() {
     doc.undo().unwrap();
     assert_same(&state(&doc), &before);
     assert!(!doc.can_undo());
+}
+
+/// A quarter turn to the right around the corner.
+fn turn(node: &mut DesignNode) {
+    (node.transform.m00, node.transform.m01, node.transform.m10, node.transform.m11) = (0.0, -1.0, 1.0, 0.0);
+}
+
+/// Where every layer without layers in it is on the page, and how it is turned there.
+fn picture(doc: &Document) -> BTreeMap<Guid, Matrix2D> {
+    let leaves = doc.nodes.iter().filter(|n| n.children.is_empty() && doc.guid_to_idx.contains_key(&n.guid));
+    leaves.map(|n| (n.guid, doc.parent_world_transform(&n.guid).multiply(n.transform))).collect()
+}
+
+#[test]
+fn layers_of_a_row_are_grouped_where_they_are() {
+    let mut doc = layers().open();
+    let (before, seen) = (state(&doc), picture(&doc));
+    let group = doc.group(&[id(3), id(2)], None).unwrap();
+    // The first finding of the plan: one by one, they end at -75 and -35.
+    assert_eq!((corner(&doc, 2), corner(&doc, 3)), ([5.0, 5.0], [45.0, 5.0]));
+    assert_eq!((children(&doc, id(1)), children(&doc, group)), (vec![group], vec![id(2), id(3)]));
+    assert_eq!((rect(&doc, 1), picture(&doc)), ([0.0, 0.0, 80.0, 30.0], seen));
+    let node = doc.get_node(&group).unwrap();
+    assert_eq!((node.name.as_str(), node.is_group(), node.width, node.height), ("Group", true, 70.0, 20.0));
+    assert_eq!(doc.done_layers(), [group, id(3), id(2)]);
+    // It is a layer of the row like any other, and fits what is in it.
+    doc.edit(&Edit::Resize { guid: id(3), width: 50.0, height: 20.0 }).unwrap();
+    assert_eq!(rect(&doc, 1)[2], 100.0);
+    doc.undo().unwrap();
+    assert_eq!(doc.ungroup(&[group]).unwrap(), [id(2), id(3)]);
+    assert_same(&state(&doc), &before);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+}
+
+#[test]
+fn layers_of_several_parents_are_grouped_in_that_of_the_topmost() {
+    let mut d = layers();
+    turn(d.at(4));
+    d.at(2).transform.m01 = 0.5;
+    let mut doc = d.open();
+    let (before, seen) = (state(&doc), picture(&doc));
+    // Group 5 is left empty and goes away. What was in it was turned with frame 4.
+    let group = doc.group(&[id(9), id(6), id(7)], None).unwrap();
+    assert!(doc.get_node(&id(5)).is_none());
+    assert_eq!((children(&doc, id(8)), children(&doc, group)), (vec![group], [6, 7, 9].map(id).to_vec()));
+    assert_eq!(picture(&doc), BTreeMap::from_iter(seen.clone().into_iter().chain([(id(4), picture(&doc)[&id(4)])])));
+    doc.ungroup(&[group]).unwrap();
+    assert_eq!(picture(&doc)[&id(6)], seen[&id(6)]);
+    // Into the turned frame, from a page that is not.
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    let mut d = layers();
+    turn(d.at(8));
+    let mut doc = d.open();
+    let seen = picture(&doc);
+    let group = doc.group(&[id(2), id(9)], None).unwrap();
+    assert_eq!(children(&doc, id(8)), [group]);
+    assert_eq!((picture(&doc)[&id(2)], picture(&doc)[&id(9)]), (seen[&id(2)], seen[&id(9)]));
+}
+
+#[test]
+fn a_group_is_taken_apart_without_changing_the_picture() {
+    let mut d = layers();
+    turn(d.at(5));
+    d.at(5).opacity = 0.5;
+    d.at(6).opacity = 0.5;
+    let mut doc = d.open();
+    let (before, seen) = (state(&doc), picture(&doc));
+    let above = duplicate(&mut doc, id(5));
+    doc.ungroup(&[id(5)]).unwrap();
+    assert_eq!(children(&doc, id(4)), [id(6), id(7), above]);
+    assert_eq!([id(6), id(7)].map(|g| picture(&doc)[&g]), [id(6), id(7)].map(|g| seen[&g]));
+    assert_eq!([6, 7].map(|n| doc.get_node(&id(n)).unwrap().opacity), [0.25, 0.5]);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+
+    // What a hidden group hides stays hidden.
+    doc.edit(&Edit::Visible { guid: id(5), visible: false }).unwrap();
+    doc.ungroup(&[id(5)]).unwrap();
+    assert!([6, 7].iter().all(|n| !doc.get_node(&id(*n)).unwrap().visible));
+}
+
+#[test]
+fn layers_are_combined_into_a_shape_that_looks_like_one_of_them() {
+    let red = common::solid();
+    let shadow = Effect::DropShadow { color: None, offset_x: 1.0, offset_y: 2.0, radius: 3.0, spread: 0.0, visible: true };
+    for operation in BooleanOperation::ALL {
+        let mut d = layers();
+        d.add(12, Some(4), "ELLIPSE", [100.0, 50.0, 40.0, 40.0]);
+        // Figma uses the topmost layer, or the one that the others are cut out of.
+        let model = d.at(if operation == BooleanOperation::Subtract { 6 } else { 12 });
+        (model.fills, model.stroke_weight, model.effects) = (vec![red.clone()], 3.0, vec![shadow.clone()]);
+        let mut doc = d.open();
+        let before = state(&doc);
+        let shape = doc.group(&[id(12), id(5)], Some(operation)).unwrap();
+        let node = doc.get_node(&shape).unwrap();
+        assert_eq!((node.boolean_operation, node.name.as_str()), (Some(operation), operation.label()));
+        assert_eq!((&node.fills, node.stroke_weight, &node.effects), (&vec![red.clone()], 3.0, &vec![shadow.clone()]));
+        let place = [node.transform.m02, node.transform.m12, node.width, node.height];
+        assert_eq!((place, &node.children), ([10.0, 10.0, 130.0, 80.0], &vec![id(5), id(12)]));
+        // Its operands can be edited as those of a shape of the design, and it can be taken apart.
+        doc.edit(&Edit::Move { guid: id(12), x: 50.0, y: 40.0 }).unwrap();
+        doc.undo().unwrap();
+        doc.ungroup(&[shape]).unwrap();
+        assert_same(&state(&doc), &before);
+    }
+}
+
+#[test]
+fn some_layers_cannot_be_grouped_or_combined() {
+    let mut d = component();
+    d.nodes.extend(layers().nodes);
+    d.text(13, 4, "Hi", "NONE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(14, None, "FRAME", [0.0, 300.0, 50.0, 50.0]).auto_layout = Some(row(0.0, 0.0));
+    d.at(14).auto_layout.as_mut().unwrap().direction = Grid;
+    d.add(15, Some(14), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    let mut doc = d.open();
+    let new = doc.new_guid();
+    let union = Some(BooleanOperation::Union);
+    let mut group = |layers: &[u32], operation, why: &str| {
+        let layers = layers.iter().map(|n| id(*n)).collect();
+        refused(&mut doc, &Edit::Group { guid: new, layers, operation }, why);
+    };
+    group(&[], None, "at least one");
+    group(&[6, 6], None, "once");
+    group(&[4, 6], None, "inside another one");
+    group(&[0], None, "is a page");
+    group(&[11], None, "main components");
+    group(&[15], None, "grid");
+    group(&[99], None, "99");
+    group(&[6, 13], union, "it contains text");
+    group(&[6, 20], union, "it contains a component");
+    group(&[6, 8], union, "");
+    refused(&mut doc, &Edit::Group { guid: id(6), layers: vec![id(7)], operation: None }, "not a GUID for a new layer");
+    refused(&mut doc, &Edit::Ungroup { guid: id(4) }, "not a group");
+    refused(&mut doc, &Edit::Ungroup { guid: id(6) }, "not a group");
+    refused(&mut doc, &Edit::Ungroup { guid: id(0) }, "page");
+}
+
+#[test]
+fn groups_in_a_shape_keep_it_drawn() {
+    let mut d = layers();
+    d.add(30, None, "BOOLEAN_OPERATION", [0.0, 0.0, 40.0, 40.0]).boolean_operation = Some(BooleanOperation::Union);
+    d.add(31, Some(30), "RECTANGLE", [0.0, 0.0, 20.0, 20.0]);
+    d.add(32, Some(30), "ELLIPSE", [20.0, 20.0, 20.0, 20.0]);
+    d.at(30).fill_geometry = vec![outline(1)];
+    d.text(33, 4, "Hi", "NONE", [0.0, 0.0, 20.0, 20.0]);
+    let mut doc = d.open();
+    let before = state(&doc);
+    let inner = doc.group(&[id(31), id(32)], Some(BooleanOperation::Exclude)).unwrap();
+    // It is another picture now, so the outline of the file is gone.
+    assert_eq!((children(&doc, id(30)), doc.get_node(&id(30)).unwrap().fill_geometry.len()), (vec![inner], 0));
+    let new = doc.new_guid();
+    refused(&mut doc, &Edit::Group { guid: new, layers: vec![id(33), inner], operation: None }, "text");
+    doc.ungroup(&[inner]).unwrap();
+    assert_same(&state(&doc), &before);
+}
+
+fn dragged(n: u32, x: f32, y: f32) -> Dragged {
+    Dragged { guid: id(n), corner: (x, y), stays: false }
+}
+
+/// Where the corner of a layer is on the page.
+fn corner(doc: &Document, n: u32) -> [f32; 2] {
+    let node = doc.get_node(&id(n)).unwrap();
+    let (x, y) = doc.parent_world_transform(&id(n)).transform_point(node.transform.m02, node.transform.m12);
+    [x, y]
+}
+
+#[test]
+fn layers_dragged_out_of_a_row_keep_their_distance() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    for d in 1..=20 {
+        let d = d as f32;
+        assert!(doc.drag_into_live(id(0), &[], &[dragged(2, 5.0 + d, 5.0), dragged(3, 45.0 + d, 5.0)]).unwrap());
+        assert_eq!((corner(&doc, 2), corner(&doc, 3)), ([5.0 + d, 5.0], [45.0 + d, 5.0]));
+    }
+    assert_eq!(children(&doc, id(0)), [1, 4, 8, 2, 3].map(id));
+    // On into a free frame, where 9 is already, and home again.
+    let nine = Dragged { stays: true, ..dragged(9, 420.0, 80.0) };
+    doc.drag_into_live(id(8), &[], &[nine, dragged(2, 430.0, 70.0), dragged(3, 470.0, 70.0)]).unwrap();
+    assert_eq!([2, 3, 9].map(|n| corner(&doc, n)), [[430.0, 70.0], [470.0, 70.0], [420.0, 80.0]]);
+    assert_eq!(children(&doc, id(8)), [9, 2, 3].map(id));
+    assert_eq!(doc.done_layers(), [2, 3, 9].map(id));
+    doc.drag_live(&[Edit::Reorder { guid: id(2), index: 1 }]).unwrap();
+    assert_eq!((children(&doc, id(1)), children(&doc, id(8))), (vec![id(3), id(2)], vec![id(9)]));
+    doc.end_gesture();
+    doc.undo().unwrap();
+    assert_same(&state(&doc), &before);
+    assert!(!doc.can_undo());
+}
+
+#[test]
+fn layers_dragged_into_a_row_go_where_the_pointer_is() {
+    let mut doc = layers().open();
+    let before = state(&doc);
+    let row = doc.flow_in(id(1), &[id(6), id(9)].into()).unwrap();
+    // 2 has its middle at 20, and 3 at 60.
+    assert_eq!([10.0, 30.0, 70.0].map(|x| row.after(x, 10.0)), [vec![id(2), id(3)], vec![id(3)], vec![]]);
+    doc.drag_into_live(id(1), &row.after(30.0, 10.0), &[dragged(6, 0.0, 0.0), dragged(9, 0.0, 0.0)]).unwrap();
+    assert_eq!(children(&doc, id(1)), [2, 6, 9, 3].map(id));
+    assert_eq!([2, 6, 9, 3].map(|n| corner(&doc, n)[0]), [5.0, 45.0, 75.0, 95.0]);
+    // Leaving it moves the rest back.
+    doc.drag_into_live(id(4), &[], &[dragged(6, 120.0, 130.0), dragged(9, 200.0, 130.0)]).unwrap();
+    assert_eq!([3, 6, 9].map(|n| corner(&doc, n)), [[45.0, 5.0], [120.0, 130.0], [200.0, 130.0]]);
+    doc.cancel_gesture();
+    assert_same(&state(&doc), &before);
+
+    // The group that 7 is alone in comes before it goes away.
+    doc.edit(&Edit::Reparent { guid: id(5), parent: id(1), index: Some(1) }).unwrap();
+    doc.edit(&delete(6)).unwrap();
+    let before = state(&doc);
+    doc.drag_into_live(id(1), &[id(5), id(3)], &[dragged(7, 0.0, 0.0)]).unwrap();
+    assert_eq!(children(&doc, id(1)), [2, 7, 3].map(id));
+    // Nothing is left of a drag that fails on the way.
+    assert!(doc.drag_into_live(id(8), &[], &[dragged(7, 0.0, 0.0), dragged(8, 0.0, 0.0)]).is_err());
+    assert_same(&state(&doc), &before);
+    // Neither a free frame nor a missing one has a row.
+    assert!(doc.flow_in(id(8), &Default::default()).is_none() && doc.flow_in(id(99), &Default::default()).is_none());
 }
 
 #[test]
@@ -697,7 +1202,7 @@ fn layers_dragged_in_a_row_stay_together() {
         assert_eq!(doc.can_undo(), changed);
         if changed {
             doc.undo().unwrap();
-            let named = doc.undone_layers().iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let named = doc.undone_layers().iter().copied().collect::<BTreeSet<_>>();
             assert_eq!(named, selected.into_iter().collect());
         }
         assert_same(&state(&doc), &before);
@@ -763,7 +1268,7 @@ fn design() -> Vec<Node> {
         Node::new(15, None, "CANVAS"),
         size(16, 15, "FRAME", 60.0, 40.0),
         // A component in a group, and a copy of it elsewhere.
-        size(17, 1, "FRAME", 20.0, 20.0).raw("resizeToFit", |o| o.push(1)),
+        size(17, 1, "FRAME", 20.0, 20.0).raw("resizeToFit", |o| o.push(1)).turned(90.0, 7.0),
         size(18, 17, "SYMBOL", 20.0, 20.0),
         size(19, 17, "RECTANGLE", 10.0, 10.0),
         size(20, 1, "INSTANCE", 20.0, 20.0).copy_of(18, &[]),
@@ -784,14 +1289,49 @@ fn by_guid(doc: &Document) -> String {
 }
 
 #[test]
+fn what_was_cut_and_pasted_opens_the_same() {
+    let dir = Folder::new("cut");
+    let mut doc = dir.open("design.fig").document;
+    let guid = |n| Guid::new(1, n);
+    let fig_text = doc.guid_to_idx.keys().copied().find(|g| doc.get_node(g).unwrap().text.as_deref() == Some("four"));
+    let (text, shape) = (fig_text.unwrap(), guid(9));
+    assert_eq!(doc.get_node(&shape).unwrap().node_type, "BOOLEAN_OPERATION");
+    // An edit before the cut goes along, and a copy of a copy is still one of the design.
+    doc.edit(&Edit::Name { guid: text, name: "Mine".into() }).unwrap();
+    let page = doc.get_node(&shape).unwrap().parent.unwrap();
+    let copied = doc.copy(&[text, shape]).unwrap();
+    doc.edit_all(&[Edit::Delete { guid: text }, Edit::Delete { guid: shape }]).unwrap();
+    let new = doc.paste(&copied, page, None, (5.0, 5.0)).unwrap();
+    let again = doc.copy(&new).unwrap();
+    doc.edit_all(&new.iter().map(|g| Edit::Delete { guid: *g }).collect::<Vec<_>>()).unwrap();
+    let new = doc.paste(&again, page, None, (0.0, 0.0)).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&opened.document), &by_guid(&doc));
+    assert!(new.iter().any(|g| opened.document.get_node(g).unwrap().name == "Mine"));
+}
+
+#[test]
+fn a_design_that_was_loaded_again_takes_no_old_copies() {
+    let dir = Folder::new("reloaded");
+    let mut doc = dir.open("design.fig").document;
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let copied = doc.copy(&[Guid::new(1, 5)]).unwrap();
+    doc.reload().unwrap();
+    let page = doc.get_node(&Guid::new(1, 5)).unwrap().parent.unwrap();
+    let error = doc.paste(&copied, page, None, (0.0, 0.0)).unwrap_err().to_string();
+    assert!(error.contains("loaded again"), "{error}");
+}
+
+#[test]
 fn any_sequence_opens_the_same_after_saving() {
     let dir = Folder::new("random");
     for seed in 0..150 {
-        let mut rng = Rng(seed);
+        let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..20 {
-            let edit = rng.edit(&mut doc);
-            let _ = doc.edit(&edit);
+            hand.act(&mut doc);
         }
         let path = dir.path(&format!("{seed}.ponte"));
         doc.save(&path).unwrap();
@@ -805,7 +1345,7 @@ fn any_sequence_opens_the_same_after_saving() {
         let guid = again.document.new_guid();
         assert_ne!(guid.session_id, doc.new_guid().session_id);
         fs::remove_file(&path).unwrap();
-        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1").replace("\"version\": 4", "\"version\": 1")).unwrap();
+        fs::write(&path, saved.replace(&saved[saved.find("\"layers\"").unwrap()..], "\"layers\": []}").replace("\"version\": 2", "\"version\": 1").replace("\"version\": 4", "\"version\": 1").replace("\"version\": 5", "\"version\": 1")).unwrap();
         again.document.reload().unwrap();
         assert_same(&by_guid(&again.document), &by_guid(&dir.open("design.fig").document));
         fs::remove_file(&path).unwrap();
@@ -840,6 +1380,46 @@ fn files_without_new_layers_stay_readable_for_older_versions() {
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
     dir.write(6, "\"layers\": []");
     assert!(Document::open(&path, None, Box::new(Mono)).is_err());
+}
+
+#[test]
+fn only_files_with_a_new_group_or_shape_need_the_latest_version() {
+    let dir = Folder::new("groups");
+    let path = dir.path("a.ponte");
+    let version = |doc: &mut Document| {
+        doc.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_same(&by_guid(&dir.open("a.ponte").document), &by_guid(doc));
+        (1..=5).find(|v| text.contains(&format!("\"version\": {v},"))).unwrap()
+    };
+    let guid = |n| Guid::new(1, n);
+    let mut doc = dir.open("design.fig").document;
+    // An older Ponte can move the layers of a group and delete it too.
+    doc.ungroup(&[guid(6)]).unwrap();
+    assert_eq!(version(&mut doc), 2);
+    doc.undo().unwrap();
+    // Unless they have to be turned for it, which is saved with them wherever they go from there.
+    doc.ungroup(&[guid(17)]).unwrap();
+    assert_eq!(version(&mut doc), 5);
+    let place = Edit::Reparent { guid: guid(19), parent: guid(5), index: None };
+    doc.edit(&place).unwrap();
+    assert_eq!(version(&mut doc), 5);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    for operation in [None, Some(BooleanOperation::Intersect)] {
+        let group = doc.group(&[guid(7), guid(8)], operation).unwrap();
+        assert_eq!(version(&mut doc), 5);
+        let copy = duplicate(&mut doc, group);
+        doc.edit(&Edit::Delete { guid: group }).unwrap();
+        assert_eq!(version(&mut doc), 5);
+        assert_eq!(doc.get_node(&copy).unwrap().boolean_operation, operation);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(dir.path("old.ponte"), text.replace("\"version\": 5", "\"version\": 4")).unwrap();
+        let error = Document::open(&dir.path("old.ponte"), None, Box::new(Mono)).err().unwrap().to_string();
+        assert!(error.contains("need version 5"), "{error}");
+        (0..3).for_each(|_| assert!(doc.undo().is_some()));
+    }
+    assert_eq!(version(&mut doc), 1);
 }
 
 #[test]
@@ -1071,11 +1651,10 @@ fn any_deletion_in_another_export_stays() {
 fn any_sequence_survives_another_export() {
     let dir = Folder::new("exports");
     for seed in 0..150 {
-        let mut rng = Rng(seed);
+        let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..12 {
-            let edit = rng.edit(&mut doc);
-            let _ = doc.edit(&edit);
+            hand.act(&mut doc);
         }
         let without: &[u32] = [&[16][..], &[5, 6, 7, 8], &[2, 3, 4], &[3, 16]][seed as usize % 4];
         let old = through_another_export(&dir, &mut doc, without);

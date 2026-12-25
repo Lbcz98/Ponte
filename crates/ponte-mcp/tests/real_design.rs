@@ -18,15 +18,15 @@ use std::time::Instant;
 use common::random_setting;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{
-    Color, CounterAlign, DesignNode, GeometryRef, Guid, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    BooleanOperation, Color, CounterAlign, DesignNode, GeometryRef, Guid, LayoutSettings, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
     StrokeSettings, TextSettings,
 };
-use ponte_doc::{Document, Edit, LayerKind, NewLayer, Opened};
+use ponte_doc::{Document, Dragged, Edit, LayerKind, NewLayer, Opened};
 use ponte_fig::{FigArchive, FigDocument};
 use ponte_layout::{audit, LayoutTree, TextMeasurer};
 use ponte_render::{font_installed, looks_different, GlyphPathCache, ImageCache, LivePicture, SkiaTextMeasurer};
 
-const SEQUENCES: u64 = 12;
+const SEQUENCES: u64 = 60;
 const EDITS: usize = 40;
 const PICTURES: usize = 40;
 
@@ -120,6 +120,51 @@ impl Rng {
         }
     }
 
+    /// A few layers that are not inside each other, mostly of the same parent.
+    fn some(&mut self, doc: &Document, layers: &[Guid], parents: &[Guid]) -> Vec<Guid> {
+        let children = doc.get_node(&self.pick(parents)).map(|n| n.children.clone()).unwrap_or_default();
+        let from = if children.len() > 1 && self.below(4) > 0 { &children } else { layers };
+        let some: BTreeSet<Guid> = (0..=self.below(5)).map(|_| self.pick(from)).collect();
+        let parent = |g: &Guid| doc.get_node(g).and_then(|n| n.parent);
+        let is_inside = |g: &Guid| std::iter::successors(parent(g), parent).any(|p| some.contains(&p));
+        some.iter().copied().filter(|g| !is_inside(g)).collect()
+    }
+
+    /// What the app does with several layers at once. Returns what it was, whether it was done, how long it took,
+    /// and the layers to go on with.
+    fn act(&mut self, doc: &mut Document, layers: &[Guid], parents: &[Guid]) -> (&'static str, bool, u128, Vec<Guid>) {
+        let some = self.some(doc, layers, parents);
+        let parent = self.pick(parents);
+        let (x, y) = (self.below(400) as f32, self.below(400) as f32);
+        let operation = BooleanOperation::ALL[self.below(4)];
+        let is_around = |g: &Guid| doc.get_node(g).is_some_and(|n| n.is_group() || n.is_boolean());
+        let group = [some.clone(), layers.to_vec()].concat().into_iter().find(is_around);
+        let kind = self.below(6);
+        let start = Instant::now();
+        let (name, result) = match (kind, group) {
+            (0, _) => ("Paste several", doc.copy(&some).and_then(|copied| doc.paste(&copied, parent, None, (x, y)))),
+            (1, _) => ("Group", doc.group(&some, None).map(|g| vec![g])),
+            (2, _) => ("Combine", doc.group(&some, Some(operation)).map(|g| vec![g])),
+            (3, Some(group)) => ("Ungroup", doc.ungroup(&[group])),
+            (4, _) => {
+                // Several steps of one drag.
+                let to = |i: f32| some.iter().map(|g| Edit::Move { guid: *g, x: x * i, y }).collect::<Vec<_>>();
+                let result = [0.5, 1.0].iter().map(|i| doc.drag_live(&to(*i))).last().unwrap();
+                doc.end_gesture();
+                ("Move several", result.map(|done| if done { some } else { Vec::new() }))
+            }
+            _ => {
+                let to = |i: f32| some.iter().map(|g| Dragged { guid: *g, corner: (x * i, y), stays: false }).collect::<Vec<_>>();
+                let result = [0.5, 1.0].iter().map(|i| doc.drag_into_live(parent, &[], &to(*i))).last().unwrap();
+                doc.end_gesture();
+                ("Drag several", result.map(|done| if done { some } else { Vec::new() }))
+            }
+        };
+        let took = start.elapsed().as_millis();
+        let made = result.unwrap_or_default();
+        (name, !made.is_empty(), took, made)
+    }
+
     fn setting(&mut self, guid: Guid) -> Edit {
         random_setting(&mut |n| self.below(n as usize) as u32, guid)
     }
@@ -160,6 +205,13 @@ fn sequences_of_edits_can_be_undone_and_saved() {
         for _ in 0..EDITS {
             // Half of the time, go on with a layer from an earlier edit.
             let from = if !made.is_empty() && rng.below(2) == 0 { &made } else { &pickable };
+            if rng.below(3) == 0 {
+                let (name, changed, took, new) = rng.act(&mut doc, &from.clone(), &parents);
+                let count = done.entry(name.into()).or_default();
+                *count = (count.0 + usize::from(changed), count.1 + usize::from(!changed), count.2.max(took));
+                made.extend(new);
+                continue;
+            }
             let edit = rng.edit(&mut doc, &from.clone(), &parents);
             let name = format!("{edit:?}").split_whitespace().next().unwrap().to_string();
             let start = Instant::now();
@@ -252,6 +304,53 @@ fn duplicates_and_copies_of_deleted_components_look_the_same() {
         doc.undo().unwrap();
     }
     println!("{duplicated} duplicates and copies of {} deleted components look as before", deleted.len());
+}
+
+/// Grouping changes where layers are in the design, and not how it looks. Only layers next to each other
+/// are grouped, because others change which one covers which.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn grouped_layers_look_the_same() {
+    let (fig, mut archive) = FigDocument::open_with_archive(design()).unwrap();
+    let mut doc = Document::new(fig, Box::new(SkiaTextMeasurer));
+    let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+    let mut picture = |doc: &Document, guid: Guid| {
+        let (images, glyphs) = (&mut images, &mut glyphs);
+        ponte_render::render_node_picture(doc, Some(&mut archive), images, glyphs, guid, 1.0, 2.0, 0.0).unwrap()
+    };
+    let before = layers(&doc);
+    let (_, parents) = on_pages(&doc);
+    let has_several = |g: &&Guid| {
+        let node = doc.get_node(g).unwrap();
+        node.visible && node.children.len() > 1 && node.width.max(node.height) <= 2000.0
+    };
+    let parents: Vec<Guid> = parents.iter().filter(has_several).copied().collect();
+    let (mut tried, mut refused, mut unlike) = (0, 0, Vec::new());
+    for (seed, parent) in parents.iter().step_by((parents.len() / (PICTURES * 2)).max(1)).enumerate() {
+        let mut rng = Rng(seed as u64);
+        let children = doc.get_node(parent).unwrap().children.clone();
+        let first = rng.below(children.len() - 1);
+        let last = first + 2 + rng.below(children.len() - first - 1);
+        let old = picture(&doc, *parent);
+        let Ok(group) = doc.group(&children[first..last], None) else {
+            refused += 1;
+            continue;
+        };
+        tried += 1;
+        for (after, what) in [(false, "grouped"), (true, "ungrouped")] {
+            if after {
+                doc.ungroup(&[group]).unwrap();
+            }
+            let share = old.difference(&picture(&doc, *parent));
+            if looks_different(share).is_some() {
+                let al = doc.get_node(parent).unwrap().auto_layout.as_ref().map(|al| format!("{:?}", al.direction));
+                unlike.push(format!("{parent} {what}, {al:?}: {:.0}%", share * 100.0));
+            }
+        }
+        while doc.undo().is_some() {}
+    }
+    assert_same(&layers(&doc), &before, "undone");
+    println!("{tried} groups, {refused} refused, {} pictures look different: {unlike:?}", unlike.len());
 }
 
 /// The first word of an edit, which holds nothing of the design.

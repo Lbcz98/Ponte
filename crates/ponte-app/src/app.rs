@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use egui::text_selection::LabelSelectionState;
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Key, Painter, Pos2, Rect as EguiRect, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -26,8 +27,9 @@ use ponte_render::{
 };
 
 use crate::agents::{Agents, Target};
+use crate::clipboard::{self, Clipboard};
 use crate::drag::Drag;
-use crate::draw::{self, TOOLS};
+use crate::draw::{self, Frames, TOOLS};
 use crate::live::{LiveSettings, LiveView, Shown, View};
 use crate::redline::compute_redlines;
 use crate::select::{self, Marquee};
@@ -108,6 +110,7 @@ pub struct PonteApp {
     inspector_cache: Option<InspectorCache>,
     drag: Option<Drag>,
     marquee: Option<Marquee>,
+    clipboard: Option<Clipboard>,
     /// What a drag or click on the canvas draws. `None` selects and moves.
     tool: Option<LayerKind>,
     /// Where the layer that is being drawn started, on the page.
@@ -199,6 +202,7 @@ impl PonteApp {
             inspector_cache: None,
             drag: None,
             marquee: None,
+            clipboard: None,
             tool: None,
             drawn_from: None,
             type_text: false,
@@ -291,15 +295,13 @@ impl PonteApp {
 
     /// Follow the code behind the live components.
     fn follow_code(&mut self, ctx: &egui::Context) {
-        let [w, h] = self.canvas_size_px.map(|side| side as f32);
         let shown = self.current_page.map(|page| {
-            let (x0, y0) = self.camera.screen_to_world(0.0, 0.0);
-            let (x1, y1) = self.camera.screen_to_world(w, h);
+            let view = self.view();
             // Pictures just outside are ready when the canvas moves.
-            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
+            let (mx, my) = (view.width * 0.25, view.height * 0.25);
             Shown {
                 page,
-                view: Rect::new(x0 - mx, y0 - my, x1 - x0 + 2.0 * mx, y1 - y0 + 2.0 * my),
+                view: Rect::new(view.x - mx, view.y - my, view.width + 2.0 * mx, view.height + 2.0 * my),
                 scale: self.camera.zoom * ctx.pixels_per_point(),
                 edits: self.history_gen,
                 is_moving: self.drag.is_some(),
@@ -464,7 +466,8 @@ impl PonteApp {
             self.fitted_once = false;
         }
         // Undoing a new layer takes it away.
-        let there: Vec<Guid> = layers.iter().copied().filter(|g| self.doc.get_node(g).is_some()).collect();
+        let there = select::outermost(&self.doc, &layers);
+        let layers = if there.is_empty() { layers } else { there.clone() };
         self.select(there);
         let label = match layers[..] {
             [guid] => self.doc.get_node(&guid).map_or("layer".into(), |n| shown_name(n).to_string()),
@@ -741,7 +744,7 @@ impl PonteApp {
         let Some(page) = self.current_page else {
             return;
         };
-        let parent = draw::parent_at(&self.doc, page, from.0, from.1);
+        let parent = Frames::of(&self.doc, page).at(from.0, from.1);
         let layer = draw::layer(&self.doc, parent, kind, from, to);
         let guid = self.doc.new_guid();
         let result = self.doc.edit(&Edit::Create { guid, parent, index: None, layer });
@@ -755,20 +758,150 @@ impl PonteApp {
     }
 
     fn delete_selected(&mut self) {
+        self.remove_selected("Deleted");
+    }
+
+    /// Returns whether the layers are gone.
+    fn remove_selected(&mut self, verb: &str) -> bool {
         if self.mode != AppMode::Edit || self.drag.is_some() {
-            return;
+            return false;
         }
         let layers = select::outermost(&self.doc, &self.selected);
         let edits: Vec<Edit> = layers.into_iter().map(|guid| Edit::Delete { guid }).collect();
         let (result, done) = match &edits[..] {
-            [] => return,
-            [edit] => (self.doc.edit(edit), "Deleted a layer".into()),
-            _ => (self.doc.edit_all(&edits), format!("Deleted {} layers", edits.len())),
+            [] => return false,
+            [edit] => (self.doc.edit(edit), format!("{verb} a layer")),
+            _ => (self.doc.edit_all(&edits), format!("{verb} {} layers", edits.len())),
         };
-        if result.is_ok() {
+        let is_done = result.is_ok();
+        if is_done {
             self.select_node(None);
         }
         self.edited(result, Some(&done));
+        is_done
+    }
+
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        if let Some(clipboard) = self.selected_for_clipboard() {
+            self.status_msg = Some(match select::outermost(&self.doc, &self.selected).len() {
+                1 => "Copied a layer".into(),
+                n => format!("Copied {n} layers"),
+            });
+            self.keep_copied(ctx, clipboard);
+        }
+    }
+
+    fn cut_selected(&mut self, ctx: &egui::Context) {
+        if self.mode == AppMode::Edit
+            && let Some(clipboard) = self.selected_for_clipboard()
+            // What was copied before stays if this is refused.
+            && self.remove_selected("Cut")
+        {
+            self.keep_copied(ctx, clipboard);
+        }
+    }
+
+    fn selected_for_clipboard(&mut self) -> Option<Clipboard> {
+        if self.drag.is_some() || self.selected.is_empty() {
+            return None;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        match Clipboard::new(&mut self.doc, &layers) {
+            Ok(clipboard) => Some(clipboard),
+            Err(e) => {
+                self.status_msg = Some(format!("Can't copy: {e}"));
+                None
+            }
+        }
+    }
+
+    fn keep_copied(&mut self, ctx: &egui::Context, clipboard: Clipboard) {
+        ctx.copy_text(clipboard.marker().into());
+        self.clipboard = Some(clipboard);
+    }
+
+    /// Paste what the clipboard of the system stands for. `None` if it has no text.
+    fn paste(&mut self, text: Option<&str>) {
+        let Some(page) = self.current_page.filter(|_| self.mode == AppMode::Edit && self.drag.is_none()) else {
+            return;
+        };
+        self.keep_typed();
+        let Some(copied) = self.clipboard.as_ref().and_then(|c| c.layers(text?)) else {
+            self.status_msg = Some("Can't paste: the clipboard has no layers that were copied in this design".into());
+            return;
+        };
+        let place = clipboard::place(&self.doc, page, &self.selected, copied, self.view());
+        let result = self.doc.paste(copied, place.parent, place.index, place.by);
+        self.added(result, "Pasted");
+    }
+
+    fn duplicate_selected(&mut self) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        let result = self.doc.duplicate(&layers);
+        self.added(result, "Duplicated");
+    }
+
+    /// Put the selected layers into a new group, or a boolean shape with an `operation`.
+    fn group_selected(&mut self, operation: Option<BooleanOperation>) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        let done = match (operation, layers.len()) {
+            (None, 1) => "Grouped a layer".into(),
+            (None, n) => format!("Grouped {n} layers"),
+            (Some(to), n) => format!("Combined {n} layers: {}", to.label()),
+        };
+        let result = self.doc.group(&layers, operation).map(|group| self.select(vec![group]));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
+    /// Take the selected groups and boolean shapes apart, and select what was in them.
+    fn ungroup_selected(&mut self) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let is_around_others = |g: &Guid| self.doc.get_node(g).is_some_and(|n| n.is_group() || n.is_boolean());
+        let (groups, others): (Vec<Guid>, Vec<Guid>) =
+            select::outermost(&self.doc, &self.selected).into_iter().partition(is_around_others);
+        if groups.is_empty() {
+            self.status_msg = Some("Can't ungroup: only groups and boolean shapes can be taken apart".into());
+            return;
+        }
+        let result = self.doc.ungroup(&groups);
+        let done = match result.as_deref() {
+            Ok([_]) => "Ungrouped a layer".into(),
+            Ok(inside) => format!("Ungrouped {} layers", inside.len()),
+            Err(_) => String::new(),
+        };
+        let result = result.map(|inside| self.select(others.into_iter().chain(inside).collect()));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
+    /// Select layers that were just added, or say why they were not.
+    fn added(&mut self, result: Result<Vec<Guid>>, verb: &str) {
+        let done = match result.as_deref() {
+            Ok([_]) => format!("{verb} a layer"),
+            Ok(new) => format!("{verb} {} layers", new.len()),
+            Err(_) => String::new(),
+        };
+        let result = result.map(|new| self.select(new));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
+    /// The part of the page that the canvas shows.
+    fn view(&self) -> Rect {
+        let [w, h] = self.canvas_size_px.map(|side| side as f32);
+        let (x0, y0) = self.camera.screen_to_world(0.0, 0.0);
+        let (x1, y1) = self.camera.screen_to_world(w, h);
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
     fn select_all(&mut self) {
@@ -973,6 +1106,30 @@ impl PonteApp {
         let all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::A);
         if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&all)) {
             self.select_all();
+        }
+        let duplicate = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::D);
+        if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&duplicate)) {
+            self.duplicate_selected();
+        }
+        let group = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::G);
+        let ungroup = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::G);
+        // The one with more keys comes first, because the other one matches it too.
+        if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&ungroup)) {
+            self.ungroup_selected();
+        } else if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&group)) {
+            self.group_selected(None);
+        }
+        // These come as events of their own, and not as keys.
+        let events = if self.window_has_keys { Vec::new() } else { ctx.input(|i| i.events.clone()) };
+        for event in &events {
+            match event {
+                // Text that is marked in a panel is copied instead.
+                egui::Event::Copy if !ctx.plugin::<LabelSelectionState>().lock().has_selection() => self.copy_selected(ctx),
+                egui::Event::Cut => self.cut_selected(ctx),
+                egui::Event::Paste(text) => self.paste(Some(text)),
+                egui::Event::PasteImage(_) => self.paste(None),
+                _ => {}
+            }
         }
         let (zoom_in, zoom_out, zoom_fit) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
@@ -1217,7 +1374,7 @@ impl PonteApp {
                         let Some(node) = self.doc.get_node(&g) else {
                             continue;
                         };
-                        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+                        let label = format!("{}  {}", short_type_tag(node), shown_name(node));
                         let resp = ui.selectable_label(self.selected.contains(&g), label);
                         if resp.clicked() {
                             self.click_in_list(ui, g);
@@ -1269,7 +1426,7 @@ impl PonteApp {
         let children = node.children.clone();
         let has_children = !children.is_empty();
         let is_expanded = self.expanded.contains(&guid);
-        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+        let label = format!("{}  {}", short_type_tag(node), shown_name(node));
         let is_selected = self.selected.contains(&guid);
         let mut fit_target = None;
 
@@ -1434,9 +1591,9 @@ impl PonteApp {
                 }
                 self.doc.end_gesture();
                 let layers = select::outermost(&self.doc, &self.selected);
-                self.drag = Drag::new(&self.doc, &layers, pressed, (wx, wy));
+                self.drag = Drag::new(&self.doc, page, &layers, pressed, (wx, wy));
             } else {
-                let container = if cmd_held { draw::parent_at(&self.doc, page, wx, wy) } else { page };
+                let container = if cmd_held { Frames::of(&self.doc, page).at(wx, wy) } else { page };
                 let kept = if shift_held { self.selected.clone() } else { Vec::new() };
                 self.marquee = Some(Marquee { from: (wx, wy), container, kept });
             }
@@ -1457,18 +1614,8 @@ impl PonteApp {
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let (wx, wy) = to_page(self.camera, pos);
-                let edits = drag.edits_at(wx, wy);
-                if edits.is_empty() {
-                    self.doc.cancel_gesture();
-                    self.dirty = true;
-                } else {
-                    let result = self.doc.edit_all_live(&edits);
-                    let done = match edits.len() {
-                        1 => "Moved layer".into(),
-                        n => format!("Moved {n} layers"),
-                    };
-                    self.edited(result, Some(&done));
-                }
+                let (result, done) = drag.to(&mut self.doc, wx, wy);
+                self.edited(result, Some(&done));
             } else {
                 let d = response.drag_delta();
                 self.camera.pan_x += d.x;
@@ -1485,6 +1632,8 @@ impl PonteApp {
                 self.status_msg = Some("Nothing was moved".into());
             }
             self.doc.end_gesture();
+            // Shows them in the list, where they can be in another frame now.
+            self.select(self.selected.clone());
             self.history_gen = self.history_gen.wrapping_add(1);
         }
 
@@ -1559,6 +1708,19 @@ impl PonteApp {
             let sr = self.world_rect_to_screen(rect.min, node.abs_bounds);
             painter.rect_stroke(sr, CornerRadius::ZERO, Stroke::new(1.5, blue), StrokeKind::Outside);
         }
+        // The frame that the dragged layers are in now, and where in its row.
+        if let Some(drag) = &self.drag
+            && let Some(pos) = response.interact_pointer_pos()
+            && let (x, y) = to_page(self.camera, pos)
+            && let Some(frame) = drag.target_at(x, y).and_then(|g| self.doc.get_node(&g)).filter(|n| !n.is_page())
+        {
+            let around = self.world_rect_to_screen(rect.min, frame.abs_bounds);
+            painter.rect_stroke(around, CornerRadius::ZERO, Stroke::new(2.0, blue), StrokeKind::Outside);
+            if let Some(line) = drag.line_in(&self.doc, frame.guid) {
+                let line = self.world_rect_to_screen(rect.min, line);
+                painter.line_segment([line.min, line.max], Stroke::new(4.0, blue));
+            }
+        }
         if let Some(around) = select::bounds(&self.doc, &self.selected) {
             let sr = self.world_rect_to_screen(rect.min, around);
             let sel_blue = blue;
@@ -1629,8 +1791,9 @@ impl PonteApp {
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
             "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
-             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
-             • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
+             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Cmd/Ctrl+G: group, with Shift: ungroup\n• Alt/Option+Hover: redline gaps\n\
+             • Space+Drag or Scroll: move the view\n• Cmd/Ctrl+Scroll: zoom\n• Esc: take a drag back\n\
+             • Cmd/Ctrl+Z: undo, with Shift: redo\n• Cmd/Ctrl+S: save edits",
         );
     }
 
@@ -1649,8 +1812,23 @@ impl PonteApp {
             ui.small(format!("+ {} more", self.selected.len() - MAX_NAMES));
         }
         ui.separator();
-        if self.mode == AppMode::Edit && ui.button("Delete all").clicked() {
-            self.delete_selected();
+        if self.mode == AppMode::Edit {
+            ui.horizontal(|ui| {
+                if ui.button("Group").clicked() {
+                    self.group_selected(None);
+                }
+                if ui.button("Delete all").clicked() {
+                    self.delete_selected();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Combine");
+                for operation in BooleanOperation::ALL {
+                    if ui.button(operation.label()).clicked() {
+                        self.group_selected(Some(operation));
+                    }
+                }
+            });
         }
         ui.small("Shift+Click a layer to add it or leave it out. Select only one to see and change its values.");
     }
@@ -2263,6 +2441,11 @@ impl PonteApp {
             self.edited(result, Some("Updated visibility"));
         }
 
+        if (node.is_group() || node.is_boolean()) && ui.button("Ungroup").clicked() {
+            self.ungroup_selected();
+            return;
+        }
+
         if node.is_boolean() {
             ui.horizontal(|ui| {
                 ui.label("Shape");
@@ -2624,14 +2807,14 @@ fn held_in_click(input: &egui::InputState) -> egui::Modifiers {
 }
 
 /// The name of a layer, or what it is if it has none.
-fn shown_name(node: &DesignNode) -> &str {
+pub(crate) fn shown_name(node: &DesignNode) -> &str {
     if node.name.is_empty() { &node.node_type } else { &node.name }
 }
 
-fn short_type_tag(node_type: &str) -> &'static str {
-    match node_type {
+fn short_type_tag(node: &DesignNode) -> &'static str {
+    match node.node_type.as_str() {
+        _ if node.is_group() => "[G]",
         "FRAME" => "[F]",
-        "GROUP" => "[G]",
         "INSTANCE" => "[I]",
         "SYMBOL" => "[C]",
         "TEXT" => "[T]",

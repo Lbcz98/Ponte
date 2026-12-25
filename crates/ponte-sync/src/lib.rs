@@ -33,6 +33,9 @@ pub struct Design<'g, 'a> {
     pub get: NodeLookup<'g, 'a>,
     /// The layers that were edited, each as it was and as it is.
     pub edited: &'g [(&'a DesignNode, &'a DesignNode)],
+    /// Those that were created in Ponte. The code has no place for them, also if they look like a
+    /// layer that has one.
+    pub created: &'g HashSet<Guid>,
 }
 
 /// Which values the code should get from the design.
@@ -94,7 +97,7 @@ impl Folder {
         let layers = as_written(&known, &design, true);
         let edited: Vec<_> = layers.iter().filter_map(|before| Some((before, (design.get)(&before.guid)?))).collect();
         let (id, pages, get) = (design.id, design.pages, |guid: &Guid| (design.get)(guid));
-        let (plan, written) = plan(&self.read()?, Design { id, pages, get: &get, edited: &edited }, scope, &known)?;
+        let (plan, written) = plan(&self.read()?, Design { id, pages, get: &get, edited: &edited, created: design.created }, scope, &known)?;
         Ok(Planned { plan, design: id.clone(), written })
     }
 
@@ -160,6 +163,24 @@ pub fn written_earlier(all: usize, edited: usize) -> Option<String> {
     ))
 }
 
+/// What to say about the new layers that a scope would have, or the whole design without one.
+pub fn left_out(get: NodeLookup<'_, '_>, created: &HashSet<Guid>, scope: Option<&Scope>) -> Option<String> {
+    let new = match scope {
+        Some(Scope::Layers { only: true, .. }) => 0,
+        Some(Scope::Layers { nodes, .. }) => {
+            created.iter().filter(|guid| around(get, **guid).any(|n| nodes.contains(&n.guid))).count()
+        }
+        Some(Scope::Values(_)) | None => created.len(),
+    };
+    let are = if new == 1 { "is" } else { "are" };
+    (new > 0).then(|| format!("{} {are} not sent, because the code has no place for {}.", count(new, "new layer"), if new == 1 { "it" } else { "them" }))
+}
+
+/// A layer and those around it, from the inside out.
+fn around<'a>(get: NodeLookup<'_, 'a>, guid: Guid) -> impl Iterator<Item = &'a DesignNode> {
+    std::iter::successors(get(&guid), move |n| n.parent.and_then(|p| get(&p))).take(MAX_DEPTH)
+}
+
 pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
@@ -186,13 +207,21 @@ fn plan(source: &Source, design: Design<'_, '_>, scope: &Scope, known: &Known) -
     if let Some(missing) = chosen.iter().find(|guid| (design.get)(guid).is_none()) {
         return Err(PonteError::NodeNotFound(missing.to_string()));
     }
+    if matches!(scope, Scope::Layers { .. }) {
+        design.why_new(&chosen)?;
+    }
+    // A layer can be in another one now, but it is searched where it was.
+    let before: HashMap<Guid, &DesignNode> = design.edited.iter().map(|(before, now)| (now.guid, *before)).collect();
+    let get_before = |guid: &Guid| before.get(guid).copied().or_else(|| (design.get)(guid));
     for guid in chosen {
-        if !design.around(guid).any(|n| roots.contains(&n.guid)) {
-            roots.push(match scope {
-                Scope::Layers { .. } => guid,
-                // Only the component around a layer tells what it is.
-                Scope::Values(_) => design.outermost(guid),
-            });
+        let is_in_root = design.around(guid).chain(around(&get_before, guid)).any(|n| roots.contains(&n.guid));
+        let root = match scope {
+            Scope::Layers { .. } => guid,
+            // Only the component around a layer tells what it is.
+            Scope::Values(_) => design.outermost(guid),
+        };
+        if !is_in_root && !design.created.contains(&root) {
+            roots.push(root);
         }
     }
     let Found { places, by_new_text, has_new_text } = find(source, design, &roots)?;
@@ -327,6 +356,7 @@ struct Found {
 /// Where the code sets the values of these layers and of all layers in them. Also finds those that
 /// were edited and that the code does not have yet.
 pub fn places(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Places> {
+    design.why_new(roots)?;
     find(source, design, roots).map(|found| found.places)
 }
 
@@ -335,16 +365,17 @@ pub fn places(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result
 /// is like the layer from before, such as after someone else took its new texts to the code.
 fn find(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Found> {
     let mut found = Found { places: Places::default(), by_new_text: BTreeSet::new(), has_new_text: BTreeMap::new() };
+    let now = |guid: &Guid| (design.get)(guid).filter(|_| !design.created.contains(guid));
     if design.edited.is_empty() {
-        found.places = source.places(roots, design.get)?;
+        found.places = source.places(roots, &now)?;
         return Ok(found);
     }
     let old: HashMap<Guid, &DesignNode> = design.edited.iter().map(|(before, now)| (now.guid, *before)).collect();
-    found.places = source.places_before(roots, &|guid| old.get(guid).copied().or_else(|| (design.get)(guid)), design.get)?;
+    found.places = source.places_before(roots, &|guid| old.get(guid).copied().or_else(|| now(guid)), &now)?;
     // Those that were hidden since.
     let is_hidden = |n: &DesignNode| !n.visible && old.get(&n.guid).is_some_and(|before| before.visible);
     found.places.values.retain(|placed| !design.around(placed.guid).any(is_hidden));
-    let new = source.places(roots, design.get)?;
+    let new = source.places(roots, &now)?;
     let mut known: BTreeMap<_, _> = found.places.values.iter_mut().map(|p| ((p.guid, p.value), p)).collect();
     let mut shown = Vec::new();
     for new in new.values {
@@ -475,10 +506,19 @@ const MAX_DEPTH: usize = 1000;
 impl<'a> Design<'_, 'a> {
     /// A layer and those around it, from the inside out.
     pub fn around(&self, guid: Guid) -> impl Iterator<Item = &'a DesignNode> + '_ {
-        std::iter::successors((self.get)(&guid), |n| n.parent.and_then(|p| (self.get)(&p))).take(MAX_DEPTH)
+        around(self.get, guid)
     }
 
-    /// All frames of the design, and the components used in them.
+    /// An error if one of these layers is new.
+    fn why_new(&self, layers: &[Guid]) -> Result<()> {
+        match layers.iter().find(|guid| self.created.contains(guid)) {
+            Some(new) => Err(PonteError::InvalidArgument(format!("{new} is a new layer, so the code has no place for it"))),
+            None => Ok(()),
+        }
+    }
+
+    /// All frames of the design, and the components used in them. New layers are left out, but not
+    /// what was there before and is in one now.
     pub fn roots(&self) -> (Vec<Guid>, Vec<Guid>) {
         let frames: Vec<Guid> = self.pages.iter().filter_map(|page| (self.get)(page)).flat_map(|page| self.frames(page)).collect();
         let components = self.used_components(&frames);
@@ -488,7 +528,8 @@ impl<'a> Design<'_, 'a> {
     /// The frames of a page. Sections only group them.
     fn frames(&self, page: &DesignNode) -> Vec<Guid> {
         let children = page.children.iter().filter_map(|c| (self.get)(c)).filter(|c| c.visible);
-        children.flat_map(|c| if c.node_type == "SECTION" { self.frames(c) } else { vec![c.guid] }).collect()
+        let only_groups = |c: &DesignNode| c.node_type == "SECTION" || self.created.contains(&c.guid);
+        children.flat_map(|c| if only_groups(c) { self.frames(c) } else { vec![c.guid] }).collect()
     }
 
     /// The components of all copies in these layers, and of copies in those components.
@@ -499,6 +540,9 @@ impl<'a> Design<'_, 'a> {
                 continue;
             }
             open.extend(&node.children);
+            if self.created.contains(&node.guid) {
+                continue;
+            }
             if let Some(component) = node.overridden_symbol_id.or(node.symbol_id).filter(|c| (self.get)(c).is_some()) {
                 used.insert(component);
                 open.push(component);
@@ -511,6 +555,7 @@ impl<'a> Design<'_, 'a> {
     /// The component or frame that a layer belongs to.
     fn outermost(&self, guid: Guid) -> Guid {
         let is_group = |n: &DesignNode| n.is_state_group || ["DOCUMENT", "CANVAS", "SECTION"].contains(&n.node_type.as_str());
-        self.around(guid).take_while(|n| !is_group(n)).last().map_or(guid, |n| n.guid)
+        let old = self.around(guid).take_while(|n| !is_group(n)).filter(|n| !self.created.contains(&n.guid));
+        old.last().map_or(guid, |n| n.guid)
     }
 }

@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ponte_core::{
-    guid_as_text, lock_folder, AutoLayout, CornerRadii, DesignNode, Guid, LayerKind, LayoutChild, Paint, PonteError,
+    guid_as_text, lock_folder, AutoLayout, CornerRadii, DesignNode, Effect, Guid, LayoutChild, Matrix2D, Paint, PonteError,
     Result, TextStyle,
 };
 use ponte_fig::{sanitize_node, FigArchive, FigDocument};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::derive::same_style;
 use crate::document::Document;
+use crate::layers::Blank;
 
 pub const DOCUMENT_EXTENSION: &str = "ponte";
 const FORMAT: &str = "ponte";
@@ -30,7 +31,8 @@ const VERSION_WITH_LAYERS: u32 = 2;
 const VERSION_WITHOUT_FIG: u32 = 3;
 /// Any design with something that [`NodePatch::has_settings`] looks for.
 const VERSION_WITH_SETTINGS: u32 = 4;
-/// Any design with an instance that has a size of its own, see [`NodePatch::own_size`].
+/// Any design with a new group or boolean shape, or with something that [`NodePatch::has_looks`]
+/// looks for.
 const VERSION: u32 = 5;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest file a checkpoint keeps. A larger one could be saved but not be changed again.
@@ -84,11 +86,19 @@ pub(crate) struct SavedPlace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<LayerKind>,
+    pub kind: Option<Blank>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "some_guid_as_text")]
     pub copy_of: Option<Guid>,
+}
+
+impl SavedPlace {
+    /// Whether it is a new group or boolean shape, which Ponte could not make before version 5 of the
+    /// file.
+    fn is_around_others(&self) -> bool {
+        matches!(self.kind, Some(Blank::Group | Blank::Boolean))
+    }
 }
 
 fn some_guid_as_text<S: serde::Serializer>(
@@ -130,6 +140,9 @@ pub(crate) struct NodePatch {
     x: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     y: Option<f32>,
+    /// How the layer is turned or mirrored: `[m00, m01, m10, m11]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<[f32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     width: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,6 +161,8 @@ pub(crate) struct NodePatch {
     stroke_weight: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stroke_align: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effects: Option<Vec<Effect>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clips_content: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +188,10 @@ pub(crate) struct NodePatch {
     own_size: bool,
 }
 
+fn turn_of(node: &DesignNode) -> [f32; 4] {
+    [node.transform.m00, node.transform.m01, node.transform.m10, node.transform.m11]
+}
+
 fn auto_resize(node: &DesignNode) -> Option<&String> {
     node.text_style.as_ref().and_then(|s| s.auto_resize.as_ref())
 }
@@ -188,6 +207,7 @@ impl NodePatch {
             name: changed(&base.name, &node.name),
             x: changed(&base.transform.m02, &node.transform.m02),
             y: changed(&base.transform.m12, &node.transform.m12),
+            turn: changed(&turn_of(base), &turn_of(node)),
             width: changed(&base.width, &node.width),
             height: changed(&base.height, &node.height),
             visible: changed(&base.visible, &node.visible),
@@ -197,6 +217,7 @@ impl NodePatch {
             strokes: changed(&base.strokes, &node.strokes),
             stroke_weight: changed(&base.stroke_weight, &node.stroke_weight),
             stroke_align: changed(&base.stroke_align, &node.stroke_align).flatten(),
+            effects: changed(&base.effects, &node.effects),
             clips_content: changed(&base.clips_content, &node.clips_content),
             text: changed(&base.text, &node.text).flatten(),
             text_style: node.text_style.clone().filter(|_| !same_style(base, node)),
@@ -223,6 +244,11 @@ impl NodePatch {
             || self.auto_layout_off
     }
 
+    /// Whether it has something that Ponte could not change before version 5 of the file.
+    fn has_looks(&self) -> bool {
+        self.turn.is_some() || self.effects.is_some() || self.own_size
+    }
+
     fn is_empty(&self) -> bool {
         *self
             == Self {
@@ -240,6 +266,9 @@ impl NodePatch {
         set(&mut node.name, &self.name);
         set(&mut node.transform.m02, &self.x);
         set(&mut node.transform.m12, &self.y);
+        if let Some([m00, m01, m10, m11]) = self.turn {
+            node.transform = Matrix2D { m00, m01, m10, m11, ..node.transform };
+        }
         set(&mut node.width, &self.width);
         set(&mut node.height, &self.height);
         set(&mut node.visible, &self.visible);
@@ -248,6 +277,7 @@ impl NodePatch {
         set(&mut node.fills, &self.fills);
         set(&mut node.strokes, &self.strokes);
         set(&mut node.stroke_weight, &self.stroke_weight);
+        set(&mut node.effects, &self.effects);
         set(&mut node.clips_content, &self.clips_content);
         set(&mut node.layout_child, &self.layout_child);
         if node.is_boolean() && self.boolean_operation.is_some() {
@@ -537,7 +567,7 @@ impl Document {
             }
         }
         // Another export can have another size.
-        self.own_sizes = own_sizes.into_iter().filter(|g| self.has_symbol_size(g)).collect();
+        self.own_sizes = own_sizes.into_iter().filter(|g| self.may_have_own_size(g)).collect();
         // Those that lost a layer are among them.
         touched.extend(self.base.keys());
         self.refresh_layers(touched);
@@ -604,7 +634,7 @@ impl Document {
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
-        let version = if layers.values().any(|p| p.own_size) {
+        let version = if placed.iter().any(SavedPlace::is_around_others) || layers.values().any(NodePatch::has_looks) {
             VERSION
         } else if layers.values().any(NodePatch::has_settings) {
             VERSION_WITH_SETTINGS
@@ -782,8 +812,10 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
         let why = format!("names, strokes, clipping and text styles need version {VERSION_WITH_SETTINGS}");
         return Err(invalid(path, why));
     }
-    if header.version < VERSION && saved.layers.iter().any(|p| p.own_size) {
-        return Err(invalid(path, format!("copies with a size of their own need version {VERSION}")));
+    let is_new = saved.placed.iter().any(SavedPlace::is_around_others) || saved.layers.iter().any(NodePatch::has_looks);
+    if header.version < VERSION && is_new {
+        let why = format!("new groups and boolean shapes, turns, effects and copies with a size of their own need version {VERSION}");
+        return Err(invalid(path, why));
     }
     if saved.placed.iter().any(|p| p.kind.is_some() && p.copy_of.is_some()) {
         return Err(invalid(path, "a layer is both new and a copy"));

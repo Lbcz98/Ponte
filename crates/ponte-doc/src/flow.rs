@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ponte_core::{AutoLayoutDirection, Edit, Guid, Rect};
 use ponte_fig::FigDocument;
 
@@ -33,6 +35,23 @@ impl FlowSiblings {
             others: placed.filter(|n| !layers.contains(&n.guid)).map(|n| (n.guid, n.abs_bounds)).collect(),
             order,
         })
+    }
+
+    /// For layers that come from elsewhere: all those of `parent` but the `dragged` ones.
+    pub(crate) fn inside(fig: &FigDocument, parent: Guid, dragged: &HashSet<Guid>) -> Option<Self> {
+        let parent = fig.get_node(&parent)?;
+        let al = parent.auto_layout.as_ref().filter(|al| al.direction != AutoLayoutDirection::Grid)?;
+        let horizontal = al.direction == AutoLayoutDirection::Horizontal;
+        let placed = parent.children.iter().filter_map(|c| fig.get_node(c));
+        let others: Vec<(Guid, Rect)> =
+            placed.filter(|n| n.in_flow() && !dragged.contains(&n.guid)).map(|n| (n.guid, n.abs_bounds)).collect();
+        let order = others.iter().map(|(guid, _)| *guid).collect();
+        Some(Self { horizontal, wraps: horizontal && al.wrap, order, dragged: Vec::new(), others })
+    }
+
+    /// The others that come after a point of the page, in their order.
+    pub fn after(&self, x: f32, y: f32) -> Vec<Guid> {
+        self.others[self.index_at(x, y)..].iter().map(|(guid, _)| *guid).collect()
     }
 
     /// How many of the others come before a layer whose center is at `(x, y)`.

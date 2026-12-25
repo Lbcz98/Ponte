@@ -880,6 +880,195 @@ mod tests {
         assert!(screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
     }
 
+    /// The kinds of the layers in the list, those inside a frame in lower case.
+    fn listed(screen: &Screen) -> String {
+        let mut rows: Vec<_> = screen.hand.texts.iter().filter(|(t, _)| t.starts_with('[')).collect();
+        rows.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        let kind = |(text, at): &(String, egui::Rect)| {
+            let kind = text.chars().nth(1).unwrap();
+            // Those right on the page start at 33, but a button moves a frame that is not empty.
+            if kind != 'F' && at.left() > 40.0 { kind.to_ascii_lowercase() } else { kind }
+        };
+        rows.into_iter().map(kind).collect()
+    }
+
+    #[test]
+    fn layers_are_grouped_and_taken_apart_with_keys() {
+        const UNGROUP: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+        let mut screen = three_rectangles("group");
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 320.0), Modifiers::SHIFT);
+        screen.press_with(Key::G, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Grouped 2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (1, 1), "{:?}", screen.hand.texts);
+        // The group moves as one layer, and nothing else does.
+        screen.drag(Pos2::new(420.0, 320.0), Pos2::new(420.0, 520.0));
+        screen.press_with(Key::G, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Ungrouped 2 layers") && screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(520.0, 520.0), Modifiers::NONE);
+        assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        // There is nothing to take apart now.
+        screen.press_with(Key::G, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Can't ungroup"), "{:?}", screen.hand.texts);
+
+        for (groups, selected) in [(1, "140 × 40"), (1, "140 × 40"), (0, "2 layers")] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[G]"), groups, "{:?}", screen.hand.texts);
+            assert!(screen.hand.has(selected), "{:?}", screen.hand.texts);
+        }
+        // Only the group is selected again, and not also what is in it.
+        screen.press_with(Key::Z, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Redid Group") && !screen.hand.has("3 layers"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn buttons_combine_layers_and_take_the_shape_apart() {
+        let mut screen = three_rectangles("combine");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        for operation in ["Union", "Subtract", "Intersect", "Exclude"] {
+            screen.click(operation);
+            assert_eq!((screen.count("[B]"), screen.count("[R]")), (1, 0), "{:?}", screen.hand.texts);
+            assert!(screen.hand.has(&format!("Combined 3 layers: {operation}")), "{:?}", screen.hand.texts);
+            screen.click("Ungroup");
+            assert_eq!((screen.count("[B]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        }
+        screen.click("Group");
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (1, 0), "{:?}", screen.hand.texts);
+        screen.click("Ungroup");
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        // A text cannot be part of a shape, which is said, and nothing changes.
+        screen.draw(Key::T, [400.0, 500.0], [500.0, 540.0]);
+        screen.press(Key::Escape);
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::SHIFT);
+        screen.click("Union");
+        assert!(screen.hand.has("it contains text"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[B]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        // Nothing is grouped in Inspect.
+        screen.click("Inspect");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.press_with(Key::G, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.count("[G]") == 0 && !screen.hand.has("Combine"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_layer_is_dragged_into_a_frame_and_out_again() {
+        let mut screen = Screen::new("into");
+        screen.click("New canvas");
+        screen.draw(Key::R, [420.0, 300.0], [460.0, 340.0]);
+        screen.draw(Key::F, [600.0, 200.0], [900.0, 500.0]);
+        assert_eq!(listed(&screen), "RF");
+        let (outside, inside) = (Pos2::new(440.0, 320.0), Pos2::new(740.0, 320.0));
+        screen.drag(outside, inside);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "Fr", "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Moved layer into Frame"), "{:?}", screen.hand.texts);
+        // It is where it was dropped, 120 from the corner of the frame.
+        assert_eq!(screen.hand.texts.iter().filter(|(t, _)| t == "120").count(), 1, "{:?}", screen.hand.texts);
+        screen.drag(inside, outside);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "FR", "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Moved layer onto the page"), "{:?}", screen.hand.texts);
+        for was in ["Fr", "RF"] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(listed(&screen), was, "{:?}", screen.hand.texts);
+        }
+        // A frame does not go into itself.
+        screen.drag(Pos2::new(700.0, 450.0), Pos2::new(720.0, 470.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "RF" && screen.hand.has("Moved layer (0"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_layer_leaves_a_grid_only_when_it_is_dragged_out() {
+        let mut screen = Screen::new("grid");
+        let (fig, ctx) = (screen.dir.join("grid.fig"), screen.hand.ctx.clone());
+        let grid = Node::new(2, Some(1), "FRAME").pair("size", 400.0, 300.0).name("stackMode", "GRID");
+        let inner = Node::new(3, Some(2), "RECTANGLE").pair("size", 100.0, 100.0);
+        // Without this, the grid would be as large as the view.
+        let far = Node::new(4, Some(1), "ELLIPSE").pair("size", 1200.0, 900.0);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), far, grid, inner]);
+        screen.window.start(Start::Path(fig), &ctx);
+        screen.show(vec![]);
+        screen.click("Edit (0");
+        // Its place on the screen depends on how the page was fitted.
+        screen.click("[F]");
+        let row = |screen: &Screen| screen.hand.texts.iter().any(|(t, _)| t.starts_with("[R]"));
+        if !row(&screen) {
+            let at = screen.hand.find("[F]");
+            screen.click_with(Pos2::new(18.0, at.center().y), Modifiers::NONE);
+            screen.show(vec![]);
+        }
+        assert!(row(&screen), "{:?}", screen.hand.texts);
+        screen.click("[R]");
+        assert_eq!(listed(&screen), "FrO", "{:?}", screen.hand.texts);
+        // The label of the selection is right below its middle.
+        let label = screen.hand.find("100 × 100").center();
+        let inside = label - egui::vec2(0.0, 30.0);
+        screen.drag(inside, inside + egui::vec2(20.0, 5.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FrO" && !screen.hand.has("Moved"), "{:?}", screen.hand.texts);
+        screen.drag(inside, Pos2::new(900.0, 780.0));
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FOR" && screen.hand.has("onto the page"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn layers_are_dragged_into_a_row_together() {
+        let mut screen = Screen::new("into-row");
+        screen.click("New canvas");
+        screen.draw(Key::F, [600.0, 200.0], [1000.0, 300.0]);
+        for x in [620.0, 720.0] {
+            screen.draw(Key::O, [x, 220.0], [x + 60.0, 260.0]);
+        }
+        for x in [400.0, 500.0] {
+            screen.draw(Key::R, [x, 500.0], [x + 40.0, 540.0]);
+        }
+        screen.click_with(Pos2::new(950.0, 290.0), Modifiers::NONE);
+        screen.click("Row");
+        assert_eq!(listed(&screen), "FooRR", "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(420.0, 520.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 520.0), Modifiers::SHIFT);
+        // The ellipses are at the start of the row now, 60 wide each.
+        let between = Pos2::new(660.0, 220.0);
+        let button = |pos, pressed| {
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        };
+        let start = Pos2::new(520.0, 520.0);
+        screen.show(vec![Event::PointerMoved(start)]);
+        screen.show(vec![button(start, true)]);
+        // Over the end of the row first, and then back and forth.
+        for at in [Pos2::new(900.0, 220.0), between, Pos2::new(560.0, 400.0), between] {
+            screen.show(vec![Event::PointerMoved(at)]);
+        }
+        screen.show(vec![]);
+        assert!(listed(&screen) == "Forro" && screen.hand.has("Moved 2 layers into Frame"), "{:?}", screen.hand.texts);
+        screen.show(vec![button(between, false)]);
+        screen.show(vec![]);
+        assert!(listed(&screen) == "Forro" && screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+        // All of it was one step.
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(listed(&screen), "FooRR", "{:?}", screen.hand.texts);
+
+        screen.show(vec![Event::PointerMoved(start)]);
+        screen.show(vec![button(start, true)]);
+        screen.show(vec![Event::PointerMoved(between)]);
+        screen.show(vec![Event::PointerMoved(between)]);
+        assert_eq!(listed(&screen), "Forro", "{:?}", screen.hand.texts);
+        screen.press(Key::Escape);
+        screen.show(vec![button(between, false)]);
+        screen.show(vec![]);
+        assert!(listed(&screen) == "FooRR" && screen.hand.has("Nothing was moved"), "{:?}", screen.hand.texts);
+    }
+
     #[test]
     fn layers_inside_a_frame_are_selected_with_cmd() {
         let mut screen = Screen::new("inside");
@@ -899,6 +1088,114 @@ mod tests {
         screen.press_with(Key::Z, Modifiers::COMMAND);
         screen.show(vec![]);
         assert_eq!((screen.count("[F]"), screen.count("[R]")), (1, 2), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn layers_are_copied_cut_and_pasted() {
+        let mut screen = three_rectangles("paste");
+        screen.show(vec![Event::Paste("something".into())]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("the clipboard has no layers"), "{:?}", screen.hand.texts);
+
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 320.0), Modifiers::SHIFT);
+        screen.show(vec![Event::Copy]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Copied 2 layers"), "{:?}", screen.hand.texts);
+        let marker = screen.hand.copied.take().unwrap();
+        // The third one is cut, which takes the place of the others on the clipboard.
+        screen.click_with(Pos2::new(620.0, 320.0), Modifiers::NONE);
+        screen.show(vec![Event::Cut]);
+        screen.show(vec![]);
+        assert!(screen.count("[R]") == 2 && screen.hand.has("Cut a layer"), "{:?}", screen.hand.texts);
+        let cut = screen.hand.copied.take().unwrap();
+        for text in [marker, format!("{cut} and more"), String::new()] {
+            screen.show(vec![Event::Paste(text)]);
+            screen.show(vec![]);
+            assert!(screen.count("[R]") == 2 && screen.hand.has("the clipboard has no layers"), "{:?}", screen.hand.texts);
+        }
+        for n in [3, 4] {
+            screen.show(vec![Event::Paste(cut.clone())]);
+            screen.show(vec![]);
+            assert!(screen.count("[R]") == n && screen.hand.has("Pasted a layer"), "{:?}", screen.hand.texts);
+            assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        }
+        // Each is a step of its own.
+        for n in [3, 2, 3] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[R]"), n, "{:?}", screen.hand.texts);
+        }
+
+        // Without a selection there is nothing to copy, and what was copied stays.
+        screen.click_with(Pos2::new(800.0, 700.0), Modifiers::NONE);
+        [Event::Copy, Event::Cut].into_iter().for_each(|event| screen.show(vec![event]));
+        assert_eq!(screen.hand.copied, None);
+        // Layers can be copied in Inspect, but nothing changes there.
+        screen.click("Inspect");
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        for event in [Event::Cut, Event::Paste(cut)] {
+            screen.show(vec![event]);
+        }
+        screen.press_with(Key::D, Modifiers::COMMAND);
+        assert!(screen.count("[R]") == 3 && screen.hand.copied.is_none(), "{:?}", screen.hand.texts);
+        screen.show(vec![Event::Copy]);
+        assert!(screen.hand.copied.is_some());
+    }
+
+    #[test]
+    fn a_key_duplicates_the_selected_layers() {
+        let mut screen = three_rectangles("duplicate");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.press_with(Key::D, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 6, "{:?}", screen.hand.texts);
+        assert!(screen.hand.has("Duplicated 3 layers") && screen.hand.has("240 × 40"), "{:?}", screen.hand.texts);
+        // The new ones are selected, so that they can be moved away from the originals.
+        screen.drag(Pos2::new(420.0, 320.0), Pos2::new(420.0, 520.0));
+        screen.press(Key::Delete);
+        screen.show(vec![]);
+        assert_eq!(screen.count("[R]"), 3, "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        for n in [6, 6, 3] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[R]"), n, "{:?}", screen.hand.texts);
+        }
+    }
+
+    #[test]
+    fn copying_is_for_the_text_that_is_typed_or_marked() {
+        let mut screen = Screen::new("copy-text");
+        screen.click("New canvas");
+        screen.draw(Key::T, [450.0, 300.0], [450.0, 300.0]);
+        screen.show(vec![Event::Text("Hello".into())]);
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.show(vec![Event::Cut]);
+        screen.show(vec![]);
+        assert_eq!(screen.hand.copied.take().as_deref(), Some("Hello"));
+        screen.show(vec![Event::Paste("Goodbye".into())]);
+        screen.show(vec![]);
+        assert!(screen.count("[T]") == 1 && screen.hand.has("Goodbye"), "{:?}", screen.hand.texts);
+        screen.press(Key::Escape);
+        screen.show(vec![]);
+
+        // A text of a panel, marked with the mouse.
+        let label = screen.hand.find("Text · ");
+        screen.drag(label.left_center() + egui::vec2(1.0, 0.0), label.right_center() - egui::vec2(1.0, 0.0));
+        screen.show(vec![Event::Copy]);
+        screen.show(vec![]);
+        let marked = screen.hand.copied.take().unwrap();
+        assert!(marked.contains("ext · "), "{marked}");
+        // Once the canvas or the list was clicked, it is the layer again.
+        for at in [Pos2::new(455.0, 305.0), screen.hand.find("[T]").center()] {
+            screen.click_with(at, Modifiers::NONE);
+            screen.show(vec![Event::Copy]);
+            screen.show(vec![]);
+            let copied = screen.hand.copied.take().unwrap();
+            assert!(copied.starts_with("Ponte layers "), "{copied}");
+        }
     }
 
     #[test]

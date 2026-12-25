@@ -147,6 +147,27 @@ pub enum Edit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<usize>,
     },
+    /// Put layers that are not inside each other into a new group, or a boolean shape with an
+    /// `operation`. It takes the place of the topmost one, and nothing moves on the page. `guid`
+    /// comes from `Document::new_guid`.
+    Group {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        #[serde(serialize_with = "guids_as_text")]
+        layers: Vec<Guid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<BooleanOperation>,
+    },
+    /// Put what is inside a group or boolean shape in its place, and remove it. Nothing moves on the
+    /// page.
+    Ungroup {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+    },
+}
+
+fn guids_as_text<S: serde::Serializer>(guids: &[Guid], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(guids.iter().map(Guid::to_string))
 }
 
 /// The kinds of layers that can be created.
@@ -250,7 +271,9 @@ impl Edit {
             | Edit::Create { guid, .. }
             | Edit::Duplicate { guid, .. }
             | Edit::Delete { guid }
-            | Edit::Reparent { guid, .. } => *guid,
+            | Edit::Reparent { guid, .. }
+            | Edit::Group { guid, .. }
+            | Edit::Ungroup { guid } => *guid,
         }
     }
 
@@ -258,7 +281,12 @@ impl Edit {
     pub fn is_structural(&self) -> bool {
         matches!(
             self,
-            Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. }
+            Edit::Create { .. }
+                | Edit::Duplicate { .. }
+                | Edit::Delete { .. }
+                | Edit::Reparent { .. }
+                | Edit::Group { .. }
+                | Edit::Ungroup { .. }
         )
     }
 }
@@ -279,6 +307,15 @@ mod tests {
         let parts = r#"{"op":"padding","guid":{"session_id":1,"local_id":2},"padding":[1,2,3,4]}"#;
         assert_eq!(serde_json::from_str::<Edit>(parts).unwrap(), edit);
         assert!(serde_json::from_str::<Edit>(r#"{"op":"visible","guid":"x","visible":true}"#).is_err());
+    }
+
+    #[test]
+    fn a_group_names_its_layers_as_text() {
+        let layers = vec![Guid::new(1, 3), Guid::new(1, 4)];
+        let edit = Edit::Group { guid: Guid::new(1, 2), layers, operation: None };
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(json, r#"{"op":"group","guid":"1:2","layers":["1:3","1:4"]}"#);
+        assert_eq!(serde_json::from_str::<Edit>(&json).unwrap(), edit);
     }
 
     #[test]

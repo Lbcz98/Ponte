@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use ponte_core::{
     filled_parent, is_sized_by_others, why_invalid, why_not_set, why_shape_is_fixed, AutoLayout, BooleanOperation, CornerRadii, DesignNode, Edit, Guid,
     LayoutChild, Paint, PonteError, Result, SizeSettings, Sizing, TextStyle, MAX_LENGTH,
@@ -14,6 +16,8 @@ use crate::layers::Layers;
 pub(crate) enum Prop {
     /// `[x, y, width, height]`
     Geometry([f32; 4]),
+    /// How the layer is turned or mirrored: `[m00, m01, m10, m11]`.
+    Turn([f32; 4]),
     Children(Vec<Guid>),
     Text(Option<String>),
     TextAutoResize(Option<String>),
@@ -48,6 +52,12 @@ impl Prop {
                 swap(y, &mut node.transform.m12);
                 swap(width, &mut node.width);
                 swap(height, &mut node.height);
+            }
+            Prop::Turn([m00, m01, m10, m11]) => {
+                swap(m00, &mut node.transform.m00);
+                swap(m01, &mut node.transform.m01);
+                swap(m10, &mut node.transform.m10);
+                swap(m11, &mut node.transform.m11);
             }
             Prop::Children(v) => swap(v, &mut node.children),
             Prop::Text(v) => swap(v, &mut node.text),
@@ -150,21 +160,7 @@ pub(crate) fn plan(design: Design<'_>, edit: &Edit) -> Result<Plan> {
                 });
             }
         }
-        Edit::Reorder { index, .. } => {
-            let Some(p) = in_layout(fig, node) else {
-                return Err(PonteError::InvalidArgument(format!(
-                    "{guid} is not placed by auto-layout, so it has no order to change"
-                )));
-            };
-            let children = reordered(fig, p, guid, *index);
-            if children != p.children {
-                plan.changes.push(Change {
-                    guid: p.guid,
-                    prop: Prop::Children(children),
-                });
-                plan.layout.push(LayoutEdit::Container(p.guid));
-            }
-        }
+        Edit::Reorder { .. } => return plan_order(fig, std::slice::from_ref(edit)),
         Edit::Text { text, .. } => {
             if node.node_type != "TEXT" {
                 return Err(PonteError::InvalidArgument(format!("{guid} is not a text layer")));
@@ -228,7 +224,12 @@ pub(crate) fn plan(design: Design<'_>, edit: &Edit) -> Result<Plan> {
             }
         }
         // `Document::plan_layers` plans these.
-        Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => {}
+        Edit::Create { .. }
+        | Edit::Duplicate { .. }
+        | Edit::Delete { .. }
+        | Edit::Reparent { .. }
+        | Edit::Group { .. }
+        | Edit::Ungroup { .. } => {}
     }
     Ok(plan)
 }
@@ -485,9 +486,35 @@ fn sizing_hugs(sizing: &SizeSettings) -> bool {
     [sizing.width, sizing.height].contains(&Some(Sizing::Hug))
 }
 
-/// The parent's children with `guid` moved to `index` among the in-flow ones.
-fn reordered(fig: &FigDocument, parent: &DesignNode, guid: Guid, index: usize) -> Vec<Guid> {
-    let mut children: Vec<Guid> = parent.children.iter().copied().filter(|c| *c != guid).collect();
+/// Several [`Edit::Reorder`], each for the order that those before it leave behind. The layout only has
+/// to follow the last one.
+pub(crate) fn plan_order(fig: &FigDocument, edits: &[Edit]) -> Result<Plan> {
+    let mut orders: BTreeMap<Guid, (&DesignNode, Vec<Guid>)> = BTreeMap::new();
+    for edit in edits {
+        let Edit::Reorder { guid, index } = edit else { continue };
+        let node = fig.get_node(guid).ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+        if let Some(why) = why_shape_is_fixed(edit, |g| fig.get_node(g)) {
+            return Err(PonteError::InvalidArgument(why));
+        }
+        let Some(p) = in_layout(fig, node) else {
+            return Err(PonteError::InvalidArgument(format!(
+                "{guid} is not placed by auto-layout, so it has no order to change"
+            )));
+        };
+        let (_, children) = orders.entry(p.guid).or_insert_with(|| (p, p.children.clone()));
+        *children = reordered(fig, children, *guid, *index);
+    }
+    let mut plan = Plan::default();
+    for (guid, (_, children)) in orders.into_iter().filter(|(_, (p, children))| p.children != *children) {
+        plan.changes.push(Change { guid, prop: Prop::Children(children) });
+        plan.layout.push(LayoutEdit::Container(guid));
+    }
+    Ok(plan)
+}
+
+/// `children` with `guid` moved to `index` among the in-flow ones.
+fn reordered(fig: &FigDocument, children: &[Guid], guid: Guid, index: usize) -> Vec<Guid> {
+    let mut children: Vec<Guid> = children.iter().copied().filter(|c| *c != guid).collect();
     let flow: Vec<usize> = (0..children.len())
         .filter(|&i| {
             fig.get_node(&children[i])
