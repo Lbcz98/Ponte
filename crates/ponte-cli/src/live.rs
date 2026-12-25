@@ -156,7 +156,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
     match command {
         LiveCommands::Stories { source, json } => stories(&source, json),
         LiveCommands::Links { file, libs, page, node, source, ds, write_links, json } => {
-            let doc = FigDocument::open(&file)?;
+            let (doc, _) = crate::open_design(&file)?;
             let libs = load_libs(&libs)?;
             let node = node.map(|n| find(&doc, &n)).transpose()?.map(|n| n.guid);
             let mut ws = crate::load_ds(&ds)?;
@@ -184,7 +184,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
             if let Some(out) = &out {
                 check_png_output(out, inputs(Some(&file), &libs, &ds))?;
             }
-            let doc = FigDocument::open(&file)?;
+            let (doc, mut archive) = crate::open_design(&file)?;
             let set = find_set(&doc, &load_libs(&libs)?, &node)?;
             let mut ws = crate::load_ds(&ds)?;
             let (mut browser, storybook) = source.open()?;
@@ -192,7 +192,6 @@ pub fn run(command: LiveCommands) -> Result<()> {
             catalog.load(&doc, &set.variants, &storybook, &mut browser, &mut ws)?;
             let links = catalog.links(&doc, &set.variants, &mut ws);
             let differences = Differences::new(&links, &catalog);
-            let mut archive = FigArchive::open(&file)?;
             let pictures = picture_variants(&doc, &mut archive, &set, &links, &storybook, &mut browser)?;
             if json {
                 let mut variants = serde_json::to_value(&links)?;
@@ -232,7 +231,7 @@ pub fn run(command: LiveCommands) -> Result<()> {
             let (mut browser, storybook) = source.open()?;
             let (id, mut args) = match (file, node) {
                 (Some(file), Some(node)) => {
-                    let doc = FigDocument::open(&file)?;
+                    let (doc, _) = crate::open_design(&file)?;
                     let libs = load_libs(&libs)?;
                     let node = find(&doc, &node)?;
                     options = PictureOptions { scale, ..design_options(&doc, node) };

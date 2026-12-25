@@ -122,6 +122,12 @@ impl ImageCache {
         self.shaders.is_drawing()
     }
 
+    /// Whether shaders wait until others, which take every place on the GPU, are done. Then
+    /// [`ImageCache::new_frames`] has the design drawn again.
+    pub fn shaders_lack_a_place(&self) -> bool {
+        self.shaders.lacks_a_place()
+    }
+
     /// Why the last render lacks a shader fill, if it does.
     pub fn shader_problem(&self) -> Option<&str> {
         self.shaders.problem.as_deref()

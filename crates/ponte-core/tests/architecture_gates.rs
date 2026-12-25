@@ -97,7 +97,7 @@ fn crate_dependency_dag_and_third_party_boundaries() {
             &[
                 "ponte-code",
                 "ponte-core",
-                "ponte-doc", // tests only
+                "ponte-doc",
                 "ponte-fig",
                 "ponte-git",
                 "ponte-layout",

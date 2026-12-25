@@ -324,6 +324,12 @@ struct Found {
     has_new_text: BTreeMap<(Guid, Value), String>,
 }
 
+/// Where the code sets the values of these layers and of all layers in them. Also finds those that
+/// were edited and that the code does not have yet.
+pub fn places(source: &Source, design: Design<'_, '_>, roots: &[Guid]) -> Result<Places> {
+    find(source, design, roots).map(|found| found.places)
+}
+
 /// The code has the design as it was before the edits, or as it was last written, so the layers are
 /// searched like that. An edited one can look like another component. It is only used where nothing
 /// is like the layer from before, such as after someone else took its new texts to the code.

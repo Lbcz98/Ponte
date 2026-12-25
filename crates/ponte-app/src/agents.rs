@@ -16,8 +16,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How an agent learns about the program `ponte`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Connect {
-    /// What comes before the program and its arguments.
+    /// What comes before the program and its arguments. The agent has one list of designs, and the
+    /// new one takes the place of the one before.
     Command(&'static str),
+    /// The same for an agent with a list for each folder where it is started, and how to take a
+    /// design out of it. It refuses a second one.
+    PerFolder { add: &'static str, remove: &'static str },
     /// An entry in this file.
     File(&'static str),
     /// Wherever the agent keeps its MCP servers.
@@ -43,7 +47,7 @@ const KINDS: [Kind; 5] = [
         app: None,
         install: "npm install -g @anthropic-ai/claude-code",
         sign_in: "claude auth login",
-        connect: Connect::Command("claude mcp add ponte --"),
+        connect: Connect::PerFolder { add: "claude mcp add ponte --", remove: "claude mcp remove ponte" },
     },
     Kind {
         name: "Codex (ChatGPT)",
@@ -87,10 +91,11 @@ type Found = Vec<(usize, SignedIn)>;
 pub enum Target {
     /// No design is open.
     Nothing,
-    /// The design has no file yet.
+    /// The design has no `.ponte` file yet. An agent that made one would work on its own copy, which
+    /// the window does not show.
     Unsaved,
-    /// The `.ponte` file, and the `.fig` if the file is not there yet.
-    File { edits: PathBuf, fig: Option<PathBuf> },
+    /// The `.ponte` file that the window shows, from the root: an agent starts in another folder.
+    File(PathBuf),
 }
 
 /// Shared by the start screen and the open design, so that it is only looked for once.
@@ -113,6 +118,12 @@ impl Agents {
             *agents.lock() = Some(found);
             ctx.request_repaint();
         });
+    }
+
+    /// As on a machine without agents.
+    #[cfg(test)]
+    pub fn find_none(&self) {
+        *self.lock() = Some(Vec::new());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Found>> {
@@ -159,18 +170,18 @@ impl Agents {
         });
     }
 
-    /// The instructions that were asked for.
-    pub fn window(&mut self, ctx: &egui::Context, target: &Target) {
+    /// The instructions that were asked for. Returns whether the design is to be saved.
+    pub fn window(&mut self, ctx: &egui::Context, target: &Target) -> bool {
         let Some(shown) = self.shown else {
-            return;
+            return false;
         };
         let kind = &KINDS[shown];
         let signed_in = self.lock().iter().flatten().find(|(k, _)| *k == shown).map(|(_, s)| *s);
-        let mut close = false;
+        let (mut save, mut close) = (false, false);
         let modal = egui::Modal::new(egui::Id::unique("connect_agent")).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.heading(format!("Connect {}", kind.name));
-            ui.label("The agent works on the design with your own subscription. Run these in a terminal.");
+            ui.label("The agent works on the design with your own subscription. Commands go into a terminal.");
             ui.add_space(8.0);
             if kind.program == Some("codex") {
                 ui.label("Codex is the agent that comes with a ChatGPT subscription: choose “Sign in with ChatGPT”.");
@@ -189,12 +200,22 @@ impl Agents {
                     ui.label("Then open or start a design, and come back here from its right side: the last step names its file.");
                 }
                 Target::Unsaved => {
-                    ui.label("Then save this design, so that the agent can open it. The last step appears here.");
+                    ui.label("Save this design first, so that the agent can open it. Then the last step appears here.");
+                    save = ui.button("Save the design").clicked();
                 }
-                Target::File { edits, fig } => {
-                    let args = arguments(edits, fig.as_deref());
+                Target::File(file) => {
+                    let args = arguments(file);
                     match kind.connect {
-                        Connect::Command(start) => step(ui, "Connect it to this design:", &command(start, &args)),
+                        Connect::Command(start) => {
+                            step(ui, "Connect it to this design, in place of the one before:", &command(start, &args));
+                        }
+                        Connect::PerFolder { add, remove } => {
+                            let what = format!("Connect it to this design, in the folder where you will start {}:", kind.name);
+                            step(ui, &what, &command(add, &args));
+                            ui.label("It knows the design only when it is started there.");
+                            ui.add_space(6.0);
+                            step(ui, "If it says that ponte already exists, remove the design before, then connect again:", remove);
+                        }
                         Connect::File(file) => step(ui, &format!("Connect it to this design, in {file}:"), &entry(&args)),
                         Connect::Anywhere => {
                             ui.label("Any agent that can start a local MCP server works.");
@@ -211,6 +232,7 @@ impl Agents {
         if close || modal.should_close() {
             self.shown = None;
         }
+        save
     }
 }
 
@@ -230,14 +252,10 @@ fn step(ui: &mut egui::Ui, what: &str, text: &str) {
 }
 
 /// The program `ponte`, which the app comes with, and what makes it serve a design.
-fn arguments(edits: &Path, fig: Option<&Path>) -> Vec<String> {
+fn arguments(file: &Path) -> Vec<String> {
     let beside = std::env::current_exe().ok().map(|app| app.with_file_name("ponte")).filter(|p| p.is_file());
-    let mut args = vec![beside.map_or("ponte".into(), |p| p.display().to_string()), "mcp".into()];
-    if let Some(fig) = fig {
-        args.extend(["--fig".into(), fig.display().to_string()]);
-    }
-    args.extend(["--edits".into(), edits.display().to_string()]);
-    args
+    let program = beside.map_or("ponte".into(), |p| p.display().to_string());
+    vec![program, "mcp".into(), "--edits".into(), file.display().to_string()]
 }
 
 fn command(start: &str, args: &[String]) -> String {
@@ -396,7 +414,7 @@ mod tests {
 
     #[test]
     fn file_names_are_safe_in_a_command() {
-        let args = arguments(Path::new("/a b/it's $(x).ponte"), None);
+        let args = arguments(Path::new("/a b/it's $(x).ponte"));
         let line = command("claude mcp add ponte --", &args);
         assert!(line.starts_with("claude mcp add ponte -- "), "{line}");
         assert!(line.ends_with(r"mcp --edits '/a b/it'\''s $(x).ponte'"), "{line}");
@@ -409,7 +427,7 @@ mod tests {
         let mut agents = Agents::default();
         *agents.lock() = Some(vec![(0, SignedIn::Yes), (1, SignedIn::No)]);
         let mut hand = Hand::new(900.0, 700.0);
-        let file = Target::File { edits: "/x/mine.ponte".into(), fig: None };
+        let file = Target::File("/x/mine.ponte".into());
         let show = |hand: &mut Hand, agents: &mut Agents, target: &Target, events| {
             hand.frame(events, |ui| {
                 agents.list(ui);
@@ -421,9 +439,16 @@ mod tests {
         agents.shown = Some(1);
         (0..2).for_each(|_| show(&mut hand, &mut agents, &file, vec![]));
         assert!(hand.has("codex login") && hand.has("codex mcp add ponte -- ") && !hand.has("npm install"), "{:?}", hand.texts);
+        // It has one list for all folders, which takes a second design.
+        assert!(hand.has("in place of the one before"), "{:?}", hand.texts);
+        assert!(!hand.has("remove ponte") && !hand.has("in the folder"), "{:?}", hand.texts);
+        agents.shown = Some(0);
+        (0..2).for_each(|_| show(&mut hand, &mut agents, &file, vec![]));
+        assert!(hand.has("claude mcp add ponte -- ") && hand.has("claude mcp remove ponte"), "{:?}", hand.texts);
+        assert!(hand.has("in the folder where you will start Claude Code"), "{:?}", hand.texts);
         agents.shown = Some(3);
         (0..2).for_each(|_| show(&mut hand, &mut agents, &Target::Unsaved, vec![]));
-        assert!(hand.has("npm install -g @google/gemini-cli") && hand.has("save this design"), "{:?}", hand.texts);
+        assert!(hand.has("npm install -g @google/gemini-cli") && hand.has("Save this design first"), "{:?}", hand.texts);
         assert!(!hand.has("mcp add"));
     }
 }

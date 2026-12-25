@@ -101,16 +101,87 @@ fn endless_loops_end() {
 }
 
 #[test]
+fn long_loops_do_not_hold_up_the_driver() {
+    let loops = [
+        "for (var i = 0; i < COUNT; i++) { x = sin(x) + 1.0; }",
+        "for (var i = 0; i < COUNT; i++) { x = sin(x) + 1.0; if x > 1.0 { continue; } y += x; }",
+        "var i = 0; loop { x = sin(x) + 1.0; continuing { i++; break if i >= COUNT; } }",
+        "for (var i = 0; i < COUNT; i++) { x = sin(x) + 1.0; if x > 5.0 { break; } y += x; if y < -5.0 { break; } }",
+        // All that decides when these end starts from constants.
+        "for (var i = 0; i < 60000; i++) { x += 1.0; if i == COUNT { return vec4f(0.5); } }",
+        "for (var i = 0; i < 60000; i++) { x += 1.0; switch i { case COUNT: { return vec4f(0.5); } default: {} } }",
+        "for (var i = 0; i < COUNT; i++) { x = sin(x); if i == 50000 { return vec4f(0.5); } }",
+        "for (var i = 0u; ; i++) { x = sin(x); if ends(i, COUNT) { break; } }",
+    ];
+    for code in loops {
+        let draw = |count: &str| {
+            let code = code.replace("COUNT", count);
+            let start = "fn ends(i: u32, count: u32) -> bool { if i > count { return true; } return false; }
+                fn fill(at: vec2f, size: vec2f) -> vec4f { var x = at.x; var y = at.y;";
+            picture(&format!("{start} {code} return vec4f(x, y, 0.0, 1.0); }}"), (1.0, 1.0), (1, 1))
+        };
+        let Some(drawn) = draw("4000") else { return };
+        assert!(drawn.is_ok(), "{drawn:?} {code}");
+        let drawn = draw("30000").unwrap();
+        let is_refused = matches!(&drawn, Err(PonteError::LimitExceeded(why)) if why.contains("too much work"));
+        assert!(is_refused, "{drawn:?} {code}");
+    }
+}
+
+/// The budget is taken between rounds, which such a loop never gets to.
+#[test]
+fn a_loop_that_ends_in_its_first_round_is_paid_for() {
+    let work = "x = sin(x) + 1.0; ".repeat(100);
+    let looped = format!("loop {{ {work} if x > -9.0 {{ break; }} }}");
+    let shaders = [
+        format!("for (var i = 0; i < 3000; i++) {{ {looped} }}"),
+        format!("for (var i = 0; i < 3000; i++) {{ loop {{ {looped} if x > -9.0 {{ break; }} }} }}"),
+        "for (var i = 0; i < 3000; i++) { x = work(x); }".to_string(),
+    ];
+    for body in shaders {
+        let source = format!(
+            "fn work(v: f32) -> f32 {{ var x = v; loop {{ {work} if x > -9.0 {{ return x; }} }} return x; }}
+             fn fill(at: vec2f, size: vec2f) -> vec4f {{ var x = at.x; {body} return vec4f(x); }}"
+        );
+        let Some(drawn) = picture(&source, (1.0, 1.0), (1, 1)) else { return };
+        assert!(matches!(&drawn, Err(PonteError::LimitExceeded(why)) if why.contains("too much work")), "{drawn:?}");
+    }
+}
+
+/// Such as the light of a ray that hits nothing.
+#[test]
+fn a_loop_that_is_not_reached_costs_nothing() {
+    let work = "x = sin(x) + 1.0; ".repeat(100);
+    let looped = format!("for (var j = 0; j < 9; j++) {{ {work} }}");
+    let shaders = [
+        format!("if x < -9.0 {{ {looped} }}"),
+        "if x < -9.0 { x = work(x); }".to_string(),
+        format!("if x > -9.0 {{ continue; }} {looped}"),
+    ];
+    for body in shaders {
+        let source = format!(
+            "fn work(v: f32) -> f32 {{ var x = v; {looped} return x; }}
+             fn fill(at: vec2f, size: vec2f) -> vec4f {{
+                var x = at.x; for (var i = 0; i < 3000; i++) {{ {body} }} return vec4f(x);
+             }}"
+        );
+        let Some(drawn) = picture(&source, (1.0, 1.0), (1, 1)) else { return };
+        assert!(drawn.is_ok(), "{drawn:?} {body}");
+    }
+}
+
+#[test]
 fn a_slow_shader_does_not_take_others_with_it() {
     let red = "fn fill(at: vec2f, size: vec2f) -> vec4f { return vec4f(1, 0, 0, 1); }";
     let draw_red = || picture(red, (1.0, 1.0), (1, 1));
     if draw_red().is_none() {
         return;
     }
-    // On a processor, this takes much longer to compile than a shader may.
-    let slow = "fn fill(at: vec2f, size: vec2f) -> vec4f {
-        var x = at.x; for (var i = 0; i < 4000; i++) { x = sin(x) + 1.0; } return vec4f(x);
-    }";
+    // On a processor, this much code takes longer to compile than a shader may.
+    let steps: String = (0..700).map(|i| format!("x = pow(abs(y), 1.{i}); y = atan2(x, y);\n")).collect();
+    let slow = &format!(
+        "fn fill(at: vec2f, size: vec2f) -> vec4f {{ var x = at.x; var y = at.y; {steps} return vec4f(x, y, 0.0, 1.0); }}"
+    );
     let draw_slow = |side| {
         let start = Instant::now();
         let drawn = draw(slow, (9.0, 9.0), (side, side), start + Duration::from_secs(20));
@@ -127,8 +198,11 @@ fn a_slow_shader_does_not_take_others_with_it() {
         if let Err(why) = drawn {
             assert!(why.to_string().contains("takes too long"), "{why}");
             // It is not compiled again for another size.
+            let start = Instant::now();
+            check(slow).unwrap();
+            let checking = start.elapsed();
             let (again, took) = draw_slow(18);
-            assert!(again.is_err() && took < Duration::from_secs(1), "{took:?}");
+            assert!(again.is_err() && took < checking + Duration::from_secs(2), "{took:?}");
         }
     });
     assert_eq!(draw_red().unwrap().unwrap(), [255, 0, 0, 255]);

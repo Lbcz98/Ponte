@@ -112,6 +112,10 @@ pub struct PonteApp {
     dirty: bool,
     /// When to look next whether another program changed the `.ponte` file.
     next_file_check: f64,
+    /// How many windows were on top of the design in the last frame.
+    windows: usize,
+    /// Whether one of them was opened or clicked after the design was.
+    window_has_keys: bool,
     fitted_once: bool,
     last_draw_ms: u64,
     last_nodes_drawn: usize,
@@ -201,6 +205,8 @@ impl PonteApp {
             canvas_tex: None,
             dirty: true,
             next_file_check: 0.0,
+            windows: 0,
+            window_has_keys: false,
             fitted_once: false,
             last_draw_ms: 0,
             last_nodes_drawn: 0,
@@ -254,17 +260,10 @@ impl PonteApp {
         std::mem::take(&mut self.start_requested)
     }
 
-    /// The files an agent needs for this design.
+    /// The file an agent needs for this design.
     fn agent_target(&self) -> Target {
-        let fig = || Some(PathBuf::from(&self.doc.path)).and_then(|p| std::path::absolute(p).ok());
-        match (self.doc.path(), self.doc.has_no_fig()) {
-            (Some(path), _) if path.is_file() => Target::File { edits: path.to_path_buf(), fig: None },
-            (_, true) => Target::Unsaved,
-            (_, false) => match self.doc.default_path() {
-                Some(edits) => Target::File { edits, fig: fig() },
-                None => Target::Unsaved,
-            },
-        }
+        let file = self.doc.path().filter(|path| path.is_file());
+        file.and_then(|path| std::path::absolute(path).ok()).map_or(Target::Unsaved, Target::File)
     }
 
     /// Whether the user asked for another design since the last call.
@@ -345,11 +344,13 @@ impl PonteApp {
 
     /// Draw again when shaders have been drawn, or the first frames of videos read.
     fn follow_pictures(&mut self, ctx: &egui::Context) {
-        if self.image_cache.new_frames() {
-            self.dirty = true;
-        }
-        if self.image_cache.is_reading_videos() || self.image_cache.is_drawing_shaders() {
+        let any = self.image_cache.new_frames();
+        self.dirty |= any;
+        // The canvas is drawn after this, and may ask for others.
+        if any || self.image_cache.is_reading_videos() || self.image_cache.is_drawing_shaders() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.image_cache.shaders_lack_a_place() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if self.status_msg.is_none()
             && self.image_cache.shader_problem().is_some()
@@ -751,7 +752,7 @@ impl PonteApp {
 
     /// The tools, over the lower edge of the canvas.
     fn tool_bar(&mut self, ctx: &egui::Context, canvas: EguiRect) {
-        let area = egui::Area::new(egui::Id::unique("ponte_tools"))
+        let area = egui::Area::new(tool_bar_id())
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(canvas.center_bottom() - Vec2::new(0.0, 16.0))
             .order(egui::Order::Middle);
@@ -901,7 +902,25 @@ impl PonteApp {
         lost.contains(&true)
     }
 
+    /// Notes whether keys are for a window on top of the design, such as the one for plugins, or for
+    /// the design itself: for what was opened or clicked last.
+    fn follow_keys(&mut self, ctx: &egui::Context) {
+        let is_window = |layer: &egui::LayerId| layer.order == egui::Order::Middle && layer.id != tool_bar_id();
+        let windows = ctx.memory(|m| m.areas().visible_layer_ids().iter().filter(|layer| is_window(layer)).count());
+        let clicked = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_pressed()));
+        if windows != self.windows {
+            self.window_has_keys = windows > 0;
+        } else if let Some(layer) = clicked.and_then(|at| ctx.layer_id_at(at))
+            // A menu may belong to either.
+            && layer.order <= egui::Order::Middle
+        {
+            self.window_has_keys = is_window(&layer);
+        }
+        self.windows = windows;
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.follow_keys(ctx);
         let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::S);
         if ctx.input_mut(|i| i.consume_shortcut(&save)) {
             self.save();
@@ -909,7 +928,8 @@ impl PonteApp {
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
             self.open_requested = true;
         }
-        if ctx.egui_wants_keyboard_input() {
+        // Nothing changes behind a question.
+        if ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
         // Unlike `modifiers`, these match a quick key press that ends within one slow frame.
@@ -929,7 +949,8 @@ impl PonteApp {
             )
         });
         // Only without Cmd or Ctrl, which make other shortcuts of these keys.
-        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let is_for_window = self.window_has_keys;
+        let pressed = |key| !is_for_window && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if let Some((kind, ..)) = TOOLS.into_iter().find(|(_, _, key)| pressed(*key)) {
             self.take_tool(Some(kind));
         } else if pressed(Key::V) || self.tool.is_some() && pressed(Key::Escape) {
@@ -2405,6 +2426,10 @@ fn top_color(fills: &[Paint]) -> Option<usize> {
     fills.iter().rposition(|p| matches!(p, Paint::Solid { visible: true, .. }))
 }
 
+fn tool_bar_id() -> egui::Id {
+    egui::Id::unique("ponte_tools")
+}
+
 /// Reads numbers as egui does.
 fn parse_number(text: &str) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '−' { '-' } else { c }).collect();
@@ -2465,7 +2490,9 @@ impl PonteApp {
         self.send.window(&ctx, &shown);
         self.show_plugins(&ctx);
         let target = self.agent_target();
-        self.agents.window(&ctx, &target);
+        if self.agents.window(&ctx, &target) {
+            self.save();
+        }
 
         if self.dirty {
             ctx.request_repaint();

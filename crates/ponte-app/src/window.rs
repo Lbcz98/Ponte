@@ -29,6 +29,8 @@ pub fn set_style(ctx: &egui::Context) {
 
 pub struct Window {
     design: Option<PonteApp>,
+    /// The project that the open design is from.
+    project: Option<PathBuf>,
     title: String,
     system: DesignSystem,
     recent: Recent,
@@ -51,17 +53,20 @@ pub struct Blocked {
     why: String,
     /// The design it refers to, when that was only exported again.
     new_export: Option<PathBuf>,
+    /// The project it was opened from.
+    project: Option<PathBuf>,
 }
 
 impl Blocked {
     /// What can be offered when `path` could not be opened, if anything.
-    pub fn from(path: &Path, error: &PonteError) -> Option<Self> {
+    pub fn from(path: &Path, project: Option<&Path>, error: &PonteError) -> Option<Self> {
         let design = Document::design_of(path).ok()??;
         let new_export = ponte_doc::is_design_changed(error).then(|| design.clone());
         (new_export.is_some() || !design.is_file()).then(|| Self {
             path: path.to_path_buf(),
             why: error.to_string(),
             new_export,
+            project: project.map(Path::to_path_buf),
         })
     }
 }
@@ -121,6 +126,7 @@ impl Window {
         }
         Self {
             design,
+            project: None,
             title: String::new(),
             system,
             listed: recent.existing(),
@@ -139,7 +145,12 @@ impl Window {
     fn system_for(&mut self, project: Option<&Path>) -> DesignSystem {
         if let Some(design) = &mut self.design {
             self.system.live = design.live_settings();
-            self.system.send = design.send_settings();
+            let mut send = design.send_settings();
+            if self.project.is_some() {
+                // The folder of a project is for its own designs.
+                send.folder = self.system.send.folder.take();
+            }
+            self.system.send = send;
         }
         let mut system = self.system.clone();
         if let Some(project) = project {
@@ -150,9 +161,10 @@ impl Window {
         system
     }
 
-    fn show(&mut self, mut design: PonteApp) {
+    fn show(&mut self, mut design: PonteApp, project: Option<&Path>) {
         design.use_agents(self.agents.clone());
         self.design = Some(design);
+        self.project = project.map(Path::to_path_buf);
         (self.error, self.several, self.cloning) = (None, None, None);
     }
 
@@ -167,9 +179,9 @@ impl Window {
                     design.keep_new_export();
                 }
                 self.recent.add(project.unwrap_or(path));
-                self.show(design);
+                self.show(design, project);
             }
-            Err(e) => match Blocked::from(path, &e) {
+            Err(e) => match Blocked::from(path, project, &e) {
                 Some(blocked) => self.blocked = Some(blocked),
                 None => self.report(format!("Can't open this design: {e}")),
             },
@@ -202,7 +214,7 @@ impl Window {
                 if let Some(project) = project {
                     self.recent.add(project);
                 }
-                self.show(design);
+                self.show(design, project);
             }
             Err(e) => self.report(format!("Can't start a design: {e}")),
         }
@@ -263,10 +275,10 @@ impl Window {
                 close = ui.button("Cancel").clicked();
             });
         });
-        if let Some(fig) = chosen {
-            let path = blocked.path.clone();
-            self.blocked = None;
-            self.open(&path, Some(&fig), None, ctx);
+        if let Some(fig) = chosen
+            && let Some(blocked) = self.blocked.take()
+        {
+            self.open(&blocked.path, Some(&fig), blocked.project.as_deref(), ctx);
             ctx.request_repaint();
         } else if close || modal.should_close() {
             self.blocked = None;
@@ -529,9 +541,11 @@ impl eframe::App for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::design::{write_fig, Node};
     use crate::live::LiveSettings;
     use crate::testing::Hand;
     use egui::{Event, Key, Modifiers, Pos2};
+    use ponte_core::{Edit, Guid};
 
     struct Screen {
         window: Window,
@@ -544,12 +558,15 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("ponte-window-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            // The folder for temporary files is a link on macOS.
+            let dir = dir.canonicalize().unwrap();
             let live = LiveSettings { from: String::new(), links: None, start: false };
             let (project, chroma, repo, storybook) = (None, None, None, None);
             let system = DesignSystem { project, libs: vec![], chroma, repo, storybook, live, send: Default::default() };
             let mut window = Window::new(None, system, Recent::default(), None);
             // The agents of this machine do not matter here.
             window.has_started = true;
+            window.agents.find_none();
             let mut screen = Self { window, hand: Hand::new(1440.0, 900.0), dir };
             screen.show(vec![]);
             screen
@@ -566,7 +583,10 @@ mod tests {
         }
 
         fn press(&mut self, key: Key) {
-            let modifiers = Modifiers::NONE;
+            self.press_with(key, Modifiers::NONE);
+        }
+
+        fn press_with(&mut self, key: Key, modifiers: Modifiers) {
             let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
             self.show(vec![event(true)]);
             self.show(vec![event(false)]);
@@ -583,6 +603,11 @@ mod tests {
             self.show(vec![Event::PointerMoved(to)]);
             self.show(vec![button(to, false)]);
             self.show(vec![]);
+        }
+
+        /// The folder that is suggested for the source code.
+        fn folder_for_code(&mut self) -> Option<PathBuf> {
+            self.window.design.as_mut().unwrap().send_settings().folder
         }
     }
 
@@ -689,5 +714,161 @@ mod tests {
         assert!(screen.window.design.is_none() && screen.hand.has("Which design?"));
         screen.click("cart.ponte");
         assert_eq!(screen.window.title, "Ponte — cart");
+    }
+
+    #[test]
+    fn an_agent_gets_the_file_that_the_window_shows() {
+        let mut screen = Screen::new("agent");
+        let (fig, file, ctx) = (screen.dir.join("shop.fig"), screen.dir.join("shop.ponte"), screen.hand.ctx.clone());
+        let frame = Node::new(2, Some(1), "FRAME").pair("size", 100.0, 40.0);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), frame]);
+        screen.window.start(Start::Path(fig), &ctx);
+        screen.show(vec![]);
+        // Without a file, nothing that an agent saves could be shown.
+        screen.click("Claude Code");
+        assert!(screen.hand.has("Save this design first") && !screen.hand.has("mcp add"), "{:?}", screen.hand.texts);
+        assert!(!file.exists());
+        screen.click("Save the design");
+        assert!(file.is_file());
+        assert!(screen.hand.has(&format!("mcp --edits {}", file.display())), "{:?}", screen.hand.texts);
+        screen.click("Close");
+
+        let open = |path: &Path| ponte_doc::Document::open(path, None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap().document;
+        let mut agent = open(&file);
+        let guid = Guid { session_id: 1, local_id: 2 };
+        agent.edit(&Edit::Name { guid, name: "Checkout".into() }).unwrap();
+        agent.save(&file).unwrap();
+        // It looks once a second.
+        (0..15).for_each(|_| screen.show(vec![]));
+        assert!(screen.hand.has("Checkout"), "{:?}", screen.hand.texts);
+        // What is done here afterwards goes into the same file.
+        screen.press(Key::R);
+        screen.drag(Pos2::new(400.0, 200.0), Pos2::new(500.0, 300.0));
+        screen.press_with(Key::S, Modifiers::COMMAND);
+        assert_eq!(open(&file).layer_count(), agent.layer_count() + 1);
+        assert!(!screen.dir.join("shop-2.ponte").exists());
+
+        // An agent that made the file again would take the place of what is only here.
+        std::fs::remove_file(&file).unwrap();
+        screen.drag(Pos2::new(700.0, 800.0), Pos2::new(700.0, 800.0));
+        screen.click("Claude Code");
+        assert!(screen.hand.has("Save this design first") && !screen.hand.has("mcp add"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn an_agent_gets_the_whole_path() {
+        let mut screen = Screen::new("whole-path");
+        let (folder, ctx) = (screen.dir.join("shop"), screen.hand.ctx.clone());
+        screen.window.new_project(&folder);
+        screen.show(vec![]);
+        screen.click("Home");
+        // As in a terminal. An agent starts in another folder.
+        let up: PathBuf = std::env::current_dir().unwrap().ancestors().skip(1).map(|_| "..").collect();
+        let file = up.join(folder.join("shop.ponte").strip_prefix("/").unwrap());
+        screen.window.start(Start::Path(file), &ctx);
+        screen.show(vec![]);
+        screen.click("Claude Code");
+        assert!(screen.hand.has("mcp --edits /"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn keys_are_for_the_window_that_was_used_last() {
+        let mut screen = Screen::new("keys");
+        screen.click("New canvas");
+        let layers = |screen: &Screen| screen.hand.texts.iter().filter(|(t, _)| t.starts_with("[R]")).count();
+        let draw = |screen: &mut Screen, x: f32| {
+            screen.press(Key::R);
+            screen.drag(Pos2::new(x, 600.0), Pos2::new(x + 40.0, 640.0));
+        };
+        (0..3).for_each(|i| draw(&mut screen, 850.0 + 60.0 * i as f32));
+        assert_eq!(layers(&screen), 3, "{:?}", screen.hand.texts);
+
+        for (button, inside, left) in [("Send to code…", "No folder yet", 2), ("Plugins…", "No plugin yet", 1)] {
+            screen.click(button);
+            assert!(screen.hand.has(inside), "{:?}", screen.hand.texts);
+            [Key::Backspace, Key::Delete, Key::F].into_iter().for_each(|key| screen.press(key));
+            screen.click(inside);
+            screen.press(Key::Backspace);
+            assert_eq!(layers(&screen), left + 1, "{button}: {:?}", screen.hand.texts);
+            // Back to the design, with the window still there.
+            screen.click("[R]");
+            screen.press(Key::Backspace);
+            screen.show(vec![]);
+            assert_eq!(layers(&screen), left, "{button}: {:?}", screen.hand.texts);
+            assert!(screen.hand.has(inside));
+        }
+        // The tools are for the design, too.
+        screen.click("Plugins…");
+        screen.click("Move");
+        draw(&mut screen, 970.0);
+        assert_eq!(layers(&screen), 2, "{:?}", screen.hand.texts);
+
+        // Nothing changes behind a question.
+        screen.window.several = Some((screen.dir.clone(), vec![screen.dir.join("shop.ponte")]));
+        (0..2).for_each(|_| screen.show(vec![]));
+        assert!(screen.hand.has("Which design?"));
+        screen.press(Key::Backspace);
+        screen.show(vec![]);
+        assert_eq!(layers(&screen), 2, "{:?}", screen.hand.texts);
+        // This would take the last layer back.
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert_eq!(layers(&screen), 2, "{:?}", screen.hand.texts);
+        screen.click("Cancel");
+        screen.click("[R]");
+        screen.press(Key::Backspace);
+        screen.show(vec![]);
+        assert_eq!(layers(&screen), 1, "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_project_keeps_its_folder_with_a_new_export() {
+        let mut screen = Screen::new("new-export");
+        let folder = screen.dir.join("shop");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (fig, file) = (folder.join("shop.fig"), folder.join("shop.ponte"));
+        let write = |width| {
+            let frame = Node::new(2, Some(1), "FRAME").pair("size", width, 40.0);
+            write_fig(&fig, vec![Node::new(1, None, "CANVAS"), frame]);
+        };
+        write(100.0);
+        let measurer = Box::new(ponte_render::SkiaTextMeasurer);
+        ponte_doc::Document::open(&fig, None, measurer).unwrap().document.save(&file).unwrap();
+        write(120.0);
+        screen.window.several = Some((folder.clone(), vec![file]));
+        (0..2).for_each(|_| screen.show(vec![]));
+        screen.click("shop.ponte");
+        screen.click("Use the new export");
+        assert!(screen.window.design.is_some() && screen.window.blocked.is_none(), "{:?}", screen.hand.texts);
+        assert_eq!(screen.folder_for_code(), Some(folder.clone()));
+        assert_eq!(screen.window.recent.existing(), [folder]);
+    }
+
+    #[test]
+    fn the_folder_of_a_project_is_for_its_designs_only() {
+        let mut screen = Screen::new("folders");
+        let ctx = screen.hand.ctx.clone();
+        let (shop, own) = (screen.dir.join("shop"), screen.dir.join("own"));
+        screen.window.new_project(&shop);
+        screen.show(vec![]);
+        assert_eq!(screen.folder_for_code(), Some(shop.clone()));
+        // Straight from the project, and through the start screen.
+        screen.window.start(Start::NewCanvas, &ctx);
+        assert_eq!(screen.folder_for_code(), None);
+        screen.window.start(Start::Path(shop.clone()), &ctx);
+        screen.show(vec![]);
+        assert_eq!(screen.folder_for_code(), Some(shop.clone()));
+        screen.click("Home");
+        screen.click("New canvas");
+        assert_eq!(screen.folder_for_code(), None);
+
+        // A folder that was chosen for a design without a project stays, also after a project.
+        screen.window.system.send.folder = Some(own.clone());
+        screen.window.design = None;
+        for start in [Start::NewCanvas, Start::Path(shop.clone()), Start::NewCanvas] {
+            let expected = if matches!(start, Start::Path(_)) { &shop } else { &own };
+            screen.window.start(start, &ctx);
+            assert_eq!(screen.folder_for_code().as_ref(), Some(expected));
+        }
     }
 }

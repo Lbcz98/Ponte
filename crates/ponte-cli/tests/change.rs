@@ -486,3 +486,18 @@ fn an_agent_writes_code_only_with_the_flag() {
     assert_eq!(demo.code(), old);
     assert!(ask(&["--write-code", "missing"], &requests).is_empty());
 }
+
+/// As it is written in a terminal, in the folder of the design.
+#[test]
+fn an_agent_is_connected_to_a_document_by_its_name() {
+    let demo = Demo::new("by-name");
+    let measurer = Box::new(ponte_render::SkiaTextMeasurer);
+    let mut doc = ponte_doc::Document::open(&demo.0.join("design.fig"), None, measurer).unwrap().document;
+    doc.save(&demo.0.join("mine.ponte")).unwrap();
+    for args in [&["--edits", "mine.ponte"][..], &["--edits", "./mine.ponte"], &["--fig", "mine.ponte", "--edits", "mine.ponte"]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponte"));
+        command.current_dir(&demo.0).env("PONTE_DATA_DIR", demo.0.join("data"));
+        let out = command.arg("mcp").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
