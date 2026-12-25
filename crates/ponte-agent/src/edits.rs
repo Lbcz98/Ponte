@@ -70,7 +70,7 @@ fn parse_edit(item: &Value) -> Result<Edit> {
     let edit: Edit = serde_json::from_value(item)?;
     match &edit {
         edit if edit.is_structural() => Err(PonteError::Unsupported(
-            "creating, duplicating, deleting and moving layers to another parent".into(),
+            "creating, duplicating, deleting and grouping layers, and moving them to another parent".into(),
         )),
         Edit::Text { text, .. } if text.len() > MAX_TEXT_BYTES => Err(PonteError::LimitExceeded(format!(
             "a text has at most {MAX_TEXT_BYTES} bytes"

@@ -10,11 +10,13 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
 use ponte_core::{
-    filled_parent, why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, Color, DesignNode, Edit, Guid,
-    LayerKind, LayoutDirection, Matrix2D, NewLayer, Paint, PonteError, Rect, Result, SizeSettings, Sizing, TextStyle,
+    filled_parent, why_not_a_parent, why_not_combined, why_not_movable, why_shape_is_fixed, BooleanOperation, Color,
+    DesignNode, Edit, Guid, LayerKind, LayoutChild, LayoutDirection, Matrix2D, NewLayer, Paint, PonteError, Rect,
+    Result, SizeSettings, Sizing, TextStyle,
 };
 use ponte_fig::{sanitize_node, FigDocument};
 use ponte_layout::LayoutEdit;
+use serde::{Deserialize, Serialize};
 
 use crate::boolean;
 use crate::document::{components_of, Document, Step};
@@ -146,22 +148,52 @@ fn refused(why: impl Into<String>) -> PonteError {
     PonteError::InvalidArgument(why.into())
 }
 
+/// What a new layer is made from. Groups and boolean shapes are only made around other layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Blank {
+    Frame,
+    Rectangle,
+    Ellipse,
+    Text,
+    Group,
+    Boolean,
+}
+
+impl From<LayerKind> for Blank {
+    fn from(kind: LayerKind) -> Self {
+        match kind {
+            LayerKind::Frame => Self::Frame,
+            LayerKind::Rectangle => Self::Rectangle,
+            LayerKind::Ellipse => Self::Ellipse,
+            LayerKind::Text => Self::Text,
+        }
+    }
+}
+
 /// A layer as Figma creates it. `.ponte` files only have what differs from this, so it must stay as
 /// it is.
-pub(crate) fn blank(guid: Guid, kind: LayerKind) -> DesignNode {
+pub(crate) fn blank(guid: Guid, kind: Blank) -> DesignNode {
     let (node_type, name) = match kind {
-        LayerKind::Frame => ("FRAME", "Frame"),
-        LayerKind::Rectangle => ("ROUNDED_RECTANGLE", "Rectangle"),
-        LayerKind::Ellipse => ("ELLIPSE", "Ellipse"),
-        LayerKind::Text => ("TEXT", "Text"),
+        Blank::Frame => ("FRAME", "Frame"),
+        Blank::Rectangle => ("ROUNDED_RECTANGLE", "Rectangle"),
+        Blank::Ellipse => ("ELLIPSE", "Ellipse"),
+        Blank::Text => ("TEXT", "Text"),
+        Blank::Group => ("FRAME", "Group"),
+        Blank::Boolean => ("BOOLEAN_OPERATION", "Boolean"),
     };
     let mut node = DesignNode::empty(guid, node_type);
     node.name = name.into();
-    node.clips_content = kind == LayerKind::Frame;
+    node.clips_content = kind == Blank::Frame;
     let gray = match kind {
-        LayerKind::Frame => 1.0,
-        LayerKind::Rectangle | LayerKind::Ellipse => 217.0 / 255.0,
-        LayerKind::Text => 0.0,
+        Blank::Frame => 1.0,
+        Blank::Rectangle | Blank::Ellipse => 217.0 / 255.0,
+        Blank::Text => 0.0,
+        Blank::Group | Blank::Boolean => {
+            // Files from Figma have groups as frames with this.
+            node.resize_to_fit = kind == Blank::Group;
+            return node;
+        }
     };
     node.fills = vec![Paint::Solid {
         color: Color::new(gray, gray, gray, 1.0),
@@ -170,7 +202,7 @@ pub(crate) fn blank(guid: Guid, kind: LayerKind) -> DesignNode {
         blend_mode: None,
         variable_ref: None,
     }];
-    if kind == LayerKind::Text {
+    if kind == Blank::Text {
         node.text = Some(String::new());
         node.text_style = Some(TextStyle {
             font_family: Some("Inter".into()),
@@ -216,9 +248,10 @@ fn settings_of(guid: Guid, layer: &NewLayer, sizing: SizeSettings) -> Vec<Edit> 
 }
 
 /// The kind that [`blank`] made `node` from.
-pub(crate) fn kind_of(node: &DesignNode) -> Option<LayerKind> {
-    let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
-    kinds.into_iter().find(|k| blank(node.guid, *k).node_type == node.node_type)
+pub(crate) fn kind_of(node: &DesignNode) -> Option<Blank> {
+    let kinds = [Blank::Frame, Blank::Rectangle, Blank::Ellipse, Blank::Text, Blank::Group, Blank::Boolean];
+    let is_from = |blank: DesignNode| blank.node_type == node.node_type && blank.resize_to_fit == node.resize_to_fit;
+    kinds.into_iter().find(|k| is_from(blank(node.guid, *k)))
 }
 
 /// `node` as a layer of its own, without a place yet.
@@ -307,6 +340,28 @@ fn inverse(m: Matrix2D) -> Option<Matrix2D> {
         m11,
         m12: -(m10 * m.m02 + m11 * m.m12),
     })
+}
+
+/// The box around a layer with the place `t`, in the space of its parent.
+fn box_of(t: Matrix2D, node: &DesignNode) -> Rect {
+    let corners = [(0.0, 0.0), (node.width, 0.0), (0.0, node.height), (node.width, node.height)];
+    let points = corners.map(|(x, y)| t.transform_point(x, y)).map(|(x, y)| Rect::new(x, y, 0.0, 0.0));
+    points.into_iter().reduce(Rect::union).unwrap_or_default()
+}
+
+/// Give `node` another place in its parent, and turn it if it has to look the same there.
+fn put_at(node: &DesignNode, to: Matrix2D, plan: &mut Plan) -> Result<()> {
+    let (from, guid) = (node.transform, node.guid);
+    finite(&[to.m02, to.m12])?;
+    if (to.m02, to.m12) != (from.m02, from.m12) {
+        plan.changes.push(Change { guid, prop: Prop::Geometry([to.m02, to.m12, node.width, node.height]) });
+    }
+    let turn = [to.m00, to.m01, to.m10, to.m11];
+    if turn != [from.m00, from.m01, from.m10, from.m11] {
+        finite(&turn)?;
+        plan.changes.push(Change { guid, prop: Prop::Turn(turn) });
+    }
+    Ok(())
 }
 
 /// New lists of children, while an edit is planned.
@@ -422,6 +477,8 @@ impl Document {
             Edit::Duplicate { guid, of } => self.plan_duplicate(*guid, *of),
             Edit::Delete { guid } => self.plan_delete(*guid),
             Edit::Reparent { guid, parent, index } => self.plan_reparent(*guid, *parent, *index),
+            Edit::Group { guid, layers, operation } => self.plan_group(*guid, layers, *operation),
+            Edit::Ungroup { guid } => self.plan_ungroup(*guid),
             _ => Err(refused("this edit does not add, move or remove a layer")),
         }
     }
@@ -436,7 +493,7 @@ impl Document {
         let size = [layer.width, layer.height].map(|v| v.unwrap_or(if is_text { 0.0 } else { 100.0 }));
         finite(&[layer.x, layer.y, size[0], size[1]])?;
 
-        let mut made_from = blank(guid, layer.kind);
+        let mut made_from = blank(guid, layer.kind.into());
         if let Some(name) = &layer.name {
             made_from.name.clone_from(name);
         }
@@ -800,6 +857,173 @@ impl Document {
         if !emptied.is_empty() {
             plan.changes.push(Change { guid: emptied[0], prop: Prop::Layers(Layers::Here(emptied)) });
         }
+        Ok(plan)
+    }
+
+    /// Put layers that are not inside each other into a new group, or a boolean shape with an
+    /// `operation`, as one undo step. Returns it.
+    pub fn group(&mut self, layers: &[Guid], operation: Option<BooleanOperation>) -> Result<Guid> {
+        let guid = self.new_guid();
+        self.edit(&Edit::Group { guid, layers: layers.to_vec(), operation })?;
+        Ok(guid)
+    }
+
+    /// Put what is inside groups and boolean shapes in their place, as one undo step. Returns the
+    /// layers that were in them.
+    pub fn ungroup(&mut self, groups: &[Guid]) -> Result<Vec<Guid>> {
+        let inside = groups.iter().filter_map(|g| self.fig.get_node(g)).flat_map(|n| n.children.iter().copied());
+        let layers: Vec<Guid> = inside.collect();
+        let edits: Vec<Edit> = groups.iter().map(|guid| Edit::Ungroup { guid: *guid }).collect();
+        self.edit_all(&edits)?;
+        Ok(layers)
+    }
+
+    fn plan_group(&self, guid: Guid, layers: &[Guid], operation: Option<BooleanOperation>) -> Result<Plan> {
+        self.free_guids(guid, 1)?;
+        let all: HashSet<Guid> = layers.iter().copied().collect();
+        if all.len() != layers.len() {
+            return Err(refused("a layer can only be in a group once"));
+        }
+        let mut levels = 0;
+        for layer in layers {
+            self.movable(*layer)?;
+            if around(&self.fig, *layer).any(|n| all.contains(&n.guid)) {
+                return Err(refused(format!("{layer} is inside another one of these layers")));
+            }
+            levels = levels.max(height(&self.fig, *layer, &BTreeSet::new()));
+        }
+        let layers = self.as_drawn(layers);
+        let top = layers.last().ok_or_else(|| refused("a group needs at least one layer"))?;
+        let top = self.known(*top)?;
+        let parent = top.parent.ok_or_else(|| refused(format!("{} is not on a page", top.guid)))?;
+        let around = self.roomy_parent(parent, levels + 1)?;
+
+        // Where each layer is in the parent of the group, before anything moves.
+        let from_page = inverse(self.space_in(around));
+        let place = |node: &DesignNode| match from_page {
+            Some(from_page) if node.parent != Some(parent) => from_page.multiply(self.space_in(node)),
+            _ => node.transform,
+        };
+        let placed: Vec<(&DesignNode, Matrix2D)> =
+            layers.iter().filter_map(|g| self.fig.get_node(g)).map(|n| (n, place(n))).collect();
+        // As the layout does it, only what is visible makes a group large.
+        let is_any_visible = placed.iter().any(|(n, _)| n.visible);
+        let boxes = placed.iter().filter(|(n, _)| n.visible || !is_any_visible).map(|(n, t)| box_of(*t, n));
+        let bounds = boxes.reduce(Rect::union).unwrap_or_default();
+        finite(&[bounds.x, bounds.y, bounds.width, bounds.height])?;
+
+        let made_from = match operation {
+            None => blank(guid, Blank::Group),
+            Some(operation) => DesignNode { name: operation.label().into(), ..blank(guid, Blank::Boolean) },
+        };
+        let mut node = DesignNode { parent: Some(parent), children: layers.clone(), ..made_from.clone() };
+        (node.transform.m02, node.transform.m12) = (bounds.x, bounds.y);
+        (node.width, node.height) = (bounds.width, bounds.height);
+        node.layout_child = LayoutChild {
+            absolute: top.layout_child.absolute,
+            horizontal: top.layout_child.horizontal,
+            vertical: top.layout_child.vertical,
+            ..LayoutChild::default()
+        };
+        if let Some(operation) = operation {
+            self.combine(&mut node, operation)?;
+        }
+
+        let mut shapes: BTreeSet<Guid> = self.shapes_from(parent).into_iter().collect();
+        shapes.extend(layers.iter().flat_map(|g| boolean::shapes_around(&self.fig, *g)));
+        let mut plan = Plan { shapes: shapes.into_iter().collect(), ..Plan::default() };
+        let held = Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) };
+        plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Gone(vec![held])) });
+        let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
+        // In this order, no group around the new one is taken for empty.
+        let index = around.children.iter().position(|c| *c == top.guid).map(|i| i + 1);
+        children.insert(parent, index, guid);
+        let emptied: Vec<Guid> = layers.iter().flat_map(|g| children.remove(*g)).collect();
+        children.into_plan(&mut plan);
+        for (node, at) in placed {
+            plan.changes.push(Change { guid: node.guid, prop: Prop::Parent(Some(guid)) });
+            put_at(node, Matrix2D { m02: at.m02 - bounds.x, m12: at.m12 - bounds.y, ..at }, &mut plan)?;
+        }
+        self.plan_deleted(emptied.iter().copied(), &mut plan);
+        if !emptied.is_empty() {
+            plan.changes.push(Change { guid: emptied[0], prop: Prop::Layers(Layers::Here(emptied)) });
+        }
+        Ok(plan)
+    }
+
+    /// Make the new boolean shape `shape` combine its layers. As in Figma, it looks like the topmost
+    /// one, or like the lowest one if the others are cut out of that.
+    fn combine(&self, shape: &mut DesignNode, operation: BooleanOperation) -> Result<()> {
+        shape.boolean_operation = Some(operation);
+        if let Some(why) = why_not_combined(shape, |g| self.fig.get_node(g)) {
+            return Err(refused(format!("These layers cannot be combined: {why}.")));
+        }
+        let mut inside = shape.children.clone();
+        while let Some(node) = inside.pop().and_then(|g| self.fig.get_node(&g)) {
+            if node.is_group() || node.is_boolean() {
+                inside.extend(&node.children);
+            } else if node.holds_layers() {
+                return Err(refused("These layers cannot be combined: a frame is among them."));
+            }
+        }
+        let mut model = shape as &DesignNode;
+        while model.is_group() || model.guid == shape.guid {
+            let next = match operation {
+                BooleanOperation::Subtract => model.children.first(),
+                _ => model.children.last(),
+            };
+            let Some(next) = next.and_then(|g| self.fig.get_node(g)) else { return Ok(()) };
+            model = next;
+        }
+        let model = model.clone();
+        shape.fills = model.fills;
+        shape.strokes = model.strokes;
+        shape.stroke_weight = model.stroke_weight;
+        shape.stroke_align = model.stroke_align;
+        shape.effects = model.effects;
+        Ok(())
+    }
+
+    fn plan_ungroup(&self, guid: Guid) -> Result<Plan> {
+        let group = self.movable(guid)?;
+        if !group.is_group() && !group.is_boolean() || group.is_state_group {
+            return Err(refused(format!("{guid} is not a group or a boolean shape")));
+        }
+        if group.children.is_empty() {
+            return self.plan_delete(guid);
+        }
+        let parent = group.parent.ok_or_else(|| refused(format!("{guid} is not on a page")))?;
+        let around = self.roomy_parent(parent, 0)?;
+        let mut plan = Plan { shapes: boolean::shapes_around(&self.fig, guid), ..Plan::default() };
+        let mut children = Children { fig: &self.fig, changed: BTreeMap::new() };
+        let siblings = children.of(parent);
+        if let Some(at) = siblings.iter().position(|c| *c == guid) {
+            siblings.splice(at..=at, group.children.iter().copied());
+        }
+        children.into_plan(&mut plan);
+        for node in group.children.iter().filter_map(|c| self.fig.get_node(c)) {
+            let mut set = |prop: Prop| plan.changes.push(Change { guid: node.guid, prop });
+            set(Prop::Parent(Some(parent)));
+            if node.visible && !group.visible {
+                set(Prop::Visible(false));
+            }
+            if group.opacity != 1.0 {
+                set(Prop::Opacity(node.opacity * group.opacity));
+            }
+            // What the group was for the layout, they are now.
+            let (old, of_group) = (&node.layout_child, &group.layout_child);
+            if around.auto_layout.is_some() && old.absolute != of_group.absolute {
+                set(Prop::LayoutChild(LayoutChild {
+                    absolute: of_group.absolute,
+                    horizontal: of_group.horizontal,
+                    vertical: of_group.vertical,
+                    ..old.clone()
+                }));
+            }
+            put_at(node, group.transform.multiply(node.transform), &mut plan)?;
+        }
+        self.plan_deleted(std::iter::once(guid), &mut plan);
+        plan.changes.push(Change { guid, prop: Prop::Layers(Layers::Here(vec![guid])) });
         Ok(plan)
     }
 

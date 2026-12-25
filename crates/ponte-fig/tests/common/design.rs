@@ -50,7 +50,7 @@ pub const ODD_NAME: &str = "ODD\u{9b}31m";
 const SCALE_MODES: [&str; 4] = ["STRETCH", "FIT", "FILL", "TILE"];
 
 /// `NodeChange` fields; the field id is the position plus one.
-const FIELDS: [(&str, i32); 37] = [
+const FIELDS: [(&str, i32); 38] = [
     ("guid", GUID),
     ("parentIndex", PARENT_INDEX),
     ("type", FIRST_ENUM),
@@ -88,6 +88,7 @@ const FIELDS: [(&str, i32); 37] = [
     ("derivedSymbolData", OVERRIDE),
     ("stackPaddingRight", FLOAT),
     ("stackPaddingBottom", FLOAT),
+    ("transform", MATRIX),
 ];
 
 fn def(out: &mut Vec<u8>, name: &str, kind: u8, fields: &[(&str, i32, bool, u32)]) {
@@ -321,6 +322,11 @@ impl Node {
 
     pub fn float(self, field: &str, v: f32) -> Self {
         self.raw(field, |o| float(v, o))
+    }
+
+    /// With its corner there, and a quarter turn to the right around that.
+    pub fn turned(self, x: f32, y: f32) -> Self {
+        self.raw("transform", |o| [0.0, -1.0, x, 1.0, 0.0, y].iter().for_each(|v| float(*v, o)))
     }
 
     pub fn pair(self, field: &str, x: f32, y: f32) -> Self {

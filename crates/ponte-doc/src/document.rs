@@ -416,8 +416,20 @@ impl Document {
         Step { id: self.next_step, edited: Vec::new(), changes: Vec::new() }
     }
 
+    /// The layers that `edit` is for. Those of a group are there without it too.
+    fn edited_by(&self, edit: &Edit) -> Vec<Guid> {
+        let guid = edit.guid();
+        let inside = match edit {
+            Edit::Group { layers, .. } => layers.as_slice(),
+            Edit::Ungroup { .. } => self.fig.get_node(&guid).map(|n| n.children.as_slice()).unwrap_or_default(),
+            _ => &[],
+        };
+        std::iter::once(guid).chain(inside.iter().copied()).collect()
+    }
+
     /// Make edits part of the step `all`, which is taken back if they fail.
     pub(crate) fn perform_next(&mut self, all: &mut Step, edits: &[Edit]) -> Result<()> {
+        let edited: Vec<Guid> = edits.iter().flat_map(|edit| self.edited_by(edit)).collect();
         match self.perform(edits) {
             Ok(step) => all.changes.extend(step.into_iter().flat_map(|step| step.changes)),
             Err(error) => {
@@ -425,7 +437,7 @@ impl Document {
                 return Err(error);
             }
         }
-        for guid in edits.iter().map(Edit::guid) {
+        for guid in edited {
             if !all.edited.contains(&guid) {
                 all.edited.push(guid);
             }

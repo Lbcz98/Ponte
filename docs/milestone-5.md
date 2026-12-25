@@ -65,7 +65,8 @@ opening gives the same design as before saving (`crates/ponte-doc/tests/layers.r
   or if a parent would stop following its content.
 - **Agents and plugins** can propose these edits for layers that are there already.
 - **The Edit panel** has fields for all of them.
-- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3.
+- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3. Files with
+  a new group or boolean shape, or with a layer that ungrouping turned, are version 5.
 - **Strokes** without an outline from Figma are drawn on the side they belong to. Before, they were
   always along the middle.
 - **Not sent to code:** strokes, text styles and layout, like size and place before. They are counted.

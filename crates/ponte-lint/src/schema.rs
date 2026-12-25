@@ -21,7 +21,7 @@ pub fn lint_edit<'a>(
 ) -> Vec<Finding> {
     let guid = edit.guid();
     if edit.is_structural() {
-        let why = "Edits that create, duplicate, delete or move whole layers cannot be checked yet.";
+        let why = "Edits that create, duplicate, delete, move or group whole layers cannot be checked yet.";
         return vec![Finding::new(Rule::NotApplicable, Severity::Error, guid, why)];
     }
     let Some(node) = get(&guid) else {
@@ -102,7 +102,9 @@ fn valid_numbers(edit: &Edit) -> bool {
         | Edit::Boolean { .. }
         | Edit::Duplicate { .. }
         | Edit::Delete { .. }
-        | Edit::Reparent { .. } => true,
+        | Edit::Reparent { .. }
+        | Edit::Group { .. }
+        | Edit::Ungroup { .. } => true,
     }
 }
 
@@ -201,7 +203,12 @@ impl<'a> Check<'a, '_> {
                 al.padding != *padding
             }
             // Refused before this.
-            Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => true,
+            Edit::Create { .. }
+            | Edit::Duplicate { .. }
+            | Edit::Delete { .. }
+            | Edit::Reparent { .. }
+            | Edit::Group { .. }
+            | Edit::Ungroup { .. } => true,
         }
     }
 

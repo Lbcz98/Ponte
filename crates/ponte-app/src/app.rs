@@ -466,7 +466,8 @@ impl PonteApp {
             self.fitted_once = false;
         }
         // Undoing a new layer takes it away.
-        let there: Vec<Guid> = layers.iter().copied().filter(|g| self.doc.get_node(g).is_some()).collect();
+        let there = select::outermost(&self.doc, &layers);
+        let layers = if there.is_empty() { layers } else { there.clone() };
         self.select(there);
         let label = match layers[..] {
             [guid] => self.doc.get_node(&guid).map_or("layer".into(), |n| shown_name(n).to_string()),
@@ -845,6 +846,45 @@ impl PonteApp {
         self.added(result, "Duplicated");
     }
 
+    /// Put the selected layers into a new group, or a boolean shape with an `operation`.
+    fn group_selected(&mut self, operation: Option<BooleanOperation>) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let layers = select::outermost(&self.doc, &self.selected);
+        let done = match (operation, layers.len()) {
+            (None, 1) => "Grouped a layer".into(),
+            (None, n) => format!("Grouped {n} layers"),
+            (Some(to), n) => format!("Combined {n} layers: {}", to.label()),
+        };
+        let result = self.doc.group(&layers, operation).map(|group| self.select(vec![group]));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
+    /// Take the selected groups and boolean shapes apart, and select what was in them.
+    fn ungroup_selected(&mut self) {
+        if self.mode != AppMode::Edit || self.drag.is_some() || self.selected.is_empty() {
+            return;
+        }
+        self.keep_typed();
+        let is_around_others = |g: &Guid| self.doc.get_node(g).is_some_and(|n| n.is_group() || n.is_boolean());
+        let (groups, others): (Vec<Guid>, Vec<Guid>) =
+            select::outermost(&self.doc, &self.selected).into_iter().partition(is_around_others);
+        if groups.is_empty() {
+            self.status_msg = Some("Can't ungroup: only groups and boolean shapes can be taken apart".into());
+            return;
+        }
+        let result = self.doc.ungroup(&groups);
+        let done = match result.as_deref() {
+            Ok([_]) => "Ungrouped a layer".into(),
+            Ok(inside) => format!("Ungrouped {} layers", inside.len()),
+            Err(_) => String::new(),
+        };
+        let result = result.map(|inside| self.select(others.into_iter().chain(inside).collect()));
+        self.edited(result.map(|()| true), Some(&done));
+    }
+
     /// Select layers that were just added, or say why they were not.
     fn added(&mut self, result: Result<Vec<Guid>>, verb: &str) {
         let done = match result.as_deref() {
@@ -1070,6 +1110,14 @@ impl PonteApp {
         let duplicate = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::D);
         if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&duplicate)) {
             self.duplicate_selected();
+        }
+        let group = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::G);
+        let ungroup = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::G);
+        // The one with more keys comes first, because the other one matches it too.
+        if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&ungroup)) {
+            self.ungroup_selected();
+        } else if !self.window_has_keys && ctx.input_mut(|i| i.consume_shortcut(&group)) {
+            self.group_selected(None);
         }
         // These come as events of their own, and not as keys.
         let events = if self.window_has_keys { Vec::new() } else { ctx.input(|i| i.events.clone()) };
@@ -1326,7 +1374,7 @@ impl PonteApp {
                         let Some(node) = self.doc.get_node(&g) else {
                             continue;
                         };
-                        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+                        let label = format!("{}  {}", short_type_tag(node), shown_name(node));
                         let resp = ui.selectable_label(self.selected.contains(&g), label);
                         if resp.clicked() {
                             self.click_in_list(ui, g);
@@ -1378,7 +1426,7 @@ impl PonteApp {
         let children = node.children.clone();
         let has_children = !children.is_empty();
         let is_expanded = self.expanded.contains(&guid);
-        let label = format!("{}  {}", short_type_tag(&node.node_type), shown_name(node));
+        let label = format!("{}  {}", short_type_tag(node), shown_name(node));
         let is_selected = self.selected.contains(&guid);
         let mut fit_target = None;
 
@@ -1743,7 +1791,7 @@ impl PonteApp {
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
             "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
-             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
+             • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Cmd/Ctrl+G: group, with Shift: ungroup\n• Alt/Option+Hover: redline gaps\n• Cmd/Ctrl+Scroll: zoom\n\
              • Cmd/Ctrl+Z: undo\n• Cmd/Ctrl+S: save edits",
         );
     }
@@ -1763,8 +1811,23 @@ impl PonteApp {
             ui.small(format!("+ {} more", self.selected.len() - MAX_NAMES));
         }
         ui.separator();
-        if self.mode == AppMode::Edit && ui.button("Delete all").clicked() {
-            self.delete_selected();
+        if self.mode == AppMode::Edit {
+            ui.horizontal(|ui| {
+                if ui.button("Group").clicked() {
+                    self.group_selected(None);
+                }
+                if ui.button("Delete all").clicked() {
+                    self.delete_selected();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Combine");
+                for operation in BooleanOperation::ALL {
+                    if ui.button(operation.label()).clicked() {
+                        self.group_selected(Some(operation));
+                    }
+                }
+            });
         }
         ui.small("Shift+Click a layer to add it or leave it out. Select only one to see and change its values.");
     }
@@ -2377,6 +2440,11 @@ impl PonteApp {
             self.edited(result, Some("Updated visibility"));
         }
 
+        if (node.is_group() || node.is_boolean()) && ui.button("Ungroup").clicked() {
+            self.ungroup_selected();
+            return;
+        }
+
         if node.is_boolean() {
             ui.horizontal(|ui| {
                 ui.label("Shape");
@@ -2742,10 +2810,10 @@ pub(crate) fn shown_name(node: &DesignNode) -> &str {
     if node.name.is_empty() { &node.node_type } else { &node.name }
 }
 
-fn short_type_tag(node_type: &str) -> &'static str {
-    match node_type {
+fn short_type_tag(node: &DesignNode) -> &'static str {
+    match node.node_type.as_str() {
+        _ if node.is_group() => "[G]",
         "FRAME" => "[F]",
-        "GROUP" => "[G]",
         "INSTANCE" => "[I]",
         "SYMBOL" => "[C]",
         "TEXT" => "[T]",

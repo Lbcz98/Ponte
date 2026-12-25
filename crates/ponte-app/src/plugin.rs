@@ -325,6 +325,9 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
         Edit::Duplicate { of, .. } => format!("duplicate {of}"),
         Edit::Delete { .. } => "delete".into(),
         Edit::Reparent { parent, .. } => format!("move into {parent}"),
+        Edit::Group { layers, operation: None, .. } => format!("group {} layers", layers.len()),
+        Edit::Group { layers, operation: Some(to), .. } => format!("combine {} layers: {to:?}", layers.len()),
+        Edit::Ungroup { .. } => "ungroup".into(),
     }
 }
 
