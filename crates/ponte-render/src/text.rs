@@ -674,17 +674,21 @@ mod tests {
         }
     }
 
-    /// They have no shape of one colour, so the system draws them. Hosts without such a font show a box.
+    /// They have no shape, so the system draws them. Every Mac has the first of these fonts.
     #[test]
     fn emoji_keep_their_colours() {
-        let style = TextStyle { font_size: Some(20.0), ..Default::default() };
-        let font = resolve_font(&style).expect("the test host needs at least one font");
-        let mut has_shape = false;
-        let text_box = TextBox { text: "a\u{1f600}", font: &font, style: &style, size: (60.0, 40.0) };
-        text_box.each_line(|shaped, range, origin| has_shape = shaped.outlines(range, origin, &mut Vec::new()) == 0);
-        let drawn = picture(|canvas| text_box.draw(canvas, &skia_safe::Paint::new(skia_safe::colors::WHITE, None)));
-        let is_coloured = drawn.iter().any(|p| p[0].abs_diff(p[1]).max(p[1].abs_diff(p[2])) > 60);
-        assert_eq!(is_coloured, !has_shape);
+        let in_font = |family: &str| TextStyle {
+            font_family: Some(family.into()),
+            font_size: Some(20.0),
+            ..Default::default()
+        };
+        let Some(style) = ["Apple Color Emoji", "Noto Color Emoji"].map(in_font).into_iter().find(font_installed) else {
+            return;
+        };
+        let font = resolve_font(&style).unwrap();
+        let text_box = TextBox { text: "\u{1f600}", font: &font, style: &style, size: (60.0, 40.0) };
+        let drawn = picture(|canvas| text_box.draw(canvas, &skia_safe::Paint::default()));
+        assert!(drawn.iter().any(|p| p[0].abs_diff(p[2]) > 60), "a face without its yellow");
     }
 
     /// Columns and rows `[left, right, top, bottom]` that text without glyphs paints in a
