@@ -1,6 +1,6 @@
 # Milestone 5: creating layers
 
-Status: phases 5.1 and 5.2 are built. The others are proposed.
+Status: phases 5.1, 5.2 and 5.3 are built. The others are proposed.
 
 Ponte can change the layers of a design, but not add or delete any. After this milestone, people and
 agents can create layers and whole screens, with the undo, checks and `.ponte` files that edits have
@@ -65,8 +65,7 @@ opening gives the same design as before saving (`crates/ponte-doc/tests/layers.r
   or if a parent would stop following its content.
 - **Agents and plugins** can propose these edits for layers that are there already.
 - **The Edit panel** has fields for all of them.
-- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3. Files with
-  a new group or boolean shape, or with a layer that ungrouping turned, are version 5.
+- **`.ponte` files** with these settings are version 4. Others stay version 1, 2 or 3.
 - **Strokes** without an outline from Figma are drawn on the side they belong to. Before, they were
   always along the middle.
 - **Not sent to code:** strokes, text styles and layout, like size and place before. They are counted.
@@ -74,19 +73,26 @@ opening gives the same design as before saving (`crates/ponte-doc/tests/layers.r
 A card with a title, a text and a button, built only with edits, has the same boxes in `Figma-Exact`,
 `CSS-Native` and a real browser (`crates/ponte-cli/src/verify.rs`).
 
-### 5.3 Creating in the app
+### 5.3 Creating in the app (built)
 
-Already there: designs without a `.fig`, the four tools, Delete, and selecting and
-moving several layers.
+- **Tools** for frame (F), rectangle (R), ellipse (O) and text (T), drawn on the canvas into the frame
+  under the pointer. A design can start without a `.fig`.
+- **Several layers** are selected with Shift+Click or a rectangle, and moved, deleted, copied and
+  grouped together, each time as one undo step.
+- **Copy, cut, paste and duplicate** within one design. Another design could not show the outlines,
+  pictures and components, which stay in the `.fig` of the first one.
+- **Dragging into another frame**, also into a place in a row or column.
+- **Groups and boolean shapes:** the edits `group` and `ungroup` are new for this. Files with a new
+  group or shape, or with a layer that ungrouping turned, are version 5. All others keep their version.
+- **Shortcuts** do nothing while a field is being typed in.
+- **Send to code** leaves new layers out and says how many there are.
 
-- Tools for frame (F), rectangle (R), ellipse (O) and text (T), drawn on the canvas into the frame
-  under the pointer.
-- Copy, paste, duplicate and delete, and dragging into another frame.
-- Grouping several layers, or making a boolean shape of them.
-- Shortcuts do nothing while a field is being typed in.
+The window tests do each of these with clicks and keys. `crates/ponte-mcp/tests/real_design.rs` does them
+in random order on a real design and compares every layer after undo, redo, and saving and opening. It
+also compares pictures of frames before and after layers in them are grouped.
 
-Done when the window tests do each of these with clicks and keys, and a try with a real design on macOS
-finds nothing lost after undo, save and open.
+Not included: changing a value of several layers at once, aligning and distributing, moving with the
+arrow keys, and pasting from Figma or from other programs.
 
 ### 5.4 Components
 
@@ -114,8 +120,8 @@ system, the checks find no error, and one undo takes all of it back.
 
 ## Effects on other parts
 
-- **Send to code (#56, #57):** a new layer has no place in the code. It must be listed as such, and never
-  matched with a component that only looks like it.
+- **Send to code (#56, #57):** a new layer has no place in the code. It is counted as such, and never
+  matched with a component that only looks like it (built with 5.3).
 - **Plugins (Milestone 4):** they propose edits like agents, so these are refused until 5.5. A
   parent or original that a plugin names must already be one it was given. By 5.5, the GUIDs of new
   layers have to pass that check, and the app's window has to list them, although they are not in the
@@ -142,4 +148,4 @@ system, the checks find no error, and one undo takes all of it back.
 
 1. A main component that still has copies can be deleted, and the copies stay as they are, as in Figma.
 2. New layers stay in Ponte and do not go back to Figma.
-3. Still open: the app comes before agents. 5.5 could come before 5.3 if generating screens matters more.
+3. The app came before agents: 5.3 was built before 5.5.
