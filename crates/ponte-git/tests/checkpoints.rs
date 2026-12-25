@@ -115,6 +115,8 @@ fn the_users_repository_is_not_touched() {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(["-c", "user.name=Me", "-c", "user.email=me@localhost"])
+            // A commit starts maintenance in the background, which can still change `.git` later.
+            .args(["-c", "maintenance.auto=false"])
             .args(args)
             .current_dir(t.root())
             .env_remove("GIT_DIR")
