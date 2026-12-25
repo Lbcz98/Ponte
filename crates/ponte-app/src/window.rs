@@ -893,6 +893,71 @@ mod tests {
     }
 
     #[test]
+    fn layers_are_grouped_and_taken_apart_with_keys() {
+        const UNGROUP: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+        let mut screen = three_rectangles("group");
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::NONE);
+        screen.click_with(Pos2::new(520.0, 320.0), Modifiers::SHIFT);
+        screen.press_with(Key::G, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Grouped 2 layers") && screen.hand.has("140 × 40"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (1, 1), "{:?}", screen.hand.texts);
+        // The group moves as one layer, and nothing else does.
+        screen.drag(Pos2::new(420.0, 320.0), Pos2::new(420.0, 520.0));
+        screen.press_with(Key::G, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Ungrouped 2 layers") && screen.hand.has("2 layers"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        screen.click_with(Pos2::new(520.0, 520.0), Modifiers::NONE);
+        assert!(screen.hand.has("40 × 40"), "{:?}", screen.hand.texts);
+        // There is nothing to take apart now.
+        screen.press_with(Key::G, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Can't ungroup"), "{:?}", screen.hand.texts);
+
+        for (groups, selected) in [(1, "140 × 40"), (1, "140 × 40"), (0, "2 layers")] {
+            screen.press_with(Key::Z, Modifiers::COMMAND);
+            screen.show(vec![]);
+            assert_eq!(screen.count("[G]"), groups, "{:?}", screen.hand.texts);
+            assert!(screen.hand.has(selected), "{:?}", screen.hand.texts);
+        }
+        // Only the group is selected again, and not also what is in it.
+        screen.press_with(Key::Z, UNGROUP);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Redid Group") && !screen.hand.has("3 layers"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn buttons_combine_layers_and_take_the_shape_apart() {
+        let mut screen = three_rectangles("combine");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        for operation in ["Union", "Subtract", "Intersect", "Exclude"] {
+            screen.click(operation);
+            assert_eq!((screen.count("[B]"), screen.count("[R]")), (1, 0), "{:?}", screen.hand.texts);
+            assert!(screen.hand.has(&format!("Combined 3 layers: {operation}")), "{:?}", screen.hand.texts);
+            screen.click("Ungroup");
+            assert_eq!((screen.count("[B]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        }
+        screen.click("Group");
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (1, 0), "{:?}", screen.hand.texts);
+        screen.click("Ungroup");
+        assert_eq!((screen.count("[G]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        // A text cannot be part of a shape, which is said, and nothing changes.
+        screen.draw(Key::T, [400.0, 500.0], [500.0, 540.0]);
+        screen.press(Key::Escape);
+        screen.click_with(Pos2::new(420.0, 320.0), Modifiers::SHIFT);
+        screen.click("Union");
+        assert!(screen.hand.has("it contains text"), "{:?}", screen.hand.texts);
+        assert_eq!((screen.count("[B]"), screen.count("[R]")), (0, 3), "{:?}", screen.hand.texts);
+        // Nothing is grouped in Inspect.
+        screen.click("Inspect");
+        screen.press_with(Key::A, Modifiers::COMMAND);
+        screen.press_with(Key::G, Modifiers::COMMAND);
+        screen.show(vec![]);
+        assert!(screen.count("[G]") == 0 && !screen.hand.has("Combine"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
     fn a_layer_is_dragged_into_a_frame_and_out_again() {
         let mut screen = Screen::new("into");
         screen.click("New canvas");

@@ -14,6 +14,8 @@ use crate::layers::Layers;
 pub(crate) enum Prop {
     /// `[x, y, width, height]`
     Geometry([f32; 4]),
+    /// How the layer is turned or mirrored: `[m00, m01, m10, m11]`.
+    Turn([f32; 4]),
     Children(Vec<Guid>),
     Text(Option<String>),
     TextAutoResize(Option<String>),
@@ -46,6 +48,12 @@ impl Prop {
                 swap(y, &mut node.transform.m12);
                 swap(width, &mut node.width);
                 swap(height, &mut node.height);
+            }
+            Prop::Turn([m00, m01, m10, m11]) => {
+                swap(m00, &mut node.transform.m00);
+                swap(m01, &mut node.transform.m01);
+                swap(m10, &mut node.transform.m10);
+                swap(m11, &mut node.transform.m11);
             }
             Prop::Children(v) => swap(v, &mut node.children),
             Prop::Text(v) => swap(v, &mut node.text),
@@ -225,7 +233,12 @@ pub(crate) fn plan(design: Design<'_>, edit: &Edit) -> Result<Plan> {
             }
         }
         // `Document::plan_layers` plans these.
-        Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Delete { .. } | Edit::Reparent { .. } => {}
+        Edit::Create { .. }
+        | Edit::Duplicate { .. }
+        | Edit::Delete { .. }
+        | Edit::Reparent { .. }
+        | Edit::Group { .. }
+        | Edit::Ungroup { .. } => {}
     }
     Ok(plan)
 }

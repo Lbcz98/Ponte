@@ -181,7 +181,7 @@ fn damaged_files_are_refused() {
         String::new(),
         good[..good.len() / 2].to_string(),
         good.replace("\"version\": 1", "\"version\": 3"),
-        good.replace("\"version\": 1", "\"version\": 5"),
+        good.replace("\"version\": 1", "\"version\": 6"),
         good.replace("\"format\": \"ponte\"", "\"format\": \"other\""),
         good.replace("\"width\"", "\"widht\""),
         good.replace("design.fig", "gone.fig"),

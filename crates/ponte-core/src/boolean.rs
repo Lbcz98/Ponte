@@ -123,9 +123,10 @@ pub fn why_shape_is_fixed<'a>(
         | Edit::Sizing { .. }
         | Edit::TextStyle { .. }
         | Edit::Delete { .. }
-        | Edit::Reparent { .. } => boolean_shapes_around(node, &get),
+        | Edit::Reparent { .. }
+        | Edit::Ungroup { .. } => boolean_shapes_around(node, &get),
         // The layer is new, so it is not in a shape yet.
-        Edit::Create { .. } | Edit::Duplicate { .. } => return None,
+        Edit::Create { .. } | Edit::Duplicate { .. } | Edit::Group { .. } => return None,
         Edit::Opacity { .. }
         | Edit::Fills { .. }
         | Edit::Spacing { .. }
