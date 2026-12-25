@@ -115,4 +115,12 @@ fn a_document_for_an_older_export_is_refused() {
     write_fig(&folder.0.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
     let (is_ok, text) = folder.run("fig outline edited.ponte");
     assert!(!is_ok && text.contains("the design changed since the edits were saved"), "{text}");
+    // The command has no option for it, so the hint names the app, which does this.
+    assert!(text.contains("open the document in the Ponte app, choose the .fig there and save"), "{text}");
+    let (file, fig) = (folder.0.join("edited.ponte"), folder.0.join("design.fig"));
+    let mut document = Document::open(&file, Some(&fig), Box::new(SkiaTextMeasurer)).unwrap().document;
+    document.keep_new_export();
+    document.save(&file).unwrap();
+    let (is_ok, text) = folder.run("fig outline edited.ponte");
+    assert!(is_ok, "{text}");
 }

@@ -8,8 +8,9 @@ use ponte_code::{
     resolve_component_for_file,
 };
 use ponte_core::{check_media_output, check_png_output, check_svg_output, Guid, Paint, PonteError, Result, TokenCategory};
+use ponte_doc::{is_document, Document};
 use ponte_fig::{diff_documents, diff_subtrees, FigDocument};
-use ponte_render::{export_svg, text_fit};
+use ponte_render::{export_svg, text_fit, SkiaTextMeasurer};
 use serde_json::{json, Value};
 
 use crate::code;
@@ -107,22 +108,35 @@ fn resolve_safe_export_path(
     Ok(canon_parent.join(file_name))
 }
 
-fn resolve_safe_diff_path(allowed_dirs: &[PathBuf], raw: &str) -> Result<PathBuf> {
+/// A `.fig`, or a `.ponte` document with its edits. The `.fig` that a document names has to be in the
+/// allowed folders, too.
+fn open_for_diff(allowed_dirs: &[PathBuf], raw: &str) -> Result<Document> {
+    let path = resolve_safe_diff_path(allowed_dirs, Path::new(raw))?;
+    let measurer = Box::new(SkiaTextMeasurer);
+    let design = if is_document(&path) { Document::design_of(&path)? } else { None };
+    let opened = match design {
+        Some(fig) => Document::open_with_edits(&resolve_safe_diff_path(allowed_dirs, &fig)?, &path, false, measurer)?,
+        None => Document::open(&path, None, measurer)?,
+    };
+    Ok(opened.document)
+}
+
+fn resolve_safe_diff_path(allowed_dirs: &[PathBuf], raw: &Path) -> Result<PathBuf> {
     if allowed_dirs.is_empty() {
         return Err(PonteError::InvalidArgument(
             "File diff is disabled: no allowed diff directories configured".into(),
         ));
     }
-    let canon = Path::new(raw).canonicalize().map_err(|_| {
+    let canon = raw.canonicalize().map_err(|_| {
         PonteError::InvalidArgument("Diff file path is invalid or not accessible".into())
     })?;
     let is_fig = canon
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("fig"));
-    if !is_fig {
+    if !is_fig && !is_document(&canon) {
         return Err(PonteError::InvalidArgument(
-            "Diff paths must reference .fig files".into(),
+            "Diff paths must reference .fig or .ponte files".into(),
         ));
     }
     if !allowed_dirs.iter().any(|dir| canon.starts_with(dir)) {
@@ -422,7 +436,7 @@ fn read_tools() -> Vec<Value> {
         },
         {
             "name": "ponte_get_design_diff",
-            "description": "Diff two .fig files (inside allowed directories) or two node subtrees inside the open document.",
+            "description": "Diff two designs (.fig files, or .ponte documents with their edits, inside allowed directories) or two node subtrees inside the open document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1196,10 +1210,8 @@ fn call_tool_inner(
                 args.get("from_file").and_then(Value::as_str),
                 args.get("to_file").and_then(Value::as_str),
             ) {
-                let pa = resolve_safe_diff_path(&state.allowed_diff_dirs, fa)?;
-                let pb = resolve_safe_diff_path(&state.allowed_diff_dirs, fb)?;
-                let da = FigDocument::open(pa)?;
-                let db = FigDocument::open(pb)?;
+                let da = open_for_diff(&state.allowed_diff_dirs, fa)?;
+                let db = open_for_diff(&state.allowed_diff_dirs, fb)?;
                 Ok(serde_json::to_string_pretty(&diff_documents(&da, &db, 60))?)
             } else if let (Some(na), Some(nb)) = (
                 args.get("from_node_id").and_then(Value::as_str),
@@ -1287,9 +1299,9 @@ mod tests {
 
     #[test]
     fn diff_path_is_confined_and_requires_fig_extension() {
-        assert!(resolve_safe_diff_path(&[], "/etc/passwd").is_err());
+        assert!(resolve_safe_diff_path(&[], Path::new("/etc/passwd")).is_err());
         let root = std::env::temp_dir().canonicalize().unwrap();
-        assert!(resolve_safe_diff_path(&[root], "/etc/passwd").is_err());
+        assert!(resolve_safe_diff_path(&[root], Path::new("/etc/passwd")).is_err());
     }
 
     #[test]

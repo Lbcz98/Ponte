@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 use ponte_agent::Session;
 use ponte_code::DesignSystemWorkspace;
 use ponte_core::{PonteError, Result};
-use ponte_doc::{Document, DOCUMENT_EXTENSION};
+use ponte_doc::{is_document, Document};
 use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
 use ponte_render::{GlyphPathCache, ImageCache, SkiaTextMeasurer};
 use serde_json::Value;
@@ -104,8 +104,7 @@ impl McpState {
         }
         let fig = match session {
             Some(_) => {
-                let is_document = options.fig.extension().is_some_and(|e| e.eq_ignore_ascii_case(DOCUMENT_EXTENSION));
-                let design = match is_document {
+                let design = match is_document(&options.fig) {
                     true => Document::design_of(&options.fig)?,
                     false => Some(options.fig.clone()),
                 };

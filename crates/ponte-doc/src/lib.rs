@@ -14,6 +14,6 @@ mod instance;
 mod layers;
 
 pub use document::{Document, MAX_UNDO_STEPS};
-pub use file::{follow_link, is_design_changed, Opened, DOCUMENT_EXTENSION};
+pub use file::{follow_link, is_design_changed, is_document, Opened, DOCUMENT_EXTENSION};
 pub use flow::FlowSiblings;
 pub use ponte_core::{Edit, LayerKind, NewLayer};

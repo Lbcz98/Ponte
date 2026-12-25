@@ -214,3 +214,45 @@ fn a_design_without_a_fig_is_edited_by_its_own_file() {
     doc.reload().unwrap();
     assert_eq!(doc.get_node(&guid).unwrap().width, 120.0);
 }
+
+#[test]
+fn a_document_is_compared_with_its_edits() {
+    let dir = Folder::new("diff");
+    let state = dir.serve("design.fig", Some("design.ponte"));
+    let proposal = json_call(&state, "ponte_propose_edits", resize(150.0));
+    json_call(&state, "ponte_apply_edits", json!({ "proposal_id": proposal["proposal_id"] }));
+    let mut blank = Document::blank(None, Box::new(SkiaTextMeasurer));
+    blank.save(&dir.0.join("empty.ponte")).unwrap();
+    let guid = blank.new_guid();
+    let layer = NewLayer { width: Some(40.0), height: Some(30.0), ..NewLayer::new(LayerKind::Frame) };
+    blank.edit(&Edit::Create { guid, parent: FIRST_PAGE, index: None, layer }).unwrap();
+    blank.save(&dir.0.join("new.ponte")).unwrap();
+
+    let diff = |from: &Path, to: &Path| call(&state, "ponte_get_design_diff", json!({ "from_file": from, "to_file": to }));
+    let counts = |from: &str, to: &str| {
+        let found: Value = serde_json::from_str(&diff(&dir.0.join(from), &dir.0.join(to)).unwrap()).unwrap();
+        ["added_count", "removed_count", "changed_count"].map(|key| found[key].as_u64().unwrap())
+    };
+    assert_eq!(counts("design.fig", "design.ponte"), [0, 0, 1]);
+    assert_eq!(counts("design.ponte", "design.ponte"), [0, 0, 0]);
+    assert_eq!(counts("empty.ponte", "new.ponte"), [1, 0, 0]);
+
+    // A document cannot lead out of the folder, and neither can a link in it.
+    let outside = Folder::new("diff-outside");
+    let mut other = Document::open(&outside.0.join("design.fig"), None, Box::new(SkiaTextMeasurer)).unwrap().document;
+    other.save(&dir.0.join("leads-out.ponte")).unwrap();
+    let mut refused = vec![outside.0.join("design.fig"), dir.0.join("leads-out.ponte"), dir.0.join("store")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.0.join("design.fig"), dir.0.join("link.fig")).unwrap();
+        refused.push(dir.0.join("link.fig"));
+    }
+    for file in refused {
+        let why = diff(&dir.0.join("design.fig"), &file).unwrap_err();
+        assert!(why.contains("outside allowed directories") || why.contains("must reference"), "{}: {why}", file.display());
+    }
+    // The edits are for another export.
+    write_fig(&dir.0.join("design.fig"), vec![Node::new(1, None, "CANVAS")]);
+    let why = diff(&dir.0.join("design.fig"), &dir.0.join("design.ponte")).unwrap_err();
+    assert!(why.contains("the design changed since the edits were saved") && why.contains("Ponte app"), "{why}");
+}

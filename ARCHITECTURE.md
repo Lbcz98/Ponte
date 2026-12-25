@@ -334,7 +334,7 @@ What it still cannot see, so check the diff:
 | `ponte_get_tokens` | List/filter Figma variables & DS tokens or resolve nearest token | compact |
 | `ponte_resolve_components` | Summarize mapped `.fig` instances -> code components, variants & stories | compact |
 | `ponte_export_asset` | Export clean SVG geometry or extract lazy embedded raster media | on-demand |
-| `ponte_get_design_diff` | Diff two `.fig` revisions or two subtrees by GUID/name | compact |
+| `ponte_get_design_diff` | Diff two designs, each a `.fig` or a `.ponte` document with its edits, or two subtrees by GUID/name | compact |
 | `ponte_get_design_system` | Rules, tokens and components of the design system, to read once | < 25,000 chars |
 | `ponte_propose_edits`, `ponte_apply_edits`, `ponte_undo_edits` | Change the design; only with `--edits` | bounded lists with totals |
 | `ponte_propose_code_change`, `ponte_write_code_change`, `ponte_undo_code_change` | Take values of the design to source code; only with `--write-code` | 50 entries per list with totals, diff < 30,000 chars |
