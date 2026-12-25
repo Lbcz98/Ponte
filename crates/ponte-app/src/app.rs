@@ -344,11 +344,13 @@ impl PonteApp {
 
     /// Draw again when shaders have been drawn, or the first frames of videos read.
     fn follow_pictures(&mut self, ctx: &egui::Context) {
-        if self.image_cache.new_frames() {
-            self.dirty = true;
-        }
-        if self.image_cache.is_reading_videos() || self.image_cache.is_drawing_shaders() {
+        let any = self.image_cache.new_frames();
+        self.dirty |= any;
+        // The canvas is drawn after this, and may ask for others.
+        if any || self.image_cache.is_reading_videos() || self.image_cache.is_drawing_shaders() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.image_cache.shaders_lack_a_place() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if self.status_msg.is_none()
             && self.image_cache.shader_problem().is_some()

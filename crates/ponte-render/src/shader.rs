@@ -55,6 +55,12 @@ struct Entry {
     pass: u64,
 }
 
+impl Entry {
+    fn had_no_place(&self) -> bool {
+        self.picture.as_ref().is_err_and(|why| *why == PonteError::LimitExceeded(NO_PLACE.into()).to_string())
+    }
+}
+
 struct Job {
     done: Receiver<(Key, Result<Option<Vec<u8>>>)>,
     /// Those that are not done.
@@ -75,7 +81,7 @@ pub(crate) struct Shaders {
 
 impl Shaders {
     pub fn begin_pass(&mut self) {
-        self.forget_those_without_a_place();
+        self.forget_those_without_a_place(has_place);
         self.pass += 1;
         self.wanted.clear();
         self.problem = None;
@@ -109,7 +115,7 @@ impl Shaders {
 
     /// Take in what was drawn in the background. Returns whether to draw the design again.
     pub fn new_pictures(&mut self) -> bool {
-        let mut any = self.forget_those_without_a_place();
+        let mut any = self.forget_those_without_a_place(has_place);
         let Some(mut job) = self.job.take() else { return any };
         loop {
             match job.done.try_recv() {
@@ -136,13 +142,16 @@ impl Shaders {
         }
     }
 
+    /// Whether there are some that will be tried again once there is a place on the GPU.
+    pub fn lacks_a_place(&self) -> bool {
+        self.entries.values().any(Entry::had_no_place)
+    }
+
     /// Once there is a place, so that they are tried again. Returns whether there were any.
-    fn forget_those_without_a_place(&mut self) -> bool {
-        let why = PonteError::LimitExceeded(NO_PLACE.into()).to_string();
-        let had_none = |e: &Entry| e.picture.as_ref().err() == Some(&why);
-        let is_over = self.entries.values().any(had_none) && has_place();
+    fn forget_those_without_a_place(&mut self, has_place: impl FnOnce() -> bool) -> bool {
+        let is_over = self.lacks_a_place() && has_place();
         if is_over {
-            self.entries.retain(|_, e| !had_none(e));
+            self.entries.retain(|_, e| !e.had_no_place());
         }
         is_over
     }
@@ -240,7 +249,14 @@ mod tests {
 
         // Nothing else would draw the canvas again.
         let mut shaders = had_no_place();
+        assert!(shaders.lacks_a_place());
         assert!(shaders.new_pictures());
         assert!(!shaders.new_pictures(), "only once");
+        assert!(!shaders.lacks_a_place());
+
+        // Until then it stays as it is. Otherwise the canvas would be drawn again and again.
+        let mut shaders = had_no_place();
+        assert!(!shaders.forget_those_without_a_place(|| false));
+        assert!(shaders.lacks_a_place());
     }
 }

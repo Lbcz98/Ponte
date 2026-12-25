@@ -148,7 +148,7 @@ fn check_sizes(module: &Module) -> Result<()> {
 struct Cost {
     /// Of all code, with each loop run once.
     code: u32,
-    /// Of what runs, with one round of each loop. The loop pays for the others.
+    /// Of what runs outside loops, which pay for themselves.
     run: u32,
 }
 
@@ -207,8 +207,8 @@ impl Limiter<'_> {
     /// Put a budget on the loops in `block`, and return what it costs.
     fn block(&mut self, block: &mut Block, expressions: &mut naga::Arena<Expression>) -> Cost {
         let mut cost = Cost::default();
-        for statement in block.iter_mut() {
-            cost = cost.and(match statement {
+        for (mut statement, span) in std::mem::take(block).span_into_iter() {
+            cost = cost.and(match &mut statement {
                 Statement::Emit(range) => range
                     .clone()
                     .map(|e| Cost::of(self.size_cost(self.info[e].ty.inner_with(self.ctx.types))))
@@ -226,20 +226,38 @@ impl Limiter<'_> {
                         .and(self.block(continuing, expressions))
                         .and(Cost::of(4));
                     self.charge(continuing, break_if, expressions, once.run);
-                    // The round in which it breaks or returns does not get to its end.
-                    once
+                    // The round in which it breaks or returns does not get to its end. It is paid right
+                    // before the loop: the code around may not get there, such as with an `if`.
+                    self.take(block, expressions, once.run);
+                    Cost { code: once.code, run: 4 }
                 }
                 Statement::Call { function, .. } => {
                     self.costs.get(function.index()).copied().unwrap_or(Cost::of(u32::MAX)).and(Cost::of(1))
                 }
                 _ => Cost::of(1),
             });
+            block.push(statement, span);
         }
         cost
     }
 
-    /// At the end of each round: `budget = select(budget - cost, 0, budget <= cost)`, and the loop ends
-    /// when that is 0. Once the budget is gone, every other loop ends after its round as well.
+    /// `budget = select(budget - cost, 0, budget <= cost)`
+    fn take(&self, block: &mut Block, expressions: &mut naga::Arena<Expression>, cost: u32) {
+        let span = Span::UNDEFINED;
+        let mut add = |e| expressions.append(e, span);
+        let pointer = add(Expression::GlobalVariable(self.budget));
+        let price = add(Expression::Literal(Literal::U32(cost)));
+        let zero = add(Expression::Literal(Literal::U32(0)));
+        let left = add(Expression::Load { pointer });
+        let is_spent = add(Expression::Binary { op: BinaryOperator::LessEqual, left, right: price });
+        let rest = add(Expression::Binary { op: BinaryOperator::Subtract, left, right: price });
+        let value = add(Expression::Select { condition: is_spent, accept: zero, reject: rest });
+        block.push(Statement::Emit(naga::Range::new_from_bounds(left, value)), span);
+        block.push(Statement::Store { pointer, value }, span);
+    }
+
+    /// The budget is taken at the end of each round, and the loop ends when it is 0. Once the budget is
+    /// gone, every other loop ends after its round as well.
     ///
     /// If the driver knows all that decides when a loop ends, Mesa goes through its rounds while it
     /// compiles. For thousands of rounds that takes minutes and gigabytes. So the loop also ends if
@@ -251,19 +269,13 @@ impl Limiter<'_> {
         expressions: &mut naga::Arena<Expression>,
         cost: u32,
     ) {
+        self.take(continuing, expressions, cost);
+
         let span = Span::UNDEFINED;
         let mut add = |e| expressions.append(e, span);
         let pointer = add(Expression::GlobalVariable(self.budget));
         let never = add(Expression::GlobalVariable(self.never));
-        let price = add(Expression::Literal(Literal::U32(cost)));
         let zero = add(Expression::Literal(Literal::U32(0)));
-        let left = add(Expression::Load { pointer });
-        let is_spent = add(Expression::Binary { op: BinaryOperator::LessEqual, left, right: price });
-        let rest = add(Expression::Binary { op: BinaryOperator::Subtract, left, right: price });
-        let value = add(Expression::Select { condition: is_spent, accept: zero, reject: rest });
-        continuing.push(Statement::Emit(naga::Range::new_from_bounds(left, value)), span);
-        continuing.push(Statement::Store { pointer, value }, span);
-
         // From what was stored: for Metal, naga reads the budget again where the loop ends.
         let left = add(Expression::Load { pointer });
         let is_spent = add(Expression::Binary { op: BinaryOperator::Equal, left, right: zero });
