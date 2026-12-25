@@ -194,6 +194,40 @@ fn a_copy_keeps_a_size_of_its_own_that_its_component_comes_to_have() {
     assert_eq!(widths(&doc), [150.0, 170.0]);
 }
 
+/// Component 30 holds two copies of component 1, and 32 has a text of its own. An edit of text 3 makes
+/// 30 wider for copy 31 first, and once more for 32.
+#[test]
+fn a_component_that_is_resized_twice_in_one_edit_leaves_sizes_of_their_own_alone() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 40.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.text(2, 1, "aa", "WIDTH_AND_HEIGHT", [0.0, 0.0, 20.0, 20.0]);
+    d.text(3, 1, "bb", "WIDTH_AND_HEIGHT", [20.0, 0.0, 20.0, 20.0]);
+    d.add(30, None, "SYMBOL", [0.0, 100.0, 100.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    let own = SymbolOverride { guid_path: path(&[2]), text: Some("aaaa".into()), ..Default::default() };
+    copy(&mut d, 31, 1, [40.0, 20.0], Vec::new());
+    copy(&mut d, 32, 1, [60.0, 20.0], vec![stored(&[2], [0.0, 0.0, 40.0, 20.0]), stored(&[3], [40.0, 0.0, 20.0, 20.0])]);
+    d.at(32).symbol_overrides = vec![own];
+    for (n, x) in [(31, 0.0), (32, 40.0)] {
+        d.at(n).parent = Some(id(30));
+        (d.at(n).transform.m02, d.at(n).transform.m12) = (x, 0.0);
+        d.at(30).children.push(id(n));
+    }
+    // Copy 40 gets the size that 30 comes to have, 41 the one in between, and 42 follows.
+    for n in 40..43 {
+        copy(&mut d, n, 30, [100.0, 20.0], Vec::new());
+    }
+    let mut doc = d.open();
+    doc.edit(&resize(40, 140.0, 20.0)).unwrap();
+    doc.edit(&resize(41, 120.0, 20.0)).unwrap();
+    let before = state(&doc);
+    let widths = |doc: &Document| [30, 40, 41, 42].map(|n| rect(doc, n)[2]);
+    for (letters, width) in [("bbbb", 140.0), ("bb", 100.0), ("bbb", 120.0), ("bbbb", 140.0), ("bb", 100.0)] {
+        doc.edit(&text(3, letters)).unwrap();
+        assert_eq!(widths(&doc), [width, 140.0, 120.0, width], "{letters}");
+    }
+    undoes(&mut doc, 5, &before);
+}
+
 #[test]
 fn a_side_that_the_content_or_the_parent_decides_is_no_size_of_its_own() {
     // Copy 11 is as wide as the card, and higher only because of its own text.

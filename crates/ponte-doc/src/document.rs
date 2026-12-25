@@ -37,6 +37,16 @@ impl Step {
     }
 }
 
+/// The copies of a component that an edit resizes. An edit can do that more than once, and copies go
+/// along by the size that the component had before it, not by one that it only passes through.
+struct Copies {
+    old: [f32; 2],
+    /// Those that had the `old` size, and not as one of their own.
+    following: Vec<Guid>,
+    /// Those that had another size.
+    others: Vec<Guid>,
+}
+
 /// What tells a running gesture from the next one.
 #[derive(Debug, PartialEq)]
 enum GestureOf {
@@ -511,7 +521,7 @@ impl Document {
         }
         let mut pending = VecDeque::from(self.by_top_layer(plan.layout));
         let mut asked = HashMap::new();
-        let mut others = Vec::new();
+        let mut copies = BTreeMap::new();
         // Each round brings the size of a copy one component further out.
         for _ in 0..=MAX_INSTANCE_DEPTH {
             let mut resized = HashSet::new();
@@ -527,7 +537,9 @@ impl Document {
                         && self.is_symbol(&change.guid)
                         && resized.insert(change.guid)
                     {
-                        pending.extend(self.follow_symbol_size(&change.guid, [width, height], &mut others));
+                        let old = [width, height];
+                        let copies = copies.entry(change.guid).or_insert_with(|| self.copies_of(&change.guid, old));
+                        pending.extend(self.follow_symbol_size(&change.guid, &copies.following));
                     }
                 }
                 step.changes.extend(geometry);
@@ -540,9 +552,10 @@ impl Document {
             }
             pending.extend(self.resizes(unsettled));
         }
-        let met = others.iter().filter(|(g, old)| !self.own_sizes.contains(g) && self.has_met_symbol(g, *old));
+        let others = copies.values().flat_map(|c| c.others.iter().map(|g| (g, c.old)));
+        let met = others.filter(|(g, old)| !self.own_sizes.contains(g) && self.has_met_symbol(g, *old));
         let left = self.own_sizes.iter().filter(|g| !self.may_have_own_size(g));
-        let own_sizes: Vec<Guid> = met.map(|(g, _)| *g).chain(left.copied()).collect();
+        let own_sizes: Vec<Guid> = met.map(|(g, _)| g).chain(left).copied().collect();
         for guid in own_sizes {
             let mut change = Change { guid, prop: Prop::OwnSize };
             self.swap_one(&mut change);
@@ -637,37 +650,34 @@ impl Document {
         self.fig.get_node(guid).is_some_and(|n| n.node_type == "SYMBOL")
     }
 
-    /// Layout edits, by top layer, for the instances that had the `old` size of their component. Those
-    /// that had another one are added to `others`, with that `old` size.
-    fn follow_symbol_size(
-        &self,
-        symbol: &Guid,
-        old: [f32; 2],
-        others: &mut Vec<(Guid, [f32; 2])>,
-    ) -> Vec<(Guid, Vec<LayoutEdit>)> {
-        let Some(sym) = self.fig.get_node(symbol) else {
-            return Vec::new();
-        };
-        let mut sizes = Vec::new();
+    /// The copies of a component that had the `old` size until now.
+    fn copies_of(&self, symbol: &Guid, old: [f32; 2]) -> Copies {
+        let mut copies = Copies { old, following: Vec::new(), others: Vec::new() };
         for inst in self.fig.nodes.iter().filter(|n| n.node_type == "INSTANCE") {
             if inst.overridden_symbol_id.or(inst.symbol_id) != Some(*symbol) {
                 continue;
             }
             if !same_size([inst.width, inst.height], old) {
-                others.push((inst.guid, old));
-                continue;
+                copies.others.push(inst.guid);
+            } else if !self.own_sizes.contains(&inst.guid) {
+                copies.following.push(inst.guid);
             }
-            if self.own_sizes.contains(&inst.guid) {
-                continue;
-            }
-            let filled = filled_axes(&self.fig, inst);
-            let size = [
-                if filled[0] { inst.width } else { sym.width },
-                if filled[1] { inst.height } else { sym.height },
-            ];
-            sizes.push((inst.guid, size));
         }
-        self.resizes(sizes)
+        copies
+    }
+
+    /// Layout edits, by top layer, that give copies the size of their component.
+    fn follow_symbol_size(&self, symbol: &Guid, following: &[Guid]) -> Vec<(Guid, Vec<LayoutEdit>)> {
+        let Some(sym) = self.fig.get_node(symbol) else {
+            return Vec::new();
+        };
+        let size = |inst: &DesignNode| {
+            let filled = filled_axes(&self.fig, inst);
+            let width = if filled[0] { inst.width } else { sym.width };
+            let height = if filled[1] { inst.height } else { sym.height };
+            (inst.guid, [width, height])
+        };
+        self.resizes(following.iter().filter_map(|g| self.fig.get_node(g)).map(size).collect())
     }
 
     /// Whether an instance has `size` on each side that neither its content nor its parent decides.
