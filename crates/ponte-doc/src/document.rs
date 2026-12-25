@@ -823,7 +823,7 @@ impl Document {
             }
             self.deferred.remove(&guid);
             self.refresh_outlines(guid);
-            let size = self.refresh_instance(guid, &outdated);
+            let size = self.refresh_instance(guid, &outdated, known.contains(&guid));
             unsettled.extend(size.map(|s| (guid, s)));
         }
         unsettled
@@ -882,8 +882,10 @@ impl Document {
     }
 
     /// Bring the content of an instance up to date with its component and its current size. Returns
-    /// the size it needs, if an edit of the component gave it another one to hug its content.
-    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>) -> Option<[f32; 2]> {
+    /// the size it needs, if an edit of the component gave it another one to hug its content. The
+    /// latest edit is one with `shows_edit`. It may have made the component as in the `.fig` again:
+    /// then the instance is not `outdated`, but still has the size from before.
+    fn refresh_instance(&mut self, guid: Guid, outdated: &HashSet<Guid>, shows_edit: bool) -> Option<[f32; 2]> {
         let idx = *self.fig.guid_to_idx.get(&guid)?;
         let Followed { inst: mut base, outlines } = self.instance_base(&guid, outdated)?;
         self.node_mut(guid);
@@ -895,7 +897,7 @@ impl Document {
         }
         let node = &self.fig.nodes[idx];
         let size = [node.width, node.height];
-        let hug = self.hugged_axes(node).filter(|_| outdated.contains(&guid));
+        let hug = self.hugged_axes(node).filter(|_| shows_edit || outdated.contains(&guid));
         let wanted = hug.and_then(|hug| self.settled_size(&base, size, hug));
         let node = &self.fig.nodes[idx];
         if !derive::same_size(&base, node)

@@ -441,6 +441,81 @@ fn a_copy_that_hugs_grows_with_its_own_content() {
     undoes(&mut doc, 1, &before);
 }
 
+fn padding(n: u32, padding: [f32; 4]) -> Edit {
+    Edit::Padding { guid: id(n), padding }
+}
+
+/// The component is exactly as in the `.fig` again, so nothing says any more that its copies have edits.
+#[test]
+fn a_copy_that_hugs_gets_its_size_back_with_its_component() {
+    let mut doc = card().open();
+    let before = state(&doc);
+    let there_and_back = [
+        (padding(1, [15.0; 4]), padding(1, [10.0; 4]), 70.0),
+        (text(2, "one two three four"), text(2, "one two three"), 80.0),
+        (show(2, false), show(2, true), 20.0),
+    ];
+    for (there, back, height) in &there_and_back {
+        doc.edit(there).unwrap();
+        assert_rect(rect(&doc, 10), [0.0, 0.0, 100.0, *height]);
+        let changed = state(&doc);
+        doc.edit(back).unwrap();
+        assert_same(&state(&doc), &before);
+        undoes(&mut doc, 1, &changed);
+    }
+
+    // The same in a drag that ends where it began, and with a copy that got wider meanwhile.
+    for value in [12.0, 15.0, 10.0] {
+        doc.edit_live(&padding(1, [value; 4])).unwrap();
+    }
+    doc.end_gesture();
+    assert_same(&state(&doc), &before);
+    doc.edit(&padding(1, [15.0; 4])).unwrap();
+    doc.edit(&resize(10, 200.0, 70.0)).unwrap();
+    doc.edit(&padding(1, [10.0; 4])).unwrap();
+    assert_rect(rect(&doc, 10), [0.0, 0.0, 200.0, 40.0]);
+    assert_rect(rect(&doc, 21), [0.0, 40.0, 100.0, 20.0]);
+}
+
+/// Neither the size that Figma gave copy 10, which is not quite what Ponte measures, nor the one that
+/// copy 11 has here.
+#[test]
+fn an_edit_that_takes_no_room_leaves_the_size_of_a_copy_that_hugs() {
+    let mut d = card();
+    d.at(10).height = 59.0;
+    d.at(10).derived_symbol_data = vec![stored(&[2], [10.0, 10.0, 80.0, 39.0])];
+    copy(&mut d, 11, 1, [200.0, 40.0], Vec::new());
+    let mut doc = d.open();
+    doc.edit(&resize(11, 90.0, 40.0)).unwrap();
+    let before = [10, 11, 20, 21].map(|n| rect(&doc, n));
+    assert_eq!(before[1][2..], [90.0, 60.0]);
+    doc.edit(&Edit::Opacity { guid: id(2), opacity: 0.5 }).unwrap();
+    assert_eq!([10, 11, 20, 21].map(|n| rect(&doc, n)), before);
+    assert_eq!(doc.changed_layers(1), [id(2)].into());
+}
+
+/// Copy 31 of the card is narrower and inside component 30, which hugs it. Copy 40 of 30 is wider.
+#[test]
+fn a_copy_that_hugs_gets_its_size_back_inside_other_copies() {
+    let mut d = card();
+    let mut al = hug(column(0.0, 5.0));
+    al.counter_sizing = Some("FIXED".into());
+    d.add(30, None, "SYMBOL", [0.0, 0.0, 110.0, 70.0]).auto_layout = Some(al);
+    copy(&mut d, 31, 1, [100.0, 60.0], vec![stored(&[2], [10.0, 10.0, 80.0, 40.0])]);
+    let inner = d.at(31);
+    inner.parent = Some(id(30));
+    (inner.transform.m02, inner.transform.m12) = (5.0, 5.0);
+    d.at(30).children.push(id(31));
+    copy(&mut d, 40, 30, [150.0, 70.0], Vec::new());
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&padding(1, [15.0; 4])).unwrap();
+    assert_eq!([31, 30, 40].map(|n| rect(&doc, n)[3]), [70.0, 80.0, 80.0]);
+    doc.edit(&padding(1, [10.0; 4])).unwrap();
+    assert_same(&state(&doc), &before);
+    undoes(&mut doc, 2, &before);
+}
+
 /// Component 30 holds copy 31 of component 1, which stretches with it. Copy 40 of 30 is wider
 /// still, and 41 has the size of 30.
 fn nested() -> Doc {
