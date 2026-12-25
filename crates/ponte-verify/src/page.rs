@@ -13,6 +13,11 @@ pub const DEFAULT_ATTRIBUTE: &str = "data-node-id";
 
 /// How long a page may take to show the elements and to stop moving them.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Lets a page wait between two measurements. Runs before its scripts, which may replace `setTimeout`.
+const WAIT: &str = "(() => {
+    const { setTimeout } = window;
+    window.__ponteWait = () => new Promise((done) => setTimeout(done, 100));
+})()";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Page<'a> {
@@ -173,13 +178,19 @@ impl Browser {
                     json!({ "frameId": frame, "html": html }),
                 )?;
             }
-            Page::Url(url) => self.go_to(tab, url)?,
+            Page::Url(url) => {
+                self.run_first(tab, WAIT)?;
+                self.go_to(tab, url)?;
+            }
         }
 
+        // The page waits and not this program: on a busy computer its timers are late, and it would seem
+        // to stand still. Its own wait is late then too, and ends after the timers that were due before.
         let script = format!(
             "(async () => {{
                 if (document.readyState !== 'complete') return null;
                 await document.fonts.ready;
+                await window.__ponteWait?.();
                 return [...document.querySelectorAll('[{attribute}]')].map(e => {{
                     const r = e.getBoundingClientRect();
                     return [e.getAttribute('{attribute}'), r.left + scrollX, r.top + scrollY, r.width, r.height];
@@ -205,8 +216,10 @@ impl Browser {
                     None => Err(failed("the page did not finish loading")),
                 };
             }
+            if now.is_none() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             before = now;
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -261,4 +274,38 @@ fn boxes(value: &Value) -> Option<Vec<MeasuredBox>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{find_browser, LaunchOptions};
+
+    /// The timers of a page are late on a busy computer, and here because the page is behind another
+    /// one of its window: they run once per second then.
+    #[test]
+    fn a_page_with_late_timers_is_not_taken_for_a_still_one() {
+        if find_browser().is_none() && std::env::var_os("CI").is_none() {
+            eprintln!("NOT TESTED: no browser found, name one in PONTE_CHROME");
+            return;
+        }
+        let no_sandbox = std::env::var_os("PONTE_CHROME_NO_SANDBOX").is_some();
+        let mut browser = Browser::launch(&LaunchOptions { no_sandbox, ..LaunchOptions::default() }).unwrap();
+        let file = std::env::temp_dir().join(format!("ponte-late-{}.html", std::process::id()));
+        let page = r#"<!doctype html><body style="margin:0"><div data-node-id="1:2" style="width:30px;height:5px"></div>
+            <script>let n = 0; const t = setInterval(() => {
+                document.body.style.paddingTop = ++n + 'px'; if (n == 4) clearInterval(t) }, 40);
+                window.setTimeout = () => 0</script>"#;
+        fs::write(&file, page).unwrap();
+        let tab = browser.open_tab([420, 300], 1.0).unwrap();
+        browser.call(None, "Target.createTarget", json!({ "url": "about:blank" })).unwrap();
+        let hidden = "(async () => { while (!document.hidden) await new Promise((done) => setTimeout(done, 20)) })()";
+        browser.evaluate(&tab, hidden).unwrap();
+        let url = format!("file://{}", file.display());
+        let found = browser.measure_in(&tab, Page::Url(&url), DEFAULT_ATTRIBUTE);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(found.unwrap()[0].rect, Rect::new(0.0, 4.0, 30.0, 5.0));
+    }
 }
