@@ -637,6 +637,43 @@ mod tests {
     }
 
     #[test]
+    fn placing_a_component_on_the_canvas_links_it_to_live() {
+        let mut screen = Screen::new("placement");
+        let fig = screen.dir.join("buttons.fig");
+        let main = Node::new(2, Some(1), "SYMBOL").pair("size", 100.0, 40.0)
+            .raw("name", |o| crate::common::cstr("Button", o));
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), main]);
+        screen.window.start(Start::Path(fig), &screen.hand.ctx.clone());
+        screen.show(vec![]);
+        screen.press(Key::I);
+        screen.show(vec![Event::Text("missing".into())]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("No matching"));
+        screen.press(Key::Escape);
+        screen.click("Components  I");
+        screen.click("1:2");
+        screen.click_with(Pos2::new(480.0, 380.0), Modifiers::NONE);
+        assert_eq!(screen.count("[I]"), 1);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        assert_eq!(screen.count("[I]"), 0);
+        screen.press_with(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        screen.press_with(Key::S, Modifiers::COMMAND);
+        let doc = ponte_doc::Document::open(&screen.dir.join("buttons.ponte"), None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap().document;
+        let guid = *doc.created_layers().iter().next().unwrap();
+        let component = ponte_live::DesignComponent::of(&doc, &ponte_fig::LibraryIndex::new(), guid).unwrap();
+        assert_eq!(component.name, "Button");
+        let story = ponte_live::Story { id: "button".into(), name: "Default".into(), title: "UI/Button".into(),
+            file: "./Button.stories.tsx".into(), component_file: None };
+        let mut catalog = ponte_live::Catalog::new(vec![story]);
+        let details = serde_json::json!({
+            "id": "button", "args": {}, "props": {}, "own_render": false, "uses_args": true
+        });
+        catalog.add(vec![serde_json::from_value(details).unwrap()], Vec::new());
+        let links = catalog.links(&doc, &[component], &mut ponte_code::DesignSystemWorkspace::new());
+        assert_eq!(links[0].picks[0].node, guid);
+    }
+
+    #[test]
     fn the_start_screen_offers_every_way_to_start() {
         let mut screen = Screen::new("start");
         for text in ["Open project…", "New project…", "New canvas", "Clone…", "Agents"] {

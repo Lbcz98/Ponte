@@ -71,6 +71,12 @@ struct InspectorCache {
     resolved_vars: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Draw(LayerKind),
+    Place(Guid),
+}
+
 pub struct PonteApp {
     doc: Document,
     archive: FigArchive,
@@ -112,7 +118,8 @@ pub struct PonteApp {
     marquee: Option<Marquee>,
     clipboard: Option<Clipboard>,
     /// What a drag or click on the canvas draws. `None` selects and moves.
-    tool: Option<LayerKind>,
+    tool: Option<Tool>,
+    components: crate::components::Picker,
     /// Where the layer that is being drawn started, on the page.
     drawn_from: Option<(f32, f32)>,
     /// The text of a new layer is to be typed at once.
@@ -204,6 +211,7 @@ impl PonteApp {
             marquee: None,
             clipboard: None,
             tool: None,
+            components: Default::default(),
             drawn_from: None,
             type_text: false,
             edit_node_guid: None,
@@ -730,7 +738,7 @@ impl PonteApp {
     }
 
     /// Choose a tool, which only works while editing.
-    fn take_tool(&mut self, tool: Option<LayerKind>) {
+    fn take_tool(&mut self, tool: Option<Tool>) {
         (self.tool, self.drawn_from) = (tool, None);
         if tool.is_some() {
             self.mode = AppMode::Edit;
@@ -738,22 +746,31 @@ impl PonteApp {
     }
 
     /// Add the layer drawn between two points of the page.
-    fn draw_layer(&mut self, kind: LayerKind, from: (f32, f32), to: (f32, f32)) {
+    fn draw_layer(&mut self, tool: Tool, from: (f32, f32), to: (f32, f32)) {
         self.take_tool(None);
         self.keep_typed();
         let Some(page) = self.current_page else {
             return;
         };
         let parent = Frames::of(&self.doc, page).at(from.0, from.1);
-        let layer = draw::layer(&self.doc, parent, kind, from, to);
         let guid = self.doc.new_guid();
-        let result = self.doc.edit(&Edit::Create { guid, parent, index: None, layer });
+        let edit = match tool {
+            Tool::Draw(kind) => {
+                let layer = draw::layer(&self.doc, parent, kind, from, to);
+                Edit::Create { guid, parent, index: None, layer }
+            }
+            Tool::Place(component) => {
+                let (x, y) = draw::local(&self.doc, parent, from);
+                Edit::Place { guid, component, parent, index: None, x, y }
+            }
+        };
+        let result = self.doc.edit(&edit);
         let is_there = result.is_ok();
         self.edited(result, Some("Added a layer"));
         if is_there {
             self.expanded.insert(parent);
             self.select_node(Some(guid));
-            self.type_text = kind == LayerKind::Text;
+            self.type_text = tool == Tool::Draw(LayerKind::Text);
         }
     }
 
@@ -930,13 +947,21 @@ impl PonteApp {
                     }
                     for (kind, name, key) in TOOLS {
                         let label = format!("{name}  {}", key.symbol_or_name());
-                        if ui.selectable_label(self.tool == Some(kind), label).clicked() {
-                            self.take_tool(Some(kind));
+                        if ui.selectable_label(self.tool == Some(Tool::Draw(kind)), label).clicked() {
+                            self.take_tool(Some(Tool::Draw(kind)));
                         }
+                    }
+                    let placing = matches!(self.tool, Some(Tool::Place(_)));
+                    if ui.selectable_label(placing, "Components  I").clicked() {
+                        self.take_tool(None);
+                        self.components.open(&self.doc);
                     }
                 });
             });
         });
+        if let Some(guid) = self.components.show(ctx, &self.doc) {
+            self.take_tool(Some(Tool::Place(guid)));
+        }
     }
 
     fn fit_current_page(&mut self, view_w: f32, view_h: f32) {
@@ -1147,7 +1172,10 @@ impl PonteApp {
         let is_for_window = self.window_has_keys;
         let pressed = |key| !is_for_window && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if let Some((kind, ..)) = TOOLS.into_iter().find(|(_, _, key)| pressed(*key)) {
-            self.take_tool(Some(kind));
+            self.take_tool(Some(Tool::Draw(kind)));
+        } else if pressed(Key::I) {
+            self.take_tool(None);
+            self.components.open(&self.doc);
         } else if pressed(Key::V) || self.tool.is_some() && pressed(Key::Escape) {
             self.take_tool(None);
         } else if pressed(Key::Delete) || pressed(Key::Backspace) {
@@ -1525,7 +1553,7 @@ impl PonteApp {
         // Draw with the chosen tool. Space and the middle button still move the canvas.
         let tool = self.tool.filter(|_| !space_down && !response.dragged_by(egui::PointerButton::Middle));
         let to_page = |camera: Camera2D, pos: Pos2| camera.screen_to_world(pos.x - rect.min.x, pos.y - rect.min.y);
-        if let Some(kind) = tool {
+        if let Some(active) = tool {
             if response.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
@@ -1537,11 +1565,12 @@ impl PonteApp {
             if let Some(pos) = response.interact_pointer_pos() {
                 let at = to_page(self.camera, pos);
                 if response.clicked() {
-                    self.draw_layer(kind, at, at);
+                    self.draw_layer(active, at, at);
                 } else if response.drag_stopped()
                     && let Some(from) = self.drawn_from
                 {
-                    self.draw_layer(kind, from, at);
+                    let origin = if matches!(active, Tool::Place(_)) { at } else { from };
+                    self.draw_layer(active, origin, at);
                 }
             }
         }
@@ -1682,7 +1711,15 @@ impl PonteApp {
         }
 
         let blue = Color32::from_rgb(13, 153, 255);
-        if let Some(from) = self.drawn_from
+        if let Some(Tool::Place(guid)) = tool
+            && let Some(pos) = response.hover_pos()
+            && let Some(main) = self.doc.get_node(&guid)
+        {
+            let size = Vec2::new(main.width, main.height) * self.camera.zoom;
+            let drawn = EguiRect::from_min_size(pos, size);
+            painter.rect_stroke(drawn, CornerRadius::ZERO, Stroke::new(1.5, blue), StrokeKind::Inside);
+            draw_pill(&painter, pos - Vec2::new(0.0, 16.0), "Click to place · Esc to cancel", blue);
+        } else if let Some(from) = self.drawn_from
             && let Some(pos) = response.interact_pointer_pos()
         {
             let (x, y) = self.camera.world_to_screen(from.0, from.1);
@@ -1794,7 +1831,7 @@ impl PonteApp {
         ui.separator();
         ui.label("Click any layer or frame on the canvas to see and change its values.");
         ui.small(
-            "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• Delete: delete the layer\n\
+            "Shortcuts:\n• F, R, O, T: draw a frame, rectangle, ellipse or text\n• I: place a component\n• Delete: delete the layer\n\
              • Cmd/Ctrl+Click: deep select\n• Shift+Click: select one more\n• Cmd/Ctrl+A: select all\n• Cmd/Ctrl+C, X, V, D: copy, cut, paste, duplicate\n• Cmd/Ctrl+G: group, with Shift: ungroup\n• Alt/Option+Hover: redline gaps\n\
              • Space+Drag or Scroll: move the view\n• Cmd/Ctrl+Scroll: zoom\n• Esc: take a drag back\n\
              • Cmd/Ctrl+Z: undo, with Shift: redo\n• Cmd/Ctrl+S: save edits",

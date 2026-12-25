@@ -4,6 +4,7 @@ mod app;
 #[path = "../../ponte-fig/tests/common/mod.rs"]
 mod common;
 mod clipboard;
+mod components;
 mod drag;
 mod draw;
 mod live;
