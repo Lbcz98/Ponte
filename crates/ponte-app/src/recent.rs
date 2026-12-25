@@ -27,7 +27,17 @@ impl Recent {
 
     /// Those that still exist, latest first.
     pub fn existing(&self) -> Vec<PathBuf> {
-        self.paths.iter().filter(|p| p.exists()).cloned().collect()
+        let mut seen = Vec::new();
+        let is_new = |p: &&PathBuf| {
+            // A link and what it leads to are one design.
+            let Ok(file) = fs::canonicalize(p) else {
+                return false;
+            };
+            let is_new = !seen.contains(&file);
+            seen.push(file);
+            is_new
+        };
+        self.paths.iter().filter(is_new).cloned().collect()
     }
 
     pub fn add(&mut self, path: &Path) {
@@ -40,7 +50,8 @@ impl Recent {
             saved.extend(self.paths.drain(..).filter(|p| !saved.contains(p)).collect::<Vec<_>>());
             self.paths = saved;
         }
-        self.paths.retain(|p| *p != path);
+        let file = fs::canonicalize(&path).ok();
+        self.paths.retain(|p| *p != path && (file.is_none() || fs::canonicalize(p).ok() != file));
         self.paths.insert(0, path);
         self.paths.truncate(MAX);
         if let Some(file) = &self.file {
@@ -109,6 +120,25 @@ mod tests {
         assert_eq!(Recent::load_from(file.clone()).existing(), expected);
         fs::write(&file, "broken").unwrap();
         assert!(Recent::load_from(file).existing().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_design_opened_through_a_link_is_listed_once() {
+        let dir = std::env::temp_dir().join(format!("ponte-recent-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let [design, link] = ["design.fig", "link.fig"].map(|name| dir.join(name));
+        fs::write(&design, "").unwrap();
+        std::os::unix::fs::symlink(&design, &link).unwrap();
+        let mut recent = Recent::load_from(dir.join("recent.json"));
+        recent.add(&design);
+        recent.add(&link);
+        assert_eq!(recent.existing(), std::slice::from_ref(&link));
+        // As an earlier version saved it.
+        fs::write(dir.join("recent.json"), serde_json::json!([design, link]).to_string()).unwrap();
+        assert_eq!(Recent::load_from(dir.join("recent.json")).existing(), [design]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
