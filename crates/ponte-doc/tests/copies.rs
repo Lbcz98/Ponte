@@ -228,6 +228,54 @@ fn a_component_that_is_resized_twice_in_one_edit_leaves_sizes_of_their_own_alone
     undoes(&mut doc, 5, &before);
 }
 
+/// Component 30 holds copies of 5 and 6, which each hold one of component 1. So text 3 makes 30 wider
+/// for copy 31 and for copy 32.
+#[test]
+fn a_copy_follows_a_component_that_grows_for_two_copies_inside_it() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 30.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.text(3, 1, "bbb", "WIDTH_AND_HEIGHT", [0.0, 0.0, 30.0, 20.0]);
+    for (n, width) in [(5, 30.0), (6, 30.0), (30, 60.0)] {
+        d.add(n, None, "SYMBOL", [0.0, 100.0 * n as f32, width, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    }
+    for (n, of, into, x) in [(15, 1, 5, 0.0), (16, 1, 6, 0.0), (31, 5, 30, 0.0), (32, 6, 30, 30.0)] {
+        copy(&mut d, n, of, [30.0, 20.0], Vec::new());
+        d.at(n).parent = Some(id(into));
+        (d.at(n).transform.m02, d.at(n).transform.m12) = (x, 0.0);
+        d.at(into).children.push(id(n));
+    }
+    copy(&mut d, 40, 30, [60.0, 20.0], Vec::new());
+    copy(&mut d, 41, 30, [60.0, 20.0], Vec::new());
+    let mut doc = d.open();
+    // Copy 40 has a fixed width from now on, which is that of its component again.
+    doc.edit(&resize(40, 90.0, 20.0)).unwrap();
+    doc.edit(&resize(40, 60.0, 20.0)).unwrap();
+    let before = state(&doc);
+    for (letters, width) in [("bbbbb", 100.0), ("b", 20.0), ("bb", 40.0)] {
+        doc.edit(&text(3, letters)).unwrap();
+        assert_eq!([30, 40, 41].map(|n| rect(&doc, n)[2]), [width; 3], "{letters}");
+    }
+    undoes(&mut doc, 3, &before);
+}
+
+/// Not something that Figma makes, but a file can hold it.
+#[test]
+fn a_component_that_contains_a_copy_of_itself_is_edited_in_the_end() {
+    let mut d = Doc::default();
+    d.add(1, None, "SYMBOL", [0.0, 0.0, 50.0, 20.0]).auto_layout = Some(hug(row(0.0, 0.0)));
+    d.text(2, 1, "a", "WIDTH_AND_HEIGHT", [0.0, 0.0, 10.0, 20.0]);
+    copy(&mut d, 3, 1, [50.0, 20.0], Vec::new());
+    d.at(3).parent = Some(id(1));
+    (d.at(3).transform.m02, d.at(3).transform.m12) = (10.0, 0.0);
+    d.at(1).children.push(id(3));
+    let mut doc = d.open();
+    let before = state(&doc);
+    doc.edit(&text(2, "aaa")).unwrap();
+    assert_eq!(rect(&doc, 2)[2], 30.0);
+    assert!(rect(&doc, 1)[2].is_finite());
+    undoes(&mut doc, 1, &before);
+}
+
 #[test]
 fn a_side_that_the_content_or_the_parent_decides_is_no_size_of_its_own() {
     // Copy 11 is as wide as the card, and higher only because of its own text.
