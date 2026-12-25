@@ -318,7 +318,10 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
             wrap_at = Some(w);
         } else if free_width {
             if self.remeasure[i] {
-                let natural = auto_text_width(measure_node(self.measurer, item.node, None).width);
+                let natural = match item.known.filter(|k| k.is_natural) {
+                    Some(known) => known.size[0],
+                    None => auto_text_width(measure_node(self.measurer, item.node, None).width),
+                };
                 width = clamp(item, 0, natural);
                 wrap_at = (width < natural).then_some(width);
             }
@@ -331,7 +334,11 @@ impl<'t, 'a, 'm> Solver<'t, 'a, 'm> {
         } else if sizing == TextSizing::Fixed {
             own[1]
         } else if self.remeasure[i] || !same(width, stored[0]) {
-            clamp(item, 1, measure_node(self.measurer, item.node, wrap_at).height)
+            let height = match item.known.filter(|k| same(width, k.size[0])) {
+                Some(known) => known.size[1],
+                None => measure_node(self.measurer, item.node, wrap_at).height,
+            };
+            clamp(item, 1, height)
         } else {
             stored[1]
         };

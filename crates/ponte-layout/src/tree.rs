@@ -24,6 +24,17 @@ pub(crate) struct Item<'a> {
     pub kind: Kind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    pub known: Option<KnownText>,
+}
+
+/// The box that Figma gave a text with the same letters and style. It counts instead of measuring
+/// the text here, which is never exactly the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnownText {
+    /// The height is that of the text at this width.
+    pub size: [f32; 2],
+    /// Whether the width is that of the text too, not one that it was given.
+    pub is_natural: bool,
 }
 
 impl Item<'_> {
@@ -74,6 +85,7 @@ impl<'a> LayoutTree<'a> {
                 kind,
                 parent,
                 children: Vec::new(),
+                known: None,
             });
             if let Some(p) = parent {
                 let siblings: &mut Vec<usize> = &mut tree.items[p].children;
@@ -84,6 +96,14 @@ impl<'a> LayoutTree<'a> {
             }
         }
         tree
+    }
+
+    /// Take the size of these texts from Figma where they fit it.
+    pub fn with_known_texts(mut self, known: impl Fn(&DesignNode) -> Option<KnownText>) -> Self {
+        for item in self.items.iter_mut().filter(|i| i.kind == Kind::Text) {
+            item.known = known(item.node);
+        }
+        self
     }
 
     pub fn len(&self) -> usize {

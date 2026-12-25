@@ -19,6 +19,17 @@ pub(crate) fn same_letters(a: &DesignNode, b: &DesignNode) -> bool {
     a.text == b.text && same_style(a, b)
 }
 
+/// Whether two texts take the same room at the same width. How they are aligned does not matter.
+pub(crate) fn same_room(a: &DesignNode, b: &DesignNode) -> bool {
+    let style = |n: &DesignNode| TextStyle {
+        auto_resize: None,
+        align_horizontal: None,
+        align_vertical: None,
+        ..n.text_style.clone().unwrap_or_default()
+    };
+    a.text == b.text && style(a) == style(b)
+}
+
 /// Whether the outline that Figma made of a stroke no longer fits it.
 pub(crate) fn is_stroke_new(base: &DesignNode, node: &DesignNode) -> bool {
     (base.stroke_weight, &base.stroke_align) != (node.stroke_weight, &node.stroke_align)

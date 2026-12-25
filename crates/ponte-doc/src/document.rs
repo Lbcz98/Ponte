@@ -3,9 +3,11 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ponte_core::{AutoLayout, ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result};
+use ponte_core::{
+    AutoLayout, ComponentPropVal, DesignNode, Edit, GeometryRef, Guid, LayoutMode, PonteError, Result, TextSizing,
+};
 use ponte_fig::{FigDocument, MAX_INSTANCE_DEPTH};
-use ponte_layout::{reflow, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
+use ponte_layout::{reflow, KnownText, LayoutEdit, LayoutTree, TextMeasurer, EPSILON};
 
 use crate::boolean;
 use crate::derive::{self, Outline, ScaledBlobs};
@@ -443,6 +445,23 @@ impl Document {
         }
     }
 
+    /// What Figma measured for an edited text, if it is as it was in the `.fig` again. A duplicate has
+    /// the size of what it was made from.
+    fn known_text(&self, node: &DesignNode) -> Option<KnownText> {
+        let original = self.base.get(&node.guid).filter(|_| !self.is_blank(&node.guid))?;
+        if original.text_sizing() == TextSizing::Fixed || !derive::same_room(original, node) {
+            return None;
+        }
+        let parent = original.parent.and_then(|p| self.base.get(&p).or_else(|| self.fig.get_node(&p)));
+        let around = parent.and_then(|p| p.auto_layout.as_ref()).filter(|_| original.in_flow());
+        // A side that filled the parent says nothing about the text.
+        let filled = [0, 1].map(|a| around.is_some_and(|al| original.fills(al, a)));
+        (!filled[1]).then(|| KnownText {
+            size: [original.width, original.height],
+            is_natural: original.text_sizing() == TextSizing::AutoWidth && !filled[0],
+        })
+    }
+
     /// Solve the layout around an edit. The document still has the geometry from before it.
     fn reflow(&mut self, guid: Guid, mut edits: Vec<LayoutEdit>) -> Vec<Change> {
         if edits.is_empty() {
@@ -453,7 +472,7 @@ impl Document {
         let mut outdated = None;
         self.copy_layouts.design_changed();
         for _ in 0..MAX_LAYOUT_PASSES {
-            let tree = LayoutTree::new(root, |g| self.fig.get_node(g));
+            let tree = LayoutTree::new(root, |g| self.fig.get_node(g)).with_known_texts(|n| self.known_text(n));
             result = reflow(&tree, LayoutMode::FigmaExact, &edits, self.measurer.as_mut());
             // Instances are solved as plain boxes. Ask those that hug their content how large they
             // want to be at the size they were given.

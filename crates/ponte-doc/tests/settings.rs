@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use common::*;
 use fig::design::{write_fig, Node};
 use ponte_core::{
-    CounterAlign, Guid, LayoutDirection, LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
+    AutoLayout, CounterAlign, Guid, LayoutDirection, LayoutSettings, LineHeight, PrimaryAlign, SizeSettings, Sizing, StrokeAlign,
     StrokeSettings, SymbolOverride, TextAlign, TextSettings,
 };
 use ponte_doc::{Document, Edit, LayerKind, NewLayer};
@@ -85,6 +85,106 @@ fn a_layer_that_fills_its_parent_already_is_left_as_it_is() {
     assert_eq!(rect(&doc, 2)[2], 200.0);
 }
 
+/// Column 1 hugs label 2, which is as wide as its text, paragraph 3, which fills the width, and
+/// box 4. Figma measured both texts a bit smaller than the test does.
+fn article() -> Doc {
+    let mut d = Doc::default();
+    let sides = AutoLayout { counter_sizing: None, ..hug(column(0.0, 0.0)) };
+    d.add(1, None, "FRAME", [0.0, 0.0, 200.0, 87.0]).auto_layout = Some(sides);
+    d.text(2, 1, "Title", "WIDTH_AND_HEIGHT", [0.0, 0.0, 47.0, 19.0]).derived_glyphs = vec![glyph(0.0)];
+    d.text(3, 1, "Many words in here to read", "HEIGHT", [0.0, 19.0, 200.0, 38.0]).layout_child.align_self = Some("STRETCH".into());
+    d.add(4, Some(1), "RECTANGLE", [0.0, 57.0, 200.0, 30.0]);
+    d
+}
+
+fn padding(n: u32, padding: [f32; 4]) -> Edit {
+    Edit::Padding { guid: id(n), padding }
+}
+
+fn font_size(n: u32, size: f32) -> Edit {
+    style(n, TextSettings { font_size: Some(size), ..Default::default() })
+}
+
+#[test]
+fn a_text_that_is_as_before_gets_the_size_from_figma_back() {
+    let mut d = article();
+    for n in [2, 3] {
+        d.at(n).text_style.as_mut().unwrap().font_size = Some(16.0);
+    }
+    let mut doc = d.open();
+    let before = state(&doc);
+    let text = |n, text: &str| Edit::Text { guid: id(n), text: text.into() };
+    for (there, back) in [
+        (font_size(2, 20.0), font_size(2, 16.0)),
+        (font_size(3, 20.0), font_size(3, 16.0)),
+        (text(2, "Other"), text(2, "Title")),
+        (text(3, "Short"), text(3, "Many words in here to read")),
+        // The paragraph gets narrower and wraps again.
+        (padding(1, [0.0, 0.0, 0.0, 100.0]), padding(1, [0.0; 4])),
+    ] {
+        done(&mut doc, &there);
+        assert_ne!(rect(&doc, 4)[1], 57.0, "{there:?}");
+        done(&mut doc, &back);
+        assert_same(&state(&doc), &before);
+    }
+
+    // How it is aligned does not change how large it is.
+    done(&mut doc, &style(2, TextSettings { align_horizontal: Some(TextAlign::Right), ..Default::default() }));
+    done(&mut doc, &font_size(2, 20.0));
+    assert_eq!(rect(&doc, 2), [0.0, 0.0, 50.0, 20.0]);
+    done(&mut doc, &font_size(2, 16.0));
+    assert_eq!(rect(&doc, 2), [0.0, 0.0, 47.0, 19.0]);
+
+    // Nor does it change for a duplicate.
+    let guid = doc.new_guid();
+    doc.edit(&Edit::Duplicate { guid, of: id(2) }).unwrap();
+    for (size, expected) in [(20.0, [50.0, 20.0]), (16.0, [47.0, 19.0])] {
+        let Edit::TextStyle { style, .. } = font_size(2, size) else { unreachable!() };
+        doc.edit(&Edit::TextStyle { guid, style }).unwrap();
+        let node = doc.get_node(&guid).unwrap();
+        assert_eq!([node.width, node.height], expected);
+    }
+}
+
+#[test]
+fn a_size_that_figma_did_not_measure_is_not_that_of_the_text() {
+    // A fixed box, and texts that fill their parent.
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 300.0, 90.0]).auto_layout = Some(row(0.0, 0.0));
+    d.text(2, 1, "Fixed", "NONE", [0.0, 0.0, 80.0, 70.0]);
+    d.text(3, 1, "Tall", "HEIGHT", [80.0, 0.0, 60.0, 90.0]).layout_child.align_self = Some("STRETCH".into());
+    d.text(4, 1, "Wide", "WIDTH_AND_HEIGHT", [140.0, 0.0, 160.0, 18.0]).layout_child.grow = 1.0;
+    let mut doc = d.open();
+    done(&mut doc, &sizing(2, None, Some(Hug)));
+    assert_eq!(rect(&doc, 2)[2..], [80.0, 20.0]);
+    done(&mut doc, &sizing(3, None, Some(Hug)));
+    assert_eq!(rect(&doc, 3)[2..], [60.0, 20.0]);
+    done(&mut doc, &sizing(4, Some(Hug), None));
+    assert_eq!(rect(&doc, 4)[2..], [40.0, 20.0]);
+
+    // A layer that was made here has nothing from Figma.
+    let layer = NewLayer { text: Some("New".into()), ..NewLayer::new(LayerKind::Text) };
+    let guid = doc.new_guid();
+    doc.edit(&Edit::Create { guid, parent: id(1), index: None, layer }).unwrap();
+    doc.edit(&Edit::Text { guid, text: String::new() }).unwrap();
+    assert_eq!(doc.get_node(&guid).map(|n| [n.width, n.height]), Some([0.0, 20.0]));
+}
+
+#[test]
+fn a_text_was_stretched_by_its_parent_as_that_was() {
+    let mut d = Doc::default();
+    d.add(1, None, "FRAME", [0.0, 0.0, 300.0, 90.0]).auto_layout = Some(row(0.0, 0.0));
+    let tall = d.text(2, 1, "Tall", "HEIGHT", [0.0, 0.0, 60.0, 90.0]);
+    tall.layout_child.align_self = Some("STRETCH".into());
+    tall.text_style.as_mut().unwrap().font_size = Some(16.0);
+    let mut doc = d.open();
+    done(&mut doc, &turn(1, LayoutDirection::None));
+    for size in [20.0, 16.0] {
+        done(&mut doc, &font_size(2, size));
+        assert_eq!(rect(&doc, 2)[2..], [60.0, 20.0]);
+    }
+}
+
 /// Component 10, a row of box 11 and text 12 that hugs them, and copy 20 of it on the page.
 fn component() -> Doc {
     let mut d = Doc::default();
@@ -111,6 +211,28 @@ fn component() -> Doc {
         },
     ];
     d
+}
+
+/// The text of the component is a bit smaller in Figma than the test measures it.
+#[test]
+fn copies_get_the_size_from_figma_back_with_their_component() {
+    let mut d = component();
+    (d.at(12).width, d.at(12).height) = (47.0, 19.0);
+    d.at(12).text_style.as_mut().unwrap().font_size = Some(16.0);
+    for n in [10, 20] {
+        d.at(n).width = 77.0;
+    }
+    let mut doc = d.open();
+    let before = state(&doc);
+    let text = |text: &str| Edit::Text { guid: id(12), text: text.into() };
+    for (there, back, width) in
+        [(font_size(12, 20.0), font_size(12, 16.0), 80.0), (text("Hello you"), text("Hello"), 120.0)]
+    {
+        done(&mut doc, &there);
+        assert_eq!([10, 20].map(|n| rect(&doc, n)[2]), [width; 2]);
+        done(&mut doc, &back);
+        assert_same(&state(&doc), &before);
+    }
 }
 
 fn own_of(doc: &Document, n: u32, inside: u32) -> SymbolOverride {
