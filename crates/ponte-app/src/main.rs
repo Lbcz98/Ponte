@@ -27,7 +27,7 @@ use ponte_code::{
 };
 use ponte_core::Result;
 use ponte_doc::{Document, Opened};
-use ponte_fig::{FigArchive, FigDocument, LibraryIndex};
+use ponte_fig::{FigArchive, LibraryIndex};
 use ponte_render::SkiaTextMeasurer;
 
 use app::PonteApp;
@@ -84,10 +84,11 @@ struct DesignSystem {
 
 impl DesignSystem {
     /// Also tells what is wrong with the code of the project, which does not keep a design from opening.
-    fn load(&self) -> Result<(LibraryIndex, DesignSystemWorkspace, Option<String>)> {
+    fn load(&self, doc: &mut Document, archive: &mut FigArchive) -> Result<(LibraryIndex, DesignSystemWorkspace, Option<String>)> {
         let mut lib_idx = LibraryIndex::new();
+        doc.index_attachments(&mut lib_idx);
         for p in &self.libs {
-            lib_idx.add_library(&FigDocument::open(p)?);
+            doc.attach_library(archive, &mut lib_idx, p)?;
         }
         let mut ws = DesignSystemWorkspace::new();
         if let Some(ref c) = self.chroma {
@@ -113,12 +114,12 @@ impl DesignSystem {
 /// Open a design.
 fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result<PonteApp> {
     let Opened {
-        document: doc,
-        archive,
+        document: mut doc,
+        mut archive,
         missing,
         ..
     } = Document::open(file, fig, Box::new(SkiaTextMeasurer))?;
-    let (lib_idx, ws, problem) = system.load()?;
+    let (lib_idx, ws, problem) = system.load(&mut doc, &mut archive)?;
     let is_new = doc.has_no_fig();
     let notice = (!missing.is_empty()).then(|| {
         format!(
@@ -136,10 +137,11 @@ fn open_design(file: &Path, fig: Option<&Path>, system: &DesignSystem) -> Result
 /// Start a design from an empty page. It is written to `file` when it is saved, or the user is asked
 /// where to.
 fn new_design(file: Option<&Path>, system: &DesignSystem) -> Result<PonteApp> {
-    let (lib_idx, ws, problem) = system.load()?;
-    let doc = Document::blank(file, Box::new(SkiaTextMeasurer));
+    let mut doc = Document::blank(file, Box::new(SkiaTextMeasurer));
+    let mut archive = FigArchive::none();
+    let (lib_idx, ws, problem) = system.load(&mut doc, &mut archive)?;
     let (live, send) = (system.live.clone(), system.send.clone());
-    let mut app = PonteApp::new(doc, FigArchive::none(), lib_idx, ws, live, send, problem);
+    let mut app = PonteApp::new(doc, archive, lib_idx, ws, live, send, problem);
     app.start_drawing();
     Ok(app)
 }

@@ -48,6 +48,7 @@ pub struct FigArchive {
     pub path: PathBuf,
     /// `None` for a design that has no `.fig`.
     archive: Option<ZipArchive<File>>,
+    libraries: BTreeMap<u32, FigArchive>,
     pub images: BTreeMap<String, MediaEntry>,
     pub videos: BTreeMap<String, MediaEntry>,
 }
@@ -62,7 +63,7 @@ fn is_unsafe_entry_path(rel: &str) -> bool {
 impl FigArchive {
     /// The archive of a design that has no `.fig`, and so no pictures either.
     pub fn none() -> Self {
-        Self { path: PathBuf::new(), archive: None, images: BTreeMap::new(), videos: BTreeMap::new() }
+        Self { path: PathBuf::new(), archive: None, libraries: BTreeMap::new(), images: BTreeMap::new(), videos: BTreeMap::new() }
     }
 
     fn entry(&mut self, name: &str) -> ZipResult<ZipFile<'_, File>> {
@@ -118,9 +119,27 @@ impl FigArchive {
         Ok(Self {
             path: path_buf,
             archive: Some(archive),
+            libraries: BTreeMap::new(),
             images,
             videos,
         })
+    }
+
+    /// Only decoded library paints carry this prefix. Raw Figma hashes are hexadecimal.
+    pub fn mount(&mut self, session: u32, library: FigArchive) {
+        self.libraries.insert(session, library);
+    }
+
+    pub fn media_source<'a, 'b>(&'a mut self, key: &'b str) -> Option<(&'a mut Self, &'b str)> {
+        if let Some(tagged) = key.strip_prefix('@') {
+            let (session, hash) = tagged.split_once(':')?;
+            return Some((self.libraries.get_mut(&session.parse().ok()?)?, hash));
+        }
+        Some((self, key))
+    }
+
+    pub fn has_videos(&self) -> bool {
+        !self.videos.is_empty() || self.libraries.values().any(|a| !a.videos.is_empty())
     }
 
     pub fn read_meta(&mut self) -> Result<FigMeta> {
@@ -177,6 +196,12 @@ impl FigArchive {
     }
 
     pub fn extract_media(&mut self, hash_or_path: &str) -> Result<(String, Vec<u8>)> {
+        if hash_or_path.starts_with('@') {
+            let (archive, hash) = self.media_source(hash_or_path)
+                .filter(|(_, hash)| !hash.starts_with('@'))
+                .ok_or_else(|| PonteError::AssetNotFound(hash_or_path.into()))?;
+            return archive.extract_media(hash);
+        }
         const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
         const MAX_ZIP_PREALLOC: usize = 4 * 1024 * 1024;
         let key = hash_or_path

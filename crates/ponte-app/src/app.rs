@@ -959,9 +959,10 @@ impl PonteApp {
                 });
             });
         });
-        if let Some(guid) = self.components.show(ctx, &self.doc) {
+        if let Some(guid) = self.components.show(ctx, &self.doc, &mut self.archive) {
             self.take_tool(Some(Tool::Place(guid)));
         }
+        self.components.attachments(ctx, &mut self.doc, &mut self.archive, &mut self.lib_idx);
     }
 
     fn fit_current_page(&mut self, view_w: f32, view_h: f32) {
