@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use ponte_core::{why_not_a_parent, Guid, Rect, Result};
 use ponte_doc::{Copied, Document};
-use ponte_fig::FigDocument;
 
 use crate::draw;
 
@@ -68,7 +67,7 @@ struct Place {
 
 /// Into the selected frame, or else right above the layer that was selected last, or else onto the
 /// page. `view` is the part of the page that can be seen.
-fn place(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clipboard, view: Rect) -> Place {
+fn place(doc: &Document, page: Guid, selected: &[Guid], clipboard: &Clipboard, view: Rect) -> Place {
     let (parent, index) = parent_for(doc, page, selected, clipboard);
     let bounds = clipboard.copied.bounds();
     let inside = doc.get_node(&parent).filter(|n| !n.is_page()).map(|n| n.abs_bounds);
@@ -83,8 +82,11 @@ fn place(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clipboard
     Place { parent, index, by }
 }
 
-fn parent_for(doc: &FigDocument, page: Guid, selected: &[Guid], clipboard: &Clipboard) -> (Guid, Option<usize>) {
-    let can_hold = |guid: &Guid| doc.get_node(guid).is_some_and(|n| why_not_a_parent(n, |g| doc.get_node(g)).is_none());
+fn parent_for(doc: &Document, page: Guid, selected: &[Guid], clipboard: &Clipboard) -> (Guid, Option<usize>) {
+    let can_hold = |guid: &Guid| {
+        doc.get_node(guid).is_some_and(|n| why_not_a_parent(n, |g| doc.get_node(g)).is_none())
+            && doc.why_recursive_paste(&clipboard.copied, *guid).is_none()
+    };
     let parent_of = |guid: &Guid| doc.get_node(guid).and_then(|n| n.parent);
     let Some(last) = selected.last().copied() else { return (page, None) };
     // From the inside out.

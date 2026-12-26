@@ -15,9 +15,9 @@ pub const TOOLS: [(LayerKind, &str, Key); 4] = [
 
 const MAX_DEPTH: usize = 60;
 
-/// Whether a layer is a frame that others are put into, and not a group.
+/// The same targets serve drawing, dragging and pasting. Sets only expose the variants inside.
 pub fn is_frame(node: &DesignNode) -> bool {
-    matches!(node.node_type.as_str(), "FRAME" | "SECTION") && !node.resize_to_fit
+    node.node_type == "SYMBOL" || (matches!(node.node_type.as_str(), "FRAME" | "SECTION") && !node.resize_to_fit)
 }
 
 /// The frames of a page as they are now, to look up which one is under the pointer.
@@ -36,14 +36,14 @@ struct Area {
 }
 
 impl Frames {
-    pub fn of(doc: &FigDocument, page: Guid) -> Self {
+    pub fn of(doc: &ponte_doc::Document, page: Guid) -> Self {
         Self::around(doc, page, &HashSet::new(), page)
     }
 
     /// Those that `dragged` layers can go into, which are not in themselves. `home` is the frame that
     /// they are in, and counts even if nothing else can be put into it.
-    pub fn around(doc: &FigDocument, page: Guid, dragged: &HashSet<Guid>, home: Guid) -> Self {
-        Self { page, inner: areas(doc, page, dragged, home, MAX_DEPTH) }
+    pub fn around(doc: &ponte_doc::Document, page: Guid, dragged: &HashSet<Guid>, home: Guid) -> Self {
+        Self { page, inner: areas(doc, page, dragged, home, MAX_DEPTH, &doc.allowed_mains(dragged)) }
     }
 
     /// The innermost frame at a point of the page that a layer can be put into, or the page.
@@ -71,7 +71,7 @@ impl Frames {
     }
 }
 
-fn areas(doc: &FigDocument, parent: Guid, dragged: &HashSet<Guid>, home: Guid, depth: usize) -> Vec<Area> {
+fn areas(doc: &FigDocument, parent: Guid, dragged: &HashSet<Guid>, home: Guid, depth: usize, allowed: &impl Fn(Guid) -> bool) -> Vec<Area> {
     let children = doc.get_node(&parent).map(|n| n.children.as_slice()).unwrap_or_default();
     let mut found = Vec::new();
     for node in children.iter().rev().filter_map(|c| doc.get_node(c)) {
@@ -79,12 +79,15 @@ fn areas(doc: &FigDocument, parent: Guid, dragged: &HashSet<Guid>, home: Guid, d
             continue;
         }
         if is_frame(node) {
-            let is_open = node.guid == home || why_not_a_parent(node, |g| doc.get_node(g)).is_none();
-            let inner = areas(doc, node.guid, dragged, home, depth - 1);
+            // A closed main also rules out its descendants. Keep its bounds in the hit
+            // test so that a frame behind it does not take the drop.
+            let blocked = node.node_type == "SYMBOL" && !allowed(node.guid);
+            let is_open = node.guid == home || (!blocked && why_not_a_parent(node, |g| doc.get_node(g)).is_none());
+            let inner = if blocked { Vec::new() } else { areas(doc, node.guid, dragged, home, depth - 1, allowed) };
             found.push(Area { guid: node.guid, bounds: node.abs_bounds, is_open, inner });
         } else if node.is_group() {
             // What is next to its frames belongs to what is below the group.
-            found.extend(areas(doc, node.guid, dragged, home, depth - 1));
+            found.extend(areas(doc, node.guid, dragged, home, depth - 1, allowed));
         }
     }
     found

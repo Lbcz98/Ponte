@@ -743,9 +743,7 @@ impl Document {
     fn new_layers(&self, copied: &Copied, first: Guid, parent: Guid) -> Result<Vec<Held>> {
         let guids = self.free_guids(first, copied.layers.len())?;
         self.roomy_parent(parent, copied.levels)?;
-        if let Some(main) = self.component_around(parent)
-            && let Some(why) = ponte_core::why_recursive(main, copied.components.iter().copied(), |g| self.fig.get_node(g), |_, _| true)
-        {
+        if let Some(why) = self.why_recursive_paste(copied, parent) {
             return Err(refused(why));
         }
         let new: HashMap<Guid, Guid> = copied.layers.iter().map(|l| l.node.guid).zip(guids).collect();
@@ -926,6 +924,26 @@ impl Document {
     /// Whether the layer belongs to a deleted main component that is only there for its copies.
     pub fn is_deleted(&self, guid: &Guid) -> bool {
         self.is_kept(&self.top_layer(*guid))
+    }
+
+    /// Check the clipboard snapshot, even if the original layers have since been cut.
+    pub fn why_recursive_paste(&self, copied: &Copied, parent: Guid) -> Option<String> {
+        let main = self.component_around(parent)?;
+        ponte_core::why_recursive(main, copied.components.iter().copied(), |g| self.fig.get_node(g), |_, _| true)
+    }
+
+    /// A selection containing a main or set cannot enter any main. Otherwise exclude
+    /// only mains reached by the selection, including through nested instances and swaps.
+    pub fn allowed_mains(&self, dragged: &HashSet<Guid>) -> impl Fn(Guid) -> bool {
+        let get = |g: &Guid| self.fig.get_node(g);
+        let contains_main = dragged.iter().any(|g| subtree(&self.fig, *g).iter()
+            .any(|id| get(id).is_some_and(|n| n.node_type == "SYMBOL" || n.is_state_group)));
+        let mut blocked = HashSet::new();
+        if !contains_main {
+            let reached = ponte_core::component_graph(dragged.iter().copied(), get, |_, _| true);
+            blocked.extend(reached.filter(|g| self.is_symbol(g)));
+        }
+        move |main| !contains_main && !blocked.contains(&main)
     }
 
     /// A main can contain other instances, but neither another main nor a path back to itself.

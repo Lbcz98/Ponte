@@ -653,6 +653,12 @@ mod tests {
         screen.click("Components  I");
         screen.click("1:2");
         screen.click_with(Pos2::new(480.0, 380.0), Modifiers::NONE);
+        assert!(screen.hand.has("cannot contain a copy of itself"));
+        assert_eq!(screen.count("[I]"), 0);
+        screen.press(Key::I);
+        screen.show(vec![]);
+        screen.press(Key::Enter);
+        screen.click_with(Pos2::new(480.0, 800.0), Modifiers::NONE);
         assert_eq!(screen.count("[I]"), 1);
         screen.press_with(Key::Z, Modifiers::COMMAND);
         assert_eq!(screen.count("[I]"), 0);
@@ -992,6 +998,96 @@ mod tests {
         screen.press_with(Key::G, Modifiers::COMMAND);
         screen.show(vec![]);
         assert!(screen.count("[G]") == 0 && !screen.hand.has("Combine"), "{:?}", screen.hand.texts);
+    }
+
+    fn drop_design(screen: &Screen) -> ponte_doc::Document {
+        let fig = screen.dir.join("drop.fig");
+        let layer = |n, parent, kind: &str, size| Node::new(n, Some(parent), kind).pair("size", size, size);
+        write_fig(&fig, vec![
+            Node::new(1, None, "CANVAS"),
+            layer(2, 1, "FRAME", 200.0),
+            layer(3, 2, "SYMBOL", 100.0),
+            layer(4, 3, "FRAME", 40.0),
+            layer(5, 1, "INSTANCE", 10.0).copy_of(3, &[]),
+            layer(6, 1, "FRAME", 10.0),
+            layer(7, 6, "INSTANCE", 10.0).copy_of(3, &[]),
+            layer(8, 1, "SYMBOL", 10.0),
+            layer(9, 1, "RECTANGLE", 10.0),
+        ]);
+        ponte_doc::Document::open(&fig, None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap().document
+    }
+
+    #[test]
+    fn dragging_over_an_incompatible_main_uses_the_enclosing_frame() {
+        let screen = Screen::new("drag-over-main");
+        let id = |n| Guid::new(1, n);
+        for layers in [vec![id(5)], vec![id(6)], vec![id(8)], vec![id(9), id(5)]] {
+            let mut doc = drop_design(&screen);
+            let drag = crate::drag::Drag::new(&doc, id(1), &layers, layers[0], (5.0, 5.0)).unwrap();
+            for point in [80.0, 30.0] {
+                assert_eq!(drag.target_at(point, point), Some(id(2)), "{layers:?}");
+                assert!(drag.to(&mut doc, point, point).0.unwrap());
+                for g in &layers {
+                    assert_eq!(doc.get_node(g).unwrap().parent, Some(id(2)));
+                }
+            }
+            doc.end_gesture();
+            doc.undo().unwrap();
+            for g in &layers {
+                assert_eq!(doc.get_node(g).unwrap().parent, Some(id(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn pasting_over_an_incompatible_main_uses_the_enclosing_frame() {
+        let screen = Screen::new("paste-over-main");
+        let id = |n| Guid::new(1, n);
+        let mut doc = drop_design(&screen);
+        let mut clipboard = crate::clipboard::Clipboard::new(&mut doc, &[id(5)]).unwrap();
+        for selected in [3, 4, 8] {
+            let pasted = clipboard.paste(&mut doc, id(1), &[id(selected)], ponte_core::Rect::default()).unwrap();
+            let expected = if selected == 8 { 8 } else { 2 };
+            assert_eq!(doc.get_node(&pasted[0]).unwrap().parent, Some(id(expected)));
+        }
+    }
+
+    #[test]
+    fn a_variant_accepts_drawing_dragging_and_deleting_layers() {
+        let mut screen = Screen::new("edit-main");
+        let fig = screen.dir.join("variants.fig");
+        let set = Node::new(2, Some(1), "FRAME").pair("size", 400.0, 300.0).state_group();
+        let main = Node::new(3, Some(2), "SYMBOL").pair("size", 400.0, 300.0).grey(0.3);
+        let copy = Node::new(4, Some(1), "INSTANCE").pair("size", 120.0, 90.0).copy_of(3, &[]);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), set, main, copy]);
+        screen.window.start(Start::Path(fig), &screen.hand.ctx.clone());
+        screen.show(vec![]);
+        screen.draw(Key::R, [650.0, 400.0], [710.0, 460.0]);
+        let parent = |screen: &mut Screen| {
+            screen.press_with(Key::S, Modifiers::COMMAND);
+            let path = screen.dir.join("variants.ponte");
+            let opened = ponte_doc::Document::open(&path, None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap();
+            assert!(opened.missing.is_empty());
+            let doc = opened.document;
+            doc.created_layers().iter().next().and_then(|g| doc.get_node(g)?.parent).map(|p| p.local_id)
+        };
+        assert_eq!(parent(&mut screen), Some(3));
+        let inside = Pos2::new(680.0, 430.0);
+        let outside = Pos2::new(260.0, 430.0);
+        screen.drag(inside, outside);
+        assert_eq!(parent(&mut screen), Some(1));
+        screen.drag(outside, inside);
+        assert_eq!(parent(&mut screen), Some(3));
+        screen.show(vec![Event::Copy]);
+        let marker = screen.hand.copied.take().unwrap();
+        screen.press(Key::Delete);
+        assert_eq!(parent(&mut screen), None);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        assert_eq!(parent(&mut screen), Some(3));
+        screen.press(Key::Delete);
+        screen.click_with(inside, Modifiers::COMMAND);
+        screen.show(vec![Event::Paste(marker)]);
+        assert_eq!(parent(&mut screen), Some(3));
     }
 
     #[test]
