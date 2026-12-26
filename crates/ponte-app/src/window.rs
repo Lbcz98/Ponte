@@ -653,6 +653,12 @@ mod tests {
         screen.click("Components  I");
         screen.click("1:2");
         screen.click_with(Pos2::new(480.0, 380.0), Modifiers::NONE);
+        assert!(screen.hand.has("cannot contain a copy of itself"));
+        assert_eq!(screen.count("[I]"), 0);
+        screen.press(Key::I);
+        screen.show(vec![]);
+        screen.press(Key::Enter);
+        screen.click_with(Pos2::new(480.0, 800.0), Modifiers::NONE);
         assert_eq!(screen.count("[I]"), 1);
         screen.press_with(Key::Z, Modifiers::COMMAND);
         assert_eq!(screen.count("[I]"), 0);
@@ -992,6 +998,44 @@ mod tests {
         screen.press_with(Key::G, Modifiers::COMMAND);
         screen.show(vec![]);
         assert!(screen.count("[G]") == 0 && !screen.hand.has("Combine"), "{:?}", screen.hand.texts);
+    }
+
+    #[test]
+    fn a_variant_accepts_drawing_dragging_and_deleting_layers() {
+        let mut screen = Screen::new("edit-main");
+        let fig = screen.dir.join("variants.fig");
+        let set = Node::new(2, Some(1), "FRAME").pair("size", 400.0, 300.0).state_group();
+        let main = Node::new(3, Some(2), "SYMBOL").pair("size", 400.0, 300.0).grey(0.3);
+        let copy = Node::new(4, Some(1), "INSTANCE").pair("size", 120.0, 90.0).copy_of(3, &[]);
+        write_fig(&fig, vec![Node::new(1, None, "CANVAS"), set, main, copy]);
+        screen.window.start(Start::Path(fig), &screen.hand.ctx.clone());
+        screen.show(vec![]);
+        screen.draw(Key::R, [650.0, 400.0], [710.0, 460.0]);
+        let parent = |screen: &mut Screen| {
+            screen.press_with(Key::S, Modifiers::COMMAND);
+            let path = screen.dir.join("variants.ponte");
+            let opened = ponte_doc::Document::open(&path, None, Box::new(ponte_render::SkiaTextMeasurer)).unwrap();
+            assert!(opened.missing.is_empty());
+            let doc = opened.document;
+            doc.created_layers().iter().next().and_then(|g| doc.get_node(g)?.parent).map(|p| p.local_id)
+        };
+        assert_eq!(parent(&mut screen), Some(3));
+        let inside = Pos2::new(680.0, 430.0);
+        let outside = Pos2::new(260.0, 430.0);
+        screen.drag(inside, outside);
+        assert_eq!(parent(&mut screen), Some(1));
+        screen.drag(outside, inside);
+        assert_eq!(parent(&mut screen), Some(3));
+        screen.show(vec![Event::Copy]);
+        let marker = screen.hand.copied.take().unwrap();
+        screen.press(Key::Delete);
+        assert_eq!(parent(&mut screen), None);
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        assert_eq!(parent(&mut screen), Some(3));
+        screen.press(Key::Delete);
+        screen.click_with(inside, Modifiers::COMMAND);
+        screen.show(vec![Event::Paste(marker)]);
+        assert_eq!(parent(&mut screen), Some(3));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 # Milestone 5: creating layers
 
-Status: phases 5.1, 5.2 and 5.3 are built. The others are proposed.
+Phases 5.1 through 5.3 and the parts of 5.4 that use components in the design are built.
+Unused components from attached libraries and phase 5.5 remain proposals.
 
-Ponte can change the layers of a design, but not add or delete any. After this milestone, people and
-agents can create layers and whole screens, with the undo, checks and `.ponte` files that edits have
-now. It serves two goals of `ARCHITECTURE.md`: direct editing without tokens, and design generation.
+People can create layers and whole screens with undo, checks and `.ponte` files. Phase 5.5
+will give agents those edits too.
 
 Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Milestones 3 and 4.
 
@@ -16,8 +16,7 @@ Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Mile
 
 ## Phases
 
-Each phase is a pull request of its own that is useful without the next one, except 5.1, which only
-tests use.
+Phase 5.4 splits placement and editing into separate document and app pull requests.
 
 ### 5.1 Layers that come and go (built)
 
@@ -98,8 +97,8 @@ arrow keys, and pasting from Figma or from other programs.
   the component as for imported copies. Send to code leaves out and counts the new layer.
 - **Components** (I) searches by name, variant, page or ID. Choose a result and click the canvas
   to place it at its natural size. Escape cancels.
-- **Built in the document:** create, delete, duplicate, group and move layers inside local mains,
-  including variants. The set itself and embedded library originals stay protected. A layer keeps
+- **Editing local mains** works like editing a frame. Draw, paste or drag layers into a main or
+  variant, move them out again, duplicate, group or delete them. The set itself and embedded library originals stay protected. A layer keeps
   overrides when moved within its main or returned to it. Overrides stay dormant while it is absent.
   New children are laid out for each copy, including in nested components. Recursive placement is
   refused. Structural changes inside a main also need version 6.
