@@ -300,6 +300,10 @@ fn why_not_copied(node: &DesignNode) -> Option<String> {
 
 /// `guid` and everything inside it, parents first.
 fn subtree(fig: &FigDocument, guid: Guid) -> Vec<Guid> {
+    subtree_where(fig, guid, |_, _| true)
+}
+
+fn subtree_where(fig: &FigDocument, guid: Guid, includes_child: impl Fn(Guid, &Guid) -> bool) -> Vec<Guid> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     let mut stack = vec![guid];
@@ -308,7 +312,7 @@ fn subtree(fig: &FigDocument, guid: Guid) -> Vec<Guid> {
             && seen.insert(guid)
         {
             found.push(guid);
-            stack.extend(node.children.iter().rev());
+            stack.extend(node.children.iter().rev().filter(|c| includes_child(guid, c)));
         }
     }
     found
@@ -499,7 +503,7 @@ impl Document {
         match edit {
             Edit::Place { guid, component, parent, index, x, y } => {
                 self.free_guids(*guid, 1)?;
-                if let Some(why) = ponte_core::why_not_place(edit, |g| self.fig.get_node(g)) {
+                if let Some(why) = ponte_core::why_not_place(edit, |g| self.fig.get_node(g), |_, _| true) {
                     return Err(refused(why));
                 }
                 let main = self.known(*component)?;
@@ -739,6 +743,11 @@ impl Document {
     fn new_layers(&self, copied: &Copied, first: Guid, parent: Guid) -> Result<Vec<Held>> {
         let guids = self.free_guids(first, copied.layers.len())?;
         self.roomy_parent(parent, copied.levels)?;
+        if let Some(main) = self.component_around(parent)
+            && let Some(why) = ponte_core::why_recursive(main, copied.components.iter().copied(), |g| self.fig.get_node(g), |_, _| true)
+        {
+            return Err(refused(why));
+        }
         let new: HashMap<Guid, Guid> = copied.layers.iter().map(|l| l.node.guid).zip(guids).collect();
         let slot = self.fig.nodes.len();
         let copy = |(i, CopiedLayer { node: old, made_from, is_blank, space, .. }): (usize, &CopiedLayer)| {
@@ -865,7 +874,51 @@ impl Document {
         self.base.keys().copied().filter(|g| self.is_kept(g))
     }
 
-    fn is_kept(&self, guid: &Guid) -> bool {
+    /// Look at the original parent chain, even for layers since removed from the page.
+    pub(crate) fn was_inside_main(&self, guid: Guid) -> bool {
+        self.original_main(guid).is_some()
+    }
+
+    fn original_main(&self, guid: Guid) -> Option<Guid> {
+        let original = |g: &Guid| self.base.get(g).or_else(|| self.fig.get_node(g));
+        let mut cur = original(&guid);
+        for _ in 0..MAX_ANCESTORS {
+            cur = cur.and_then(|n| n.parent).and_then(|p| original(&p));
+            let Some(node) = cur else { break };
+            if node.node_type == "SYMBOL" {
+                return Some(node.guid);
+            }
+        }
+        None
+    }
+
+    /// Variants can reuse the same override key. A layer entering a different main must
+    /// not acquire the overrides of a namesake there. Reserve a session that neither
+    /// Figma nor new layers use. Slots of original layers are stable across undo. No
+    /// derived key is serialized, so another export can assign different slots.
+    pub(crate) fn rebind(&mut self, root: Guid) {
+        if self.is_symbol(&root) || self.fig.get_node(&root).is_some_and(|n| n.is_state_group) {
+            return;
+        }
+        for guid in subtree(&self.fig, root) {
+            if self.is_created(&guid) || self.is_symbol(&guid) {
+                continue;
+            }
+            let node = &self.fig.nodes[self.fig.guid_to_idx[&guid]];
+            let original = self.base.get(&guid).unwrap_or(node);
+            let owner = self.component_around(guid);
+            let key = if owner.is_some() && owner != self.original_main(guid) {
+                Some(Guid::new(u32::MAX, self.fig.guid_to_idx[&guid] as u32))
+            } else {
+                original.override_key
+            };
+            if node.override_key != key && let Some(node) = self.node_mut(guid) {
+                node.override_key = key;
+            }
+        }
+    }
+
+    pub(crate) fn is_kept(&self, guid: &Guid) -> bool {
         self.fig.get_node(guid).is_some_and(|n| n.parent.is_none())
             && self.base.get(guid).is_some_and(|b| b.parent.is_some())
     }
@@ -873,6 +926,22 @@ impl Document {
     /// Whether the layer belongs to a deleted main component that is only there for its copies.
     pub fn is_deleted(&self, guid: &Guid) -> bool {
         self.is_kept(&self.top_layer(*guid))
+    }
+
+    /// A main can contain other instances, but neither another main nor a path back to itself.
+    fn check_insertion(&self, parent: Guid, guid: Guid) -> Result<()> {
+        self.check_insertion_where(parent, guid, |_, _| true)
+    }
+
+    fn check_insertion_where(&self, parent: Guid, guid: Guid, includes_child: impl Fn(Guid, &Guid) -> bool) -> Result<()> {
+        let Some(main) = self.component_around(parent) else { return Ok(()) };
+        if subtree_where(&self.fig, guid, &includes_child).iter().any(|g| self.fig.get_node(g).is_some_and(|n| n.node_type == "SYMBOL" || n.is_state_group)) {
+            return Err(refused("A main component cannot contain another main or a set."));
+        }
+        if let Some(why) = ponte_core::why_recursive(main, [guid], |g| self.fig.get_node(g), includes_child) {
+            return Err(refused(why));
+        }
+        Ok(())
     }
 
     /// Move layers that are not inside each other into `parent`, one after the other, so that the layout
@@ -892,6 +961,7 @@ impl Document {
                 return Err(refused(format!("{guid} cannot be moved into itself")));
             }
             self.roomy_parent(parent, height(&self.fig, guid, &BTreeSet::new()))?;
+            self.check_insertion(parent, guid)?;
             children.of(parent).retain(|c| *c != guid);
             let index = index(children.of(parent));
             children.insert(parent, index, guid);
@@ -960,6 +1030,9 @@ impl Document {
         let top = self.known(*top)?;
         let parent = top.parent.ok_or_else(|| refused(format!("{} is not on a page", top.guid)))?;
         let around = self.roomy_parent(parent, levels + 1)?;
+        for layer in &layers {
+            self.check_insertion(parent, *layer)?;
+        }
 
         // Where each layer is in the parent of the group, before anything moves.
         let from_page = inverse(self.space_in(around));
@@ -1230,13 +1303,19 @@ impl Document {
         deleted: &BTreeSet<Guid>,
     ) -> Result<()> {
         let (guid, parent) = (saved.guid, saved.parent);
+        // Only filter containment edges. A deleted main can still be referenced by copies.
+        let includes_child = |parent, child: &Guid| {
+            !deleted.contains(child) && self.fig.get_node(child).is_some_and(|n| n.parent == Some(parent))
+        };
         let made_from = match (saved.component, saved.kind, saved.copy_of) {
             (Some(component), _, _) => {
                 let edit = Edit::Place {
                     guid, component, parent, index: None,
                     x: saved.x.unwrap_or_default(), y: saved.y.unwrap_or_default(),
                 };
-                if let Some(why) = ponte_core::why_not_place(&edit, |g| self.fig.get_node(g)) {
+                // Another move can still have the main or an ancestor temporarily off the page.
+                let get = |g: &Guid| if lifted.contains(g) { self.base.get(g) } else { self.fig.get_node(g) };
+                if let Some(why) = ponte_core::why_not_place(&edit, get, includes_child) {
                     return Err(refused(why));
                 }
                 Some(instance(self.known(component)?, guid))
@@ -1253,6 +1332,9 @@ impl Document {
                 if let Some(why) = why_not_copied(node) {
                     return Err(refused(why));
                 }
+                if node.node_type == "INSTANCE" {
+                    self.check_insertion_where(parent, original, includes_child)?;
+                }
                 Some(node.clone())
             }
             (_, None, None) => None,
@@ -1267,7 +1349,8 @@ impl Document {
                 return Err(refused(format!("{guid} cannot be moved")));
             }
             // What is inside it is not on a page now, and no parent for it either.
-            let room = self.roomy_parent(parent, height(&self.fig, guid, deleted)).map(|_| ());
+            let room = self.roomy_parent(parent, height(&self.fig, guid, deleted))
+                .and_then(|_| self.check_insertion_where(parent, guid, includes_child));
             if room.is_err() {
                 let old = self.base.get(&guid).and_then(|b| b.parent);
                 if let Some(node) = self.node_mut(guid) {
@@ -1335,7 +1418,10 @@ impl Document {
         }
         let mut placed = Vec::new();
         let pages = self.fig.pages.iter().filter_map(|i| self.fig.nodes.get(*i));
-        for parent in pages.flat_map(|page| subtree(&self.fig, page.guid)) {
+        // Detached mains still have editable history that their surviving instances display.
+        let kept: BTreeSet<_> = self.kept_components().collect();
+        let roots = pages.map(|page| page.guid).chain(kept);
+        for parent in roots.flat_map(|root| subtree(&self.fig, root)) {
             let children = self.fig.get_node(&parent).map_or(&[][..], |n| &n.children);
             for (i, guid) in children.iter().enumerate() {
                 let Some(node) = of(guid) else { continue };
@@ -1375,7 +1461,8 @@ impl Document {
         let mut deleted: BTreeSet<Guid> = self.kept_components().chain(self.removed.keys().copied()).collect();
         let all = deleted.clone();
         let parent = |g: &Guid| self.base.get(g).and_then(|b| b.parent);
-        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p)) && !self.absent.contains(g));
+        // A main kept for its copies still has children. Record removals from it explicitly.
+        deleted.retain(|g| parent(g).is_none_or(|p| !all.contains(&p) || self.is_kept(&p)) && !self.absent.contains(g));
         // Another design can have one of these, or a layer around it, somewhere else.
         deleted.extend(&self.deleted_themselves);
         // One of these can be inside a layer that is only absent.

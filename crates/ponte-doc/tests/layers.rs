@@ -253,9 +253,7 @@ fn some_layers_have_to_stay() {
     d.add(53, Some(52), "FRAME", [0.0, 0.0, 10.0, 10.0]);
     let mut doc = d.open();
     refused(&mut doc, &delete(0), "page");
-    refused(&mut doc, &delete(11), "main components");
-    refused(&mut doc, &reparent(11, 0), "main components");
-    refused(&mut doc, &reparent(51, 10), "main components");
+    refused(&mut doc, &reparent(20, 10), "itself");
     refused(&mut doc, &reparent(51, 20), "copy of a component");
     refused(&mut doc, &reparent(51, 50), "grid");
     refused(&mut doc, &reparent(52, 51), "cannot hold");
@@ -282,7 +280,7 @@ fn copies_keep_showing_a_deleted_component() {
     refused(&mut doc, &delete(10), "deleted");
     refused(&mut doc, &Edit::Opacity { guid: id(11), opacity: 0.5 }, "deleted");
     refused(&mut doc, &reparent(10, 0), "deleted");
-    refused(&mut doc, &reparent(20, 10), "main components");
+    refused(&mut doc, &reparent(20, 10), "not on a page");
     assert!(doc.find_nodes(None, Some("SYMBOL"), None, 10).is_empty(), "it is on no page");
     // It goes with its last copy.
     let second = duplicate(&mut doc, id(20));
@@ -380,8 +378,9 @@ fn layers_pasted_into_a_row_are_laid_out() {
 fn a_layer_of_a_component_can_be_pasted_elsewhere() {
     let mut doc = component().open();
     let copied = doc.copy(&[id(12)]).unwrap();
-    let error = doc.paste(&copied, id(10), None, (0.0, 0.0)).unwrap_err().to_string();
-    assert!(error.contains("Nothing can be added"), "{error}");
+    let inside = doc.paste(&copied, id(10), None, (0.0, 0.0)).unwrap()[0];
+    assert_ne!(inside, id(12));
+    assert_eq!(rect(&doc, 20)[2], 140.0);
     let new = doc.paste(&copied, id(0), None, (0.0, 0.0)).unwrap()[0];
     assert_eq!(doc.get_node(&new).unwrap().derived_glyphs.len(), 1);
     // It is no part of the component.
@@ -658,7 +657,15 @@ impl Rng {
         let guid = self.layer(doc);
         let index = [None, Some(self.below(3))][self.below(2)];
         let v = self.below(150) as f32;
-        match self.below(18) {
+        match self.below(19) {
+            18 => {
+                let mut mains: Vec<_> = doc.guid_to_idx.keys().copied()
+                    .filter(|g| doc.get_node(g).is_some_and(|n| n.node_type == "SYMBOL"))
+                    .collect();
+                mains.sort();
+                let component = if mains.is_empty() { guid } else { mains[self.below(mains.len())] };
+                Edit::Place { guid: doc.new_guid(), component, parent: guid, index, x: v, y: 3.0 }
+            }
             14.. => random_setting(&mut |n| self.below(n as usize) as u32, guid),
             0 | 1 => {
                 let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
@@ -1063,7 +1070,6 @@ fn some_layers_cannot_be_grouped_or_combined() {
     group(&[6, 6], None, "once");
     group(&[4, 6], None, "inside another one");
     group(&[0], None, "is a page");
-    group(&[11], None, "main components");
     group(&[15], None, "grid");
     group(&[99], None, "99");
     group(&[6, 13], union, "it contains text");
@@ -1356,10 +1362,14 @@ fn a_design_that_was_loaded_again_takes_no_old_copies() {
     assert!(error.contains("loaded again"), "{error}");
 }
 
+fn sequence_seeds() -> u64 {
+    std::env::var("PONTE_TEST_SEEDS").map_or(150, |n| n.parse().unwrap())
+}
+
 #[test]
 fn any_sequence_opens_the_same_after_saving() {
     let dir = Folder::new("random");
-    for seed in 0..150 {
+    for seed in 0..sequence_seeds() {
         let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..20 {
@@ -1688,7 +1698,7 @@ fn any_deletion_in_another_export_stays() {
 #[test]
 fn any_sequence_survives_another_export() {
     let dir = Folder::new("exports");
-    for seed in 0..150 {
+    for seed in 0..sequence_seeds() {
         let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..12 {
@@ -1885,4 +1895,115 @@ fn placed_instances_survive_duplication_save_and_a_missing_main() {
     refused(&mut doc, &edit(id(5)), "not a main component");
     doc.save(&dir.path("deleted.ponte")).unwrap();
     assert_same(&by_guid(&dir.open("deleted.ponte").document), &by_guid(&doc));
+}
+
+#[test]
+fn a_deleted_main_keeps_its_new_children_on_reopen() {
+    let dir = Folder::new("main-edits");
+    let mut doc = dir.open("design.fig").document;
+    let added = create(&mut doc, id(12), None, NewLayer::new(LayerKind::Rectangle));
+    doc.edit(&delete(13)).unwrap();
+    doc.edit(&reparent(8, 12)).unwrap();
+    doc.edit(&delete(12)).unwrap();
+    let path = dir.path("edited.ponte");
+    doc.save(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("\"version\": 6"));
+    let opened = dir.open("edited.ponte");
+    assert!(opened.missing.is_empty());
+    assert_eq!(children(&opened.document, id(12)), [added, id(8)]);
+    assert_same(&by_guid(&doc), &by_guid(&opened.document));
+}
+
+#[test]
+fn variants_accept_children_but_not_cycles_or_edits_to_the_set() {
+    let mut d = component();
+    d.add(30, None, "FRAME", [0.0; 4]).is_state_group = true;
+    d.add(31, Some(30), "SYMBOL", [0.0, 0.0, 80.0, 20.0]);
+    let mut doc = d.open();
+    let nested = place(&mut doc, id(10), id(31));
+    let guid = doc.new_guid();
+    let into = |component, parent| Edit::Place { guid, component, parent, index: None, x: 0.0, y: 0.0 };
+    refused(&mut doc, &into(id(31), id(10)), "itself");
+    refused(&mut doc, &into(id(10), id(30)), "component set");
+    refused(&mut doc, &delete(31), "component set");
+    refused(&mut doc, &reparent(10, 31), "another main");
+    let copied = doc.copy(&[nested]).unwrap();
+    assert!(doc.paste(&copied, id(10), None, (0.0, 0.0)).is_err());
+    doc.edit(&Edit::Delete { guid: nested }).unwrap();
+    doc.edit(&into(id(31), id(10))).unwrap();
+}
+
+#[test]
+fn component_moves_use_version_six_and_clear_it_on_undo() {
+    let dir = Folder::new("version-six");
+    let mut doc = dir.open("design.fig").document;
+    let path = dir.path("a.ponte");
+    for edit in [reparent(13, 5), reparent(8, 12), delete(13)] {
+        doc.edit(&edit).unwrap();
+        doc.save(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"version\": 6"));
+        assert_same(&by_guid(&doc), &by_guid(&dir.open("a.ponte").document));
+        doc.undo().unwrap();
+        doc.save(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"version\": 1"));
+    }
+}
+
+#[test]
+fn saved_placements_cannot_make_a_component_recursive() {
+    let dir = Folder::new("recursive");
+    let guid = Guid::new(1 << 31, 1);
+    for source in [r#""component":"1:12","x":0,"y":0"#, r#""copy_of":"1:14""#] {
+        dir.write(6, &format!(r#""layers": [], "placed": [{{"guid":"{guid}","parent":"1:12",{source}}}]"#));
+        let opened = dir.open("a.ponte");
+        assert_eq!(opened.missing, [guid]);
+        assert!(opened.document.get_node(&guid).is_none());
+    }
+}
+
+#[test]
+fn reopening_a_main_ignores_deleted_children_of_an_incoming_group() {
+    let dir = Folder::new("incoming");
+    let mut doc = dir.open("design.fig").document;
+    doc.edit(&delete(18)).unwrap();
+    doc.edit(&reparent(17, 12)).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&doc), &by_guid(&opened.document));
+}
+
+#[test]
+fn reopening_a_main_checks_the_current_children_of_nested_components() {
+    let dir = Folder::new("nested");
+    let mut nodes = design();
+    nodes.push(Node::new(21, Some(18), "INSTANCE").pair("size", 60.0, 20.0).copy_of(12, &[]));
+    write_fig(&dir.path("design.fig"), nodes);
+    for new in [false, true] {
+        let mut doc = dir.open("design.fig").document;
+        doc.edit(&reparent(21, 1)).unwrap();
+        if new {
+            place(&mut doc, id(18), id(12));
+        } else {
+            doc.edit(&reparent(20, 12)).unwrap();
+        }
+        let name = if new { "placed.ponte" } else { "moved.ponte" };
+        doc.save(&dir.path(name)).unwrap();
+        let opened = dir.open(name);
+        assert_eq!(opened.missing, []);
+        assert_same(&by_guid(&doc), &by_guid(&opened.document));
+    }
+}
+
+#[test]
+fn reopening_a_main_kept_for_copies_does_not_revive_a_removed_child() {
+    let dir = Folder::new("revived");
+    let mut doc = dir.open("design.fig").document;
+    for edit in [reparent(13, 5), delete(5), delete(12)] {
+        doc.edit(&edit).unwrap();
+    }
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&doc), &by_guid(&opened.document));
 }

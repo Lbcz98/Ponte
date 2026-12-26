@@ -194,6 +194,8 @@ struct Changes {
     /// The size of the copy before and after them. They differ when the copy hugs its content.
     size: [Size; 2],
     layers: Vec<Changed>,
+    /// Layers absent in the original template have no stored geometry to adjust.
+    added: Vec<(usize, Place)>,
 }
 
 /// What decides the layout of a copy without overrides of its own.
@@ -221,6 +223,7 @@ struct Template {
 struct Edited {
     template: Arc<Template>,
     pairs: Vec<Pair>,
+    added: Vec<usize>,
 }
 
 struct Pair {
@@ -315,10 +318,21 @@ pub(crate) fn follow_component(
         }
     }
 
+    let [old, now] = &changes.templates;
+    for &(index, place) in &changes.added {
+        let layer = &now.layers[index];
+        // Start with the main's drawing, then apply the result of this copy's constraints.
+        // The solver works in unscaled units, so convert only the destination.
+        let side = |place| Side {
+            node: &layer.node, size: layer.size, place, own_text: None, redrawn: layer.redrawn,
+        };
+        let from = now.places[index].map(|v| v / scale);
+        let sides = [side(from), side(place)];
+        follow_layer(&mut out, inst, &layer.path, &sides, Entries::default(), new.fig, measurer);
+    }
     if changes.layers.is_empty() {
         return out;
     }
-    let [old, now] = &changes.templates;
     // The changed layers, by their position in the template.
     let mut changed: Vec<Option<usize>> = vec![None; old.layers.len()];
     for (i, layer) in changes.layers.iter().enumerate() {
@@ -587,8 +601,12 @@ fn changes(
     let before = before.or_insert_with(|| Template::new(old, inst).map(Arc::new)).clone();
     let after = layouts.now.entry(contents.clone()).or_insert_with(|| {
         let template = Arc::new(Template::new(new, inst)?);
-        let pairs = before.as_ref()?.pairs(&template);
-        Some(Arc::new(Edited { template, pairs }))
+        let original = before.as_ref()?;
+        let pairs = original.pairs(&template);
+        let added = template.layers.iter().enumerate().skip(1)
+            .filter(|(_, layer)| !original.index.contains_key(&layer.path))
+            .map(|(index, _)| index).collect();
+        Some(Arc::new(Edited { template, pairs, added }))
     });
 
     // A copy with the size of its component keeps to it.
@@ -615,7 +633,10 @@ fn changes(
         });
         let layers = changed.collect();
         let size = [*old_size, new_size];
-        Some(Arc::new(Changes { size, layers, templates: [before.clone(), edited.template.clone()] }))
+        let added = edited.added.iter().copied()
+            .filter(|i| (0..4).any(|a| !near(edited.template.places[*i][a], new_places[*i][a] * scale(inst))))
+            .map(|i| (i, new_places[i])).collect();
+        Some(Arc::new(Changes { size, layers, added, templates: [before.clone(), edited.template.clone()] }))
     });
     if is_bare {
         layouts.bare.entry(shape).or_default().push((inst.auto_layout.clone(), changes.clone()));

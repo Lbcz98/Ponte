@@ -177,7 +177,7 @@ fn on_pages(doc: &Document) -> (Vec<Guid>, Vec<Guid>) {
     while let Some(guid) = stack.pop() {
         let Some(node) = doc.get_node(&guid) else { continue };
         layers.push(guid);
-        // The inside of components is refused, which other tests cover.
+        // Structural edits inside components have a separate test below.
         if node.node_type != "SYMBOL" && !node.is_state_group {
             stack.extend(&node.children);
         }
@@ -736,4 +736,80 @@ fn place_components_from_the_design() {
         document.undo().unwrap();
     }
     assert_same(&layers(&document), &before, "undo placement");
+
+    // Reopen a mix of placements at another size. Only visible-page mains can be edited.
+    let file = std::env::temp_dir().join(format!("ponte-placements-{}.ponte", std::process::id()));
+    let mut edited = 0;
+    for &component in symbols.iter().step_by((symbols.len() / PICTURES).max(1)) {
+        let guid = document.new_guid();
+        document.edit(&Edit::Place { guid, component, parent: page, index: None, x: 5.0, y: 7.0 }).unwrap();
+        let node = document.get_node(&guid).unwrap();
+        document.edit(&Edit::Resize { guid, width: node.width + 10.0, height: node.height }).unwrap();
+        let main = document.get_node(&component).unwrap();
+        if ponte_core::why_not_a_parent(main, |g| document.get_node(g)).is_none() {
+            let child = document.new_guid();
+            let layer = NewLayer::new(LayerKind::Rectangle);
+            document.edit(&Edit::Create { guid: child, parent: component, index: None, layer }).unwrap();
+            edited += 1;
+        }
+    }
+    document.save(&file).unwrap();
+    let reopened = open(&file);
+    fs::remove_file(&file).unwrap();
+    assert!(reopened.missing.is_empty());
+    assert_same(&layers(&reopened.document), &layers(&document), "reopen real placements");
+    println!("Reopened placements with edits to {edited} editable mains");
+}
+
+/// Exercise changes of membership with the text, swaps and sizes that Figma actually saved.
+/// As in the other component tests, expose the internal page only in memory.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn copies_follow_structural_edits_of_real_components() {
+    let mut doc = Document::new(open_with_library().0, Box::new(SkiaTextMeasurer));
+    let page = doc.nodes[doc.pages[0]].guid;
+    let before = layers(&doc);
+    let instances: Vec<_> = doc.nodes.iter().filter(|n| n.node_type == "INSTANCE").map(|n| n.guid).collect();
+    let copies = copies_in(&doc, &instances);
+    let (mut tried, mut resized, mut overridden) = (0, 0, 0);
+    let marker = "Ponte structural test";
+    let contents = |doc: &Document, g: &Guid| ponte_fig::instance_contents(doc, doc.get_node(g).unwrap());
+    for (parent, instances) in copies {
+        let main = doc.get_node(&parent).unwrap();
+        if main.node_type != "SYMBOL" || ponte_core::why_not_a_parent(main, |g| doc.get_node(g)).is_some() {
+            continue;
+        }
+        let size = (main.width, main.height);
+        for g in &instances {
+            let copy = doc.get_node(g).unwrap();
+            resized += usize::from((copy.width, copy.height) != size);
+            overridden += usize::from(!copy.symbol_overrides.is_empty() || !copy.component_prop_assignments.is_empty());
+        }
+        let original: Vec<_> = instances.iter().map(|g| contents(&doc, g)).collect();
+        let guid = doc.new_guid();
+        let layer = NewLayer { text: Some(marker.into()), ..NewLayer::new(LayerKind::Text) };
+        doc.edit(&Edit::Create { guid, parent, index: Some(0), layer }).unwrap();
+        for (g, old) in instances.iter().zip(&original) {
+            let mut new = contents(&doc, g);
+            assert!(new.texts.first().is_some_and(|(_, text)| text == marker), "missing added child in {g}");
+            new.texts.remove(0);
+            assert!(new.texts == old.texts && new.components == old.components, "overrides changed in {g}");
+        }
+        doc.edit(&Edit::Reparent { guid, parent: page, index: None }).unwrap();
+        for (g, old) in instances.iter().zip(&original) {
+            assert!(contents(&doc, g).texts == old.texts, "child still in {g} after moving out");
+        }
+        doc.edit(&Edit::Reparent { guid, parent, index: None }).unwrap();
+        doc.edit(&Edit::Delete { guid }).unwrap();
+        for (g, old) in instances.iter().zip(&original) {
+            assert!(contents(&doc, g).texts == old.texts, "child still in {g} after deletion");
+        }
+        for _ in 0..4 {
+            doc.undo().unwrap();
+        }
+        tried += 1;
+    }
+    println!("{tried} mains, {resized} copies of another size, {overridden} with overrides");
+    assert!(tried > 0);
+    assert_same(&layers(&doc), &before, "undo component edits");
 }
