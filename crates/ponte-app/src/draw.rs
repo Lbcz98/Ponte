@@ -15,9 +15,9 @@ pub const TOOLS: [(LayerKind, &str, Key); 4] = [
 
 const MAX_DEPTH: usize = 60;
 
-/// Whether a layer is a frame that others are put into, and not a group.
+/// The same targets serve drawing, dragging and pasting. Sets only expose the variants inside.
 pub fn is_frame(node: &DesignNode) -> bool {
-    matches!(node.node_type.as_str(), "FRAME" | "SECTION") && !node.resize_to_fit
+    node.node_type == "SYMBOL" || (matches!(node.node_type.as_str(), "FRAME" | "SECTION") && !node.resize_to_fit)
 }
 
 /// The frames of a page as they are now, to look up which one is under the pointer.
