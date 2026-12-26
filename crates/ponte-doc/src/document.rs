@@ -66,6 +66,7 @@ struct Gesture {
 /// A design with edits. Reads like the [`FigDocument`] it wraps; changes go through [`Edit`]s.
 pub struct Document {
     pub(crate) fig: FigDocument,
+    pub(crate) libraries: BTreeMap<u32, crate::library::Library>,
     measurer: Box<dyn TextMeasurer + Send + Sync>,
     /// Edited layers as they are in the `.fig`, and created ones as what they were made from.
     pub(crate) base: HashMap<Guid, DesignNode>,
@@ -135,6 +136,7 @@ impl Document {
     pub fn new(fig: FigDocument, measurer: Box<dyn TextMeasurer + Send + Sync>) -> Self {
         Self {
             fig,
+            libraries: BTreeMap::new(),
             measurer,
             base: HashMap::new(),
             component_edits: HashSet::new(),
@@ -494,6 +496,9 @@ impl Document {
     }
 
     pub(crate) fn why_deleted(&self, guid: Guid) -> Result<()> {
+        if self.libraries.contains_key(&guid.session_id) {
+            return Err(PonteError::InvalidArgument("Attached library layers are read-only".into()));
+        }
         match self.is_deleted(&guid) {
             true => Err(PonteError::InvalidArgument(format!("{guid} was deleted"))),
             false => Ok(()),

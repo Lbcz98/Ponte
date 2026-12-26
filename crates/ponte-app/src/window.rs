@@ -637,6 +637,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_canvas_can_use_an_unused_library_variant() {
+        let mut screen = Screen::new("attached");
+        let library = screen.dir.join("Controls.fig");
+        let named = |node: Node, name: &str| node.raw("name", |o| crate::common::cstr(name, o));
+        write_fig(&library, vec![
+            Node::new(1, None, "CANVAS"),
+            named(Node::new(2, Some(1), "FRAME").state_group(), "Button"),
+            named(Node::new(3, Some(2), "SYMBOL").pair("size", 60.0, 30.0), "Size=Large"),
+            named(Node::new(4, Some(2), "SYMBOL").pair("size", 40.0, 24.0), "Size=Small"),
+        ]);
+        screen.window.system.libs.push(library);
+        screen.click("New canvas");
+        screen.press(Key::I);
+        screen.show(vec![Event::Text("controls button".into())]);
+        screen.show(vec![]);
+        assert!(screen.hand.has("Attach library"));
+        assert!(screen.hand.has("Size=Small"));
+        screen.press(Key::ArrowDown);
+        screen.press(Key::Enter);
+        screen.click_with(Pos2::new(600.0, 350.0), Modifiers::NONE);
+        assert_eq!(screen.count("[I]"), 1);
+        assert!(screen.hand.has("Size=Small"));
+        screen.press_with(Key::Z, Modifiers::COMMAND);
+        assert_eq!(screen.count("[I]"), 0);
+    }
+
+    #[test]
     fn placing_a_component_on_the_canvas_links_it_to_live() {
         let mut screen = Screen::new("placement");
         let fig = screen.dir.join("buttons.fig");

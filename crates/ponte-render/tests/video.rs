@@ -235,3 +235,24 @@ fn padding_that_would_fill_the_disk_is_not_unpacked() {
     archive.videos.get_mut("abc1").unwrap().size_bytes = 1024 * 1024 * 1024;
     assert!(archive.video_start("abc1").is_err());
 }
+
+#[test]
+fn a_library_video_uses_its_source_in_both_render_paths() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let dir = Folder::new("library");
+    let file = dir.0.join("library.mp4");
+    make_video(&ffmpeg, &file, &["-c:v", "mpeg4"]);
+    let (_, library) = dir.design(&fs::read(&file).unwrap(), "STRETCH");
+    let mut media = FigArchive::none();
+    media.mount(42, library);
+    let key = "@42:abc1";
+    assert!(ImageCache::new().video_frame(key, Some(&mut media)).is_some());
+    let mut cache = ImageCache::new().read_videos_in_background();
+    assert!(cache.video_frame(key, Some(&mut media)).is_none());
+    let start = Instant::now();
+    while !cache.new_frames() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cache.video_frame(key, Some(&mut media)).is_some());
+}

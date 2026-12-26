@@ -625,6 +625,9 @@ impl Document {
             copied.levels = copied.levels.max(height(&self.fig, top, &BTreeSet::new()));
             for guid in subtree(&self.fig, top) {
                 let node = self.known(guid)?;
+                if self.libraries.contains_key(&node.guid.session_id) {
+                    return Err(refused("Place a library component instead of copying its layers."));
+                }
                 if let Some(why) = why_not_copied(node) {
                     return Err(refused(why));
                 }
@@ -1347,6 +1350,9 @@ impl Document {
             }
             (_, None, Some(original)) => {
                 let node = self.base.get(&original).map_or_else(|| self.known(original), Ok)?;
+                if self.libraries.contains_key(&node.guid.session_id) {
+                    return Err(refused("Place a library component instead of copying its layers."));
+                }
                 if let Some(why) = why_not_copied(node) {
                     return Err(refused(why));
                 }

@@ -284,7 +284,7 @@ impl Worker {
                 };
                 let limits = Limits { budget: None, cancel: &cancel };
                 let frame = FigArchive::open(&path)
-                    .and_then(|mut archive| first_frame(&ffmpeg, &mut archive, &hash, &limits));
+                    .and_then(|mut archive| first_frame(&ffmpeg, &mut archive, hash.rsplit_once(':').map_or(&hash, |(_, local)| local), &limits));
                 if outbox.send((hash, frame)).is_err() {
                     break;
                 }

@@ -42,7 +42,7 @@ const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024;
 /// The `.fig` a document is based on.
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     canvas_crc32: u32,
 }
 
@@ -60,6 +60,8 @@ struct SavedDocument {
     /// Missing if the design started from an empty page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<SavedSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    libraries: Vec<crate::library::Link>,
     layers: Vec<NodePatch>,
     /// Created layers and those with another parent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -405,9 +407,11 @@ impl Document {
                 return Err(invalid(path, "this design did not start from a .fig, so none can be given for it"));
             }
             let mut document = Self::blank(Some(path), measurer);
+            let mut archive = FigArchive::none();
+            document.restore_libraries(&mut archive, path, &saved.libraries)?;
             let missing = document.apply_saved(parse_layers(saved)?, BTreeSet::new());
             document.on_disk = Some(on_disk);
-            return Ok(Opened { document, archive: FigArchive::none(), missing, new_export: false });
+            return Ok(Opened { document, archive, missing, new_export: false });
         };
         let source = match fig {
             Some(fig) => fig.to_path_buf(),
@@ -419,11 +423,12 @@ impl Document {
             false => None,
         };
         let saved_crc32 = u32::from_str_radix(&saved_source.canvas_crc32, 16).ok();
-        let (mut document, archive) = open_source(&source, expected, measurer).map_err(|e| match e {
+        let (mut document, mut archive) = open_source(&source, expected, measurer).map_err(|e| match e {
             PonteError::Io(e) => invalid(path, format!("cannot open {}: {e}", source.display())),
             e => e,
         })?;
 
+        document.restore_libraries(&mut archive, path, &saved.libraries)?;
         let missing = document.apply_saved(parse_layers(saved)?, BTreeSet::new());
         document.path = Some(path.to_path_buf());
         document.on_disk = Some(on_disk);
@@ -521,6 +526,13 @@ impl Document {
                 if theirs != ours {
                     return Err(invalid(&path, "the edits now belong to another version of the design"));
                 }
+                for link in &saved.libraries {
+                    let active = self.libraries.get(&link.session);
+                    let source = path.parent().unwrap_or(Path::new("")).join(&link.path);
+                    if !active.is_some_and(|a| a.link.canvas_crc32 == link.canvas_crc32 && is_same_file(&a.link.path, &source)) {
+                        return Err(invalid(&path, "library attachments changed, reopen the document"));
+                    }
+                }
                 (parse_layers(saved)?, Some(on_disk))
             }
         };
@@ -576,6 +588,10 @@ impl Document {
         missing.extend(self.orphan_deletions.iter().filter(|g| self.fig.get_node(g).is_some()));
         let own_sizes: Vec<Guid> = saved.patches.iter().filter(|(_, p)| p.own_size).map(|(g, _)| *g).collect();
         for (guid, mut patch) in saved.patches {
+            if self.libraries.contains_key(&guid.session_id) {
+                missing.insert(guid);
+                continue;
+            }
             if placed.contains_key(&guid) {
                 (patch.x, patch.y) = (None, None);
             }
@@ -657,6 +673,14 @@ impl Document {
         let is_known = |g: &Guid| known.contains(g) || deleted.contains(g);
         placed.extend(self.orphan_places.iter().filter(|p| !is_known(&p.guid)).cloned());
         deleted.extend(&self.orphan_deletions);
+        let mut libraries = Vec::new();
+        for (&session, library) in &self.libraries {
+            if placed.iter().any(|p| p.component.is_some_and(|c| c.session_id == session)) {
+                let mut link = library.link.clone();
+                link.path = relative_to(path, &link.path)?;
+                libraries.push(link);
+            }
+        }
         let version = if edits_main || self.missing_component_edits || placed.iter().any(|p| p.component.is_some()) {
             VERSION
         } else if placed.iter().any(SavedPlace::is_around_others) || layers.values().any(NodePatch::has_looks) {
@@ -674,6 +698,7 @@ impl Document {
             format: FORMAT.into(),
             version,
             source,
+            libraries,
             layers: layers.into_values().collect(),
             placed,
             deleted: deleted.iter().map(Guid::to_string).collect(),
@@ -843,9 +868,17 @@ fn parse(path: &Path, text: &str) -> Result<(SavedDocument, u64)> {
         let why = format!("new groups and boolean shapes, turns, effects and copies with a size of their own need version {VERSION_WITH_GROUPS}");
         return Err(invalid(path, why));
     }
+    if (header.version < VERSION && !saved.libraries.is_empty()) || saved.libraries.len() > crate::library::LIMIT {
+        return Err(invalid(path, "library links require version 6 and at most 16 libraries"));
+    }
+    for link in &saved.libraries {
+        if !saved.placed.iter().any(|p| p.component.is_some_and(|g| g.session_id == link.session)) {
+            return Err(invalid(path, "unused library link"));
+        }
+    }
     if saved.placed.iter().any(|p| p.component.is_some()) {
-        if header.version < VERSION || saved.source.is_none() {
-            return Err(invalid(path, "placed components need version 6 and a source design"));
+        if header.version < VERSION || (saved.source.is_none() && saved.libraries.is_empty()) {
+            return Err(invalid(path, "placed components need version 6 or later and a design or library"));
         }
         for p in saved.placed.iter().filter(|p| p.component.is_some()) {
             if p.kind.is_some() || p.copy_of.is_some() || p.name.is_some()

@@ -224,7 +224,7 @@ impl ImageCache {
         if self.decode_failures.contains(&key) {
             return None;
         }
-        let archive = archive.filter(|a| a.videos.contains_key(hash))?;
+        let (archive, local) = archive?.media_source(hash).filter(|(a, key)| a.videos.contains_key(*key))?;
         let Some(ffmpeg) = &self.ffmpeg else {
             self.needs_ffmpeg = true;
             return None;
@@ -241,7 +241,7 @@ impl ImageCache {
         }
         // The caller waits for this frame and does not draw again, so there is no loop to avoid.
         let limits = Limits { budget: self.budget, cancel: &AtomicBool::new(false) };
-        let frame = first_frame(ffmpeg, archive, hash, &limits);
+        let frame = first_frame(ffmpeg, archive, local, &limits);
         let (image, len) = self.decode_frame(hash, frame)?;
         let bytes = image_bytes(&image, len);
         self.insert_video(hash.to_string(), image.clone(), bytes);

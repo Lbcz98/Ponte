@@ -2007,3 +2007,77 @@ fn reopening_a_main_kept_for_copies_does_not_revive_a_removed_child() {
     assert_eq!(opened.missing, []);
     assert_same(&by_guid(&doc), &by_guid(&opened.document));
 }
+
+#[test]
+fn attached_symbols_keep_their_own_media_and_nested_overrides() {
+    use ponte_fig::LibraryIndex;
+    let dir = Folder::new("attached");
+    let library = |name: &str, label: &str, bytes: &[u8]| {
+        let nodes = vec![
+            Node::new(1, None, "CANVAS"),
+            Node::new(2, Some(1), "SYMBOL").pair("size", 80.0, 20.0).image(&[0xab]),
+            Node::new(3, Some(2), "TEXT").text("original"),
+            Node::new(4, Some(1), "SYMBOL").pair("size", 80.0, 20.0),
+            Node::new(5, Some(4), "INSTANCE").pair("size", 80.0, 20.0).copy_of(2, &[(3, label)]),
+        ];
+        fig::design::write_fig_with(&dir.path(name), nodes, &[("images/ab", bytes)]);
+    };
+    let Opened { mut document, mut archive, .. } = dir.open("design.fig");
+    let mut index = LibraryIndex::new();
+    let file = dir.path("a.ponte");
+    let check = |doc: &Document, archive: &mut ponte_fig::FigArchive, copy, label: &str| {
+        let node = doc.get_node(&copy).unwrap();
+        assert_eq!(ponte_fig::instance_contents(doc, node).texts[0].1, label);
+        let main = doc.get_node(&node.symbol_id.unwrap()).unwrap();
+        let inner = doc.get_node(&main.children[0]).unwrap();
+        let image = doc.get_node(&inner.symbol_id.unwrap()).unwrap();
+        let Paint::Image { hash: Some(key), .. } = &image.fills[0] else { panic!() };
+        assert_eq!(archive.extract_media(key).unwrap().1, label.as_bytes());
+    };
+    let mut copies = vec![];
+    for label in ["First", "Second"] {
+        let name = format!("{label}.fig");
+        library(&name, label, label.as_bytes());
+        let n = document.attach_library(&mut archive, &mut index, &dir.path(&name)).unwrap();
+        assert_eq!(n, 2);
+        let main = document.nodes.iter().find(|n| n.node_type == "SYMBOL" && n.fills.is_empty()
+            && document.library_name(n.guid) == Some(label)).unwrap().guid;
+        assert!(document.edit(&Edit::Name { guid: main, name: "bad".into() }).is_err());
+        assert_eq!(document.library_original(main), Some(id(4)));
+        let copy = place(&mut document, main, id(1));
+        let resolved = index.resolve_instance(&document, &copy).unwrap();
+        assert_eq!(resolved.library_name.as_deref(), Some(label));
+        check(&document, &mut archive, copy, label);
+        copies.push((copy, label));
+    }
+    document.save(&file).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"version\": 6") && !text.contains(&dir.0.display().to_string()));
+    let mut opened = dir.open("a.ponte");
+    assert!(opened.missing.is_empty());
+    for &(copy, label) in &copies {
+        check(&opened.document, &mut opened.archive, copy, label);
+    }
+    assert!(opened.document.reload().unwrap().is_empty());
+    let mut rebuilt = LibraryIndex::new();
+    opened.document.index_attachments(&mut rebuilt);
+    let last = copies[1].0;
+    assert_eq!(rebuilt.resolve_instance(&opened.document, &last).unwrap().library_name.as_deref(), Some("Second"));
+    opened.document.edit(&Edit::Delete { guid: copies[0].0 }).unwrap();
+    opened.document.save(&dir.path("second.ponte")).unwrap();
+    assert!(!fs::read_to_string(dir.path("second.ponte")).unwrap().contains("First.fig"));
+    let mut second = dir.open("second.ponte");
+    check(&second.document, &mut second.archive, last, "Second");
+    for _ in 0..2 {
+        document.undo().unwrap();
+    }
+    document.save(&file).unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains("libraries"));
+    fs::write(&file, text.replace("\"version\": 6", "\"version\": 5")).unwrap();
+    assert!(Document::open(&file, None, Box::new(Mono)).is_err());
+    fs::write(&file, text).unwrap();
+    library("First.fig", "changed", b"changed");
+    assert!(Document::open(&file, None, Box::new(Mono)).is_err());
+    fs::remove_file(dir.path("First.fig")).unwrap();
+    assert!(Document::open(&file, None, Box::new(Mono)).is_err());
+}

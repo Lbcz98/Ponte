@@ -38,7 +38,7 @@ const ENUMS: [(&str, &[&str]); 13] = [
     ("TextAutoResize", &["NONE", "WIDTH_AND_HEIGHT", "HEIGHT"]),
     ("StackCounterAlignContent", &["AUTO", "SPACE_BETWEEN"]),
     ("TextTruncation", &["DISABLED", "ENDING"]),
-    ("PaintType", &["SOLID", "VIDEO"]),
+    ("PaintType", &["SOLID", "VIDEO", "IMAGE"]),
     ("ImageScaleMode", &SCALE_MODES),
     ("MaskType", &["ALPHA", "OUTLINE", "LUMINANCE"]),
     ("BooleanOperation", &["UNION", "INTERSECT", "SUBTRACT", "XOR", "LATER"]),
@@ -120,6 +120,7 @@ fn schema() -> Vec<u8> {
         ("video", IMAGE, false, 2),
         ("imageScaleMode", FIRST_ENUM + 10, false, 3),
         ("color", COLOR, false, 4),
+        ("image", IMAGE, false, 5),
     ];
     def(&mut s, "Paint", 2, &paint);
     def(&mut s, "TextData", 2, &[("characters", STRING, false, 1)]);
@@ -239,6 +240,15 @@ impl Node {
         let values = ENUMS[(type_id - FIRST_ENUM) as usize].1;
         let v = values.iter().position(|n| *n == value).unwrap();
         self.raw(field, |o| encode_varuint(v as u32, o))
+    }
+
+    pub fn image(self, hash: &[u8]) -> Self {
+        self.raw("fillPaints", |o| {
+            o.extend([1, 1, 2, 5, 1]);
+            encode_varuint(hash.len() as u32, o);
+            o.extend(hash);
+            o.extend([0, 0]);
+        })
     }
 
     /// Fill the layer with the video `videos/<hash in hex>`.
