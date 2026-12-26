@@ -93,11 +93,7 @@ fn areas(doc: &FigDocument, parent: Guid, dragged: &HashSet<Guid>, home: Guid, d
 /// The layer between two points of the page. If they are the same, it was only a click.
 pub fn layer(doc: &FigDocument, parent: Guid, kind: LayerKind, from: (f32, f32), to: (f32, f32)) -> NewLayer {
     let is_page = doc.get_node(&parent).is_none_or(|n| n.is_page());
-    let space = match doc.get_node(&parent) {
-        Some(node) if !is_page => doc.parent_world_transform(&parent).multiply(node.transform),
-        _ => Matrix2D::identity(),
-    };
-    let (a, b) = (inside(space, from), inside(space, to));
+    let (a, b) = (local(doc, parent, from), local(doc, parent, to));
     let is_text = kind == LayerKind::Text;
     let is_drawn = from != to;
     let size = |a: f32, b: f32| is_drawn.then(|| (a - b).abs().round().max(1.0));
@@ -119,6 +115,15 @@ pub fn layer(doc: &FigDocument, parent: Guid, kind: LayerKind, from: (f32, f32),
         fills: (is_text && is_page).then(|| vec![white]),
         ..NewLayer::new(kind)
     }
+}
+
+pub fn local(doc: &FigDocument, parent: Guid, point: (f32, f32)) -> (f32, f32) {
+    let is_page = doc.get_node(&parent).is_none_or(|n| n.is_page());
+    let space = match doc.get_node(&parent) {
+        Some(node) if !is_page => doc.parent_world_transform(&parent).multiply(node.transform),
+        _ => Matrix2D::identity(),
+    };
+    inside(space, point)
 }
 
 /// A point of the page in the space that `space` leads out of.
