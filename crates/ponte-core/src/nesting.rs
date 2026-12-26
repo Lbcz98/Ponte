@@ -134,22 +134,33 @@ pub fn why_recursive<'a>(
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
     includes_child: impl Fn(Guid, &Guid) -> bool,
 ) -> Option<String> {
+    component_graph(roots, get, includes_child).any(|g| g == main)
+        .then(|| format!("Component {main} cannot contain a copy of itself."))
+}
+
+/// Walk once for all candidate mains when the user starts dragging a selection.
+pub fn component_graph<'a>(
+    roots: impl IntoIterator<Item = Guid>,
+    get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+    includes_child: impl Fn(Guid, &Guid) -> bool,
+) -> impl Iterator<Item = Guid> {
     let mut pending: Vec<Guid> = roots.into_iter().collect();
     let mut seen = std::collections::HashSet::new();
-    while let Some(guid) = pending.pop() {
-        if guid == main {
-            return Some(format!("Component {main} cannot contain a copy of itself."));
+    std::iter::from_fn(move || {
+        let guid = loop {
+            let next = pending.pop()?;
+            if seen.insert(next) {
+                break next;
+            }
+        };
+        if let Some(node) = get(&guid) {
+            if node.node_type == "INSTANCE" {
+                pending.extend(component_references(node, &get));
+            } else {
+                // During replay a child list can still include moves and deletions.
+                pending.extend(node.children.iter().filter(|c| includes_child(guid, c)));
+            }
         }
-        if !seen.insert(guid) {
-            continue;
-        }
-        let Some(node) = get(&guid) else { continue };
-        if node.node_type == "INSTANCE" {
-            pending.extend(component_references(node, &get));
-        } else {
-            // During replay a child list can still include moves and deletions.
-            pending.extend(node.children.iter().filter(|c| includes_child(guid, c)));
-        }
-    }
-    None
+        Some(guid)
+    })
 }
