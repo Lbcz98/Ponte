@@ -1559,8 +1559,11 @@ fn moving_an_overridden_layer_out_and_back_restores_it_even_inside_another_copy(
 #[test]
 fn moving_between_variants_does_not_borrow_a_siblings_override_key() {
     let mut d = Doc::default();
+    d.add(7, None, "FRAME", [0.0, 0.0, 200.0, 100.0]);
+    d.add(8, Some(7), "FRAME", [0.0, 0.0, 200.0, 100.0]).is_state_group = true;
+    d.add(9, None, "FRAME", [0.0, 0.0, 300.0, 200.0]);
     for (main, text, inst, own) in [(1, 2, 3, "first"), (4, 5, 6, "second")] {
-        d.add(main, None, "SYMBOL", [0.0, 0.0, 100.0, 50.0]);
+        d.add(main, Some(8), "SYMBOL", [0.0, 0.0, 100.0, 50.0]);
         d.text(text, main, "main", "WIDTH_AND_HEIGHT", [0.0, 0.0, 40.0, 20.0]).override_key = Some(id(2));
         copy(&mut d, inst, main, [100.0, 50.0], vec![]);
         d.nodes.get_mut(&id(inst)).unwrap().symbol_overrides.push(SymbolOverride {
@@ -1575,6 +1578,10 @@ fn moving_between_variants_does_not_borrow_a_siblings_override_key() {
     doc.edit(&to(4)).unwrap();
     assert_eq!(labels(&doc, 6), ["second", "main"]);
     assert!(labels(&doc, 3).is_empty());
+    doc.edit(&Edit::Reparent { guid: id(7), parent: id(9), index: None }).unwrap();
+    assert_eq!(labels(&doc, 6), ["second", "main"]);
+    doc.undo().unwrap();
+    assert_eq!(labels(&doc, 6), ["second", "main"]);
     doc.edit(&to(1)).unwrap();
     assert_eq!(labels(&doc, 3), ["first"]);
     undoes(&mut doc, 2, &before);

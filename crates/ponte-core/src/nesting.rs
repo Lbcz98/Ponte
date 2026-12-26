@@ -45,6 +45,7 @@ pub fn why_not_movable<'a>(
 pub fn why_not_place<'a>(
     edit: &crate::Edit,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+    includes_child: impl Fn(Guid, &Guid) -> bool,
 ) -> Option<String> {
     let crate::Edit::Place { guid, component, parent, x, y, .. } = edit else { return None };
     if get(guid).is_some() || guid.session_id < 1 << 31 || guid.session_id == u32::MAX {
@@ -79,7 +80,7 @@ pub fn why_not_place<'a>(
             break;
         }
     }
-    owner.and_then(|main| why_recursive(main, [*component], &get))
+    owner.and_then(|main| why_recursive(main, [*component], &get, includes_child))
 }
 
 /// What is wrong with `inner` or a layer around it.
@@ -131,6 +132,7 @@ pub fn why_recursive<'a>(
     main: Guid,
     roots: impl IntoIterator<Item = Guid>,
     get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+    includes_child: impl Fn(Guid, &Guid) -> bool,
 ) -> Option<String> {
     let mut pending: Vec<Guid> = roots.into_iter().collect();
     let mut seen = std::collections::HashSet::new();
@@ -145,7 +147,8 @@ pub fn why_recursive<'a>(
         if node.node_type == "INSTANCE" {
             pending.extend(component_references(node, &get));
         } else {
-            pending.extend(&node.children);
+            // During replay a child list can still include moves and deletions.
+            pending.extend(node.children.iter().filter(|c| includes_child(guid, c)));
         }
     }
     None

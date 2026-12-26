@@ -657,7 +657,15 @@ impl Rng {
         let guid = self.layer(doc);
         let index = [None, Some(self.below(3))][self.below(2)];
         let v = self.below(150) as f32;
-        match self.below(18) {
+        match self.below(19) {
+            18 => {
+                let mut mains: Vec<_> = doc.guid_to_idx.keys().copied()
+                    .filter(|g| doc.get_node(g).is_some_and(|n| n.node_type == "SYMBOL"))
+                    .collect();
+                mains.sort();
+                let component = if mains.is_empty() { guid } else { mains[self.below(mains.len())] };
+                Edit::Place { guid: doc.new_guid(), component, parent: guid, index, x: v, y: 3.0 }
+            }
             14.. => random_setting(&mut |n| self.below(n as usize) as u32, guid),
             0 | 1 => {
                 let kinds = [LayerKind::Frame, LayerKind::Rectangle, LayerKind::Ellipse, LayerKind::Text];
@@ -1354,10 +1362,14 @@ fn a_design_that_was_loaded_again_takes_no_old_copies() {
     assert!(error.contains("loaded again"), "{error}");
 }
 
+fn sequence_seeds() -> u64 {
+    std::env::var("PONTE_TEST_SEEDS").map_or(150, |n| n.parse().unwrap())
+}
+
 #[test]
 fn any_sequence_opens_the_same_after_saving() {
     let dir = Folder::new("random");
-    for seed in 0..150 {
+    for seed in 0..sequence_seeds() {
         let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..20 {
@@ -1686,7 +1698,7 @@ fn any_deletion_in_another_export_stays() {
 #[test]
 fn any_sequence_survives_another_export() {
     let dir = Folder::new("exports");
-    for seed in 0..150 {
+    for seed in 0..sequence_seeds() {
         let mut hand = Hand::new(seed);
         let mut doc = dir.open("design.fig").document;
         for _ in 0..12 {
@@ -1947,4 +1959,51 @@ fn saved_placements_cannot_make_a_component_recursive() {
         assert_eq!(opened.missing, [guid]);
         assert!(opened.document.get_node(&guid).is_none());
     }
+}
+
+#[test]
+fn reopening_a_main_ignores_deleted_children_of_an_incoming_group() {
+    let dir = Folder::new("incoming");
+    let mut doc = dir.open("design.fig").document;
+    doc.edit(&delete(18)).unwrap();
+    doc.edit(&reparent(17, 12)).unwrap();
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&doc), &by_guid(&opened.document));
+}
+
+#[test]
+fn reopening_a_main_checks_the_current_children_of_nested_components() {
+    let dir = Folder::new("nested");
+    let mut nodes = design();
+    nodes.push(Node::new(21, Some(18), "INSTANCE").pair("size", 60.0, 20.0).copy_of(12, &[]));
+    write_fig(&dir.path("design.fig"), nodes);
+    for new in [false, true] {
+        let mut doc = dir.open("design.fig").document;
+        doc.edit(&reparent(21, 1)).unwrap();
+        if new {
+            place(&mut doc, id(18), id(12));
+        } else {
+            doc.edit(&reparent(20, 12)).unwrap();
+        }
+        let name = if new { "placed.ponte" } else { "moved.ponte" };
+        doc.save(&dir.path(name)).unwrap();
+        let opened = dir.open(name);
+        assert_eq!(opened.missing, []);
+        assert_same(&by_guid(&doc), &by_guid(&opened.document));
+    }
+}
+
+#[test]
+fn reopening_a_main_kept_for_copies_does_not_revive_a_removed_child() {
+    let dir = Folder::new("revived");
+    let mut doc = dir.open("design.fig").document;
+    for edit in [reparent(13, 5), delete(5), delete(12)] {
+        doc.edit(&edit).unwrap();
+    }
+    doc.save(&dir.path("a.ponte")).unwrap();
+    let opened = dir.open("a.ponte");
+    assert_eq!(opened.missing, []);
+    assert_same(&by_guid(&doc), &by_guid(&opened.document));
 }

@@ -21,7 +21,7 @@ pub fn lint_edit<'a>(
 ) -> Vec<Finding> {
     let guid = edit.guid();
     if matches!(edit, Edit::Place { .. }) {
-        return ponte_core::why_not_place(edit, get)
+        return ponte_core::why_not_place(edit, get, |_, _| true)
             .map(|why| Finding::new(Rule::NotApplicable, Severity::Error, guid, why))
             .into_iter().collect();
     }
