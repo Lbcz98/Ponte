@@ -286,3 +286,17 @@ fn strokes_and_text_styles_are_compared_with_tokens() {
     let guid = id(3);
     expect(Edit::TextStyle { guid, style: TextSettings::default() }, &[(E, Rule::NotApplicable)]);
 }
+
+#[test]
+fn placement_checks_the_source_and_destination_before_the_layer_exists() {
+    let mut d = doc();
+    d.add(7, None, "CANVAS", [0.0; 4]).name = ponte_core::INTERNAL_PAGE.into();
+    d.add(8, Some(7), "SYMBOL", [0.0; 4]);
+    let place = |component, parent, x| Edit::Place {
+        guid: Guid::new(1 << 31, 1), component: id(component), parent: id(parent), index: None, x, y: 0.0,
+    };
+    assert!(check(&d, place(8, 2, 0.0)).is_empty());
+    for edit in [place(8, 7, 0.0), place(8, 3, 0.0), place(2, 1, 0.0), place(8, 1, f32::INFINITY)] {
+        assert_eq!(check(&d, edit)[0].severity, E);
+    }
+}

@@ -675,3 +675,65 @@ fn strokes_look_like_those_of_figma() {
         println!("{align}: {compared} compared, {} look different {some:?}", differ.len());
     }
 }
+
+/// A new, unmodified copy has the same pixels as the main, including for library symbols.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn place_components_from_the_design() {
+    let Opened { mut document, mut archive, .. } = open(&design());
+    let page = document.nodes[document.pages[0]].guid;
+    let symbols: Vec<Guid> = document.nodes.iter()
+        .filter(|n| n.node_type == "SYMBOL" && n.visible && n.width.min(n.height) > 0.0 && n.width.max(n.height) <= 2000.0)
+        .map(|n| n.guid).collect();
+    let (mut images, mut glyphs) = (ImageCache::new(), GlyphPathCache::default());
+    let mut picture = |doc: &Document, guid: Guid| {
+        ponte_render::render_node_picture(doc, Some(&mut archive), &mut images, &mut glyphs, guid, 1.0, 2.0, 0.0).unwrap()
+    };
+    let before = layers(&document);
+    let mut compared = 0;
+    let mut different = Vec::new();
+    for &component in symbols.iter().step_by((symbols.len() / PICTURES).max(1)) {
+        let guid = document.new_guid();
+        document.edit(&Edit::Place { guid, component, parent: page, index: None, x: 0.0, y: 0.0 }).unwrap();
+        let resolved = ponte_fig::LibraryIndex::new().resolve_instance(&document, &guid).unwrap();
+        assert_eq!(resolved.local_symbol_guid, Some(component));
+        let share = picture(&document, component).difference(&picture(&document, guid));
+        if looks_different(share).is_some() {
+            different.push((component, share));
+        }
+        document.undo().unwrap();
+        compared += 1;
+    }
+    println!("Compared {compared} placements from {} symbols", symbols.len());
+    assert!(compared > 0 && different.is_empty(), "{different:?}");
+
+    // Also compare directly with Figma instances where the export includes a default copy.
+    // Figma stores the box separately, even when no child has overrides.
+    let mut defaults = BTreeMap::new();
+    for node in document.nodes.iter().filter(|n| n.node_type == "INSTANCE" && n.visible) {
+        let Some(component) = node.symbol_id else { continue };
+        if !node.symbol_overrides.is_empty() || !node.component_prop_assignments.is_empty()
+            || node.overridden_symbol_id.is_some() || node.instance_scale.unwrap_or(1.0) != 1.0
+            || node.transform.m00 != 1.0 || node.transform.m11 != 1.0 || !symbols.contains(&component)
+        {
+            continue;
+        }
+        let main = document.get_node(&component).unwrap();
+        if node.width == main.width && node.height == main.height && node.opacity == main.opacity
+            && node.fills == main.fills && node.strokes == main.strokes && node.effects == main.effects
+            && node.clips_content == main.clips_content && node.corner_radii == main.corner_radii
+            && node.stroke_weight == main.stroke_weight && node.stroke_align == main.stroke_align
+        {
+            defaults.insert(component, node.guid);
+        }
+    }
+    println!("Comparing with {} imported default instances", defaults.len().min(PICTURES));
+    for (component, imported) in defaults.into_iter().take(PICTURES) {
+        let guid = document.new_guid();
+        document.edit(&Edit::Place { guid, component, parent: page, index: None, x: 0.0, y: 0.0 }).unwrap();
+        let share = picture(&document, imported).difference(&picture(&document, guid));
+        assert!(looks_different(share).is_none(), "copy of {component} differs from {imported} by {share:?}");
+        document.undo().unwrap();
+    }
+    assert_same(&layers(&document), &before, "undo placement");
+}

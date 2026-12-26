@@ -20,6 +20,11 @@ pub fn lint_edit<'a>(
     ws: &DesignSystemWorkspace,
 ) -> Vec<Finding> {
     let guid = edit.guid();
+    if matches!(edit, Edit::Place { .. }) {
+        return ponte_core::why_not_place(edit, get)
+            .map(|why| Finding::new(Rule::NotApplicable, Severity::Error, guid, why))
+            .into_iter().collect();
+    }
     if edit.is_structural() {
         let why = "Edits that create, duplicate, delete, move or group whole layers cannot be checked yet.";
         return vec![Finding::new(Rule::NotApplicable, Severity::Error, guid, why)];
@@ -82,7 +87,7 @@ fn finite_transform(paint: &Paint) -> bool {
 fn valid_numbers(edit: &Edit) -> bool {
     let finite = |values: &[f32]| values.iter().all(|v| v.abs() <= MAX_LENGTH);
     match edit {
-        Edit::Move { x, y, .. } => finite(&[*x, *y]),
+        Edit::Place { x, y, .. } | Edit::Move { x, y, .. } => finite(&[*x, *y]),
         Edit::Resize { width, height, .. } => finite(&[*width, *height]),
         Edit::Opacity { opacity, .. } => finite(&[*opacity]),
         Edit::CornerRadius { radii, .. } => finite(&corners(radii)),
@@ -203,7 +208,8 @@ impl<'a> Check<'a, '_> {
                 al.padding != *padding
             }
             // Refused before this.
-            Edit::Create { .. }
+            Edit::Place { .. }
+            | Edit::Create { .. }
             | Edit::Duplicate { .. }
             | Edit::Delete { .. }
             | Edit::Reparent { .. }

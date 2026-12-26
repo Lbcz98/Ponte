@@ -96,8 +96,9 @@ arrow keys, and pasting from Figma or from other programs.
 
 ### 5.4 Components
 
-- Place a copy of any component that the file holds. That includes library components it already uses,
-  because Figma keeps those in the file.
+- **Built in the document:** `place` makes a linked copy of a local or embedded library component.
+  Version 6 saves the link, including when a new export temporarily lacks the main. Live resolves
+  the component as for imported copies. Send to code leaves out and counts the new layer.
 - Create, delete and move layers inside a main component. All copies follow, also those of another size
   or with changes of their own. This is the riskiest part, so it comes with tests of its own on real
   designs.

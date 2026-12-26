@@ -270,6 +270,23 @@ pub(crate) fn as_copy(node: &DesignNode, guid: Guid) -> DesignNode {
     }
 }
 
+/// The box belongs to the instance. Its layout and children come from the linked symbol.
+fn instance(main: &DesignNode, guid: Guid) -> DesignNode {
+    DesignNode {
+        node_type: "INSTANCE".into(),
+        symbol_id: Some(main.guid),
+        transform: Matrix2D::identity(),
+        visible: true,
+        is_mask: false,
+        auto_layout: None,
+        layout_child: LayoutChild::default(),
+        component_prop_defs: Vec::new(),
+        component_key: None,
+        publish_id: None,
+        ..as_copy(main, guid)
+    }
+}
+
 /// Why `node` cannot be duplicated, if so.
 fn why_not_copied(node: &DesignNode) -> Option<String> {
     if node.is_page() {
@@ -480,6 +497,20 @@ impl Document {
             return Err(refused(why));
         }
         match edit {
+            Edit::Place { guid, component, parent, index, x, y } => {
+                self.free_guids(*guid, 1)?;
+                if let Some(why) = ponte_core::why_not_place(edit, |g| self.fig.get_node(g)) {
+                    return Err(refused(why));
+                }
+                let main = self.known(*component)?;
+                // Compare to the original size, even when placing after an edit to the main.
+                let made_from = instance(self.base.get(component).unwrap_or(main), *guid);
+                let mut node = instance(main, *guid);
+                node.parent = Some(*parent);
+                (node.transform.m02, node.transform.m12) = (*x, *y);
+                let held = Held { slot: self.fig.nodes.len(), node, made_from: Some(made_from) };
+                Ok(self.plan_added(*parent, *index, vec![held]))
+            }
             Edit::Create { guid, parent, index, layer } => self.plan_create(*guid, *parent, *index, layer),
             Edit::Duplicate { guid, of } => self.plan_duplicate(*guid, *of),
             Edit::Delete { guid } => self.plan_delete(*guid),
@@ -1166,7 +1197,7 @@ impl Document {
     /// belongs. Nothing then depends on where the others are on the way there. Their old parents
     /// list them until [`Document::leave_old_parents`], so that one can also stay where it is.
     pub(crate) fn lift(&mut self, placed: &[SavedPlace]) -> BTreeSet<Guid> {
-        let moved = placed.iter().filter(|p| p.kind.is_none() && p.copy_of.is_none()).map(|p| p.guid);
+        let moved = placed.iter().filter(|p| p.kind.is_none() && p.copy_of.is_none() && p.component.is_none()).map(|p| p.guid);
         let lifted: BTreeSet<Guid> = moved.filter(|g| self.movable(*g).is_ok()).collect();
         for guid in &lifted {
             if let Some(node) = self.node_mut(*guid) {
@@ -1199,22 +1230,32 @@ impl Document {
         deleted: &BTreeSet<Guid>,
     ) -> Result<()> {
         let (guid, parent) = (saved.guid, saved.parent);
-        let made_from = match (saved.kind, saved.copy_of) {
-            (Some(kind), _) => {
+        let made_from = match (saved.component, saved.kind, saved.copy_of) {
+            (Some(component), _, _) => {
+                let edit = Edit::Place {
+                    guid, component, parent, index: None,
+                    x: saved.x.unwrap_or_default(), y: saved.y.unwrap_or_default(),
+                };
+                if let Some(why) = ponte_core::why_not_place(&edit, |g| self.fig.get_node(g)) {
+                    return Err(refused(why));
+                }
+                Some(instance(self.known(component)?, guid))
+            }
+            (_, Some(kind), _) => {
                 let blank = blank(guid, kind);
                 Some(DesignNode { name: saved.name.clone().unwrap_or(blank.name), ..blank })
             }
-            (None, Some(original)) if self.is_created(&original) => {
+            (_, None, Some(original)) if self.is_created(&original) => {
                 return Err(refused(format!("{original} is not in the design")));
             }
-            (None, Some(original)) => {
+            (_, None, Some(original)) => {
                 let node = self.base.get(&original).map_or_else(|| self.known(original), Ok)?;
                 if let Some(why) = why_not_copied(node) {
                     return Err(refused(why));
                 }
                 Some(node.clone())
             }
-            (None, None) => None,
+            (_, None, None) => None,
         };
         if let Some(made_from) = made_from {
             self.roomy_parent(parent, 1)?;
@@ -1308,6 +1349,7 @@ impl Document {
                     y: Some(node.transform.m12),
                     kind,
                     name: kind.map(|k| blank(*guid, k).name).filter(|n| *n != node.name).map(|_| node.name.clone()),
+                    component: made_from.filter(|b| b.guid == *guid && b.node_type == "INSTANCE").and_then(|b| b.symbol_id),
                     copy_of: made_from.map(|b| b.guid).filter(|g| g != guid),
                 });
             }

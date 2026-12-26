@@ -321,6 +321,7 @@ fn describe(edit: &Edit, node: &DesignNode) -> String {
             style.align_vertical.map(|to| format!("align {}", lower(to.label()))),
         ]),
         // `parse_edits` refuses these for now.
+        Edit::Place { component, parent, .. } => format!("copy of {component} in {parent}"),
         Edit::Create { layer, parent, .. } => format!("new {:?} in {parent}", layer.kind),
         Edit::Duplicate { of, .. } => format!("duplicate {of}"),
         Edit::Delete { .. } => "delete".into(),

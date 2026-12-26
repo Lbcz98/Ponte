@@ -225,6 +225,7 @@ pub(crate) fn plan(design: Design<'_>, edit: &Edit) -> Result<Plan> {
         }
         // `Document::plan_layers` plans these.
         Edit::Create { .. }
+        | Edit::Place { .. }
         | Edit::Duplicate { .. }
         | Edit::Delete { .. }
         | Edit::Reparent { .. }

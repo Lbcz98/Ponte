@@ -120,6 +120,19 @@ pub enum Edit {
         index: Option<usize>,
         layer: NewLayer,
     },
+    /// Place a linked instance of a main component held by the design.
+    Place {
+        #[serde(serialize_with = "guid_as_text")]
+        guid: Guid,
+        #[serde(serialize_with = "guid_as_text")]
+        component: Guid,
+        #[serde(serialize_with = "guid_as_text")]
+        parent: Guid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        x: f32,
+        y: f32,
+    },
     /// Add a copy of the layer `of` with everything inside it, at the same place. The layers inside
     /// get the GUIDs that follow `guid`.
     Duplicate {
@@ -269,6 +282,7 @@ impl Edit {
             | Edit::Clip { guid, .. }
             | Edit::TextStyle { guid, .. }
             | Edit::Create { guid, .. }
+            | Edit::Place { guid, .. }
             | Edit::Duplicate { guid, .. }
             | Edit::Delete { guid }
             | Edit::Reparent { guid, .. }
@@ -282,6 +296,7 @@ impl Edit {
         matches!(
             self,
             Edit::Create { .. }
+                | Edit::Place { .. }
                 | Edit::Duplicate { .. }
                 | Edit::Delete { .. }
                 | Edit::Reparent { .. }

@@ -40,6 +40,44 @@ pub fn why_not_movable<'a>(
     why_around(parent, get).map(|why| format!("{guid} has to stay where it is: {why}."))
 }
 
+/// Placement checks shared with the linter. The document also checks its allocation budget
+/// and reserved GUIDs, which cannot be seen through a layer lookup.
+pub fn why_not_place<'a>(
+    edit: &crate::Edit,
+    get: impl Fn(&Guid) -> Option<&'a DesignNode>,
+) -> Option<String> {
+    let crate::Edit::Place { guid, component, parent, x, y, .. } = edit else { return None };
+    if get(guid).is_some() || guid.session_id < 1 << 31 || guid.session_id == u32::MAX {
+        return Some(format!("{guid} is not a free GUID for a new layer"));
+    }
+    if !(x.abs() <= crate::MAX_LENGTH && y.abs() <= crate::MAX_LENGTH) {
+        return Some("Numbers must be finite and at most a million.".into());
+    }
+    let Some(main) = get(component).filter(|n| n.node_type == "SYMBOL" && !n.is_state_group && n.style_type.is_none()) else {
+        return Some(format!("{component} is not a main component"));
+    };
+    let ancestors = |n: &'a DesignNode| std::iter::successors(Some(n), |n| n.parent.and_then(|p| get(&p))).take(MAX_ANCESTORS);
+    if !ancestors(main).any(|n| n.node_type == "CANVAS") {
+        return Some(format!("{component} is not on a page"));
+    }
+    let Some(target) = get(parent) else { return Some(format!("{parent} was not found")) };
+    if let Some(why) = why_not_a_parent(target, &get) {
+        return Some(why);
+    }
+    for (depth, node) in ancestors(target).enumerate() {
+        if depth >= 60 {
+            return Some("Layers can be nested 60 deep.".into());
+        }
+        if node.is_boolean() {
+            return Some("A boolean shape cannot contain a component.".into());
+        }
+        if node.is_page() {
+            break;
+        }
+    }
+    None
+}
+
 /// What is wrong with `inner` or a layer around it.
 fn why_around<'a>(
     inner: Option<&'a DesignNode>,
