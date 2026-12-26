@@ -1,18 +1,11 @@
 # Milestone 5: creating layers
 
-Phases 5.1 through 5.3 and the parts of 5.4 that use components in the design are built.
-Unused components from attached libraries and phase 5.5 remain proposals.
+Phases 5.1 through 5.4 are built. Phase 5.5 remains a proposal.
 
 People can create layers and whole screens with undo, checks and `.ponte` files. Phase 5.5
 will give agents those edits too.
 
 Phases are named 5.1 to 5.5, to keep them apart from the numbered phases of Milestones 3 and 4.
-
-## What still stands in the way
-
-| Where | What it assumes |
-|---|---|
-| `LibraryIndex`, `ImageCache` | A library is only an index of names, and pictures come from one `.fig` |
 
 ## Phases
 
@@ -90,13 +83,14 @@ also compares pictures of frames before and after layers in them are grouped.
 Not included: changing a value of several layers at once, aligning and distributing, moving with the
 arrow keys, and pasting from Figma or from other programs.
 
-### 5.4 Components
+### 5.4 Components (built)
 
-- **Built:** `place` makes a linked copy of a local or embedded library component.
+- **Built:** `place` makes a linked copy of a local, embedded or attached library component.
   Version 6 saves the link, including when a new export temporarily lacks the main. Live resolves
   the component as for imported copies. Send to code leaves out and counts the new layer.
-- **Components** (I) searches by name, variant, page or ID. Choose a result and click the canvas
-  to place it at its natural size. Escape cancels.
+- **Components** (I) searches by name, variant, page or ID. Filter by library, preview a result
+  with the pointer or arrow keys, then click it or press Enter. Click the canvas to place the
+  component at its natural size. Escape cancels.
 - **Editing local mains** works like editing a frame. Draw, paste or drag layers into a main or
   variant, move them out again, duplicate, group or delete them. The set itself and embedded library originals stay protected. A layer keeps
   overrides when moved within its main or returned to it. Overrides stay dormant while it is absent.
@@ -104,8 +98,14 @@ arrow keys, and pasting from Figma or from other programs.
   refused. Structural changes inside a main also need version 6.
 - The real-design tests compare placements with their mains and exercise edits across copies with
   different sizes, texts and swaps. They expose library originals in memory for the editing test.
-- Then components of attached libraries that the design does not use yet. This needs pictures from
-  several `.fig` files, and can become a later milestone if it grows.
+- **Attach library** in the component picker or pass `--lib path/to/library.fig` for each library.
+  A new canvas can use these components too. The source file stays read-only. Saving keeps a
+  relative reference to each library still in use. Keep those exports with the design when moving
+  or sharing it. A missing file or a different canvas checksum stops opening with an explanation.
+  Restore the original export to open it again.
+- A real-design test starts with a blank canvas, places components from the export, reopens the
+  saved document and compares the pictures with the source. Fixtures exercise overlapping node
+  IDs and image hashes, nested overrides and video playback previews.
 
 Done when a placed copy looks like one from Figma, and shows its real component under **Live**.
 

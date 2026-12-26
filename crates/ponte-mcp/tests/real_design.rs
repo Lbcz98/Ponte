@@ -813,3 +813,51 @@ fn copies_follow_structural_edits_of_real_components() {
     assert!(tried > 0);
     assert_same(&layers(&doc), &before, "undo component edits");
 }
+
+/// The same symbol in two independent documents must resolve to the same outlines, pictures,
+/// properties and nested components, even though every ID in the receiving document is different.
+#[test]
+#[ignore = "needs a real design in PONTE_TEST_DESIGN"]
+fn unused_components_of_a_real_library_render_after_reopening() {
+    let path = design();
+    let (original, mut source) = FigDocument::open_with_archive(&path).unwrap();
+    let mut doc = Document::blank(None, Box::new(SkiaTextMeasurer));
+    let mut media = FigArchive::none();
+    let mut index = ponte_fig::LibraryIndex::new();
+    let count = doc.attach_library(&mut media, &mut index, &path).unwrap();
+    let symbols = |fig: &FigDocument| fig.nodes.iter().filter(|n| n.node_type == "SYMBOL")
+        .map(|n| n.guid).collect::<Vec<_>>();
+    let mains = symbols(&original);
+    let mounted = symbols(&doc);
+    assert_eq!(count, mains.len());
+    assert_eq!(count, mounted.len());
+    let mut copies = vec![];
+    for (&main, component) in mains.iter().zip(mounted).step_by((count / PICTURES).max(1)) {
+        let node = original.get_node(&main).unwrap();
+        if !node.visible || node.width.min(node.height) <= 0.0 || node.width.max(node.height) > 2000.0 {
+            continue;
+        }
+        let guid = doc.new_guid();
+        let parent = ponte_fig::FIRST_PAGE;
+        doc.edit(&Edit::Place { guid, component, parent, index: None, x: 0.0, y: 0.0 }).unwrap();
+        copies.push((main, guid));
+    }
+    assert!(!copies.is_empty());
+    let file = std::env::temp_dir().join(format!("ponte-library-{}.ponte", std::process::id()));
+    doc.save(&file).unwrap();
+    let mut reopened = open(&file);
+    fs::remove_file(&file).unwrap();
+    assert!(reopened.missing.is_empty());
+    assert_same(&layers(&doc), &layers(&reopened.document), "reopen attached components");
+    let picture = |fig: &FigDocument, archive: &mut FigArchive, guid| {
+        ponte_render::render_node_picture(fig, Some(archive), &mut ImageCache::new(),
+            &mut GlyphPathCache::default(), guid, 1.0, 2.0, 0.0).unwrap()
+    };
+    println!("Comparing {} attached placements from {count} symbols", copies.len());
+    for (main, guid) in copies {
+        let a = picture(&original, &mut source, main);
+        let b = picture(&reopened.document, &mut reopened.archive, guid);
+        let share = a.difference(&b);
+        assert!(looks_different(share).is_none(), "library symbol {main} differs by {share}");
+    }
+}

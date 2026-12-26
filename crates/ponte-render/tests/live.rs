@@ -507,3 +507,35 @@ fn thin_outlines_of_large_boxes_are_compared() {
         assert!(share < 0.05, "{down}: {share}");
     }
 }
+
+#[test]
+fn previews_keep_equal_image_hashes_in_different_archives_separate() {
+    let mut archive = ponte_fig::FigArchive::none();
+    let mut images = ImageCache::new();
+    let mut doc = design("linked-previews");
+    let mut files = Vec::new();
+    for (id, color) in [(1, SkColor::RED), (2, SkColor::BLUE)] {
+        let mut surface = surfaces::raster_n32_premul((8, 8)).unwrap();
+        surface.canvas().clear(color);
+        let png = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).unwrap();
+        let path = fig::temp_fig_path(&format!("linked-image-{id}"));
+        fig::design::write_fig_with(&path, vec![Node::new(1, None, "CANVAS")], &[("images/ab", png.as_bytes())]);
+        archive.mount(id, ponte_fig::FigArchive::open(&path).unwrap());
+        files.push(path);
+    }
+    let guid = Guid::new(1, 2);
+    let idx = doc.guid_to_idx[&guid];
+    for (id, expected) in [(1, [255, 0, 0, 255]), (2, [0, 0, 255, 255]), (1, [255, 0, 0, 255])] {
+        doc.nodes[idx].fills = vec![Paint::Image {
+            hash: Some(format!("@{id}:ab")), visible: true, opacity: 1.0, transform: None, scale_mode: None,
+        }];
+        let (rgba, stats) = ponte_render::render_thumbnail(&doc, &mut archive, &mut images, guid).unwrap();
+        let mid = (stats.height / 2 * stats.width + stats.width / 2) as usize * 4;
+        assert_eq!(&rgba[mid..mid + 4], &expected);
+    }
+    assert_eq!(images.decoded_count, 2);
+    drop(archive);
+    for file in files {
+        std::fs::remove_file(file).unwrap();
+    }
+}

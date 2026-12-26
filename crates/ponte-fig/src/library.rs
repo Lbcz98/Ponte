@@ -45,6 +45,7 @@ pub struct LibraryIndex {
     by_publish_id: HashMap<Guid, Vec<LibrarySymbolEntry>>,
     by_guid: HashMap<Guid, Vec<LibrarySymbolEntry>>,
     total_symbols: usize,
+    attachments: HashMap<u32, String>,
 }
 
 fn pick_entry<'a>(
@@ -73,6 +74,11 @@ fn pick_entry<'a>(
 impl LibraryIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Linked instances know their source even if the library has never been published.
+    pub fn register_attachment(&mut self, session: u32, name: String) {
+        self.attachments.insert(session, name);
     }
 
     pub fn add_library(&mut self, doc: &FigDocument) {
@@ -148,6 +154,11 @@ impl LibraryIndex {
         };
 
         if let Some(sym) = local_sym {
+            if let Some(name) = self.attachments.get(&sym.guid.session_id) {
+                out.library_name = Some(name.clone());
+                out.match_method = Some("attachment".into());
+                return Some(out);
+            }
             let cs_name = out.component_set_name.as_deref();
             let matched = sym
                 .component_key

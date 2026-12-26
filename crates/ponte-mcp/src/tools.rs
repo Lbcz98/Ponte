@@ -513,7 +513,7 @@ fn render_image(state: &McpState, guid: Guid, scale: f32, bg: ponte_core::Color)
         let locked = state.archive.as_ref().map(|a| a.lock());
         locked.transpose().map_err(|_| PonteError::Internal("Archive lock poisoned".into()))
     };
-    let has_videos = lock_archive()?.is_some_and(|archive| !archive.videos.is_empty());
+    let has_videos = lock_archive()?.is_some_and(|archive| archive.has_videos());
     let deadline = Instant::now() + VIDEO_WAIT;
     let mut images_decoded = 0;
     loop {

@@ -929,6 +929,29 @@ fn open_mask_layers(
     pixels
 }
 
+/// A transparent, bounded preview. Use the same drawing path as the finished copy.
+pub fn render_thumbnail(
+    doc: &FigDocument,
+    archive: &mut FigArchive,
+    images: &mut ImageCache,
+    guid: Guid,
+) -> Result<(Vec<u8>, RenderStats)> {
+    let node = doc.get_node(&guid).ok_or_else(|| PonteError::NodeNotFound(guid.to_string()))?;
+    let side = node.width.max(node.height).max(1.0);
+    if side > 3200.0 {
+        return Err(PonteError::Render("Component too large for a preview".into()));
+    }
+    let (image, stats) = draw_node(doc, Some(archive), images, &mut GlyphPathCache::default(), guid,
+        320.0 / side, 0.0, Color::new(0.0, 0.0, 0.0, 0.0))?;
+    let info = ImageInfo::new(image.dimensions(), ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+    let row = stats.width as usize * 4;
+    let mut pixels = vec![0; row * stats.height as usize];
+    if !image.read_pixels(&info, &mut pixels, row, (0, 0), skia_safe::image::CachingHint::Disallow) {
+        return Err(PonteError::Render("Cannot read component preview".into()));
+    }
+    Ok((pixels, stats))
+}
+
 /// Render a single node (e.g. a 1280×720 screen frame) to PNG bytes.
 /// Large frames are uniformly scaled down to fit within 8192×8192 instead of cropping.
 #[allow(clippy::too_many_arguments)]
